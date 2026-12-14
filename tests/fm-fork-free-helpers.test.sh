@@ -225,6 +225,116 @@ SH
   pass "classify stat helpers resolve the kernel name once per process"
 }
 
+test_pid_identity_preserves_binary_arguments() {
+  local script="$TMP_ROOT/pid-identity.sh"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-wake-lib.sh"
+export FM_PROC_ROOT_OVERRIDE="$2/proc"
+pid=$$
+mkdir -p "$FM_PROC_ROOT_OVERRIDE/$pid"
+printf '%s\n' "$pid (watcher ) with spaces) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21 22" > "$FM_PROC_ROOT_OVERRIDE/$pid/stat"
+cmdline="$FM_PROC_ROOT_OVERRIDE/$pid/cmdline"
+printf 'bash\0arg\twith\nspaces\0\0\377\303\251\0' > "$cmdline"
+hex=$(od -An -v -tx1 "$cmdline" | tr -d '[:space:]')
+key=proc-starttime
+[ "$(uname -s)" != Linux ] || key=linux-starttime
+expected="$key=987654 cmdline-hex=$hex"
+
+log="$2/pid-filter.log"
+: > "$log"
+od() { printf 'od ran\n' >> "$log"; return 1; }
+tr() { printf 'tr ran\n' >> "$log"; return 1; }
+fm_pid_identity "$pid" identity >/dev/null || printf 'cannot read binary process identity\n'
+[ "${identity:-}" = "$expected" ] || printf 'output variable lost process identity\n'
+[ "$(fm_pid_identity "$pid")" = "$expected" ] || printf 'printed identity differs from the legacy encoding\n'
+[ ! -s "$log" ] || printf 'process identity still ran the external formatting pipeline\n'
+
+: > "$cmdline"
+if fm_pid_identity "$pid" identity; then printf 'an empty command line supplied an identity\n'; fi
+FM_PROC_ROOT_OVERRIDE="$2/no-proc"
+expected=$(fm_pid_identity "$pid")
+fm_pid_identity "$pid" identity >/dev/null || printf 'cannot read portable process identity\n'
+[ -n "$expected" ] && [ "${identity:-}" = "$expected" ] || printf 'portable output differs from printed identity\n'
+SH
+  run_everywhere "pid identity" "$script" "$TMP_ROOT"
+  pass "process identity preserves every argument byte without the formatting pipeline and keeps the ps fallback"
+}
+
+test_ready_dispatch_reads_owner_without_cat() {
+  local script="$TMP_ROOT/ready-owner.sh"
+  cat > "$script" <<'SH'
+export FM_HOME="$2/ready-home" FM_STATE_OVERRIDE="$2/ready-home/state" FM_DIAGNOSTICS=0
+mkdir -p "$FM_HOME/config" "$FM_HOME/data" "$FM_STATE_OVERRIDE/.spawn-opening.lock"
+. "$1/bin/fm-watch.sh"
+
+log="$2/ready-owner-cat.log"
+: > "$log"
+cat() {
+  case "$1" in */.spawn-*.lock/pid) printf 'cat ran for %s\n' "$1" >> "$log" ;; esac
+  command cat "$@"
+}
+
+pid_file="$STATE/.spawn-opening.lock/pid"
+if ready_dispatch_in_progress missing; then printf 'absent owner was accepted\n'; fi
+printf '%s\n\n' "$$" > "$pid_file"
+ready_dispatch_in_progress opening || printf 'live owner with trailing newlines was rejected\n'
+printf '%s' "$$" > "$pid_file"
+ready_dispatch_in_progress opening || printf 'live owner without a trailing newline was rejected\n'
+printf '%s\n%s\n' "$$" "$$" > "$pid_file"
+if ready_dispatch_in_progress opening; then printf 'two owner rows were accepted\n'; fi
+printf '%s\n' 2147483647 > "$pid_file"
+if ready_dispatch_in_progress opening; then printf 'dead owner was accepted\n'; fi
+
+# Publish the native record while the owner check is in flight.
+fm_pid_alive() { printf 'kind=ship\n' > "$STATE/opening.meta"; return 1; }
+ready_dispatch_in_progress opening || printf 'concurrently published task record was missed\n'
+ready_dispatch_in_progress opening || printf 'existing task record was missed\n'
+rm -f -- "$STATE/opening.meta"
+[ ! -s "$log" ] || printf 'the owner check still forked cat\n'
+SH
+  run_everywhere "ready dispatch owner" "$script" "$TMP_ROOT"
+  pass "ready dispatch recognizes concurrent task records and live owners without cat"
+}
+
+test_busy_metadata_classification_without_subshells() {
+  local script="$TMP_ROOT/busy-meta.sh"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-backend.sh"
+. "$1/bin/fm-busy-lib.sh"
+
+state="$2/$BASH_VERSION-${LC_ALL:-C}"
+meta="$state/activity record.meta"
+trace="$state/activity-subshells"
+output="$state/activity-result"
+mkdir -p "$state"
+
+# Keep the classifier's inputs visible without querying any runtime backend.
+fm_busy_classify() { printf '%s\n' "$@"; }
+verify() {
+  local expected=$1 depth=$BASH_SUBSHELL actual
+  : > "$trace"
+  set -T
+  trap 'if [ "$BASH_SUBSHELL" -gt "$depth" ]; then printf "subshell\n" >> "$trace"; fi' DEBUG
+  fm_busy_classify_meta "$meta" activity "$state" 'pane text' observe > "$output"
+  trap - DEBUG
+  set +T
+  actual=$(cat "$output")
+  [ "$actual" = "$expected" ] || printf 'metadata verdict %q, wanted %q\n' "$actual" "$expected"
+  [ ! -s "$trace" ] || printf 'metadata classification entered a subshell\n'
+}
+
+verify 'unknown missing'
+printf 'window=fm-activity\nharness=codex\n' > "$meta"
+verify "$(printf '%s\n' tmux fm-activity codex activity "$state" 'pane text' observe)"
+printf 'backend=tmux\nwindow=old\nharness=grok\nbackend=herdr\nwindow=lab:w9:p1\nharness=claude' > "$meta"
+verify "$(printf '%s\n' herdr lab:w9:p1 claude activity "$state" 'pane text' observe)"
+printf 'window=old\nwindow=\n' > "$meta"
+verify 'unknown no-target'
+SH
+  run_everywhere "busy metadata classification" "$script" "$TMP_ROOT/busy-meta-state"
+  pass "busy classification uses current and legacy metadata without a subshell"
+}
+
 if [ -n "${FM_TEST_ONLY:-}" ]; then
   "$FM_TEST_ONLY"
 else
@@ -234,4 +344,7 @@ else
   test_recovery_marker_read_accepts_exactly_one_newline
   test_window_to_task_matches_the_meta_pipeline
   test_classify_stat_helpers_read_the_kernel_name_once
+  test_pid_identity_preserves_binary_arguments
+  test_ready_dispatch_reads_owner_without_cat
+  test_busy_metadata_classification_without_subshells
 fi

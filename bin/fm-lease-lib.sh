@@ -61,9 +61,12 @@
 #     supervision context (Pi, or an explicit actor), a home that runs the
 #     supervision host (fm_supervision_host_enabled, whose host can claim a
 #     task that has no lease yet), or any lease file for the task - it retains the
-#     lease-command lock until fm_lease_guard_release, so the other actor
-#     cannot claim between the check and the guarded mutation, including the
-#     first claim of a task no one has leased. An unmarked caller in any other
+#     task's own lease lock until fm_lease_guard_release, so the other actor
+#     cannot claim that task between the check and the guarded mutation,
+#     including its first claim when no one has leased it. The home-wide
+#     lease-command lock covers only the inspection, so a long mutation of one
+#     task never delays the guarded commands of another. A claim takes the
+#     task's lock before the home-wide one, as the guard does. An unmarked caller in any other
 #     home with no lease file for the task returns before taking any lock, so a
 #     home that never runs a branch is unchanged byte for byte.
 #   - Role partition (fm_lease_forbid_branch): actions MAIN alone owns -
@@ -258,13 +261,19 @@ fm_lease_clear_stale() {
   rm -f -- "$file"
 }
 
+# fm_lease_task_lock_path <task>: the lock a guarded mutation of <task>
+# retains and its claim takes first.
+fm_lease_task_lock_path() {
+  printf '%s/.fm-lease-task-%s.lock\n' "$STATE" "$1"
+}
+
 # fm_lease_guard <task> <action-label>: refuse (exit FM_LEASE_REFUSE_EXIT) when
 # a live lease held by the OTHER actor exists for <task>. Once engaged (the
 # guard semantics above), a successful guard retains the command lock across
 # the caller's mutation; the caller must invoke fm_lease_guard_release from its
 # EXIT cleanup. This closes the check/use race with a concurrent claim.
 fm_lease_guard() {
-  local task=$1 action=$2 actor lock lease_actor
+  local task=$1 action=$2 actor lock task_lock lease_actor
   fm_lease_valid_id "$task" || return 0
   actor=$(fm_lease_actor) || exit "$FM_LEASE_REFUSE_EXIT"
   case "${PI_CODING_AGENT:-}:${FM_SUPERVISION_ACTOR:-}" in
@@ -275,17 +284,29 @@ fm_lease_guard() {
   esac
   fm_lease_lock_helpers
   lock="$STATE/.fm-lease-command.lock"
-  # A caller with more than one guarded phase already excludes claims until
-  # its shared cleanup; do not recursively acquire the non-reentrant lock.
-  if [ "$FM_LEASE_GUARD_LOCK" != "$lock" ]; then
-    fm_lock_acquire_wait "$lock"
-    FM_LEASE_GUARD_LOCK=$lock
+  task_lock=$(fm_lease_task_lock_path "$task")
+  # Only the task's own lock is retained. On 10 Dec one worker's park held the
+  # home-wide lock for more than three minutes, and every close, steer and
+  # lifecycle command in the home waited behind it. A caller with more than
+  # one guarded phase for the task already excludes its claims until its
+  # shared cleanup; a guard covers one task at a time.
+  if [ "$FM_LEASE_GUARD_LOCK" != "$task_lock" ]; then
+    fm_lease_guard_release
+    fm_lock_acquire_wait "$task_lock"
+    FM_LEASE_GUARD_LOCK=$task_lock
   fi
+  fm_lock_acquire_wait "$lock"
   if ! fm_lease_live "$task"; then
-    fm_lease_clear_stale "$task" || { fm_lease_guard_release; return 1; }
+    if ! fm_lease_clear_stale "$task"; then
+      fm_lock_release "$lock"
+      fm_lease_guard_release
+      return 1
+    fi
+    fm_lock_release "$lock"
     return 0
   fi
   lease_actor=$FM_LEASE_ACTOR
+  fm_lock_release "$lock"
   if [ "$lease_actor" != "$actor" ]; then
     fm_lease_guard_release
     echo "error: $action refused - task '$task' is leased to the $lease_actor supervision actor (state/.lease-$task), which is handling that task right now; leave the lease alone (never remove or clear it) and retry after that actor releases it, which it does when its handling ends" >&2

@@ -123,9 +123,11 @@
 # the bin/ source prefix so the deliberately undirected lazy sources below
 # still resolve for ShellCheck instead of warning SC1091.
 # shellcheck source=bin/fm-marker-lib.sh
-_FM_PENDING_REPLY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null)" || _FM_PENDING_REPLY_LIB_DIR="."
+_FM_PENDING_REPLY_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd 2>/dev/null)" || _FM_PENDING_REPLY_LIB_DIR="."
 # shellcheck source=bin/fm-marker-lib.sh
 . "$_FM_PENDING_REPLY_LIB_DIR/fm-marker-lib.sh"
+# shellcheck source=bin/fm-local-operation-lib.sh
+. "$_FM_PENDING_REPLY_LIB_DIR/fm-local-operation-lib.sh"
 # shellcheck source=bin/fm-backend.sh
 . "$_FM_PENDING_REPLY_LIB_DIR/fm-backend.sh"
 # Deliberately undirected: this library consumes no symbols from
@@ -1588,6 +1590,10 @@ fm_pending_reply_tick() {  # <state-dir>
     corr=$(fm_pending_reply_get "$rec" corr_id)
     [ -n "$corr" ] || corr=$(basename "$rec")
     task_id=$(fm_pending_reply_get "$rec" task_id)
+    if fm_local_operation "${FM_CONFIG_OVERRIDE:-${FM_HOME:-${state%/*}}/config}" &&
+      fm_pending_reply_target_is_remote "$state" "$task_id"; then
+      continue
+    fi
     phase=$(fm_pending_reply_get "$rec" phase)
     if [ "$phase" = resolved ]; then
       # Cheap no-op unless an escalation for this record is still open; this is
@@ -1669,7 +1675,12 @@ fm_pending_reply_tick() {  # <state-dir>
           break
         done
         if [ "$found" = 0 ]; then
-          if [ -n "$remote_host" ]; then
+          if [ -n "$remote_host" ] && [ -e "$state/.secondmate-unreachable-$task_id" ] && declare -F fm_path_age >/dev/null &&
+            [ "$(fm_path_age "$state/.secondmate-unreachable-$task_id")" -lt "${FM_SECONDMATE_UNREACHABLE_SECS:-600}" ]; then
+            # The watcher's liveness probe marked this host unreachable, so
+            # asking it again would only wait out the SSH connect timeout.
+            observation=unknown
+          elif [ -n "$remote_host" ]; then
             observation=$("$_FM_PENDING_REPLY_LIB_DIR/fm-on.sh" "$task_id" \
               fm-remote-secondmate-control.sh observe "$task_id" < /dev/null 2>/dev/null || printf 'unknown')
             case "$observation" in busy|idle|fallback-idle|unknown) ;; *) observation=unknown ;; esac

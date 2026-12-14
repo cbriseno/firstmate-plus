@@ -7,10 +7,31 @@
 # FM_CODEX_ACTIVITY_NOTIFY_ONLY=1 limits the probe to normal completion plus
 # the ledger assertion; the default retains the full activity matrix.
 # Refresh docs/verification/runtime-backends.md after upgrading Codex.
+# FM_CODEX_PROVIDER_FAILURE_LIVE runs the credential-free private-server
+# failure guard. The older credentialed rollout matrix remains opt-in.
 set -eu
 
 # shellcheck source=tests/fixtures.sh
 . "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
+(
+  fm_live_gate default-on FM_CODEX_PROVIDER_FAILURE_LIVE codex tmux lsof python3
+  TMP_ROOT=$(fm_test_tmproot fm-codex-provider-failure)
+  LAB_HOME="$TMP_ROOT/home"
+  lab_helper="$ROOT/bin/fm-lab-home.sh"
+  "$lab_helper" create "$LAB_HOME" >/dev/null
+  TMUX_TMPDIR=$("$lab_helper" tmux-dir "$LAB_HOME")
+  export TMUX_TMPDIR
+  unset TMUX TMUX_PANE
+  # shellcheck disable=SC2329 # EXIT trap owns the private server and its directory.
+  cleanup_provider_lab() {
+    tmux kill-server 2>/dev/null || true
+    "$lab_helper" teardown "$LAB_HOME" || return 1
+    fm_test_remove_tree "$TMP_ROOT"
+  }
+  trap 'cleanup_provider_lab || exit 1' EXIT
+  python3 "$ROOT/tests/fixtures/codex-provider-failure-live.py" "$ROOT" "$LAB_HOME"
+)
+[ "${FM_CODEX_PROVIDER_FAILURE_LIVE:-}" != 1 ] || exit 0
 fm_live_gate opt-in FM_CODEX_ACTIVITY_LIVE codex tmux python3
 
 version=$(codex --version 2>/dev/null)

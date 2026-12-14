@@ -117,10 +117,10 @@ SH
   REAL_PS=$(command -v ps) PATH="$fake:$PATH" FM_DIAGNOSTICS=0 as_session "$home" '
     export FM_ROOT_OVERRIDE="$PRIMARY_ROOT"
     guard="$PRIMARY_ROOT/bin/fm-turnend-guard.sh"
-    printf "%s" "{\"hook_event_name\":\"Stop\",\"session_id\":\"session\",\"last_assistant_message\":\"Continue?\"}" |
+    printf "%s" "{\"hook_event_name\":\"Stop\",\"session_id\":\"session\",\"last_assistant_message\":\"Continue?\\n1. Yes\\n2. No\"}" |
       "$guard" --claude 2> "$FM_HOME/guard.err"
-    [ "$?" -eq 2 ] && [ -s "$FM_HOME/state/.captain-question-block" ]' \
-    || fail "the first Stop must still block for the captain-question review"
+    [ "$?" -eq 2 ] && [ -s "$FM_HOME/state/.captain-decision-block" ]' \
+    || fail "the first Stop must still block an unheld decision with options"
   assert_equals 1 "$(wc -l < "$home/ps.calls" | tr -d ' ')" "Stop guard must read processes once"
   [ ! -e "$home/state/fleet-ledger.jsonl" ] || fail "the synchronous guard wrote the ledger"
   pass "Stop guard preserves the captain-question block with one process read"
@@ -130,6 +130,27 @@ SH
 # tracked mirror registration prints nothing and leaves the home's state
 # byte-for-byte as it was, even for the lock-owning primary session in a
 # primary checkout.
+test_stop_guard_blocks_an_unheld_closing_question() {
+  local home message rc
+  home=$(make_home closing-question)
+  for message in 'Relay blocked.\n\nDo you authorize the lock transfer?' \
+    'Asked earlier: ready?\nI decided and reported it.' 'Done. Nothing waits on you.'; do
+    rm -f "$home/state/.captain-decision-block"
+    rc=0
+    MESSAGE=$message FM_DIAGNOSTICS=0 as_session "$home" '
+      export FM_ROOT_OVERRIDE="$PRIMARY_ROOT"
+      jq -cn --arg t "$(printf "%b" "$MESSAGE")" "{hook_event_name: \"Stop\", session_id: \"session\", last_assistant_message: \$t}" |
+        "$PRIMARY_ROOT/bin/fm-turnend-guard.sh" --claude 2> "$FM_HOME/guard.err"' || rc=$?
+    case "$message:$rc" in
+      *'authorize the lock transfer?:2') grep -F 'ends on a question' "$home/guard.err" >/dev/null ||
+        fail "the closing-question block lost its instruction: $(cat "$home/guard.err")" ;;
+      *'authorize the lock transfer?:'*) fail "an unheld closing question ended the turn (exit $rc)" ;;
+      *:2) fail "a reply that does not end on a question was blocked: $message" ;;
+    esac
+  done
+  pass "Stop guard sends an unheld closing question to the panel and leaves statements alone"
+}
+
 test_home_that_opted_out_is_untouched() {
   local home before after
   home=$(make_home opted-out off)
@@ -494,6 +515,7 @@ test_only_proven_writers_are_verified() {
 }
 
 test_stop_guard_checks_the_process_table_once
+test_stop_guard_blocks_an_unheld_closing_question
 test_every_harness_registration_writes_the_mirror
 test_writers_are_inert_on_a_home_that_opted_out
 test_only_proven_writers_are_verified

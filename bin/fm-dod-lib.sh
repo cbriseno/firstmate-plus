@@ -130,56 +130,118 @@
 . "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-brief-heading-lib.sh"
 # shellcheck source=bin/fm-external-review-lib.sh
 . "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-external-review-lib.sh"
+# shellcheck source=bin/fm-local-review-lib.sh
+. "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-local-review-lib.sh"
 
 # Requirements contract: the brief keeps the original intent and a numbered,
 # verbatim copy of every nonempty intent line under ## Captain's requirements.
 # fm-brief.sh --requirements <brief> prints that copy for insertion, without
 # interpreting or shortening prose. Each line can contain multiple obligations;
 # reviewers must check all of them against the original, never only the plan.
-# data/<id>/acceptance.json is {"requirements": [{"text": <original line>,
-# "status": "fulfilled"|"deferred"|"reassigned", "evidence": <verification reference>,
-# "notice": {"file": <notice path>, "hold": <captain-held task id>,
-# "occurrence": <positive hold occurrence>}}]}.
+# data/<id>/acceptance.json lists one requirements row per original line,
+# with the verbatim "text", "status" and "evidence" at the level requested.
+# "fulfilled" records verification. An unfinished row stays "open"; legacy
+# "deferred" rows also remain open regardless of any notice or receipt.
+# A scout may use "open-in-owner" with "owner": <task id> and evidence of the
+# partial study. In the same authoritative backlog, that task must be open,
+# and one of its numbered requirements must have an "open" acceptance row
+# with "study_gaps": [{"task": <scout id>, "text": <scout requirement text>}].
+# An owner can record just the open rows while working; the close gate still
+# requires evidence for every numbered requirement when the owner finishes.
 # A reassigned row has "target": <task id>; fm-reassign-requirement.sh marks
 # the source brief and the gate verifies the destination brief carries the same
 # scope; for a partial assignment, fulfilled evidence must cover the remainder.
-# Reassignment is not a notice to the captain.
-# For a deferral the file must exist and its captain call must link to it.
-# Relative notice paths resolve against the acceptance file's directory.
+# A scout with reassigned scope uses the same open owner link for its study gap.
 # Missing definitions on legacy briefs warn and continue; a defined list fails
 # closed if it differs from the original, or its acceptance is missing/stale.
 fm_brief_requirements() {  # <brief>
   [ -f "$1" ] || { printf 'brief not found: %s\n' "$1" >&2; return 1; }
+  fm_brief_source_validate "$1" || return 1
   fm_brief_task_heading_body "$1" "## Captain's intent" | awk '
     NF { sub(/\r$/, ""); printf "%d. %s\n", ++n, $0 }
   '
 }
 
-fm_dod_accept_requirements() {  # <brief> <acceptance.json>
-  local brief=$1 acceptance=$2 original listed reassigned home=${FM_HOME:-.}
+fm_dod_accept_requirements() {  # <brief> <acceptance.json> [kind]
+  local brief=$1 acceptance=$2 kind=${3:-} original listed reassigned home=${FM_HOME:-.}
   if ! fm_brief_task_heading_present "$brief" "## Captain's requirements"; then
     printf '%s\n' "warning: requirements list undefined in $brief; continuing legacy task" >&2
     return 0
   fi
-  original=$(fm_brief_requirements "$brief")
+  original=$(fm_brief_requirements "$brief") || return 1
   listed=$(fm_brief_task_heading_body "$brief" "## Captain's requirements")
   reassigned=$(fm_brief_task_heading_body "$brief" "## Reassigned requirements")
   FM_HOME="$home" FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-${DATA:-$home/data}}" \
     FM_STATE_OVERRIDE="${FM_STATE_OVERRIDE:-${STATE:-$home/state}}" \
     FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$home/config}" \
-    python3 - "$original" "$listed" "$acceptance" "${BASH_SOURCE[0]%/*}" "$brief" "$reassigned" <<'PYREQ'
+    python3 - "$original" "$listed" "$acceptance" "${BASH_SOURCE[0]%/*}" "$brief" "$reassigned" "$kind" <<'PYREQ'
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-original, listed, path, scripts, brief, reassigned = sys.argv[1:]
-try:
+original, listed, path, scripts, brief, reassigned, kind = sys.argv[1:]
+task = Path(brief).parent.name
+data = Path(os.environ["FM_DATA_OVERRIDE"])
+
+
+def numbered_requirements(original, listed):
     expected = original.splitlines()
     actual = [line for line in listed.splitlines() if line.strip()]
     if not expected or expected != actual:
         raise ValueError("numbered requirements must preserve every original intent line; regenerate with fm-brief.sh --requirements")
+    return [line.split(". ", 1)[1] for line in expected]
+
+
+def acceptance_rows(path):
+    with open(path, encoding="utf-8") as stream:
+        rows = json.load(stream)["requirements"]
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("acceptance requirements must be an array of objects")
+    return rows
+
+
+def check_study_owner(number, row):
+    owner = row.get("owner")
+    if (kind != "scout" or not isinstance(owner, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", owner) or owner == task):
+        raise ValueError(f"requirement {number}: an open study gap needs a separate owner task")
+    folder = data / owner
+    if (folder.is_symlink() or (folder / "brief.md").is_symlink()
+            or (folder / "acceptance.json").is_symlink()):
+        raise ValueError(f"requirement {number}: study owner records must belong to this backlog")
+    result = subprocess.run(
+        ["bash", "-c", r'''
+. "$1/fm-tasks-axi-lib.sh"
+. "$1/fm-backlog-transition-lib.sh"
+. "$1/fm-dod-lib.sh"
+fm_backlog_row_probe "$FM_DATA_OVERRIDE" "$2" || exit 1
+case "${FM_BACKLOG_ROW_STATE%% *}" in
+  queued|in_flight) ;;
+  *) exit 1 ;;
+esac
+fm_brief_requirements "$3" || exit 1
+printf '\0'
+fm_brief_task_heading_body "$3" "## Captain's requirements"
+''', "_", scripts, owner, str(folder / "brief.md")],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode:
+        raise ValueError(f"requirement {number}: cannot verify open owner task {owner}")
+    owner_original, owner_listed = result.stdout.split("\0", 1)
+    texts = numbered_requirements(owner_original, owner_listed)
+    rows = acceptance_rows(folder / "acceptance.json")
+    gap = {"task": task, "text": row["text"]}
+    linked = [entry for entry in rows if gap in (entry.get("study_gaps") or [])]
+    if (len(linked) != 1 or linked[0].get("status") != "open"
+            or texts.count(linked[0].get("text")) != 1
+            or sum(entry.get("text") == linked[0]["text"] for entry in rows) != 1):
+        raise ValueError(f"requirement {number}: owner {owner} must record this study gap on one open requirement")
+
+
+try:
+    expected = numbered_requirements(original, listed)
     assignments = {}
     for entry in reassigned.splitlines():
         if not entry.strip():
@@ -188,88 +250,54 @@ try:
         if not match:
             raise ValueError("invalid reassignment entry")
         number, target, scope = int(match.group(1)), match.group(2), match.group(3)
-        if number > len(expected) or target == Path(brief).resolve().parent.name:
+        if number > len(expected) or target == task:
             raise ValueError("invalid reassignment number or destination")
         target_brief = Path(brief).resolve().parent / ("reassignment-destination-" + target + ".md")
         if not target_brief.is_file():
             target_brief = Path(os.environ["FM_DATA_OVERRIDE"]) / target / "brief.md"
-        requirement = expected[number - 1].split(". ", 1)[1]
+        requirement = expected[number - 1]
         if scope not in requirement or scope not in target_brief.read_text(encoding="utf-8"):
             raise ValueError(f"requirement {number}: destination brief does not carry the reassigned scope")
         item = (target, scope == requirement, scope)
         if item in assignments.get(number, []):
             raise ValueError(f"requirement {number}: duplicate reassignment")
         assignments.setdefault(number, []).append(item)
-    with open(path, encoding="utf-8") as stream:
-        rows = json.load(stream)["requirements"]
-    if not isinstance(rows, list) or len(rows) != len(expected):
+    rows = acceptance_rows(path)
+    if len(rows) != len(expected):
         raise ValueError("acceptance must cover every numbered requirement")
-    for number, (line, row) in enumerate(zip(expected, rows), 1):
-        if row.get("text") != line.split(". ", 1)[1]:
+    for number, (text, row) in enumerate(zip(expected, rows), 1):
+        if row.get("text") != text:
             raise ValueError(f"requirement {number}: acceptance text differs from original")
-        if row.get("status") not in ("fulfilled", "deferred", "reassigned"):
-            raise ValueError(f"requirement {number}: still unmet")
+        status = row.get("status")
+        if status not in ("fulfilled", "reassigned", "open-in-owner"):
+            raise ValueError(f"requirement {number}: still open; record verification at the requested level")
         if not isinstance(row.get("evidence"), str) or not row["evidence"].strip():
             raise ValueError(f"requirement {number}: verification evidence missing")
-        if row["status"] == "reassigned":
-            if assignments.get(number) != [(row.get("target"), True, line.split(". ", 1)[1])]:
+        if status == "open-in-owner":
+            check_study_owner(number, row)
+        elif kind == "scout" and number in assignments:
+            raise ValueError(f"requirement {number}: record reassigned study scope on an open owner requirement")
+        elif status == "reassigned":
+            if assignments.get(number) != [(row.get("target"), True, text)]:
                 raise ValueError(f"requirement {number}: reassignment missing or differs from brief")
-        elif number in assignments and (row["status"] != "fulfilled" or any(item[1] for item in assignments[number])):
+        elif number in assignments and any(item[1] for item in assignments[number]):
             raise ValueError(f"requirement {number}: acceptance does not match reassignment")
-        if row["status"] == "deferred":
-            notice = row.get("notice")
-            if not isinstance(notice, dict) or not isinstance(notice.get("file"), str) or not notice["file"].strip():
-                raise ValueError(f"requirement {number}: explicit notice to captain missing (file and captain hold required)")
-            notice_path = Path(notice["file"])
-            if not notice_path.is_absolute():
-                notice_path = Path(path).resolve().parent / notice_path
-            notice_path = notice_path.resolve(strict=True)
-            if not notice_path.is_file() or not notice_path.read_text(encoding="utf-8").strip():
-                raise ValueError(f"requirement {number}: notice file is empty or not a file")
-            hold = notice.get("hold")
-            if not isinstance(hold, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", hold):
-                raise ValueError(f"requirement {number}: captain hold missing")
-            occurrence = notice.get("occurrence")
-            if type(occurrence) is not int or occurrence < 1:
-                raise ValueError(f"requirement {number}: captain hold occurrence missing")
-            command = ["bash", str(Path(scripts) / "fm-captain-hold.sh")]
-            result = subprocess.run(command + ["open", hold, "--identity"],
-                                    capture_output=True, text=True, timeout=300)
-            if result.returncode == 0:
-                identity = result.stdout.strip()
-                expected_count = occurrence - 1
-            else:
-                result = subprocess.run(command + ["resolved", hold, str(occurrence), "--identity"],
-                                        capture_output=True, text=True, timeout=300, check=True)
-                identity = result.stdout.strip()
-                expected_count = occurrence
-            hold_set, count = identity.rsplit("#", 1)
-            if int(count) != expected_count:
-                raise ValueError(f"requirement {number}: captain hold occurrence differs")
-            data = Path(os.environ.get("FM_DATA_OVERRIDE") or Path(os.environ["FM_HOME"]) / "data")
-            with (data / hold / "captain-call.json").open(encoding="utf-8") as stream:
-                call = json.load(stream)
-            # Closing a call removes the active hold stamp from the backlog;
-            # its owner retains the matching call record after resolution.
-            if not hold_set and result.returncode == 0 and expected_count == occurrence:
-                hold_set = call.get("hold_set")
-            sys.path.insert(0, scripts)
-            from fm_delivery import validate_captain_call
-            valid = validate_captain_call(call, hold, hold_set)
-            link = (valid or {}).get("call") or {}
-            if not link.get("link") or Path(link["link"]).resolve() != notice_path:
-                raise ValueError(f"requirement {number}: captain hold does not link to notice file")
-except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
-    print(f"requirements acceptance refused: {error}; complete the acceptance or disclose deferral through firstmate")
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    print(f"requirements acceptance refused: {error}")
     sys.exit(1)
 PYREQ
 }
 
-fm_brief_worker_role() {  # <state-dir> <task-id> <code-root>
-  local state=$1 task_id=$2 root=$3
+fm_brief_worker_role() {  # <state-dir> <task-id> <code-root> [data-dir]
+  local state=$1 task_id=$2 root=$3 data=${4:-}
   printf '# Current worker role contract\n'
   printf "Your worker contract was loaded at launch from \`%s/worker/AGENTS.md\`; the Firstmate code root its relative paths name is \`%s\`.\n" "$root" "$root"
   printf "Your steering inbox is \`%s/%s.inbox\`; this exact path belongs to your current task even when it is outside the worktree or under the supervising firstmate home, so read and acknowledge its messages and do not reject it as another home's state.\n" "$state" "$task_id"
+  if [ -n "$data" ]; then
+    # shellcheck disable=SC2016 # Literal Markdown delimiters in the generated brief.
+    printf 'Verify a proposed inbox change with `FM_STATE_OVERRIDE=%q FM_DATA_OVERRIDE=%q python3 -I %q verify-steer %q <NNN.msg> <scope-change|promotion>` before acting.\n' \
+      "$state" "$data" "$root/bin/fm-task-authority.py" "$task_id"
+  fi
 }
 
 # Closed-set gate shared by every forge-aware renderer and bin/fm-brief.sh, so a
@@ -449,23 +477,41 @@ EOF
   printf '%s\n' "$1"
 }
 
-# Accept the current two-subsection contract only when both bodies have content;
-# briefs predating that contract remain valid when their # Task body has content.
+# Accept the current contract when both bodies have content, or an explicitly
+# operational assignment supplies its provenance and only a Firstmate spec.
+# Briefs predating that contract remain valid when their # Task body has content.
 fm_brief_task_content_valid() {  # <file>
-  local file=$1 intent spec task has_intent=0 has_spec=0
+  local file=$1 intent spec task provenance has_intent=0 has_spec=0
   [ -f "$file" ] && [ -r "$file" ] || return 1
   fm_brief_task_heading_present "$file" "## Captain's intent" && has_intent=1
   fm_brief_task_heading_present "$file" "## Firstmate spec" && has_spec=1
   if [ "$has_intent" -eq 1 ] || [ "$has_spec" -eq 1 ]; then
-    [ "$has_intent" -eq 1 ] && [ "$has_spec" -eq 1 ] || return 1
-    intent=$(fm_brief_task_heading_body "$file" "## Captain's intent")
+    [ "$has_spec" -eq 1 ] || return 1
     spec=$(fm_brief_task_heading_body "$file" "## Firstmate spec")
-    [ -n "$(printf '%s' "$intent" | tr -d '[:space:]')" ] || return 1
     [ -n "$(printf '%s' "$spec" | tr -d '[:space:]')" ] || return 1
+    if [ "$has_intent" -eq 1 ]; then
+      intent=$(fm_brief_task_heading_body "$file" "## Captain's intent")
+      [ -n "$(printf '%s' "$intent" | tr -d '[:space:]')" ] || return 1
+    else
+      fm_brief_task_heading_present "$file" "## Captain's requirements" && return 1
+      provenance=$(fm_brief_task_heading_body "$file" "## Assignment provenance")
+      [ -n "$(printf '%s' "$provenance" | tr -d '[:space:]')" ] || return 1
+    fi
     return 0
   fi
   task=$(fm_brief_heading_body "$file" "# Task")
   [ -n "$(printf '%s' "$task" | tr -d '[:space:]')" ]
+}
+
+# Existing briefs remain readable without a source receipt. A declaration
+# with IDs is a claim checked independently of the editable intent and list.
+fm_brief_source_validate() {  # <file>
+  local file=$1 sources intent
+  fm_brief_task_heading_present "$file" "## Captain's sources" || return 0
+  sources=$(fm_brief_task_heading_body "$file" "## Captain's sources")
+  [ "$sources" != unknown ] || return 0
+  intent=$(fm_brief_task_heading_body "$file" "## Captain's intent")
+  printf '%s' "$intent" | python3 -I "${BASH_SOURCE[0]%/*}/fm-task-authority.py" validate-intent "$file" "$sources"
 }
 
 # Print the first `## Captain's intent` body line that opens with an operator
@@ -744,7 +790,7 @@ Ship branch: $branch
 This task ships **local-only**: no remote, no PR, no pipeline.
 The task is complete only when committed on your branch \`$branch\`. Do NOT push, do NOT open a PR, do NOT merge.
 A \`done:\` is accepted when the named head is on this project's shared local branch, not only on a detached copy; the check tests that head, not merely that a branch moved.
-Keep your branch a clean fast-forward onto the current default branch - if \`main\` has advanced, rebase onto it so the eventual merge stays a fast-forward.
+Keep a clean fast-forward from the default branch. Rebase if it advances.
 When it is implemented and committed, append \`done [at=<epoch>]: ready in branch $branch\` to the status file and stop.
 The configured merge authority approves the ready branch, then firstmate merges it into local \`main\` through the guarded fast-forward path.
 EOF
@@ -775,6 +821,7 @@ EOF
       echo "error: fm_dod_block: unknown delivery mode '$mode'" >&2
       return 1 ;;
   esac
+  printf "\n%s\n" "For interface changes, read Firstmate's \`.agents/skills/ship-landing/SKILL.md\` before handoff."
 }
 
 # 0 when <sha> is contained in a ref under <namespace> in <repo>.
@@ -1021,7 +1068,7 @@ fm_dod_named_head_reachable_outside_worktree() {  # <worktree> <project> <mode> 
 fm_dod_accept_ship_done() {  # <kind> <mode> <worktree> <project> <line> [<state> <id> <meta>]
   local kind=$1 mode=$2 wt=$3 project=$4 line=$5 state=${6:-} id=${7:-} meta=${8:-} url sha gerrit
   if [ "$(status_line_verb "$line")" = "done" ] && [ -n "$state" ] && [ -n "$id" ]; then
-    fm_dod_accept_requirements "${FM_DATA_OVERRIDE:-${DATA:-${FM_HOME:-${state%/*}}/data}}/$id/brief.md" "${FM_DATA_OVERRIDE:-${DATA:-${FM_HOME:-${state%/*}}/data}}/$id/acceptance.json" || return 1
+    fm_dod_accept_requirements "${FM_DATA_OVERRIDE:-${DATA:-${FM_HOME:-${state%/*}}/data}}/$id/brief.md" "${FM_DATA_OVERRIDE:-${DATA:-${FM_HOME:-${state%/*}}/data}}/$id/acceptance.json" "$kind" || return 1
   fi
   fm_dod_should_gate_ship_done "$kind" "$mode" "$line" || return 0
   if [ -n "$meta" ] && [ "$(fm_dod_meta_value "$meta" forge)" = external ]; then
@@ -1044,6 +1091,10 @@ fm_dod_accept_ship_done() {  # <kind> <mode> <worktree> <project> <line> [<state
     printf '%s\n' "named head could not be resolved"
     return 1
   }
+  if [ "$mode" = local-only ] && [ -n "$state" ] && [ -n "$id" ]; then
+    local bin="${BASH_SOURCE[0]%/*}"
+    fm_local_review_landing_check "$bin" "$state" "$id" "$sha" 2>&1 || return 1
+  fi
   gerrit=0
   [ -n "$url" ] && fm_pr_url_parse "$url" && [ "$FM_PR_PROVIDER" = gerrit ] && gerrit=1
   if [ "$gerrit" = 0 ] && fm_dod_note_reports_published_change "$(status_line_note "$line")"; then

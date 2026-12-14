@@ -109,11 +109,11 @@ write_mate_meta() {
   age "$MAIN/state/mate.meta" "$MAIN/state/mate.status"
 }
 
-run_reconcile() { # <home> [--startup]
+run_reconcile() { # <home> [--startup] [crew-state executable]
   local home=$1 option=${2:-}
   PATH="$WORLD/fakebin:$PATH" FM_ROOT_OVERRIDE="$WORLD/root" FM_HOME="$home" \
     FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
-    FM_INACTIVE_RECONCILE_SECS=60 FM_INACTIVE_CREW_STATE_BIN="$WORLD/fakebin/fm-crew-state.sh" \
+    FM_INACTIVE_RECONCILE_SECS=60 FM_INACTIVE_CREW_STATE_BIN="${3:-$WORLD/fakebin/fm-crew-state.sh}" \
     FM_FORGE_LOG="$WORLD/forge.log" "$RECON" scan ${option:+"$option"}
 }
 
@@ -147,6 +147,94 @@ reported_outcome_key() { # <home> <id> <state>
     esac
   done
   return 1
+}
+
+test_local_delegated_outcome_disposition() {
+  make_world local-delegated
+  local key result receipt action=inventory instruction='Keep the delivery ready; primary retains the drain.'
+  local worker_inbox="$MAIN/state/integrator.inbox" next_epoch
+  fm_write_meta "$MAIN/state/integrator.meta" 'window=firstmate:fm-integrator' 'kind=scout' \
+    'harness=claude' 'spawn_gen=original' 'spawned_at=2000-01-01T00:00:00Z'
+  printf 'paused: run the unrelated check [wait-job=checks]\n' > "$MAIN/state/integrator.status"
+  mkdir -p "$MAIN/data/.delegations" "$MAIN/data/inventory-child"
+  printf 'integrator\n' > "$MAIN/data/.delegations/inventory-child"
+  next_epoch=$(date +%s)
+  write_child "$MAIN" inventory-child "done [at=$next_epoch]: inventory complete" child-original
+  run_action() {
+    env -u FM_TASK_ID PATH="$WORLD/fakebin:$PATH" FM_HOME="$MAIN" FM_ROOT_OVERRIDE="$ROOT" \
+      FM_STATE_OVERRIDE="$MAIN/state" FM_DATA_OVERRIDE="$MAIN/data" FM_CONFIG_OVERRIDE="$MAIN/config" \
+      FM_SEND_NO_GUARD=1 FM_SEND_SETTLE=0 bash "$ROOT/bin/fm-primary-action.sh" "$@"
+  }
+  run_action open integrator "$action" 'Verify inventory and retain the coordinated drain' >/dev/null || fail 'could not open the primary action'
+  run_report "$MAIN" inventory-child || fail 'could not stage the local child result'
+  assert_absent "$worker_inbox/001.msg" 'a bare reference interrupted an unrelated job'
+  key=$(reported_outcome_key "$MAIN" inventory-child 'done') || fail 'no native child outcome key was saved'
+  assert_contains "$(run_action outcomes integrator)" "Outcome: $key" 'the accountable primary cannot read the result'
+
+  printf '# Verified inventory\n' > "$MAIN/data/inventory-child/report.md"
+  printf 'scope_authority_gen=original\nspawn_gen=resumed\n' >> "$MAIN/state/integrator.meta"
+  receipt=$(run_action deliver-outcome integrator "$action" inventory-child "$key" disposition "$instruction") || fail 'could not send the combined disposition'
+  assert_equals "$receipt" integrator.inbox/001.msg 'the combined send has no durable receipt'
+  result=$(cat "$worker_inbox/001.msg")
+  assert_contains "$result" "$instruction" 'the disposition is missing from the message'
+  assert_contains "$result" "Outcome: $key" 'the result identity is missing from the message'
+  assert_contains "$result" "Report: $MAIN/data/inventory-child/report.md" 'the late local report is missing from the message'
+  assert_present "$MAIN/state/primary-actions/integrator/$action" 'delivery closed the primary-owned drain action'
+
+  mv "$worker_inbox/001.msg" "$worker_inbox/handled/"
+  # Recover an interruption after enqueue but before the action's receipt.
+  rm -f -- "$MAIN/state/primary-actions/integrator/.outcome-deliveries/$action/disposition/receipt"
+  printf 'spawn_gen=resumed-again\n' >> "$MAIN/state/integrator.meta"
+  assert_equals "$(run_action deliver-outcome integrator "$action" inventory-child "$key" disposition "$instruction")" "$receipt" \
+    'a retry lost the existing acknowledgement across generation changes'
+  assert_absent "$worker_inbox/002.msg" 'the disposition was delivered twice'
+  if run_action deliver-outcome integrator "$action" inventory-child "$key" disposition 'A different order' 2>/dev/null; then
+    fail 'an edited instruction reused an issued delivery key'
+  fi
+  run_action deliver-outcome integrator "$action" inventory-child "$key" correction 'Urgent correction: keep activation gated.' >/dev/null ||
+    fail 'a distinct correction was suppressed'
+  assert_grep 'Urgent correction' "$worker_inbox/002.msg" 'the correction was not delivered independently'
+  run_action open integrator follow-up 'Verify another action on the inventory' >/dev/null || fail 'could not open the second action'
+  run_action deliver-outcome integrator follow-up inventory-child "$key" disposition 'Verify the next action.' >/dev/null ||
+    fail 'a new action on the same result was suppressed'
+  assert_grep 'Verify the next action' "$worker_inbox/003.msg" 'the independent action was not delivered'
+
+  printf 'scope_authority_gen=\nspawn_gen=replacement\n' >> "$MAIN/state/integrator.meta"
+  if run_action deliver-outcome integrator "$action" inventory-child "$key" old-outcome 'Route to replacement' 2>/dev/null; then
+    fail 'a new delivery crossed into an unrelated replacement generation'
+  fi
+  assert_absent "$worker_inbox/004.msg" 'the replaced endpoint received stale evidence'
+
+  bind_secondmate local
+  mkdir -p "$MATE/data/.delegations" "$MATE/data/second-child"
+  printf 'integrator\n' > "$MATE/data/.delegations/second-child"
+  printf '# Secondmate inventory\n' > "$MATE/data/second-child/report.md"
+  write_child "$MATE" second-child "done [at=$next_epoch]: second inventory complete" second-original
+  run_report "$MATE" second-child || fail 'could not stage the local secondmate result'
+  result=$(run_action outcomes integrator)
+  assert_contains "$result" 'Delegated task: mate:second-child' 'the local secondmate did not stage its result for the same owner'
+  assert_contains "$result" "Report: $MATE/data/second-child/report.md" 'the local secondmate result lost its report'
+  assert_absent "$worker_inbox/004.msg" 'the local secondmate sent a bare reference'
+  pass 'local and local-secondmate results stage for the primary and an actionable disposition survives retries and corrections'
+
+  mkdir -p "$MATE/data/earlier-child"
+  printf '# Earlier inventory\n' > "$MATE/data/earlier-child/report.md"
+  write_child "$MATE" earlier-child "failed [at=$next_epoch]: earlier inventory failed" earlier-original
+  run_report "$MATE" earlier-child || fail 'could not publish the original secondmate result'
+  key=$(reported_outcome_key "$MATE" earlier-child failed) || fail 'could not find the original ledger receipt'
+  cp "$MAIN/state/mate.status" "$WORLD/earlier-parent-status"
+  # The old publisher had the same receipt without a delegated record.
+  printf 'integrator\n' > "$MATE/data/.delegations/earlier-child"
+  run_report "$MATE" earlier-child || fail 'could not stage the already reported result'
+  run_report "$MATE" earlier-child || fail 'could not retry the already reported result'
+  result=$(run_action outcomes integrator)
+  assert_contains "$result" 'Delegated task: mate:earlier-child' 'the old ledger receipt hid the delegated result'
+  assert_contains "$result" "Report: $MATE/data/earlier-child/report.md" 'the backfilled result lost its report'
+  assert_equals "$(printf '%s\n' "$result" | grep -Fxc "Outcome: $key")" 1 'the backfill changed or duplicated the outcome key'
+  assert_equals "$(reported_outcome_key "$MATE" earlier-child failed)" "$key" 'backfill replaced the original ledger receipt'
+  cmp -s "$MAIN/state/mate.status" "$WORLD/earlier-parent-status" || fail 'backfill republished the original terminal report'
+  assert_absent "$worker_inbox/004.msg" 'an already reported child sent a bare reference'
+  pass 'a prior local secondmate receipt allows backfill without a repeated parent publication'
 }
 
 prime_seen() { # <state> <status>
@@ -263,8 +351,9 @@ test_pending_main_presentation_reminds_after_hours_and_new_terminal_wakes() {
   out=$(FM_INACTIVE_RECONCILE_NOW="$((now + 14400))" FM_FAKE_CREW_STATE='done' run_reconcile "$MAIN" --startup)
   assert_contains "$out" 'actionable:' "a pending presentation was never reminded after four hours"
   : > "$MAIN/state/.wake-queue"
+  # The scan clock is already four hours ahead. Preserve the append's real
+  # mtime so the memoized status reader observes the new terminal event.
   printf 'done: second result\n' >> "$MAIN/state/child.status"
-  age "$MAIN/state/child.status"
   out=$(FM_INACTIVE_RECONCILE_NOW="$((now + 14401))" FM_FAKE_CREW_STATE='done' run_reconcile "$MAIN" --startup)
   assert_contains "$out" 'actionable:' "a new terminal event was suppressed by the old reminder clock"
   : > "$MAIN/state/.wake-queue"
@@ -379,8 +468,7 @@ test_local_secondmate_delivers_terminal_ledger_line() {
   [ "$(grep -c 'child-outcome-child-done' "$MAIN/state/mate.status")" = 1 ] \
     || fail "a second poll delivered the same ledger line again"
   printf 'Report at /tmp/report.md\n' >> "$MATE/state/child.status"
-  age "$MATE/state/child.status"
-  FM_FAKE_CREW_STATE='done' run_reconcile "$MATE" --startup
+  FM_INACTIVE_RECONCILE_NOW="$(( $(date +%s) + 120 ))" FM_FAKE_CREW_STATE='done' run_reconcile "$MATE" --startup
   ! grep -q 'inactive-outcome-' "$MAIN/state/mate.status" \
     || fail "the inactive path reported a child the ledger delivery already owned"
   [ "$(outcome_count "$MATE" reported)" = 1 ] || fail "the inactive path minted a second receipt"
@@ -407,8 +495,8 @@ printf 'state: %s · source: fake\n' "$FM_FAKE_CREW_STATE"
 SH
       fi
       FM_FAKE_CREW_STATE="$terminal" run_reconcile "$MATE" --startup
-      age "$MATE/state/child.status"
-      FM_FAKE_CREW_STATE="$terminal" run_reconcile "$MATE" --startup
+      FM_INACTIVE_RECONCILE_NOW="$(( $(date +%s) + 120 ))" \
+        FM_FAKE_CREW_STATE="$terminal" run_reconcile "$MATE" --startup
       run_report "$MATE" child
       key=$(reported_outcome_key "$MATE" child "$terminal") \
         || fail "$terminal with trailing prose arriving $timing state read was not owned by the ledger"
@@ -455,11 +543,9 @@ test_inactive_receipt_ignores_later_status_prose() {
   [ "$(grep -c 'inactive-outcome-mate-child-failed' "$MAIN/state/mate.status")" = 1 ] \
     || fail "inactive fallback did not publish exactly once"
   printf 'working: tidying up after the run\n' >> "$MATE/state/child.status"
-  age "$MATE/state/child.status"
-  FM_FAKE_CREW_STATE='failed' run_reconcile "$MATE" --startup
+  FM_INACTIVE_RECONCILE_NOW="$(( $(date +%s) + 120 ))" FM_FAKE_CREW_STATE='failed' run_reconcile "$MATE" --startup
   printf 'working: still tidying\n' >> "$MATE/state/child.status"
-  age "$MATE/state/child.status"
-  FM_FAKE_CREW_STATE='failed' run_reconcile "$MATE" --startup
+  FM_INACTIVE_RECONCILE_NOW="$(( $(date +%s) + 120 ))" FM_FAKE_CREW_STATE='failed' run_reconcile "$MATE" --startup
   [ "$(wc -l < "$MAIN/state/mate.status" | tr -d ' ')" = 1 ] \
     || fail "changed status prose minted a duplicate parent event: $(cat "$MAIN/state/mate.status")"
   [ "$(outcome_count "$MATE" reported)" = 1 ] \
@@ -594,6 +680,9 @@ SH
 # same-state completion remains independently deliverable.
 test_terminal_line_after_inactive_delivery_is_not_reported_twice() {
   make_world inactive-ledger-race; bind_secondmate local
+  mkdir -p "$MATE/data/.delegations"
+  printf 'integrator\n' > "$MATE/data/.delegations/child"
+  fm_write_meta "$MAIN/state/integrator.meta" 'kind=scout' 'spawn_gen=original' 'spawned_at=2000-01-01T00:00:00Z'
   write_child "$MATE" child 'working: finishing now'
   FM_FAKE_CREW_STATE='done' run_reconcile "$MATE" --startup
   [ "$(grep -c 'inactive-outcome-mate-child-done' "$MAIN/state/mate.status")" = 1 ] \
@@ -605,6 +694,9 @@ test_terminal_line_after_inactive_delivery_is_not_reported_twice() {
     || fail "one completion was published by both inactive and ledger paths: $(cat "$MAIN/state/mate.status")"
   [ "$(outcome_count "$MATE" reported)" = 2 ] \
     || fail "the raced ledger event was not durably reconciled with the fallback receipt"
+  assert_contains "$(FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" bash "$ROOT/bin/fm-primary-action.sh" outcomes integrator)" \
+    'completion landed after reconciliation' 'the fallback claim concealed the richer delegated result'
+  assert_absent "$MAIN/state/integrator.inbox/001.msg" 'a fallback claim sent a bare reference'
 
   printf 'working: retrying after completion\ndone: completed again\n' >> "$MATE/state/child.status"
   FM_FAKE_CREW_STATE='done' run_reconcile "$MATE"
@@ -678,6 +770,78 @@ test_secondmate_remote_route_ledger_delivery() {
   [ "$(grep -c 'child-outcome-child-done' "$MATE/state/parent-replies.status")" = 1 ] \
     || fail "remote ledger delivery was not once-only: $(cat "$MATE/state/parent-replies.status" 2>/dev/null)"
   pass "the remote route carries a child's ledger line once"
+}
+
+test_status_publishes_secondmate_terminal_outcome_without_poll() {
+  local destination route verb
+  for route in local remote; do
+    make_world "direct-status-$route"; bind_secondmate "$route"
+    write_child "$MATE" child 'working: verifying'
+    destination="$MAIN/state/mate.status"
+    [ "$route" != remote ] || destination="$MATE/state/parent-replies.status"
+    for verb in working 'done' failed; do
+      FM_HOME="$MATE" FM_STATE_OVERRIDE="$MATE/state" FM_CONFIG_OVERRIDE="$MATE/config" \
+        FM_DATA_OVERRIDE="$MATE/data" bash "$ROOT/bin/fm-task-status.sh" child "$verb" 'test result' \
+        --key "direct-$verb" || fail "$verb status command failed in $route secondmate"
+      if [ "$verb" = working ]; then
+        [ ! -s "$destination" ] || fail "routine status reached the parent"
+      else
+        grep -Eq "^$verb .*child child $verb: test result" "$destination" \
+          || fail "$verb status did not reach the $route parent before a watcher poll"
+      fi
+    done
+    FM_FAKE_CREW_STATE='unknown' run_reconcile "$MATE"
+    [ "$(grep -c 'child-outcome-child-' "$destination")" = 2 ] \
+      || fail "watcher recovery repeated a result already sent by the status command"
+  done
+  pass "terminal status reaches local and remote parent channels before the watcher poll"
+}
+
+test_ledger_retry_keeps_original_delivery_when_report_changes() {
+  local parent_log pending
+  make_world replay-report; bind_secondmate remote
+  write_child "$MATE" child 'failed: test result'
+  parent_log="$MATE/state/parent-replies.status"
+  mkdir -p "$MATE/data/child" "$MATE/state/fleet-ledger.jsonl"
+  : > "$MATE/data/child/report.md"
+  : > "$MATE/config/fleet-ledger"
+  if run_report "$MATE" child > "$WORLD/report-error.log" 2>&1; then
+    fail "the broken projection did not leave a pending result"
+  fi
+  [ "$(outcome_count "$MATE" pending)" = 1 ] || fail "missing pending result after failed projection"
+  grep -Fq 'report=data/child/report.md' "$parent_log" || fail "first append did not reach the parent"
+  pending=$(find "$MATE/state/terminal-outcomes" -name '*.pending')
+  sed '/^parent_line=/d' "$pending" > "$WORLD/legacy.pending"
+  mv "$WORLD/legacy.pending" "$pending"
+  : > "$MATE/data/child/report.html"
+  rmdir "$MATE/state/fleet-ledger.jsonl"
+  run_report "$MATE" child || fail "retry could not deliver the pending result"
+  [ "$(outcome_count "$MATE" reported)" = 1 ] || fail "retry did not acknowledge the result"
+  [ "$(grep -c 'child-outcome-child-failed-' "$parent_log")" = 1 ] \
+    || fail "a newly generated report repeated an existing result"
+  pass "a retry after append keeps the original event when its report links change"
+}
+
+test_pending_legacy_outcome_still_publishes_when_no_row_was_written() {
+  local parent_log pending
+  make_world replay-unwritten; bind_secondmate remote
+  write_child "$MATE" child 'failed: test result'
+  parent_log="$MATE/state/parent-replies.status"
+  mkdir "$parent_log" "$MATE/data/child"
+  : > "$MATE/data/child/report.md"
+  if run_report "$MATE" child > "$WORLD/report-error.log" 2>&1; then
+    fail "a rejected append did not leave a pending result"
+  fi
+  [ "$(outcome_count "$MATE" pending)" = 1 ] || fail "missing pending result after rejected append"
+  pending=$(find "$MATE/state/terminal-outcomes" -name '*.pending')
+  sed '/^parent_line=/d' "$pending" > "$WORLD/legacy.pending"
+  mv "$WORLD/legacy.pending" "$pending"
+  rmdir "$parent_log"
+  : > "$MATE/data/child/report.html"
+  run_report "$MATE" child || fail "retry lost the unwritten pending result"
+  [ "$(outcome_count "$MATE" reported)" = 1 ] || fail "retry did not acknowledge the result"
+  grep -Fq 'report=data/child/report.html' "$parent_log" || fail "unwritten result omitted its new report"
+  pass "a legacy pending outcome with no parent row is still delivered"
 }
 
 # A ship done: the gate accepted stays owed while its parent write is pending.
@@ -826,6 +990,35 @@ test_remote_parent_reply_is_idempotent() {
   pass "remote parent-replies mirror input is durable and idempotent"
 }
 
+test_parked_followups_do_not_republish_an_inherited_result() {
+  local meta status first next bytes line
+  make_world parked-followups
+  bind_secondmate local
+  line='done [at=1710000000]: PR https://example.test/owner/repo/pull/1 checks green'
+  write_child "$MATE" child "$line" first
+  meta="$MATE/state/child.meta"
+  status="$MATE/state/child.status"
+  FM_FAKE_CREW_STATE=unknown run_reconcile "$MATE"
+  first=$(reported_outcome_key "$MATE" child 'done')
+  [ -n "$first" ] || fail "the original delivery was lost"
+  for next in second third; do
+    bytes=$(wc -c < "$status" | tr -d ' ')
+    printf 'spawn_gen=%s\nstatus_start_bytes=%s\nledger_origin_gen=first\n' "$next" "$bytes" >> "$meta"
+    FM_FAKE_CREW_STATE=unknown run_reconcile "$MATE"
+    printf 'Follow-up note — no new result.\n' >> "$status"
+    FM_FAKE_CREW_STATE=unknown run_reconcile "$MATE"
+  done
+  [ "$(grep -c 'child-outcome-child-done' "$MAIN/state/mate.status")" = 1 ] ||
+    fail "two follow-up launches republished one terminal event"
+  [ "$(outcome_count "$MATE" reported)" = 1 ] || fail "generated a second terminal receipt"
+  printf '%s\n' "$line" >> "$status"
+  FM_FAKE_CREW_STATE=unknown run_reconcile "$MATE"
+  [ "$(grep -c 'child-outcome-child-done' "$MAIN/state/mate.status")" = 2 ] ||
+    fail "an identical new declaration after the byte boundary was suppressed"
+  [ "$(outcome_count "$MATE" reported)" = 2 ] || fail "lost the current launch's result"
+  pass "relaunch inherits the event owner until a new terminal declaration"
+}
+
 # Reusing a task id creates a separate receipt for the new spawned worker even
 # when its terminal state and status text match the retired worker exactly.
 test_reused_task_id_reports_each_incarnation() {
@@ -885,7 +1078,7 @@ SH
   FM_RACE_WORLD="$WORLD" run_reconcile "$MATE" --startup &
   recon_pid=$!
   i=0
-  while [ "$i" -lt 120 ] && [ ! -e "$WORLD/state-started" ]; do sleep 0.05; i=$((i + 1)); done
+  while [ "$i" -lt 400 ] && [ ! -e "$WORLD/state-started" ]; do sleep 0.05; i=$((i + 1)); done
   if [ ! -e "$WORLD/state-started" ]; then
     : > "$WORLD/state-release"
     reap "$recon_pid"
@@ -1015,14 +1208,15 @@ test_watcher_poll_delivers_child_ledger_line_to_parent() {
 # A stalled authoritative state read consumes only the aggregate scan budget.
 # The durable scan position lets the next invocation reach the following child.
 test_stalled_state_read_is_bounded_and_scan_progresses() {
-  local started elapsed first
+  local started elapsed first reader i
   make_world bounded
   write_child "$MAIN" a 'working: state read will stall'
   cat > "$WORLD/fakebin/fm-crew-state.sh" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$1" >> "$FM_STATE_OVERRIDE/crew-reads"
 if [ "$1" = a ] && [ ! -e "$FM_STATE_OVERRIDE/unstalled" ]; then
-  sleep 90
+  printf '%s\n' "$$" > "$FM_STATE_OVERRIDE/stalled-reader"
+  exec sleep 90
 else
   printf 'state: done · source: fake\n'
 fi
@@ -1030,17 +1224,30 @@ SH
   chmod +x "$WORLD/fakebin/fm-crew-state.sh"
 
   started=$(date +%s)
-  FM_INACTIVE_RECONCILE_BUDGET_SECS=30 run_reconcile "$MAIN" --startup
+  FM_INACTIVE_RECONCILE_BUDGET_SECS=1 run_reconcile "$MAIN" --startup
   elapsed=$(( $(date +%s) - started ))
-  [ "$elapsed" -le 60 ] || fail "stalled state read exceeded aggregate scan budget (${elapsed}s)"
-
-  grep -qx a "$MAIN/state/crew-reads" || fail "the bounded read never entered the stalled child"
+  [ "$elapsed" -le 3 ] || fail "stalled state read exceeded aggregate scan budget (${elapsed}s)"
+  grep -qx a "$MAIN/state/crew-reads" 2>/dev/null \
+    || fail "the bounded read never entered the stalled child: marker=$(cat "$MAIN/state/.inactive-outcome-reconcile" 2>/dev/null); reads=$(cat "$MAIN/state/crew-reads" 2>/dev/null)"
+  reader=$(cat "$MAIN/state/stalled-reader" 2>/dev/null)
+  case "$reader" in ''|*[!0-9]*) fail "the fixture did not record its stalled reader" ;; esac
+  # The outer scan can return while the nested timeout is still reaping its
+  # process group. Check the reader itself after the wall-time assertion.
+  for ((i=0; i<20; i++)); do
+    fm_test_pid_alive "$reader" || break
+    sleep 0.1
+  done
+  ! fm_test_pid_alive "$reader" || fail "stalled reader $reader remained alive after the timeout"
+  grep -Fxq 'cursor=a' "$MAIN/state/.inactive-outcome-reconcile" \
+    || fail "timed-out read did not preserve its scan position: marker=$(cat "$MAIN/state/.inactive-outcome-reconcile" 2>/dev/null)"
   : > "$MAIN/state/unstalled"
   : > "$MAIN/state/crew-reads"
   write_child "$MAIN" b 'done: green'
-  FM_INACTIVE_RECONCILE_BUDGET_SECS=30 run_reconcile "$MAIN" --startup
+  # The short budget applies to the stalled scan above. The follow-up uses
+  # the ordinary budget to classify and publish the next child's outcome.
+  FM_INACTIVE_RECONCILE_BUDGET_SECS=10 run_reconcile "$MAIN" --startup
   first=$(head -n 1 "$MAIN/state/crew-reads")
-  [ "$first" = b ] || fail "next scan read $first before the following child b"
+  [ "$first" = b ] || fail "next scan read '$first' before the following child b: reads=$(cat "$MAIN/state/crew-reads" 2>/dev/null); marker=$(cat "$MAIN/state/.inactive-outcome-reconcile" 2>/dev/null)"
   grep -Fq 'child=b state=done' "$MAIN/state/.wake-queue" \
     || fail "next bounded scan did not resume with the following child"
   pass "stalled state reads are bounded without starving later children"
@@ -1249,10 +1456,64 @@ idle_wakes() { # <home> <key prefix>
   printf '%s\n' "${n:-0}"
 }
 
-idle_scan() { # <home> [bound-seconds]
+idle_scan() { # <home> [bound-seconds] [crew-state executable]
   FM_INACTIVE_RECONCILE_BUDGET_SECS=30 FM_PAUSE_RESURFACE_SECS=${2:-60} \
     FM_FAKE_CREW_LINE=${IDLE_LINE:-$IDLE_GONE_LINE} \
-    run_reconcile "$1" --startup >/dev/null
+    run_reconcile "$1" --startup "${3:-}" >/dev/null
+}
+
+pause_in() { # <home> <pause args...>
+  local home=$1
+  shift
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_CONFIG_OVERRIDE="$home/config" FM_TASK_ID='' FM_AUTODISPATCH=0 \
+    bash "$ROOT/bin/fm-pause-general.sh" --home-only "$@"
+}
+
+test_idle_in_flight_respects_pause_authority() {
+  local harness backend out pending reported
+  for harness in claude codex; do
+    make_world "idle-authority-$harness"
+    # Other homes and similarly named tasks cannot exempt this child. A cycle
+    # in the local lineage cannot inherit an exemption from its purported parent.
+    pause_in "$MATE" on 'other home' --also child >/dev/null || fail "could not seed another home's pause"
+    pause_in "$MAIN" on 'current pause' --also child-extra parent >/dev/null || fail "could not start the local pause"
+    mkdir -p "$MAIN/data/.delegations"
+    printf 'parent\n' > "$MAIN/data/.delegations/child"
+    printf 'child\n' > "$MAIN/data/.delegations/parent"
+    seed_in_flight_row "$MAIN" child
+    # A retained task can have no endpoint recorded. Exercise that path with the
+    # real crew-state reader for both the legacy tmux and explicit Herdr metadata.
+    backend=''
+    [ "$harness" != codex ] || backend=backend=herdr
+    printf 'kind=ship\nmode=local-only\nharness=%s\nspawn_gen=idle-fixture\nworktree=%s\n%s\n' "$harness" "$MAIN/projects" "$backend" \
+      > "$MAIN/state/child.meta"
+    printf 'paused: worker stopped during the general pause\n' > "$MAIN/state/child.status"
+    age "$MAIN/state/child.meta" "$MAIN/state/child.status"
+    out=$(FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" FM_CREW_STATE_NO_FORGE=1 \
+      bash "$ROOT/bin/fm-crew-state.sh" child) || fail "could not read $harness child with no endpoint"
+    assert_contains "$out" 'no backend target recorded' "setup did not reach the no-endpoint path"
+    idle_scan "$MAIN" 60 "$ROOT/bin/fm-crew-state.sh" || fail "covered idle scan failed"
+    [ "$(idle_wakes "$MAIN" 'idle-in-flight:')" = 0 ] &&
+      [ "$(idle_wakes "$MAIN" 'inactive-reconcile:')" = 0 ] &&
+      [ "$(outcome_count "$MAIN" pending)" = 0 ] &&
+      [ ! -e "$MAIN/data/child/captain-call.json" ] || fail "idle scan asked about work covered by the current pause ($harness)"
+
+    if [ "$harness" = claude ]; then
+      pause_in "$MAIN" off >/dev/null || fail "could not lift the local pause"
+    else
+      # Replace the ambiguous edge with a proven inherited exemption in
+      # the current pause, without touching the worker record.
+      rm -f -- "$MAIN/data/.delegations/parent"
+    fi
+    idle_scan "$MAIN" 60 "$ROOT/bin/fm-crew-state.sh" || fail "eligible idle scan failed"
+    # Stage the call even if the backlog backend takes the rest of this
+    # bounded pass. The idle-call test separately exercises opening it.
+    pending=$(outcome_count "$MAIN" pending)
+    reported=$(outcome_count "$MAIN" reported)
+    [ "$((pending + reported))" -eq 1 ] || fail "eligible work did not reach the idle-call path ($harness)"
+  done
+  pass "covered idle work stays paused until the pause ends or a proven exemption applies"
 }
 
 # Work in flight whose worker is gone and that waits on nothing due is asked
@@ -1267,7 +1528,8 @@ test_idle_in_flight_work_opens_one_captain_call() {
   jq -e '[.call.options[].id] == ["close","keep","reopen"] and .call.recommended == "close"
          and (.call.question | length) > 0 and (.call.context | length) > 0' "$call" >/dev/null \
     || fail "idle captain call lacks its structured choices: $(cat "$call" 2>/dev/null)"
-  [ "$(idle_wakes "$MAIN" 'idle-in-flight:')" = 1 ] || fail "idle captain call did not wake the supervisor once"
+  [ "$(idle_wakes "$MAIN" 'idle-in-flight:')" = 1 ] \
+    || fail "idle captain call did not wake the supervisor once: queue=$(cat "$MAIN/state/.wake-queue" 2>/dev/null); outcomes=$(find "$MAIN/state/terminal-outcomes" -maxdepth 1 -type f)"
   assert_present "$MAIN/state/child.meta" "opening the idle captain call removed the worker record"
   idle_scan "$MAIN"
   [ "$(idle_wakes "$MAIN" 'idle-in-flight:')" = 1 ] || fail "idle captain call was surfaced again on the next scan"
@@ -1285,8 +1547,9 @@ test_idle_in_flight_work_opens_one_captain_call() {
   idle_scan "$MAIN"
   ! captain_hold_in "$MAIN" open child >/dev/null 2>&1 || fail "a kept task was asked again with nothing changed"
   printf '%s\n' 'paused: still waiting for a real case' >> "$MAIN/state/child.status"
-  age "$MAIN/state/child.status"
-  idle_scan "$MAIN"
+  # Make the new declaration idle by advancing the scan clock. Moving the
+  # file's mtime backwards would allow the previous status memo to be reused.
+  FM_INACTIVE_RECONCILE_NOW="$(( $(date +%s) + 120 ))" idle_scan "$MAIN"
   captain_hold_in "$MAIN" open child >/dev/null 2>&1 || fail "a kept task was not asked again after a new status event"
   [ "$(idle_wakes "$MAIN" 'idle-in-flight:')" = 1 ] || fail "the second idle call did not wake the supervisor"
   pass "idle in-flight work is held once for the captain with close, keep, and restart choices"
@@ -1294,13 +1557,14 @@ test_idle_in_flight_work_opens_one_captain_call() {
 
 test_idle_in_flight_skips_live_due_actionable_recent_or_held_work() {
   local label status bound question
-  for label in live-agent due-wait open-blocker recent held; do
+  for label in live-agent due-wait open-blocker recent held captain-pause; do
     status='paused: waiting for a real case'; bound=60; IDLE_LINE=
     case "$label" in
       live-agent) IDLE_LINE='state: paused · source: status-log · waiting for a real case' ;;
       due-wait) status='paused: waiting on the vendor until 2099-01-01T00:00Z' ;;
       open-blocker) status='blocked: need the staging credential' ;;
       recent) bound=100000 ;;
+      captain-pause) status='paused [key=pausa-capitan]: keep the work on hold' ;;
     esac
     make_world "idle-skip-$label"; write_child "$MAIN" child "$status"
     seed_in_flight_row "$MAIN" child
@@ -1342,6 +1606,8 @@ case "${FM_INACTIVE_CASE:-}" in
 esac
 
 inactive_cases=(
+  test_stalled_state_read_is_bounded_and_scan_progresses
+  test_idle_in_flight_work_opens_one_captain_call
   test_historical_receipt_without_worker_stays_quiet
   test_main_direct_terminal_presentation_receipt
   test_cleanup_disposition_requires_close_or_reason
@@ -1350,6 +1616,7 @@ inactive_cases=(
   test_unpushed_ci_ready_done_is_not_published
   test_delivered_ledger_done_skips_git_gate
   test_local_secondmate_delivers_terminal_ledger_line
+  test_local_delegated_outcome_disposition
   test_secondmate_multiline_terminal_outcome_is_delivered_once
   test_secondmate_unterminated_prose_reports_run_outcome
   test_inactive_receipt_ignores_later_status_prose
@@ -1362,12 +1629,16 @@ inactive_cases=(
   test_long_terminal_lines_have_distinct_receipts
   test_secondmate_partial_ledger_line_waits_for_newline
   test_secondmate_remote_route_ledger_delivery
+  test_status_publishes_secondmate_terminal_outcome_without_poll
+  test_ledger_retry_keeps_original_delivery_when_report_changes
+  test_pending_legacy_outcome_still_publishes_when_no_row_was_written
   test_report_subcommand_delivers_and_refuses
   test_pending_ledger_done_is_delivered_after_worktree_removal
   test_report_avoids_scan_meta_lock_inversion
   test_local_secondmate_rejects_relative_parent_home
   test_invalid_secondmate_marker_blocks_routing
   test_remote_parent_reply_is_idempotent
+  test_parked_followups_do_not_republish_an_inherited_result
   test_reused_task_id_reports_each_incarnation
   test_legacy_metadata_rewrite_keeps_receipt_identity
   test_relaunch_cannot_replace_metadata_during_state_snapshot
@@ -1376,7 +1647,6 @@ inactive_cases=(
   test_nonterminal_and_captain_held_states_do_not_report
   test_watcher_hook_and_idle_secondmate_exemption
   test_watcher_poll_delivers_child_ledger_line_to_parent
-  test_stalled_state_read_is_bounded_and_scan_progresses
   test_interrupted_scan_keeps_unvisited_child
   test_started_state_read_advances_cursor
   test_slow_ledger_read_does_not_starve_next_child
@@ -1385,18 +1655,19 @@ inactive_cases=(
   test_missing_parent_binding_names_itself
   test_reconciliation_never_calls_forge
   test_reconciliation_sets_no_forge_mode_for_state_read
-  test_idle_in_flight_work_opens_one_captain_call
+  test_idle_in_flight_respects_pause_authority
   test_idle_in_flight_skips_live_due_actionable_recent_or_held_work
   test_idle_in_flight_call_that_cannot_open_is_reported_once
 )
-if [ -n "${FM_INACTIVE_SINGLE_CASE:-}" ]; then
+inactive_single_case=${FM_INACTIVE_SINGLE_CASE:-${FM_TEST_ONLY:-}}
+if [ -n "$inactive_single_case" ]; then
   for inactive_case in "${inactive_cases[@]}"; do
-    if [ "$inactive_case" = "$FM_INACTIVE_SINGLE_CASE" ]; then
+    if [ "$inactive_case" = "$inactive_single_case" ]; then
       "$inactive_case"
       exit 0
     fi
   done
-  fail "unknown inactive reconciliation case: $FM_INACTIVE_SINGLE_CASE"
+  fail "unknown inactive reconciliation case: $inactive_single_case"
 fi
 
 inactive_pids=()
@@ -1405,6 +1676,14 @@ inactive_started=1
 for inactive_case in "${inactive_cases[@]}"; do
   [ "$inactive_case" != "${FM_INACTIVE_FROM:-}" ] || inactive_started=1
   [ "$inactive_started" -eq 1 ] || continue
+  case "$inactive_case" in
+    test_stalled_state_read_is_bounded_and_scan_progresses|test_idle_in_flight_work_opens_one_captain_call)
+      # Give the bounded scan and real backlog publication their normal
+      # startup window before this suite starts its other children.
+      FM_INACTIVE_SINGLE_CASE="$inactive_case" bash "$0" || fail "bounded inactive reconciliation case failed"
+      continue
+      ;;
+  esac
   FM_INACTIVE_SINGLE_CASE="$inactive_case" bash "$0" &
   inactive_pids+=("$!")
   if [ "${#inactive_pids[@]}" -eq 4 ]; then

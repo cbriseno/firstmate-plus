@@ -24,4 +24,16 @@ assert result.stdout == ('build status: ready\n' +
                          'finished\n'), result.stdout
 assert not result.stderr
 print('ok - captured logs mask crumb, authorization, cookies, tokens, keys and passwords')
+
+# A maximum-size text artifact can contain one long word. Run the same
+# classifier on both a clean line and a credential at the end of a long key.
+word = 'a' * (128 * 1024)
+unassigned = 'token' * (25 * 1024)
+spaces = 'Authorization' + (' ' * (120 * 1024))
+plain = f'{word}\n{unassigned}\n{spaces}\n'
+result = subprocess.run([sys.executable, sys.argv[1]],
+                        input=f'{plain}{word}_token=synthetic-private-value\n',
+                        text=True, capture_output=True, check=True, timeout=30)
+assert result.stdout == f'{plain}[REDACTED credential line]\n'
+print('ok - long plain and credential-bearing lines complete without repeated backtracking')
 PY

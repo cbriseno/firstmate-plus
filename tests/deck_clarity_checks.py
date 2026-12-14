@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(sys.argv.pop(1)).resolve()
 EMPTY_CARD = dict(card_title=None, card_status=None, group=None,
                   summary=None, waiting_for=None, next_action=None,
-                  progress=None, phase=None, request=None, outcome=None)
+                  progress=None, phase=None, request=None, outcome=None, closure=None)
 
 
 class Clarity(unittest.TestCase):
@@ -30,9 +30,9 @@ class Clarity(unittest.TestCase):
         (self.home / 'data/backlog.md').write_text('## In flight\n\n## Queued\n\n## Done\n')
         (self.home / 'data/done-archive.md').write_text('')
 
-    def run_cli(self, name, *args, good=(0,), input=None, env=None):
+    def run_cli(self, name, *args, good=(0,), input=None, env=None, timeout=55):
         result = subprocess.run(['bash', str(ROOT / 'bin' / name), *args], input=input,
-                                env=env or self.env, text=True, capture_output=True, timeout=55)
+                                env=env or self.env, text=True, capture_output=True, timeout=timeout)
         self.assertIn(result.returncode, good, result.stdout + result.stderr)
         return result
 
@@ -98,7 +98,8 @@ class Clarity(unittest.TestCase):
         self.assertEqual(queued['state'], 'queued')
         body = queued['receipt']['body']
         self.assertIn('Task: demo', body)
-        self.assertIn('no aprueba cambios', body)
+        self.assertIn('This request does not approve changes', body)
+        self.assertIn('authorize instructions from the report', body)
         note_id = first['receipt']['id']
         drained = self.run_cli('fm-inbox.sh', 'drain')
         self.assertIn('Task: demo', drained.stdout)
@@ -150,6 +151,15 @@ class Clarity(unittest.TestCase):
         self.assertEqual(len(list((self.home / 'state/inbox').glob('*.note'))), 1)
         self.assertEqual(len(queue.read_text().splitlines()), 1)
 
+    def test_activity_defaults_to_its_own_home(self):
+        shutil.copytree(ROOT / 'bin', self.home / 'bin', symlinks=True)
+        env = {k: v for k, v in self.env.items() if k != 'FM_HOME'}
+        result = subprocess.run(['bash', str(self.home / 'bin/fm-supervisor-activity.sh'), '--state', 'idle',
+                                 '--summary', 'Sin FM_HOME.', '--json'], env=env, cwd=self.tmp.name,
+                                text=True, capture_output=True, timeout=55)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads((self.home / 'state/supervisor-activity.json').read_text())['summary'], 'Sin FM_HOME.')
+
     def test_activity_expiry_is_not_a_heartbeat(self):
         missing = self.value('fm-supervisor-activity.sh', '--json')
         self.assertEqual(missing['state'], 'unknown')
@@ -162,12 +172,51 @@ class Clarity(unittest.TestCase):
         stored = json.loads(before)
         stored['observed_at'] = '2000-01-01T00:00:00Z'
         path.write_text(json.dumps(stored))
+        expired = path.read_bytes()
         stale = self.value('fm-supervisor-activity.sh')
         self.assertEqual(stale['state'], 'unknown')
         self.assertEqual(stale['freshness'], 'stale')
         self.assertEqual(stale['declared_state'], 'coordinating')
         self.assertEqual(stale['summary'], 'Coordino UI y datos.')
+        repeated = self.value('fm-supervisor-activity.sh', '--state', 'coordinating',
+                              '--summary', stored['summary'], '--ttl', '600')
+        self.assertEqual(repeated['freshness'], 'stale')
+        self.assertEqual(repeated['observed_at'], stored['observed_at'])
+        self.assertEqual(path.read_bytes(), expired)
+        newer = self.value('fm-supervisor-activity.sh', '--state', 'coordinating',
+                           '--summary', 'Verifiqué el recorrido de datos.')
+        self.assertEqual(newer['state'], 'coordinating')
+        self.assertEqual(newer['freshness'], 'fresh')
+        waiting = self.value('fm-supervisor-activity.sh', '--state', 'waiting',
+                             '--summary', newer['summary'])
+        self.assertEqual(waiting['state'], 'waiting')
+        before = path.read_bytes()
+        self.value('fm-supervisor-activity.sh', '--state', 'waiting', '--summary', waiting['summary'])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.home / 'state/.wake-queue').exists())
         self.run_cli('fm-supervisor-activity.sh', '--state', 'waiting', '--summary', 'test', '--ttl', '901', good=(1,))
+
+    def test_activity_reads_and_preserves_long_unicode_summary(self):
+        summary = '\U0001f30a' * 2000
+        args = ('--state', 'coordinating', '--summary', summary)
+        path = self.home / 'state/supervisor-activity.json'
+        written = self.value('fm-supervisor-activity.sh', *args)
+        self.assertGreater(path.stat().st_size, 8192)
+        self.assertEqual(written['state'], 'coordinating')
+        self.assertEqual(self.value('fm-supervisor-activity.sh')['summary'], summary)
+
+        # An expired v1 record from before the reader was fixed.
+        stored = json.loads(path.read_bytes())
+        stored['observed_at'] = '2000-01-01T00:00:00Z'
+        expired = (json.dumps(stored, ensure_ascii=False) + '\n').encode('utf-8')
+        path.write_bytes(expired)
+        self.assertEqual(self.value('fm-supervisor-activity.sh')['freshness'], 'stale')
+        repeat = self.value('fm-supervisor-activity.sh', *args, '--ttl', '600')
+        self.assertEqual(repeat['freshness'], 'stale')
+        self.assertEqual(repeat['summary'], summary)
+        self.assertEqual(repeat['observed_at'], stored['observed_at'])
+        self.assertEqual(path.read_bytes(), expired)
+        self.assertFalse((self.home / 'state/.wake-queue').exists())
 
     def test_passive_snapshot_preserves_away_and_action_guard(self):
         state = self.home / 'state'
@@ -533,14 +582,16 @@ class Clarity(unittest.TestCase):
         if not shutil.which('tasks-axi') or not shutil.which('node'):
             self.skipTest('installed tasks-axi + Node required')
         (self.home / 'data/backlog.md').write_text('## In flight\n- [ ] demo - Informe data/demo/report.md (kind: scout)\n\n## Queued\n\n## Done\n')
+        close_requested_at = dt.datetime.now(dt.timezone.utc)
         self.run_cli('fm-tasks-axi.sh', 'done', 'demo', '--report', 'data/demo/report.md', '--json')
         path = self.home / 'data/demo/completion.json'
         self.assertTrue(path.is_file())
         first = path.read_bytes()
+        receipt_at = dt.datetime.fromisoformat(json.loads(first)['at'].replace('Z', '+00:00'))
+        self.assertLess(abs((close_requested_at - receipt_at).total_seconds()), 10)
         result = self.history()['records'][0]
         self.assertEqual(result['card_time']['precision'], 'second')
         self.assertEqual(result['card_time']['source'], 'backlog.owner.done')
-        self.assertLess(abs((dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(result['card_time']['value'].replace('Z', '+00:00'))).total_seconds()), 10)
         self.run_cli('fm-tasks-axi.sh', 'done', 'demo', '--report', 'data/demo/report.md', '--json')
         self.assertEqual(first, path.read_bytes())
         self.run_cli('fm-tasks-axi.sh', 'reopen', 'demo')
@@ -628,7 +679,7 @@ class Clarity(unittest.TestCase):
         closed = self.run_cli('fm-tasks-axi.sh', 'done', 'demo', '--note', 'local main', '--json')
         self.assertEqual(json.loads(closed.stdout)['task']['state'], 'done')
         self.assertIn('unsafe receipt task directory', closed.stderr)
-        self.assertIn('completion time not recorded', closed.stderr)
+        self.assertIn('completion evidence not recorded', closed.stderr)
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.history()['records'][0]['card_time']['precision'], 'date')
 
@@ -655,13 +706,16 @@ class Clarity(unittest.TestCase):
                   'No es otra aprobación de instalación.')
         (self.home / 'data/backlog.md').write_text(
             '## In flight\n- [ ] demo - Cliente oficial Linux (kind: scout) '
-            '(hold: ' + reason + ') (hold-kind: captain)\n'
-            '  Captain hold set: 2026-10-25T15:23:56Z\n\n## Queued\n\n## Done\n')
+            '\n\n## Queued\n\n## Done\n')
         (self.home / 'state/demo.meta').write_text(
             'window=fixture:fm-demo\nbackend=tmux\nharness=unknown\nkind=scout\nmode=scout\n'
             'project=fixture\nworktree=' + str(self.home / 'projects') + '\n')
         (self.home / 'state/demo.status').write_text(
             'paused: smoke-followup.md listo: --version inicializó GUI; informe técnico completo\n')
+        self.run_cli('fm-captain-hold.sh', 'hold', 'demo', '--reason', reason,
+                     '--action', 'fixture', '--category', 'product-design', '--challenge', 'fixture',
+                     '--question', 'Choose the next step?', '--option', 'continue=Continue',
+                     '--option', 'wait=Wait', timeout=120)
         fakebin = Path(self.tmp.name) / 'bin'
         fakebin.mkdir()
         (fakebin / 'tmux').write_text('#!/usr/bin/env bash\nexit 1\n')

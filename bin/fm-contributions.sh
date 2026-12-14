@@ -157,6 +157,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 export FM_HOME FM_STATE_OVERRIDE="$STATE"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$SCRIPT_DIR/fm-pr-lib.sh"
+# shellcheck source=bin/fm-check-lib.sh
+. "$SCRIPT_DIR/fm-check-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-path-lib.sh
@@ -649,16 +651,6 @@ arm() {
   local device staged
   local -a shim
   acquire
-  if [ "${1:-}" = --if-owned ]; then
-    get_input; read_saved
-    if [ "$ERRORS" -eq 0 ] && ! jq_lib -ne --slurpfile input "$TMP/input.json" \
-      --slurpfile saved "$TMP/saved.json" 'known($input[0];$saved[0]) | length > 0' >/dev/null; then
-      return 0
-    fi
-  fi
-  device=$(fm_pr_file_device "$STATE")
-  fm_pr_regular_destination_on_device_or_absent "$STATE/contributions.check.sh" "$device" || fail 'unsafe check destination'
-  staged=$(umask 077; mktemp "$STATE/.contributions-check.XXXXXX")
   shim=('#!/usr/bin/env bash'
     "export FM_HOME=$(printf '%q' "$FM_HOME")"
     "export FM_STATE_OVERRIDE=$(printf '%q' "$STATE")"
@@ -670,6 +662,22 @@ arm() {
     shim+=("export FM_CONTRIBUTIONS_REPLY_AGE=$(printf '%q' "$FM_CONTRIBUTIONS_REPLY_AGE")")
   fi
   shim+=("exec $(printf '%q' "$SCRIPT_DIR/fm-contributions.sh") poll")
+  if [ "${1:-}" = --if-owned ]; then
+    # The registered check discovers current ownership when it runs. Exact
+    # bytes and trust already prove this home is armed for these settings.
+    if fm_custom_check_registered "$STATE" contributions &&
+      printf '%s\n' "${shim[@]}" | cmp -s "$STATE/contributions.check.sh" -; then
+      return 0
+    fi
+    get_input; read_saved
+    if [ "$ERRORS" -eq 0 ] && ! jq_lib -ne --slurpfile input "$TMP/input.json" \
+      --slurpfile saved "$TMP/saved.json" 'known($input[0];$saved[0]) | length > 0' >/dev/null; then
+      return 0
+    fi
+  fi
+  device=$(fm_pr_file_device "$STATE")
+  fm_pr_regular_destination_on_device_or_absent "$STATE/contributions.check.sh" "$device" || fail 'unsafe check destination'
+  staged=$(umask 077; mktemp "$STATE/.contributions-check.XXXXXX")
   printf '%s\n' "${shim[@]}" > "$staged"
   chmod 700 "$staged"
   mv -f -- "$staged" "$STATE/contributions.check.sh"

@@ -29,6 +29,9 @@
 fm_hook_payload_is_foreign_host() {  # <payload>
   local payload=${1-}
   [ -n "$payload" ] || return 1
+  # Strict-superset prefilter: the key is spelled out or written with a
+  # unicode escape, so a payload holding neither cannot carry it.
+  case "$payload" in *cursor_version*|*'\u'*) ;; *) return 1 ;; esac
   command -v jq >/dev/null 2>&1 || return 1
   printf '%s' "$payload" | jq -e '
     type == "object" and has("cursor_version") and (.cursor_version | type) == "string"

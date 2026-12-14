@@ -2444,6 +2444,14 @@ test_self_merge_and_poll_publish_one_outcome() {
   set -e
   [ "$rc" -eq 0 ] \
     || fail "merge-outcome-committed: watcher failed: $(cat "$dir/watch.err")"
+  # The pre-existing self-merge wake may return before the poll retires its
+  # registration. Acknowledge it and let the successor deliver the stop check.
+  ack_watcher_cycle "$state" || fail "merge-outcome-committed: could not acknowledge the first wake"
+  if [ -e "$state/task-a.check.sh" ]; then
+    FM_TEST_GH_STATE=MERGED run_watcher_bounded "$dir/home" "$dir/fakebin" \
+      >"$dir/successor.out" 2>"$dir/successor.err" \
+      || fail "merge-outcome-committed: successor failed: $(cat "$dir/successor.err")"
+  fi
   [ "$(sed -E 's/ \[at=[0-9]+\]//' "$replies" | grep -c -F "done [key=merged-task-a]: merged task-a $url")" -eq 1 ] \
     || fail "merge-outcome-committed: self and poll reports produced duplicate merge outcomes"
   assert_no_grep "check: $state/task-a.check.sh: merged" "$state/.wake-queue" \
@@ -2482,6 +2490,8 @@ SH
   assert_no_grep "$url" "$state/.wake-queue" \
     "merge-outcome-uncommitted: first outcome remained queued after its drain"
   rm -f "$dir/fakebin/mv" "$state/.last-check"
+  # The retry exercises the registered merge poll, independent of pane loss.
+  : > "$state/task-a.parked"
 
   set +e
   FM_TEST_GH_STATE=MERGED run_watcher_bounded "$dir/home" "$dir/fakebin" \
@@ -2492,7 +2502,7 @@ SH
     || fail "merge-outcome-uncommitted: poll retry failed: $(cat "$dir/watch.err")"
   case "$(cat "$dir/watch.out")" in
     check:*task-a.check.sh:*merged) ;;
-    *) fail "merge-outcome-uncommitted: poll retry did not re-emit the outcome" ;;
+    *) fail "merge-outcome-uncommitted: poll retry did not re-emit the outcome: $(cat "$dir/watch.out")" ;;
   esac
   assert_grep "$url" "$state/.wake-queue" \
     "merge-outcome-uncommitted: drained outcome was not durably re-emitted"

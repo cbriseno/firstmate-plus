@@ -3,7 +3,7 @@
 #
 # Usage:
 #   fm-inactive-reconcile.sh scan [--startup]
-#   fm-inactive-reconcile.sh report <task-id>
+#   fm-inactive-reconcile.sh report <task-id> [--try-lock]
 #   fm-inactive-reconcile.sh cleanup-report
 #   fm-inactive-reconcile.sh acknowledge <fingerprint>
 #   fm-inactive-reconcile.sh disposition <fingerprint> closed|retained|blocked [reason]
@@ -30,12 +30,16 @@
 # is left for the next poll. This is what keeps a mate's PR-ready, finding,
 # and failure outcomes from depending on the mate model appending them
 # (docs/secondmate-parent-channel.md). A main home has no parent channel and
-# skips this path: its watcher already signals every child status line.
+# skips the parent-channel append: its watcher already signals every child
+# status line. Registered delegations in any home also stage the ledger
+# result for the owning action, including when the two tasks share a home.
 # `report <task-id>` runs that same delivery for one child on behalf of a
 # caller that already holds the child's meta lock, which bin/fm-teardown.sh
 # does before it removes the child's record; it exits 0 when the line is
 # delivered or nothing is owed, and non-zero when the parent channel could not
 # be written, so teardown refuses instead of discarding an undelivered outcome.
+# The status writer uses --try-lock to publish without waiting for the poll.
+# If another lifecycle operation owns the lock, the normal poll retries.
 # The cadence-gated scan below then evaluates at most once per
 # FM_INACTIVE_RECONCILE_SECS (default 900, valid 60..1800) per home, except
 # that --startup performs the same scan immediately in the locked session
@@ -67,8 +71,9 @@
 # all), its newest activity is at least FM_PAUSE_RESURFACE_SECS old (the
 # declared-wait recheck cadence bin/fm-classify-lib.sh owns, default four
 # hours), no `paused: ... until <time>` it declared is still ahead, and no
-# blocker or decision it raised is still open. Such work is not an external
-# wait: no worker remains to resume it, so the watcher's pause recheck would
+# blocker or decision it raised is still open. The task-notice pause policy
+# (bin/fm-wake-lib.sh) must also allow a new call. Such work is not an
+# external wait: no worker remains to resume it, so the watcher's pause recheck would
 # only re-absorb it every cycle. Instead the scan opens ONE captain call on its
 # backlog item through bin/fm-captain-hold.sh `hold`, with the structured card
 # fields and three choices - close it as delivered, keep it, or restart the
@@ -109,6 +114,7 @@
 # event across scans and restarts; the last line is retained in status_head as
 # evidence. The ledger-path fingerprint instead binds the incarnation, task id,
 # terminal state, literal `ledger` origin, and complete terminal ledger line.
+# Follow-up launches keep the declaring incarnation for inherited events.
 # When a terminal ledger append races just after the inactive path's final read,
 # ledger_claim binds that one ledger fingerprint to the already-delivered
 # inactive receipt so the two publishers cannot report one completion twice.
@@ -130,17 +136,6 @@ SCAN_MARKER="$STATE/.inactive-outcome-reconcile"
 SCAN_LOCK="$STATE/.inactive-outcome-reconcile.lock"
 CREW_STATE_BIN="${FM_INACTIVE_CREW_STATE_BIN:-$SCRIPT_DIR/fm-crew-state.sh}"
 CAPTAIN_HOLD_BIN="$SCRIPT_DIR/fm-captain-hold.sh"
-
-# shellcheck source=bin/fm-wake-lib.sh
-. "$SCRIPT_DIR/fm-wake-lib.sh"
-# shellcheck source=bin/fm-classify-lib.sh
-. "$SCRIPT_DIR/fm-classify-lib.sh"
-# shellcheck source=bin/fm-parent-channel-lib.sh
-. "$SCRIPT_DIR/fm-parent-channel-lib.sh"
-# shellcheck source=bin/fm-timeout-lib.sh
-. "$SCRIPT_DIR/fm-timeout-lib.sh"
-# shellcheck source=bin/fm-dod-lib.sh
-. "$SCRIPT_DIR/fm-dod-lib.sh"
 
 FM_INACTIVE_RECONCILE_SECS=${FM_INACTIVE_RECONCILE_SECS:-900}
 case "$FM_INACTIVE_RECONCILE_SECS" in
@@ -164,6 +159,41 @@ if [ "$FM_INACTIVE_RECONCILE_BUDGET_SECS" -gt 30 ]; then
   printf 'fm-inactive-reconcile: FM_INACTIVE_RECONCILE_BUDGET_SECS must be a whole number from 1 to 30\n' >&2
   exit 2
 fi
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
+
+# The public scan invocation only launches the bounded worker. Load the
+# status, queue, and outcome libraries inside that worker's deadline.
+if [ "${1:-scan}" = scan ]; then
+  startup=0
+  case "${2:-}" in
+    '') ;;
+    --startup) startup=1 ;;
+    *) printf 'usage: fm-inactive-reconcile.sh scan [--startup]\n' >&2; exit 2 ;;
+  esac
+  # Allow the scan's own deadline to finish before the outer watchdog ends a
+  # worker that is still stuck in an unbounded operation.
+  if fm_run_timed $((FM_INACTIVE_RECONCILE_BUDGET_SECS + 1)) "$0" _scan-locked "$startup"; then
+    exit 0
+  elif [ "$?" -eq 124 ]; then
+    exit 0
+  fi
+  exit 1
+fi
+
+# shellcheck source=bin/fm-wake-lib.sh
+. "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-classify-lib.sh
+. "$SCRIPT_DIR/fm-classify-lib.sh"
+# shellcheck source=bin/fm-remote-ready-lib.sh
+. "$SCRIPT_DIR/fm-remote-ready-lib.sh"
+# shellcheck source=bin/fm-parent-channel-lib.sh
+. "$SCRIPT_DIR/fm-parent-channel-lib.sh"
+# shellcheck source=bin/fm-delegated-outcome-lib.sh
+. "$SCRIPT_DIR/fm-delegated-outcome-lib.sh"
+# shellcheck source=bin/fm-dod-lib.sh
+. "$SCRIPT_DIR/fm-dod-lib.sh"
+
 # The idle-in-flight bound is the declared-wait recheck cadence the watcher
 # reads; a value that is not a positive whole number falls back to its default.
 IDLE_IN_FLIGHT_SECS=${FM_PAUSE_RESURFACE_SECS:-$FM_PAUSE_RESURFACE_SECS_DEFAULT}
@@ -389,7 +419,7 @@ scan_marker_cursor() {
 
 write_scan_marker() { # <cursor>
   local cursor=$1 marker_tmp
-  marker_tmp=$(mktemp "$STATE/.inactive-outcome-reconcile.XXXXXX") || return 1
+  marker_tmp=$(mktemp "$STATE/.inactive-outcome-reconcile.$$.XXXXXX") || return 1
   {
     printf 'epoch=%s\n' "$(reconcile_now)"
     printf 'cursor=%s\n' "$cursor"
@@ -402,11 +432,15 @@ meta_field() {
   grep "^$2=" "$1" 2>/dev/null | tail -1 | cut -d= -f2- || true
 }
 
-meta_incarnation() { # <meta>
+meta_incarnation() { # <meta> [<status> <terminal event>]
   local meta=$1 incarnation identity
   incarnation=$(meta_field "$meta" spawn_gen)
   if valid_id "$incarnation"; then
-    printf '%s\n' "$incarnation"
+    if [ "$#" -eq 3 ]; then
+      fm_terminal_event_owner "$meta" "$2" "$3" "$incarnation"
+    else
+      printf '%s\n' "$incarnation"
+    fi
     return
   fi
   identity=$(meta_field "$meta" tasktmp)
@@ -508,12 +542,17 @@ claim_inactive_report_for_ledger() { # <task> <incarnation> <state> <ledger-fing
 # delivered, or nothing is owed, and 1 when it is owed but the parent channel
 # could not be written (the notice is queued once per record).
 report_child_ledger_locked() { # <id> <meta>
-  local id=$1 meta=$2 status last previous state note pr mode yolo data incarnation fingerprint predecessor_head outcome_key line head
+  local id=$1 meta=$2 status last previous state note pr mode yolo data incarnation fingerprint predecessor_head outcome_key line head format
+  local project branch return_delivery return_scope self='' owner='' stamped epoch parent_state
+  data="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+  self=$(home_secondmate_id) || true
+  owner=$(fm_delegated_outcome_local_owner "$data" "$id") || true
+  [ -n "$self$owner" ] || return 0
   status="$STATE/$id.status"
   last=$(child_terminal_ledger_line "$status") || return 0
   state=$(status_line_verb "$last")
   pr=$(pr_for_task "$meta" "$last")
-  incarnation=$(meta_incarnation "$meta")
+  incarnation=$(meta_incarnation "$meta" "$status" "$last") || return 1
   fingerprint=$(sha256_text "$incarnation|$id|$state|ledger|$last")
   if [ "$state" = "done" ] && [ ! -f "$(record_path "$fingerprint" reported)" ] \
     && [ ! -f "$(record_path "$fingerprint" pending)" ] \
@@ -524,33 +563,79 @@ report_child_ledger_locked() { # <id> <meta>
   fi
   outcome_key="child-outcome-$id-$state-${fingerprint:0:8}"
   ensure_record "$fingerprint" "$id" "$incarnation" "$state" "$outcome_key" direct upstream "$pr" || return 1
-  [ -n "$RECORD_PENDING" ] || return 0
-  last_status_line "$status" previous >/dev/null
-  predecessor_head=$(sha256_text "$previous")
-  if claim_inactive_report_for_ledger "$id" "$incarnation" "$state" "$fingerprint" "$predecessor_head"; then
-    # The fallback line is already on the parent channel. This reported ledger
-    # receipt records that its richer rendering owes no second publication.
-    mark_reported "$RECORD_PENDING" || return 1
-    return 0
-  elif [ "$?" -eq 2 ]; then
-    return 1
+  if [ -n "$RECORD_PENDING" ]; then
+    last_status_line "$status" previous >/dev/null
+    predecessor_head=$(sha256_text "$previous")
+    if claim_inactive_report_for_ledger "$id" "$incarnation" "$state" "$fingerprint" "$predecessor_head"; then
+      # The fallback receipt covers the parent channel. The delegated result
+      # still needs its own record for a later primary disposition.
+      mark_reported "$RECORD_PENDING" || return 1
+      RECORD_PENDING=''
+    elif [ "$?" -eq 2 ]; then
+      return 1
+    fi
   fi
+  [ -n "$RECORD_PENDING$owner" ] || return 0
   note=$(clean_field "$(status_line_note "$last")")
   mode=$(clean_field "$(meta_field "$meta" mode)")
   yolo=$(clean_field "$(meta_field "$meta" yolo)")
-  data="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
   line="$state [key=$outcome_key]: child $id $state: $note"
   [ -z "$pr" ] || line="$line pr=$pr"
   [ -z "$mode" ] || line="$line mode=$mode"
   [ -z "$yolo" ] || line="$line yolo=$yolo"
   if [ "$state" = "done" ] && [ "$mode" = local-only ]; then
     head=$(git -C "$(meta_field "$meta" worktree)" rev-parse --verify HEAD 2>/dev/null) || head=
+    # Qualify the existing terminal receipt while the task still owns its
+    # copy. Pin the proof before the first delivery attempt so a retry after a
+    # worktree return cannot silently substitute a different commit.
+    if [ -n "$RECORD_PENDING" ] && fm_secondmate_parent_record_parse "$FM_HOME/.fm-secondmate-parent" &&
+       [ "$FM_SECONDMATE_PARENT_ROUTE" = remote ]; then
+      return_delivery=$(record_value "$RECORD_PENDING" return_delivery)
+      if [ -z "$return_delivery" ]; then
+        return_delivery=none
+        project=$(meta_field "$meta" project)
+        branch=$(meta_field "$meta" branch)
+        branch=${branch:-fm/$id}
+        if [ "$(meta_field "$meta" kind)" = ship ] &&
+           fm_remote_ready_claim "$note" &&
+           [ "$FM_REMOTE_READY_BRANCH" = "$branch" ] &&
+           [ "${FM_REMOTE_READY_HEAD:-$head}" = "$head" ] &&
+           [ "$(status_current_line "$status" ship)" = "$last" ] &&
+           [ -z "$(status_own_open_decisions "$status")" ] &&
+           fm_secondmate_parent_returns_project "$FM_HOME" "$project" &&
+           [[ "$head" =~ ^[0-9a-f]{40}$ ]] &&
+           [ "$(git -C "$project" rev-parse --verify "refs/heads/$branch^{commit}" 2>/dev/null)" = "$head" ]; then
+          return_delivery="$branch $head"
+        fi
+        record_field_set "$RECORD_PENDING" return_delivery "$return_delivery" || return 1
+      fi
+      return_scope=none
+      if [ "$return_delivery" != none ]; then
+        head=${return_delivery##* }
+        return_scope=$fingerprint
+      fi
+    fi
     [ -z "$head" ] || line="$line head=$head"
+    [ -z "${return_scope:-}" ] || line="$line return=$return_scope"
   fi
-  if [ -f "$data/$id/report.md" ] && [ ! -L "$data/$id/report.md" ]; then
-    line="$line report=data/$id/report.md"
+  for format in md html; do
+    if [ -f "$data/$id/report.$format" ] && [ ! -L "$data/$id/report.$format" ]; then
+      line="$line report=data/$id/report.$format"
+    fi
+  done
+  if [ -n "$owner" ]; then
+    epoch=$(status_line_at_epoch "$last") || epoch=$(file_mtime "$status") || return 1
+    stamped="${line%%:*} [at=$epoch]:${line#*:}"
+    if [ -f "$STATE/$owner.meta" ]; then
+      fm_delegated_outcome_local_record "$STATE" "$owner" "$id" "$outcome_key" "$stamped" "$data/$id" || return 1
+    elif [ -n "$self" ] && fm_secondmate_parent_record_parse "$FM_HOME/.fm-secondmate-parent" &&
+      [ "$FM_SECONDMATE_PARENT_ROUTE" = local ]; then
+      parent_state="$FM_SECONDMATE_PARENT_HOME/state"
+      fm_delegated_outcome_local_record "$parent_state" "$owner" "$self:$id" "$outcome_key" "$stamped" "$data/$id" || return 1
+    fi
   fi
-  if fm_parent_channel_report "$FM_HOME" "$STATE" "$line"; then
+  [ -n "$RECORD_PENDING" ] || return 0
+  if [ -z "$self" ] || fm_parent_channel_report "$FM_HOME" "$STATE" "$line" --terminal-outcome; then
     mark_reported "$RECORD_PENDING" || return 1
     return 0
   fi
@@ -561,8 +646,8 @@ report_child_ledger_locked() { # <id> <meta>
 
 # Every direct child's ledger, under its meta lock. Resume after the last
 # attempted child if the outer deadline stopped the previous pass.
-ledger_pass() {
-  local meta id lock cursor range marker_tmp
+ledger_pass() { # [delegations-only]
+  local meta id lock cursor range marker_tmp data="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
   cursor=''
   if [ -f "$STATE/.inactive-ledger-cursor" ] && [ ! -L "$STATE/.inactive-ledger-cursor" ]; then
     cursor=$(sed -n '1p' "$STATE/.inactive-ledger-cursor" 2>/dev/null || true)
@@ -574,6 +659,7 @@ ledger_pass() {
       [ -f "$meta" ] || continue
       id=${meta##*/}; id=${id%.meta}
       valid_id "$id" || continue
+      [ -z "${1:-}" ] || [ -f "$data/.delegations/$id" ] || continue
       case "$range" in
         after) [ -z "$cursor" ] || [[ "$id" > "$cursor" ]] || continue ;;
         through) [[ "$id" > "$cursor" ]] && continue ;;
@@ -603,12 +689,20 @@ report_child() { # <id>
   local id=$1 meta rc=0
   mkdir -p "$STATE" "$OUTCOME_DIR" || return 1
   [ ! -L "$OUTCOME_DIR" ] || return 1
-  home_secondmate_id >/dev/null || { rc=$?; [ "$rc" -eq 1 ] && return 0; return 1; }
+  home_secondmate_id >/dev/null || { rc=$?; [ "$rc" -eq 1 ] || return 1; }
   meta="$STATE/$id.meta"
   [ -f "$meta" ] && [ ! -L "$meta" ] || return 0
   [ "$(meta_field "$meta" kind)" != secondmate ] || return 0
   report_child_ledger_locked "$id" "$meta"
 }
+
+try_report_child() ( # <id>
+  local lock
+  lock=$(fm_meta_lock_path "$STATE/$1.meta") || return 1
+  fm_lock_try_acquire "$lock" || return 0
+  trap 'fm_lock_release "$lock"' EXIT
+  report_child "$1"
+)
 
 reconcile_direct_child_locked() { # <id> <meta> <secondmate-id-or-empty> <timeout>
   local id=$1 meta=$2 self=${3:-} timeout=$4 status turn last age state_line state pr incarnation fingerprint outcome_key payload kind terminal identity state_rc=0
@@ -685,6 +779,7 @@ reconcile_direct_child_locked() { # <id> <meta> <secondmate-id-or-empty> <timeou
 idle_in_flight_locked() { # <id> <meta> <status> <age>
   local id=$1 meta=$2 status=$3 age=$4 wait until last incarnation fingerprint data
   [ "$age" -ge "$IDLE_IN_FLIGHT_SECS" ] || return 0
+  fm_task_notice_paused "$id" && return 0
   wait=$(status_declared_wait_line "$status")
   if until=$(status_paused_until "$wait") && [ "$(reconcile_now)" -lt "$until" ]; then
     return 0
@@ -717,6 +812,8 @@ open_idle_captain_call() { # <id> <record> <fingerprint> <hours> <link> <timeout
   local id=$1 record=$2 fingerprint=$3 hours=$4 link=$5 timeout=$6 open_rc=0 out rc=0
   out=$(fm_run_timed "$timeout" env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
     "$CAPTAIN_HOLD_BIN" open "$id" 2>&1) || open_rc=$?
+  # The pause may have changed since the scan classified the task.
+  fm_task_notice_paused "$id" && return 0
   case "$open_rc" in
     1) ;;
     0) [ "$(record_value "$record" call_attempted)" = 1 ] || return 0 ;;
@@ -813,6 +910,9 @@ scan() {
   else
     marker_rc=$?
     self=''
+    if [ "$marker_rc" -eq 1 ] && [ -d "${FM_DATA_OVERRIDE:-$FM_HOME/data}/.delegations" ]; then
+      ledger_pass delegations-only
+    fi
   fi
   if [ "$startup" != 1 ] && [ "$(scan_marker_age)" -lt "$FM_INACTIVE_RECONCILE_SECS" ]; then
     return 0
@@ -892,23 +992,6 @@ acknowledge_notice() { # <fingerprint>
 
 mode=${1:-scan}
 case "$mode" in
-  scan)
-    startup=0
-    case "${2:-}" in
-      '') ;;
-      --startup) startup=1 ;;
-      *) printf 'usage: fm-inactive-reconcile.sh scan [--startup]\n' >&2; exit 2 ;;
-    esac
-    # The scan's own whole-second deadline enforces the budget; this outer
-    # process-group kill is only the backstop for a scan wedged outside every
-    # bounded section (an unbounded lock wait), so it fires one second after
-    # the deadline instead of racing the clean bounded exit it exists to guard.
-    if fm_run_timed $((FM_INACTIVE_RECONCILE_BUDGET_SECS + 1)) "$0" _scan-locked "$startup"; then
-      :
-    elif [ "$?" -ne 124 ]; then
-      exit 1
-    fi
-    ;;
   _scan-locked)
     [ "$#" -eq 2 ] || exit 2
     fm_lock_acquire_wait "$SCAN_LOCK" || exit 1
@@ -916,11 +999,15 @@ case "$mode" in
     scan "$2"
     ;;
   report)
-    if [ "$#" -ne 2 ] || ! valid_id "$2"; then
-      printf 'usage: fm-inactive-reconcile.sh report <task-id>\n' >&2
+    if ! valid_id "${2:-}"; then
+      printf 'usage: fm-inactive-reconcile.sh report <task-id> [--try-lock]\n' >&2
       exit 2
     fi
-    report_child "$2"
+    case "$#:${3:-}" in
+      2:) report_child "$2" ;;
+      3:--try-lock) try_report_child "$2" ;;
+      *) exit 2 ;;
+    esac
     ;;
   cleanup-report)
     fm_lock_acquire_wait "$SCAN_LOCK" || exit 1

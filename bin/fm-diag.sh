@@ -24,15 +24,30 @@
 #   hook.run        hook harness role session run ms rc
 #                   one blocking PreToolUse or Stop hook; session is the
 #                   harness pid, role primary|worker
-#   operation.stage operation stage run ms rc - one completed diagnostic stage
+#   pretool.wake    run result rev ms obs_us belts relay relay_rc checker
+#                   owner_ms relay_ms lib_ms elig_ms snapshot qbytes grant
+#                   filter_ms class_ms
+#                   reval_ms visited held slow_ms slow_kind memo_fast
+#                   memo_sum memo_hit memo_miss - one lock-owner wake path of
+#                   bin/fm-pretool-check.sh, joined to its hook.run and
+#                   wake-context stage by run; its header owns the fields
+#   operation.stage operation stage run ms rc - one completed diagnostic stage;
+#                   fm_diag_step marks every step of bootstrap, the session
+#                   start's wake-queue stage (session-wake-queue) and the wake
+#                   drain (wake-drain), so a slow run names its slow step
 #   session.stage   stage ms - one completed bin/fm-session-start.sh stage
 #   session.start   ms rc last_stage budget_s source harness session - the
 #                   whole run; last_stage only when it was cut short
-#   wake.ack        kind age_s - a wake row acknowledged by fm-wake-drain.sh;
+#   wake.present    home actor row kind age_s presented_at eligible_age_s proof held
+#                   first complete presentation, with the total and eligible waits
+#   wake.ack        home actor row kind age_s after_present_s acknowledged_at - acknowledgement;
 #                   age_s is its wait from queueing (attention latency)
 #   obligation.overdue category obligation - one overdue page from
 #                   bin/fm-obligation-lib.sh; obligation is its anonymized key
 #   work.snapshot   caller ms lock_ms result tasks - one fm_work.py snapshot
+#   work.lock       verb mode result ms wait_ms hold_ms - total lock wait and
+#                   hold per measured verb. Inherited mode measures the span
+#                   within that verb, not the enclosing owner's transaction.
 #   worker.procs    task harness procs zombies rss_mb - one worker's process
 #                   scope, sampled by the watcher every FM_DIAG_SAMPLE_SECS (300)
 #   session.link    task harness result reason - launch/bind outcome; no transcript paths
@@ -76,12 +91,15 @@ fm_diag_now_ms() {  # sets FM_DIAG_MS
 fm_diag_schema() {  # <event> -> FM_DIAG_FIELDS
   case "$1" in
     hook.run) FM_DIAG_FIELDS='hook harness role session run ms rc' ;;
+    pretool.wake) FM_DIAG_FIELDS='run result rev ms obs_us belts relay relay_rc checker owner_ms relay_ms lib_ms elig_ms snapshot qbytes grant filter_ms class_ms reval_ms visited held slow_ms slow_kind memo_fast memo_sum memo_hit memo_miss' ;;
     operation.stage) FM_DIAG_FIELDS='operation stage run ms rc' ;;
     session.stage) FM_DIAG_FIELDS='stage ms' ;;
     session.start) FM_DIAG_FIELDS='ms rc last_stage budget_s source harness session' ;;
-    wake.ack) FM_DIAG_FIELDS='kind age_s' ;;
+    wake.present) FM_DIAG_FIELDS='home actor row kind age_s presented_at eligible_age_s proof held' ;;
+    wake.ack) FM_DIAG_FIELDS='home actor row kind age_s after_present_s acknowledged_at' ;;
     obligation.overdue) FM_DIAG_FIELDS='category obligation' ;;
     work.snapshot) FM_DIAG_FIELDS='caller ms lock_ms result tasks' ;;
+    work.lock) FM_DIAG_FIELDS='verb mode result ms wait_ms hold_ms' ;;
     worker.procs) FM_DIAG_FIELDS='task harness procs zombies rss_mb' ;;
     context.relay) FM_DIAG_FIELDS='task result reason' ;;
     session.link) FM_DIAG_FIELDS='task harness result reason' ;;
@@ -93,11 +111,19 @@ fm_diag_schema() {  # <event> -> FM_DIAG_FIELDS
 fm_diag_id() {  # <text> -> stdout live-<16 hex>
   local salt hash
   fm_diag_dir
-  if [ ! -s "$FM_DIAG_DIR/.salt" ]; then
-    mkdir -p "$FM_DIAG_DIR" 2>/dev/null || return 1
-    ( umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$FM_DIAG_DIR/.salt" ) 2>/dev/null || return 1
+  # The salt is read once per process and directory, without a process: a
+  # watcher poll can name a hundred obligations.
+  if [ "${_FM_DIAG_SALT_DIR:-}" = "$FM_DIAG_DIR" ] && [ -n "${_FM_DIAG_SALT:-}" ]; then
+    salt=$_FM_DIAG_SALT
+  else
+    if [ ! -s "$FM_DIAG_DIR/.salt" ]; then
+      mkdir -p "$FM_DIAG_DIR" 2>/dev/null || return 1
+      ( umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$FM_DIAG_DIR/.salt" ) 2>/dev/null || return 1
+    fi
+    salt=
+    IFS= read -r salt < "$FM_DIAG_DIR/.salt" 2>/dev/null || [ -n "$salt" ] || return 1
+    _FM_DIAG_SALT=$salt _FM_DIAG_SALT_DIR=$FM_DIAG_DIR
   fi
-  salt=$(cat "$FM_DIAG_DIR/.salt" 2>/dev/null) || return 1
   if command -v sha256sum >/dev/null 2>&1; then
     hash=$(printf '%s%s' "$salt" "$1" | sha256sum)
   else
@@ -116,6 +142,24 @@ fm_diag_emit() {  # <event> [key=value ...]
     key=${pair%%=*} value=${pair#*=}
     case " $FM_DIAG_FIELDS " in *" $key "*) ;; *) continue ;; esac
     case "$key:$value" in *:'') continue ;; esac
+    case "$event:$key" in
+      wake.present:kind|wake.ack:kind)
+        case "$value" in signal|stale|check|heartbeat) ;; *) value=other ;; esac ;;
+      pretool.wake:slow_kind)
+        case "$value" in signal|stale|check|heartbeat|obligation|procevent-remote-reply|future-hold) ;; *) value=other ;; esac ;;
+      pretool.wake:result)
+        case "$value" in not-owner|relay-due|no-queue|quiet|pending) ;; *) continue ;; esac ;;
+      pretool.wake:relay)
+        case "$value" in off|due|interval|error|absent|ran) ;; *) continue ;; esac ;;
+      pretool.wake:belts)
+        case "$value" in none|a|c|w|ac|aw|cw|acw) ;; *) continue ;; esac ;;
+      pretool.wake:rev|pretool.wake:checker)
+        [[ $value =~ ^[0-9a-f]{12}$ ]] || continue
+        fields+=",\"$key\":\"$value\""
+        continue ;;
+      pretool.wake:*)
+        [[ $value =~ ^-?[0-9]{1,15}$ ]] || continue ;;
+    esac
     if [[ "$key" = task || "$key" = project || "$key" = request || "$key" = obligation ]]; then
       local identity=$value
       [ "$key" = task ] || identity="$key:$value"
@@ -139,7 +183,7 @@ fm_diag_emit() {  # <event> [key=value ...]
     mv -f "$file" "$FM_DIAG_DIR/events.1.jsonl" 2>/dev/null || true
   fi
   printf '{"t":"%s","c":"firstmate","e":"%s","v":"unknown","r":"unknown"%s}\n' \
-    "$stamp" "$event" "$fields" >> "$file" 2>/dev/null || true
+    "$stamp" "$event" "$fields" 2>/dev/null >> "$file" || true
   return 0
 }
 
@@ -156,7 +200,7 @@ _fm_diag_harness_word() {  # <word> -> FM_DIAG_HARNESS or return 1
 # Nearest harness ancestor: FM_DIAG_HARNESS and FM_DIAG_SESSION (its pid).
 # Linux reads /proc without forking; other systems take one ps listing.
 fm_diag_harness() {
-  local pid=$PPID line rest comm argv
+  local pid=${1:-$PPID} line rest comm argv
   FM_DIAG_HARNESS=unknown FM_DIAG_SESSION=
   if [ -r /proc/$$/stat ]; then
     for _ in 1 2 3 4 5 6 7 8; do
@@ -176,7 +220,7 @@ fm_diag_harness() {
     done
     return 0
   fi
-  read -r FM_DIAG_SESSION FM_DIAG_HARNESS < <(ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v start="$PPID" '
+  read -r FM_DIAG_SESSION FM_DIAG_HARNESS < <(ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v start="$pid" '
     { p = $1; parent[p] = $2; $1 = ""; $2 = ""; sub(/^ +/, ""); comm[p] = $0 }
     END {
       pid = start
@@ -214,6 +258,20 @@ fm_diag_stage_next() {  # <stage> [previous-status]
   [ -z "$operation" ] || fm_diag_stage_begin "$operation" "$1"
 }
 
+# Step clock. fm_diag_step <operation> <next-step> closes this process's
+# running step with one operation.stage event and starts the next; an empty
+# next step only closes. It starts no process, so a caller can mark every step
+# of a slow path and the log alone names the step that took the time.
+fm_diag_step() {  # <operation> <next-step>|''
+  local now
+  fm_diag_now_ms
+  now=$FM_DIAG_MS
+  [ -z "${FM_DIAG_STEP:-}" ] ||
+    fm_diag_emit operation.stage operation="$FM_DIAG_STEP_OPERATION" stage="$FM_DIAG_STEP" \
+      run="$$" ms="$(( now - FM_DIAG_STEP_START ))" rc=0
+  FM_DIAG_STEP_OPERATION=$1 FM_DIAG_STEP=$2 FM_DIAG_STEP_START=$now
+}
+
 fm_diag_hook_begin() {  # <hook-name>; pair with an EXIT trap running fm_diag_hook_end
   [ "${FM_DIAGNOSTICS:-1}" != 0 ] || return 0
   FM_DIAG_HOOK=$1
@@ -233,8 +291,37 @@ fm_diag_hook_end() {  # [status]; returns the status it was given (default $?)
   return "$rc"
 }
 
+# Invoked asynchronously by the combined PreToolUse hook under its reporter
+# deadline. Timings are captured before launch, so log I/O is outside them.
+fm_diag_pretool() {  # <run> <parent> <role> <rc> <ms> <seatbelts-ms> <wake-context-ms> <root> <checker> [wake fields...]
+  local run=$1 parent=$2 role=$3 rc=$4 ms=$5 belts_ms=$6 wake_ms=$7 root=$8 checker=$9
+  local rev='' sum=''
+  shift 9
+  fm_diag_harness "$parent"
+  fm_diag_emit hook.run hook=pretool harness="$FM_DIAG_HARNESS" role="$role" \
+    session="$FM_DIAG_SESSION" run="$run" ms="$ms" rc="$rc"
+  if [ -n "$belts_ms" ]; then
+    fm_diag_emit operation.stage operation=pretool stage=seatbelts run="$run" ms="$belts_ms" rc=0
+  fi
+  if [ -n "$wake_ms" ]; then
+    fm_diag_emit operation.stage operation=pretool stage=wake-context run="$run" ms="$wake_ms" rc=0
+  fi
+  [ "$#" -gt 0 ] || return 0
+  rev=$(git -C "$root" rev-parse --verify HEAD) || rev=''
+  if [ -n "$checker" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      sum=$(sha256sum < "$checker") || sum=''
+    else
+      sum=$(shasum -a 256 < "$checker") || sum=''
+    fi
+  fi
+  sum=${sum%% *}
+  fm_diag_emit pretool.wake run="$run" rev="${rev:0:12}" checker="${sum:0:12}" "$@"
+}
+
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}" in
+    pretool) [ "$#" -ge 10 ] || exit 2; shift; fm_diag_pretool "$@" ;;
     path) fm_diag_dir; printf '%s\n' "$FM_DIAG_DIR" ;;
     emit) [ "$#" -ge 2 ] || exit 2; shift; fm_diag_emit "$@" ;;
     export) [ "$#" -eq 2 ] || exit 2; fm_diag_dir; python3 "$(dirname "${BASH_SOURCE[0]}")/fm-diag-export.py" "$FM_DIAG_DIR" "$2" ;;

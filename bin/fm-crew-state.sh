@@ -245,8 +245,7 @@ emit() {  # <state> <source> [detail]
 # --- meta resolution --------------------------------------------------------
 
 [ -f "$META" ] || emit unknown none "no metadata for $ID"
-if [ -f "${META%.meta}.parked" ] \
-  && [ "$(fm_meta_get "${META%.meta}.parked" park_phase)" = parked ]; then
+if fm_task_parking_confirmed "${META%.meta}.parked"; then
   emit parked parking "$(fm_meta_get "${META%.meta}.parked" park_wait)"
 fi
 

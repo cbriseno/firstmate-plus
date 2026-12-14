@@ -39,7 +39,10 @@
 # binding and bin/fm-dod-lib.sh owns what it changes for the worker, including
 # the refusal of a forge on local-only. A forge=external project is refused
 # outright, because its push guard is installed only by a ship spawn.
-# Usage: fm-promote.sh <task-id> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off> [--branch-prefix <prefix>] [--upstream-consent <host>/<owner>/<repo>] [--card-title TEXT]
+# Usage: fm-promote.sh <task-id> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off> --authority <decision-id> [--branch-prefix <prefix>] [--upstream-consent <host>/<owner>/<repo>] [--card-title TEXT]
+# --authority names the scoped promotion decision recorded by fm-brief.sh
+# --authorize. Old intent, a completed plan, or a standing priority cannot
+# substitute for the decision that changes the task from scout to ship.
 # --card-title publishes the explicitly supplied ship title through the card
 # owner after promotion; omission preserves the title for supervisor review.
 # --upstream-consent records the captain's one-off approval for this task to
@@ -83,6 +86,7 @@ FORGE=none
 UPSTREAM_CONSENT=
 UPSTREAM_CONSENT_SET=0
 CARD_TITLE=
+AUTHORITY=
 POS=()
 want_value=
 for a in "$@"; do
@@ -96,6 +100,7 @@ for a in "$@"; do
       branch-prefix) BRANCH_PREFIX=$a ;;
       upstream-consent) UPSTREAM_CONSENT=$a; UPSTREAM_CONSENT_SET=1 ;;
       card-title) CARD_TITLE=$a ;;
+      authority) AUTHORITY=$a ;;
     esac
     want_value=
     continue
@@ -111,11 +116,14 @@ for a in "$@"; do
     --upstream-consent=*) UPSTREAM_CONSENT=${a#--upstream-consent=}; UPSTREAM_CONSENT_SET=1 ;;
     --card-title) want_value=card-title ;;
     --card-title=*) CARD_TITLE=${a#--card-title=} ;;
+    --authority)
+      [ -z "$AUTHORITY" ] || { echo "error: duplicate --authority" >&2; exit 2; }
+      want_value=authority ;;
     *) POS+=("$a") ;;
   esac
 done
 [ -z "$want_value" ] || { echo "error: --$want_value requires a value" >&2; exit 1; }
-[ "${#POS[@]}" -ge 1 ] || { echo "usage: fm-promote.sh <task-id> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off>" >&2; exit 1; }
+[ "${#POS[@]}" -eq 1 ] || { echo "usage: fm-promote.sh <task-id> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off> --authority <decision-id>" >&2; exit 1; }
 [ "$MODE_SET" -eq 1 ] || {
   echo "error: promotion requires --mode <no-mistakes|direct-PR|local-only>; decide it now from the scout's findings and the project's registered posture in data/projects.md" >&2
   exit 1
@@ -271,6 +279,7 @@ if ! fm_brief_task_content_valid "$SCOUT_BRIEF"; then
   echo "error: $SCOUT_BRIEF must contain nonempty ## Captain's intent and ## Firstmate spec subsections (or a nonempty legacy # Task body) before promotion" >&2
   exit 1
 fi
+fm_brief_source_validate "$SCOUT_BRIEF" || exit 1
 if ADDRESS_LINE=$(fm_brief_intent_address_line "$SCOUT_BRIEF"); then
   echo "error: $SCOUT_BRIEF ## Captain's intent has an operator-address line: $ADDRESS_LINE; write the captain's actual words without a Captain label or address before promotion, since the heading already records provenance" >&2
   exit 1
@@ -281,10 +290,18 @@ else
   TASK_BODY=$(fm_brief_heading_body "$SCOUT_BRIEF" "# Task")
   INTENT_BODY=$(fm_brief_marked_captain_words "$TASK_BODY")
 fi
-if [ -z "$(printf '%s' "$INTENT_BODY" | tr -d '[:space:]')" ]; then
+if [ -z "$(printf '%s' "$INTENT_BODY" | tr -d '[:space:]')" ] && {
+  [ "$MODE" = no-mistakes ] || ! fm_brief_task_heading_present "$SCOUT_BRIEF" "## Assignment provenance"
+}; then
   echo "error: $SCOUT_BRIEF has no provenance-marked Captain's intent; add the captain's actual words before promotion" >&2
   exit 1
 fi
+[ -n "$AUTHORITY" ] || {
+  echo "error: promotion requires --authority with a scoped implementation decision from fm-brief.sh --authorize" >&2
+  exit 1
+}
+IMPLEMENTATION_SCOPE=$(FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" \
+  python3 -I "$SCRIPT_DIR/fm-task-authority.py" check "$ID" promotion "$AUTHORITY") || exit 1
 
 # The promoted worker must receive the same delivery contract an ordinary ship
 # brief carries, so the mode-specific Definition of done is rendered from its
@@ -303,8 +320,12 @@ If these promotion steps were already completed before a relaunch, preserve the 
 3. Return to a clean $PROMOTE_BASE_WORDS, then create your branch: \`git checkout -b $BRANCH_Q --\`.
 4. Carry over only the intended fix changes. Leave scratch commits, debug edits, and experiment files behind.
 5. If you reproduced a bug, turn that reproduction into a regression test.
-6. Treat the scout-time Firstmate spec and any unmarked legacy \`# Task\` text as investigation context, not captain intent or current ship-time instructions.
+6. Implement within the scope of the recorded promotion below. Treat the scout-time Firstmate spec and any unmarked legacy \`# Task\` text as investigation context.
 7. Everything else in your original instructions carries over unchanged: the status protocol; the instruction inbox and its acknowledgement; the escalation rules, including ask-user; and every safety rule, except where the current delivery contract below explicitly replaces scout-only delivery rules.
+
+Implementation authority: $AUTHORITY
+
+$IMPLEMENTATION_SCOPE
 EOF
 promote_delivery_contract() {
   cat <<EOF
@@ -339,9 +360,19 @@ TMP="$DATA/$ID/.ship-instructions.md.${BASHPID:-$$}"
 Your scout task has been promoted to a ship task, mode=$MODE. Your window, worktree, and context stay as they are; only the contract below changes.
 
 # Task
-## Captain's intent
 EOF
-  printf '%s\n' "$INTENT_BODY"
+  if [ -n "$INTENT_BODY" ]; then
+    printf "## Captain's intent\n%s\n" "$INTENT_BODY"
+    for subsection in "Captain's requirements" "Captain's sources" "Reassigned requirements"; do
+      if fm_brief_task_heading_present "$SCOUT_BRIEF" "## $subsection"; then
+        printf '\n## %s\n' "$subsection"
+        fm_brief_task_heading_body "$SCOUT_BRIEF" "## $subsection"
+      fi
+    done
+  else
+    printf '## Assignment provenance\n'
+    fm_brief_task_heading_body "$SCOUT_BRIEF" '## Assignment provenance'
+  fi
   cat <<EOF
 
 ## Firstmate spec
@@ -350,6 +381,8 @@ $PROMOTION_SHIP_SPEC
 EOF
   promote_delivery_contract
 } > "$TMP" || { echo "error: could not render ship instructions for mode=$MODE" >&2; exit 1; }
+INSTRUCTIONS_HASH=$(fm_pr_sha256 "$TMP")
+[ -n "$INSTRUCTIONS_HASH" ] || { echo "error: could not fingerprint ship instructions" >&2; exit 1; }
 mv "$TMP" "$INSTRUCTIONS"
 TMP=
 [ -f "$INSTRUCTIONS" ] && [ -r "$INSTRUCTIONS" ] || { echo "error: ship instructions were not published as a readable file: $INSTRUCTIONS" >&2; exit 1; }
@@ -382,12 +415,15 @@ fi
 BRIEF_REPLACEMENT=
 
 TMP="$STATE/.$ID.meta.promote.${BASHPID:-$$}"
-grep -v -e '^kind=' -e '^mode=' -e '^yolo=' -e '^branch=' -e '^upstream_consent=' "$META" > "$TMP"
+grep -v -e '^kind=' -e '^mode=' -e '^yolo=' -e '^branch=' -e '^upstream_consent=' \
+  -e '^promotion_authority=' -e '^promotion_instructions_hash=' "$META" > "$TMP"
 {
   echo "kind=ship"
   echo "mode=$MODE"
   echo "yolo=$YOLO"
   echo "branch=$BRANCH"
+  echo "promotion_authority=$AUTHORITY"
+  echo "promotion_instructions_hash=$INSTRUCTIONS_HASH"
   [ -z "$UPSTREAM_CONSENT" ] || echo "upstream_consent=$UPSTREAM_CONSENT"
 } >> "$TMP"
 if ! fm_backlog_atomic_transition publish "$TMP" "$META" "task record" "$STATE"; then

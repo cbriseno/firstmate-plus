@@ -50,7 +50,7 @@
           },
           {
             "type": "command",
-            "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/fm-question-turn-reset.sh",
+            "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/fm-claude-prompt.sh",
             "timeout": 10
           }
         ]
@@ -74,6 +74,17 @@
             "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/fm-primary-final.sh claude",
             "async": true,
             "timeout": 30
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/fm-question-turn-reset.sh --stop-failure",
+            "timeout": 10
           }
         ]
       }

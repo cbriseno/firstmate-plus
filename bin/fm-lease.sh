@@ -46,8 +46,7 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 
 mkdir -p "$STATE"
 LEASE_COMMAND_LOCK="$STATE/.fm-lease-command.lock"
-fm_lock_acquire_wait "$LEASE_COMMAND_LOCK"
-trap 'fm_lock_release "$LEASE_COMMAND_LOCK"' EXIT
+TASK_LOCK=
 
 usage() {
   echo "usage: fm-lease.sh claim|release <task> [--actor main|branch] | release-actor --actor main|branch | check <task> | sweep" >&2
@@ -100,6 +99,15 @@ case "$CMD" in
     ;;
   *) usage ;;
 esac
+
+# A guarded mutation retains its task's lock (fm_lease_guard), so a claim
+# takes that lock first and waits for the mutation to end.
+if [ "$CMD" = claim ]; then
+  TASK_LOCK=$(fm_lease_task_lock_path "$TASK")
+  fm_lock_acquire_wait "$TASK_LOCK"
+fi
+fm_lock_acquire_wait "$LEASE_COMMAND_LOCK"
+trap 'fm_lock_release "$LEASE_COMMAND_LOCK"; [ -z "$TASK_LOCK" ] || fm_lock_release "$TASK_LOCK"' EXIT
 
 case "$CMD" in
   claim)

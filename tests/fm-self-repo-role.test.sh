@@ -723,7 +723,7 @@ test_promote_gate_on_self_repo() {
   if [ -n "$PUB_TARGET" ]; then
     out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
       FM_CONFIG_OVERRIDE="$home/config" \
-      "$PROMOTE" promote-r1 --mode direct-PR --yolo off --upstream-consent "$PUB_TARGET" 2>&1); rc=$?
+      "$PROMOTE" promote-r1 --mode direct-PR --yolo off --upstream-consent "$PUB_TARGET" --authority "$(fm_test_promotion_authority "$home" promote-r1)" 2>&1); rc=$?
     expect_code 0 "$rc" "recorded consent must let the same promotion through (got: $out)"
     assert_grep 'upstream_consent=' "$meta" "the promoted task record must carry the consent"
     assert_grep "upstream-consent=$PUB_TARGET" "$home/data/promote-r1/ship-instructions.md" \

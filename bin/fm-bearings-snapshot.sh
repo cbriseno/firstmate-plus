@@ -496,7 +496,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
   | ([ .backlog.records[] | select(landed_record)
        | {id, title, kind, hold_kind, pr_url, report_path, local_note, completion,
           flow:flow_context(.; null; null; "(main)"; []; []),
-          card_time:(.delivered_time // delivered_card_time),home:"(main)", home_id:"(main)"} ]) as $main_done
+          card_time:(.delivered_time // delivered_card_time),home:"(main)", home_id:"(main)"}
+          + (scout_result as $result | if $result != null then {result:($result | trunc(500))} else {} end) ]) as $main_done
   | ((.secondmate_landed.records) // []) as $mate_done
   | ($main_done + $mate_done) as $all_landed_rows
   | ([ $all_landed_rows | group_by(.home_id)[]
@@ -548,7 +549,7 @@ MODEL=$(printf '%s' "$SNAP" | jq \
                     ([.bearings_holds[] | .id + ": " + (.reason // "held")] | join("; "))
                   elif .bearings_state == "no_active_work" then "No active child work"
                   else (.current.reason // "Current home state unavailable") end) | trunc(120)),
-          provenance:(if .provenance.summary_source == "remote-ledger-cache" then "structured-home-cache"
+          provenance:(if (.provenance.summary_source // "" | endswith("-cache")) then "structured-home-cache"
                       else .provenance.selected end),freshness:.freshness.status,
           age_seconds:.freshness.age_seconds,contradiction:(.contradiction // false),
           reason:(.current.reason // "-")} ]) as $secondmates_all
@@ -713,7 +714,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
       landed: ($done | map({id, what:(.title | trunc(70)),
                             flow:(.home_id as $owner | ((.flow // null) | flow_owner($owner))),
                             artifact:(landed_artifact // "-"),owner:.home_id,
-                            card_time:(.card_time // delivered_card_time)})),
+                            card_time:(.card_time // delivered_card_time)}
+                            + (if .result != null then {result} else {} end))),
       gates: ($return_catchup_gate
               + ($gates_all | newest_filed_first
                  | if $all_queued == 1 then . else .[:$gates_n] end)),
@@ -752,7 +754,7 @@ MODEL=$(printf '%s' "$SNAP" | jq \
         (if $snap.secondmate_current.registry.records_truncated == true then {surface:"secondmate registry records omitted by bounded read", reveal:"raise FM_SNAPSHOT_REGISTRY_RECORDS"} else empty end),
         (if $snap.secondmate_current.registry.available == false then {surface:("secondmate registry unavailable: " + ($snap.secondmate_current.registry.reason // "read failed")), reveal:"inspect data/secondmates.md"} else empty end),
         (($snap.secondmate_current.records // [])[]
-         | select(.provenance.summary_source == "remote-ledger-cache")
+         | select((.provenance.summary_source // "" | endswith("-cache")))
          | {surface:("secondmate " + .id + " served from cached home ledger"),reveal:"inspect the home ledger publication and remote route"}),
         (([($snap.secondmate_current.records // [])[] | select(.parent_event.activity_scan.input_truncated == true or .parent_event.activity_scan.retained_truncated == true)] | length) as $n | if $n > 0 then {surface:("secondmate parent activity evidence truncated for \($n) record(s)"), reveal:"raise FM_SNAPSHOT_PARENT_ACTIVITY_LINES, FM_SNAPSHOT_PARENT_ACTIVITY_BYTES, or FM_SNAPSHOT_PARENT_ACTIVITIES"} else empty end),
         (([($snap.secondmate_current.records // [])[] | select(.parent_event.activity_scan.available == false)] | length) as $n | if $n > 0 then {surface:("secondmate parent activity evidence unavailable for \($n) record(s)"), reveal:"inspect the parent status logs"} else empty end),

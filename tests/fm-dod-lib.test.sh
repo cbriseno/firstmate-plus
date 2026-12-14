@@ -406,6 +406,19 @@ test_pr_based_dod_draft_check_uses_gh_axi() {
   pass "PR-based DoD draft check uses gh-axi"
 }
 
+test_delivery_contracts_require_consumer_review() {
+  local contract mode forge out
+  for contract in 'local-only none' 'direct-PR none' 'no-mistakes none' \
+    'direct-PR gerrit' 'no-mistakes gerrit' 'direct-PR forgejo' 'no-mistakes forgejo' 'direct-PR external'; do
+    read -r mode forge <<< "$contract"
+    out=$(CONFIG=$EXT_CFG fm_dod_block "$mode" consumer-review fm/consumer-review "$forge") \
+      || fail "$contract: could not render the delivery contract"
+    assert_contains "$out" "For interface changes, read Firstmate's \`.agents/skills/ship-landing/SKILL.md\` before handoff." \
+      "$contract: consumer review is missing from handoff"
+  done
+  pass 'every ship delivery contract directs authors to consumer review'
+}
+
 # A scout spawned on a named base keeps that base through promotion: the ship
 # instructions start from it and the PR targets it; local-only cannot carry it.
 test_promotion_keeps_the_recorded_base_branch() {
@@ -428,7 +441,7 @@ Reproduce it first.
 You are in a disposable git worktree of proj, at a detached HEAD on a clean copy of its base branch.
 Base branch: feature/hub
 EOF
-    out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-promote.sh" "$id" --mode "$mode" --yolo off 2>&1)
+    out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-promote.sh" "$id" --mode "$mode" --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1)
     status=$?
     if [ "$mode" = direct-PR ]; then
       expect_code 0 "$status" "promoting a scout with a recorded base should succeed"$'\n'"$out"
@@ -595,6 +608,7 @@ test_external_review_done_with_backup_needs_the_copy() {
 test_external_forge_is_direct_pr_only
 test_external_rule_one_forbids_every_task_push
 test_external_dod_renders_the_adapter
+test_delivery_contracts_require_consumer_review
 test_external_review_done_without_backup_is_accepted_on_the_url
 test_external_review_done_with_backup_needs_the_copy
 
@@ -621,8 +635,6 @@ test_publishing_contracts_route_a_forbidden_path_to_firstmate() {
 test_publishing_contracts_route_a_forbidden_path_to_firstmate
 
 
-# Reproduce the observed loss: a plan deferred an original ask, but done had
-# no requirement-level evidence and no delivered notice to the requester.
 test_original_requirements_acceptance() {
   local dir="$TMP_ROOT/requirements" reason
   mkdir -p "$dir"
@@ -635,87 +647,21 @@ Permite elegir por fila y enviar.
 ## Captain's requirements
 1. Preserva todos los reportes.
 2. Permite elegir por fila y enviar.
-
-## Firstmate spec
-Un piloto no reduce el encargo original.
 BRIEF
   reason=$(fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json") \
     && fail 'missing original acceptance was accepted'
-  python3 - "$dir/acceptance.json" <<'PYREQ'
-import json, sys
-json.dump({'requirements': [
-    {'text': 'Preserva todos los reportes.', 'status': 'fulfilled', 'evidence': 'reporte persistente comprobado'},
-    {'text': 'Permite elegir por fila y enviar.', 'status': 'deferred', 'evidence': 'pendiente del siguiente cambio'}
-]}, open(sys.argv[1], 'w'))
-PYREQ
+  cat > "$dir/acceptance.json" <<'JSON'
+{"requirements":[
+  {"text":"Preserva todos los reportes.","status":"fulfilled","evidence":"reporte persistente comprobado"},
+  {"text":"Permite elegir por fila y enviar.","status":"open","evidence":"pendiente del siguiente cambio"}
+]}
+JSON
   reason=$(fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json") \
-    && fail 'silent deferral was accepted'
-  assert_contains "$reason" 'explicit notice to captain missing' 'deferral refusal must name missing notice'
-  python3 - "$dir/acceptance.json" <<'PYREQ'
-import json, sys
-p = sys.argv[1]
-v = json.load(open(p))
-v['requirements'][1]['notice'] = 'aviso-falla6-ventana-20261123'
-json.dump(v, open(p, 'w'))
-PYREQ
-  reason=$(fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json") \
-    && fail 'nonexistent notice label was accepted'
-  assert_contains "$reason" 'notice' 'refusal must name the notice'
-  local home="$dir/home"
-  mkdir -p "$home/data" "$home/state" "$home/config" "$home/projects"
-  fm_test_tasks_toml "$home/.tasks.toml"
-  printf '## In flight\n\n## Queued\n\n## Done\n' > "$home/data/backlog.md"
-  printf 'Pendiente de verificar.\n' > "$dir/notice.md"
-  export FM_HOME="$home" FM_DATA_OVERRIDE="$home/data" FM_STATE_OVERRIDE="$home/state" FM_CONFIG_OVERRIDE="$home/config"
-  python3 - "$dir/acceptance.json" "$dir/notice.md" <<'PYNOTICE'
-import json, sys
-p = sys.argv[1]
-v = json.load(open(p))
-v['requirements'][1]['notice'] = {'file': sys.argv[2], 'hold': 'notice-call', 'occurrence': 1}
-json.dump(v, open(p, 'w'))
-PYNOTICE
-  reason=$(fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json") \
-    && fail 'notice without a captain hold was accepted'
-  bash "$ROOT/bin/fm-captain-hold.sh" hold notice-call --title 'Pending requirement' \
-    --reason 'A requirement is pending' --action 'decide follow-up' --category captain-only-fact \
-    --challenge 'The captain decides the follow-up' --question 'How should it proceed?' \
-    --option continue=Continue --option wait=Wait --link "$dir/notice.md" >/dev/null \
-    || fail 'could not create captain hold'
-  fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json" || fail 'notice linked from captain hold refused'
-  printf 'Otro aviso.\n' > "$dir/other.md"
-  python3 - "$dir/acceptance.json" "$dir/other.md" <<'PYNOTICE'
-import json, sys
-p = sys.argv[1]
-v = json.load(open(p))
-v['requirements'][1]['notice']['file'] = sys.argv[2]
-json.dump(v, open(p, 'w'))
-PYNOTICE
-  reason=$(fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json") \
-    && fail 'unrelated notice file was accepted'
-  python3 - "$dir/acceptance.json" "$dir/notice.md" <<'PYNOTICE'
-import json, sys
-p = sys.argv[1]
-v = json.load(open(p))
-v['requirements'][1]['notice']['file'] = sys.argv[2]
-json.dump(v, open(p, 'w'))
-PYNOTICE
-  printf 'Wait for the verification.\n' > "$dir/decision.txt"
-  bash "$ROOT/bin/fm-captain-hold.sh" answer notice-call --decision-file "$dir/decision.txt" >/dev/null \
-    || fail 'could not resolve captain hold'
-  fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json" || fail 'resolved notice refused'
-  mv "$dir/notice.md" "$dir/saved-notice.md"
-  reason=$(fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json") \
-    && fail 'missing notice file was accepted'
-  mv "$dir/saved-notice.md" "$dir/notice.md"
-  unset FM_HOME FM_DATA_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE
-  python3 - "$dir/acceptance.json" <<'PYREQ'
-import json, sys
-p = sys.argv[1]
-v = json.load(open(p))
-v['requirements'][1]['status'] = 'fulfilled'
-v['requirements'][1].pop('notice')
-json.dump(v, open(p, 'w'))
-PYREQ
+    && fail 'an open requirement was accepted'
+  assert_contains "$reason" 'requirement 2: still open' 'refusal identifies the unfinished requirement'
+  jq '.requirements[1] |= (.status = "fulfilled" | .evidence = "envío por fila comprobado")' \
+    "$dir/acceptance.json" > "$dir/verified.json"
+  mv "$dir/verified.json" "$dir/acceptance.json"
   fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json" || fail 'fulfilled requirements refused'
   # Prove the real done gate checks requirements before accepting delivery.
   mv "$dir/acceptance.json" "$dir/saved.json"
@@ -734,9 +680,135 @@ PYREQ
   reason=$(fm_dod_accept_requirements "$dir/brief.md" "$dir/acceptance.json") \
     && fail 'changed original intent accepted with stale requirements'
   assert_contains "$reason" 'preserve every original intent line' 'omission refusal must name original source'
-  pass 'original requirements: missing acceptance, silent deferral and reduced intent refused; disclosed deferral accepted'
+  pass 'original requirements require verification evidence and preserve the full original intent'
 }
 test_original_requirements_acceptance
+
+test_notice_and_partial_study_closure() (
+  local home="$TMP_ROOT/study-home" data state reason
+  export FM_HOME="$home" FM_DATA_OVERRIDE="$home/data" FM_STATE_OVERRIDE="$home/state" FM_CONFIG_OVERRIDE="$home/config"
+  data=$FM_DATA_OVERRIDE
+  state=$FM_STATE_OVERRIDE
+  mkdir -p "$data"/{study,owner} "$state/study.inbox/handled" "$home/config" "$home/projects"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  cat > "$data/backlog.md" <<'BACKLOG'
+## In flight
+- [ ] study - Portable process study (kind: scout) (since 2026-11-25)
+
+## Queued
+- [ ] owner - Portable process implementation (kind: ship) (since 2026-11-25)
+
+## Done
+BACKLOG
+  cat > "$data/study/brief.md" <<'BRIEF'
+# Task
+## Captain's intent
+Demuestra control efectivo en Linux y macOS.
+
+## Captain's requirements
+1. Demuestra control efectivo en Linux y macOS.
+BRIEF
+  cat > "$data/owner/brief.md" <<'BRIEF'
+# Task
+## Captain's intent
+Verifica el control real de descendientes en Linux y macOS.
+
+## Captain's requirements
+1. Verifica el control real de descendientes en Linux y macOS.
+BRIEF
+  printf 'Las sondas confirman Linux. Queda por demostrar macOS.\n' > "$data/study/report.md"
+  printf 'kind=scout\n' > "$state/study.meta"
+  cat > "$data/study/acceptance.json" <<'JSON'
+{"requirements":[{"text":"Demuestra control efectivo en Linux y macOS.","status":"deferred",
+  "evidence":"Sondas locales en report.md","notice":{"file":"report.md","delivery":{
+    "instruction":"state/study.inbox/handled/002.msg","copy":"notice-delivery-002.msg"}}}]}
+JSON
+  printf 'schema=fm-task-inbox.v1\nat=2026-11-26T03:39:13Z\n--\nAviso entregado al capitán %s\n' \
+    "$data/study/report.md" > "$state/study.inbox/002.msg"
+  cp "$state/study.inbox/002.msg" "$data/study/notice-delivery-002.msg"
+  cp "$data/study/acceptance.json" "$data/study/before.json"
+
+  bash "$ROOT/bin/fm-captain-hold.sh" complete study --none >/dev/null \
+    && fail 'queued notice closed the study'
+  mv "$state/study.inbox/002.msg" "$state/study.inbox/handled/"
+  reason=$(bash "$ROOT/bin/fm-captain-hold.sh" complete study --none) \
+    && fail 'acknowledged notice closed the study'
+  assert_contains "$reason" 'requirement 1: still open' 'acknowledgement must leave the requirement open'
+  printf 'decisions_reviewed=1\ndecision_keys=\n' >> "$state/study.meta"
+  bash "$ROOT/bin/fm-captain-hold.sh" verify study >/dev/null \
+    && fail 'legacy completion attestation bypassed the requirement'
+  bash "$ROOT/bin/fm-tasks-axi.sh" "done" study >/dev/null 2>&1 \
+    && fail 'ordinary backlog close accepted the acknowledged notice'
+
+  printf 'id=study\ndata=%s\nspawn_gen=old-scout\narg=--report\narg=data/study/report.md\n' \
+    "$data" > "$state/study.backlog-close"
+  # shellcheck source=bin/fm-tasks-axi-lib.sh
+  . "$ROOT/bin/fm-tasks-axi-lib.sh"
+  # shellcheck source=bin/fm-backlog-transition-lib.sh
+  . "$ROOT/bin/fm-backlog-transition-lib.sh"
+  # The crash removed the scout metadata before the close landed.
+  mv "$state/study.meta" "$state/study.meta.saved"
+  fm_backlog_close_marker_replay "$state" "$state/study.backlog-close" "$data" \
+    && fail 'recovery accepted an acknowledged notice'
+  assert_contains "$FM_BACKLOG_TRANSITION_ERROR" 'requirement 1: still open' 'recovery reports the unmet requirement'
+  [ -f "$state/study.backlog-close" ] && [ ! -e "$data/study/completion.json" ] \
+    || fail 'recovery lost the pending close or minted a receipt'
+  if ! cmp -s "$data/study/before.json" "$data/study/acceptance.json" \
+    || ! cmp -s "$state/study.inbox/handled/002.msg" "$data/study/notice-delivery-002.msg"; then
+    fail 'recovery rewrote acceptance or the delivered notice'
+  fi
+  mv "$state/study.meta.saved" "$state/study.meta"
+
+  jq '.requirements[0] |= (del(.notice) | .status = "open-in-owner" | .owner = "owner")' \
+    "$data/study/before.json" > "$data/study/acceptance.json"
+  bash "$ROOT/bin/fm-captain-hold.sh" complete study --none >/dev/null \
+    && fail 'study closed without an owner acceptance record'
+  cat > "$data/owner/acceptance.json" <<'JSON'
+{"requirements":[{"text":"Verifica el control real de descendientes en Linux y macOS.",
+  "status":"open","study_gaps":[{"task":"study","text":"Un requisito distinto."}]}]}
+JSON
+  cp "$data/owner/acceptance.json" "$data/owner/wrong-gap.json"
+  reason=$(bash "$ROOT/bin/fm-captain-hold.sh" complete study --none) \
+    && fail 'study closed with a link to an unrelated requirement'
+  assert_contains "$reason" 'must record this study gap' 'refusal identifies the missing link'
+  jq '.requirements[0].study_gaps[0].text = "Demuestra control efectivo en Linux y macOS."' \
+    "$data/owner/wrong-gap.json" > "$data/owner/acceptance.json"
+  bash "$ROOT/bin/fm-captain-hold.sh" complete study --none >/dev/null \
+    || fail 'partial report with a verified open owner link was refused'
+  bash "$ROOT/bin/fm-captain-hold.sh" verify study >/dev/null \
+    || fail 'verification refused the same open owner link'
+
+  mv "$state/study.meta" "$state/study.meta.saved"
+  fm_backlog_close_marker_replay "$state" "$state/study.backlog-close" "$data" \
+    || fail "recovery could not close the linked study: $FM_BACKLOG_TRANSITION_ERROR"
+  fm_backlog_row_probe "$data" study && [ "${FM_BACKLOG_ROW_STATE%% *}" = "done" ] \
+    || fail 'study row stayed open'
+  fm_backlog_row_probe "$data" owner && [ "${FM_BACKLOG_ROW_STATE%% *}" = queued ] \
+    || fail 'study close changed the owner'
+  reason=$(bash "$ROOT/bin/fm-tasks-axi.sh" "done" owner 2>&1) \
+    && fail 'owner closed with the study gap still open'
+  assert_contains "$reason" 'requirement 1: still open' 'ordinary close preserves the open owner requirement'
+  cp "$data/owner/acceptance.json" "$data/owner/open.json"
+  bash "$ROOT/bin/fm-captain-hold.sh" hold owner --reason 'Review the unfinished work' "${FM_TEST_CALL[@]}" >/dev/null \
+    || fail 'could not hold the owner for a decision'
+  printf 'Recibido.\n' > "$data/owner/ack.txt"
+  reason=$(bash "$ROOT/bin/fm-captain-hold.sh" answer owner --decision-file "$data/owner/ack.txt") \
+    || fail 'could not record the owner acknowledgement'
+  assert_contains "$reason" 'released: owner' 'acknowledgement must release the work without closing it'
+  fm_backlog_row_probe "$data" owner && [ "${FM_BACKLOG_ROW_STATE%% *}" = queued ] \
+    || fail 'acknowledgement closed the owner'
+  cmp -s "$data/owner/open.json" "$data/owner/acceptance.json" || fail 'acknowledgement rewrote the owner acceptance'
+  jq '.requirements[0] |= (.status = "fulfilled" | .evidence = "Nivel real: control verificado en ambos equipos")' \
+    "$data/owner/open.json" > "$data/owner/acceptance.json"
+  bash "$ROOT/bin/fm-tasks-axi.sh" "done" owner >/dev/null \
+    || fail 'ordinary close refused the owner verification'
+  fm_backlog_row_probe "$data" owner && [ "${FM_BACKLOG_ROW_STATE%% *}" = "done" ] \
+    || fail 'owner did not close after verification'
+  bash "$ROOT/bin/fm-captain-hold.sh" complete study --none >/dev/null \
+    || fail 'later review of the closed study depended on the gap staying open'
+  pass 'notice and recovery preserve acceptance; the linked partial study closes while the owner stays open until verified'
+)
+test_notice_and_partial_study_closure
 
 test_reassigned_requirement() {
   local data="$TMP_ROOT/reassignment" reason
@@ -754,6 +826,9 @@ BRIEF
   reason=$(FM_DATA_OVERRIDE="$data" fm_dod_accept_requirements "$data/source/brief.md" "$data/source/acceptance.json") && fail 'unmarked reassignment accepted'
   FM_DATA_OVERRIDE="$data" bash "$ROOT/bin/fm-reassign-requirement.sh" source 1 target || fail 'reassignment command failed'
   FM_DATA_OVERRIDE="$data" fm_dod_accept_requirements "$data/source/brief.md" "$data/source/acceptance.json" || fail 'verified reassignment refused'
+  reason=$(FM_DATA_OVERRIDE="$data" fm_dod_accept_requirements "$data/source/brief.md" "$data/source/acceptance.json" scout) \
+    && fail 'reassignment without an open owner requirement closed a study'
+  assert_contains "$reason" 'open owner requirement' 'reassigned study must name the open link'
   sed 's/Run the integration/Run another task/g' "$data/target/brief.md" > "$data/target/other"
   mv "$data/target/other" "$data/target/brief.md"
   reason=$(FM_DATA_OVERRIDE="$data" fm_dod_accept_requirements "$data/source/brief.md" "$data/source/acceptance.json") && fail 'destination without original requirement accepted'

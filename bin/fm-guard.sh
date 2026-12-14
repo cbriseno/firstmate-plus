@@ -31,8 +31,8 @@
 # grace gets a notice instead of the down banner while the lock is unheld and
 # the beacon is fresh. This is not a healthy verdict or a turn-end exemption;
 # the banner returns when either bound expires. The queued-wakes warning
-# counts only the rows the calling actor can
-# itself present or retire (fm_wake_actor_pending_count), so it is never an
+# checks for rows the calling actor can itself present or retire
+# (fm_wake_actor_pending_presence), so it is never an
 # instruction to run a drain with nothing to present. A row reserved by a live
 # supervision-branch grant is never a drain instruction for main; instead of
 # going silent about a visibly non-empty queue, main gets a distinct advisory
@@ -196,15 +196,15 @@ fm_watcher_supervision_verdict "$STATE" "$WATCH" "$GRACE" "$FM_HOME" "$FM_ROOT"
 watcher_healthy=$FM_WATCHER_VERDICT_OK
 watcher_down_reason=$FM_WATCHER_VERDICT_REASON
 
-# Count only the rows this actor could actually present or retire, so the
+# Check only for rows this actor could actually present or retire, so the
 # warning never sends an actor to a drain that provably has nothing for it.
 # fm-wake-lib.sh owns that per-actor classification. A non-empty queue with
 # nothing for main is the branch-held case: keep the raw pending signal visible
 # there as its own advisory rather than dropping it.
 if [ -s "$FM_WAKE_QUEUE" ]; then
-  if [ "$(fm_wake_actor_pending_count "$GUARD_ACTOR")" -gt 0 ]; then
+  if [ "$(fm_wake_actor_pending_presence "$GUARD_ACTOR")" = 1 ]; then
     queue_pending=true
-  elif [ "$GUARD_ACTOR" != branch ] && [ "$(fm_wake_actor_pending_count branch)" -gt 0 ]; then
+  elif [ "$GUARD_ACTOR" != branch ] && [ "$(fm_wake_actor_pending_presence branch)" = 1 ]; then
     queue_branch_held=true
   fi
 fi
@@ -308,7 +308,11 @@ if "$queue_pending"; then
   elif "$handling_pending"; then
     : # The notice above names the current handling obligation, not a new drain.
   elif [ "$GUARD_ACTOR" != branch ]; then
-    echo "WARNING: queued wakes pending - drain them with bin/fm-wake-drain.sh before anything else." >&2
+    if fm_wake_drain_uses_hook main; then
+      echo "NOTICE: queued wakes pending - the native receiver delivers them when this turn ends; a drain cannot deliver them here." >&2
+    else
+      echo "WARNING: queued wakes pending - drain them with bin/fm-wake-drain.sh before anything else." >&2
+    fi
   fi
 elif "$queue_branch_held"; then
   echo "NOTICE: wake rows held by the live supervision branch - it presents and acknowledges them; do not drain them from here." >&2

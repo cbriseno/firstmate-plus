@@ -225,6 +225,41 @@ cmp -s "$TMP_ROOT/published-normalized.json" "$TMP_ROOT/fresh-normalized.json" \
   || fail "the status-triggered ledger differed from the real fresh producer"
 pass "watcher-carried status append publishes the real home summary"
 
+# A main home has no parent reading its summary. Its status signal still
+# wakes the watcher.
+rm -f "$HOME_DIR/.fm-secondmate-home"
+run_writer "$NOW_TWO" "$EPOCH_TWO" || fail "could not reseed the ledger for the main-home case"
+touch -t 203801010000 "$HOME_DIR/state/home-summary.json"
+# Without the last-run record a status-triggered refresh is not spaced out.
+rm -f "$HOME_DIR/state/.home-summary-last-run"
+PATH="$FAKEBIN:$PATH" \
+  FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" \
+  FM_POLL=1 FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=9999999 FM_HEARTBEAT=9999999 FM_HOME_SUMMARY_INTERVAL=9999999 \
+  "$WATCH" > "$TMP_ROOT/main-watch.out" 2> "$TMP_ROOT/main-watch.err" &
+WATCH_PID=$!
+rm -f "$HOME_DIR/state/.last-watcher-beat"
+i=0
+while [ ! -e "$HOME_DIR/state/.last-watcher-beat" ] && [ "$i" -lt 100 ]; do
+  kill -0 "$WATCH_PID" 2>/dev/null || break
+  sleep 0.05
+  i=$((i + 1))
+done
+[ -e "$HOME_DIR/state/.last-watcher-beat" ] \
+  || fail "the main-home watcher did not begin polling: $(cat "$TMP_ROOT/main-watch.err" 2>/dev/null)"
+printf 'blocked [key=fixture-second]: waiting for a second fixture dependency\n' \
+  >> "$HOME_DIR/state/ledger-task.status"
+i=0
+while kill -0 "$WATCH_PID" 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+kill -0 "$WATCH_PID" 2>/dev/null && fail "the main-home watcher did not wake on the status signal"
+wait "$WATCH_PID" >/dev/null 2>&1 || true
+WATCH_PID=
+# A refresh the signal started would publish within the cadence used above.
+if wait_for_ledger_generation current 100; then
+  fail "a main home's status signal republished a summary no parent reads"
+fi
+printf 'mate\n' > "$HOME_DIR/.fm-secondmate-home"
+pass "a main home's status signal does not republish its summary"
+
 # A structured in-flight inventory above Linux MAX_ARG_STRLEN must remain
 # publishable through every fleet snapshot mode and the real home-summary writer.
 mkdir -p "$LARGE_HOME/state" "$LARGE_HOME/data" "$LARGE_HOME/config" \
@@ -338,10 +373,6 @@ cat > "$CADENCE_HOME/data/backlog.md" <<'EOF'
 
 ## Done
 EOF
-PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CADENCE_HOME" \
-  FM_SNAPSHOT_NOW="$NOW_TWO" FM_SNAPSHOT_NOW_EPOCH="$EPOCH_TWO" \
-  "$WRITER" || fail "could not seed the cadence ledger"
-touch -t 203801010000 "$CADENCE_HOME/state/home-summary.json"
 # The ready-work event is already handled; this case measures the ledger cadence.
 printf "brief:cadence-task\n" > "$CADENCE_HOME/state/.ready-work-wake"
 PATH="$FAKEBIN:$PATH" \
@@ -352,13 +383,13 @@ PATH="$FAKEBIN:$PATH" \
   "$WATCH" > "$TMP_ROOT/cadence-watch.out" 2> "$TMP_ROOT/cadence-watch.err" &
 WATCH_PID=$!
 i=0
-while [ ! -e "$CADENCE_HOME/state/.last-watcher-beat" ] && [ "$i" -lt 100 ]; do
+while [ ! -s "$CADENCE_HOME/state/home-summary.json" ] && [ "$i" -lt 300 ]; do
   kill -0 "$WATCH_PID" 2>/dev/null || break
-  sleep 0.05
+  sleep 0.1
   i=$((i + 1))
 done
-[ -e "$CADENCE_HOME/state/.last-watcher-beat" ] \
-  || fail "the cadence watcher did not complete its initial cycle"
+jq -e '.schema == "fm-secondmate-home-summary.v1"' "$CADENCE_HOME/state/home-summary.json" >/dev/null \
+  || fail "the watcher did not make the first publication"
 python3 - "$CADENCE_HOME/data/backlog.md" <<'PY'
 from pathlib import Path
 import sys
@@ -371,7 +402,7 @@ while ! jq -e 'any(.queued[]; .id == "cadence-task")' \
   "$CADENCE_HOME/state/home-summary.json" >/dev/null 2>&1; do
   kill -0 "$WATCH_PID" 2>/dev/null \
     || fail "the cadence watcher exited before publishing the backlog-only change"
-  [ "$i" -lt 80 ] \
+  [ "$i" -lt 300 ] \
     || fail "a backlog-only change did not refresh within the configured watcher cadence"
   sleep 0.1
   i=$((i + 1))
@@ -417,21 +448,20 @@ jq -e '
   || fail "fleet snapshot did not consume the published local ledger: $(jq -c '.secondmate_current.records[0]' "$TMP_ROOT/parent-snapshot.json")"
 pass "fleet snapshot consumes the published local ledger by default"
 
-# A quiet home can keep its last ledger long after the watcher stops. Reading it
-# must publish the current state and measure the age actually delivered.
+# A quiet owner can have an old ledger. The parent returns the same generation
+# within its read bound while scheduling stays with the owner.
 stale_epoch=$(( $(date +%s) - 1800 ))
 jq --argjson epoch "$stale_epoch" '.generated_epoch=$epoch' \
   "$HOME_DIR/state/home-summary.json" > "$TMP_ROOT/stale-ledger.json"
-mv "$TMP_ROOT/stale-ledger.json" "$HOME_DIR/state/home-summary.json"
+cp "$TMP_ROOT/stale-ledger.json" "$HOME_DIR/state/home-summary.json"
 PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$PARENT_HOME" \
-  "$SNAPSHOT" --json > "$TMP_ROOT/refreshed-parent.json" \
+  FM_SNAPSHOT_NOW_EPOCH="$((stale_epoch + 901))" "$SNAPSHOT" --json > "$TMP_ROOT/aged-parent.json" \
   || fail "snapshot could not read a stale ledger"
-jq -e '.secondmate_current.records[0].freshness.age_seconds < 900' \
-  "$TMP_ROOT/refreshed-parent.json" >/dev/null \
-  || fail "snapshot delivered the old summary after its read"
-jq -e '.age_seconds < 900' "$PARENT_HOME/state/.home-summary-read.json" >/dev/null \
-  || fail "snapshot did not record the age delivered to its reader"
-pass "reading an old home summary refreshes it and records its delivered age"
+jq -e '.secondmate_current.records[0].freshness.age_seconds == 901' \
+  "$TMP_ROOT/aged-parent.json" >/dev/null || fail "snapshot did not deliver the actual age"
+cmp -s "$HOME_DIR/state/home-summary.json" "$TMP_ROOT/stale-ledger.json" \
+  || fail "parent view rewrote the owning home's ledger"
+pass "reading an old local ledger preserves the publication and delivers its actual age"
 
 # Restore the established ledger, then stop a real writer while its real producer
 # is blocked in a current-state read. The prior ledger must remain byte-identical
@@ -537,6 +567,52 @@ cmp -s "$TMP_ROOT/before-best-effort.json" "$HOME_DIR/state/home-summary.json" \
 grep -F 'summary producer failed' "$HOME_DIR/state/.home-summary-refresh.log" >/dev/null \
   || fail "best-effort refresh did not log its failure"
 pass "best-effort publication logs and continues"
+
+# The watcher's spaced trigger waits after the last refresh for as long as that
+# refresh took; a lifecycle trigger is never delayed, and every refresh records
+# its run.
+SPACING_RECORD="$HOME_DIR/state/.home-summary-last-run"
+now=$(date +%s)
+printf '%s %s\n' "$((now - 400))" "$((now - 100))" > "$SPACING_RECORD"
+cp "$HOME_DIR/state/home-summary.json" "$TMP_ROOT/before-spacing.json"
+sleep 1
+PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" \
+  FM_HOME_SUMMARY_IF_IDLE=1 FM_HOME_SUMMARY_SPACED=1 "$WRITER" --best-effort || fail "a spaced trigger changed the caller result"
+cmp -s "$TMP_ROOT/before-spacing.json" "$HOME_DIR/state/home-summary.json" \
+  || fail "a trigger refreshed within the last refresh's own duration"
+PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" \
+  FM_HOME_SUMMARY_IF_IDLE=1 "$WRITER" --best-effort || fail "a lifecycle refresh failed"
+! cmp -s "$TMP_ROOT/before-spacing.json" "$HOME_DIR/state/home-summary.json" \
+  || fail "a lifecycle refresh was delayed by the spacing"
+read -r spacing_start spacing_end < "$SPACING_RECORD" || fail "the refresh did not record its run"
+[ "$spacing_end" -ge "$spacing_start" ] && [ "$spacing_start" -ge "$now" ] \
+  || fail "the refresh recorded a wrong run: $spacing_start $spacing_end"
+now=$(date +%s)
+printf '%s %s\n' "$((now - 300))" "$((now - 200))" > "$SPACING_RECORD"
+cp "$HOME_DIR/state/home-summary.json" "$TMP_ROOT/before-spacing.json"
+sleep 1
+PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" \
+  FM_HOME_SUMMARY_IF_IDLE=1 FM_HOME_SUMMARY_SPACED=1 "$WRITER" --best-effort || fail "an admitted trigger failed"
+! cmp -s "$TMP_ROOT/before-spacing.json" "$HOME_DIR/state/home-summary.json" \
+  || fail "a trigger after the spacing did not refresh"
+pass "the watcher trigger waits as long as the last refresh took"
+
+# A main home has no parent reading its summary: an automatic trigger leaves it
+# alone, while a direct refresh still publishes.
+rm -f "$HOME_DIR/.fm-secondmate-home" "$SPACING_RECORD"
+cp "$HOME_DIR/state/home-summary.json" "$TMP_ROOT/before-main.json"
+sleep 1
+PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" \
+  FM_HOME_SUMMARY_IF_IDLE=1 "$WRITER" --best-effort || fail "a main-home trigger changed the caller result"
+cmp -s "$TMP_ROOT/before-main.json" "$HOME_DIR/state/home-summary.json" \
+  || fail "an automatic trigger refreshed a main home's summary"
+[ ! -e "$SPACING_RECORD" ] || fail "an automatic trigger ran a refresh in a main home"
+PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" "$WRITER" \
+  || fail "a direct refresh of a main home failed"
+! cmp -s "$TMP_ROOT/before-main.json" "$HOME_DIR/state/home-summary.json" \
+  || fail "a direct refresh did not publish a main home's summary"
+printf 'mate\n' > "$HOME_DIR/.fm-secondmate-home"
+pass "automatic triggers leave a main home's summary alone"
 
 LOCK_MARKER="$TMP_ROOT/lock-held"
 rm -f "$HOME_DIR/state/.home-summary-refresh.log"
@@ -953,6 +1029,11 @@ wait "$WATCH_PID" >/dev/null 2>&1 || true
 WATCH_PID=
 grep -F "signal: $RESTART_HOME/state/restart-task.status" "$TMP_ROOT/restart-watch-one.out" >/dev/null \
   || fail "the first restart watcher exited without the actionable signal"
+attempt=$(beat_mtime "$RESTART_HOME/state/.home-summary-attempt") ||
+  fail "the first watcher did not record a publication attempt"
+for _ in 1 2 3; do
+  FM_HOME="$RESTART_HOME" "$WRITER" --request || fail "could not record a lifecycle change"
+done
 rm -f "$RESTART_HOME/state/.last-watcher-beat"
 PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$RESTART_HOME" \
   FM_POLL=1 FM_HOME_SUMMARY_INTERVAL=999999 FM_HOME_SUMMARY_TIMEOUT=2 \
@@ -968,6 +1049,10 @@ done
 [ -e "$RESTART_HOME/state/.last-watcher-beat" ] \
   || fail "the replacement restart watcher did not begin polling"
 sleep 4
+[ "$(beat_mtime "$RESTART_HOME/state/.home-summary-attempt")" = "$attempt" ] ||
+  fail "repeated changes or watcher rearm bypassed publication spacing"
+[ -f "$RESTART_HOME/state/.home-summary-request" ] ||
+  fail "a coalesced change was lost while publication was busy"
 [ ! -s "$RESTART_HOME/state/.home-summary-refresh.log" ] \
   || fail "watcher restart queued refreshes behind a live publication lock: $(cat "$RESTART_HOME/state/.home-summary-refresh.log")"
 if ! kill -0 "$WATCH_PID" 2>/dev/null; then

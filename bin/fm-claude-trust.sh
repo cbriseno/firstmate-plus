@@ -12,8 +12,9 @@
 #        fm-claude-trust.sh --secondmate-home <home> <id>
 #        fm-claude-trust.sh --host-task <scratch> <task-data-dir>
 #          Trusts only the real, non-repository task-data-dir/work directory.
+#        fm-claude-trust.sh --installation-scout <scratch> <task-id>
+#          Trusts only the named read-only scout's work directory in FM_HOME's data.
 #        fm-claude-trust.sh --lab-home <home>
-#        fm-claude-trust.sh --overseer-dir <dir> <home>
 #   <worktree>  the isolated task worktree this spawn launches into
 #   <project>   the primary checkout that worktree belongs to
 #   <home>      the seeded secondmate home this spawn launches into
@@ -178,8 +179,8 @@ usage() {
   echo "usage: fm-claude-trust.sh <worktree> <project>" >&2
   echo "       fm-claude-trust.sh --secondmate-home <home> <id>" >&2
   echo "       fm-claude-trust.sh --host-task <scratch> <task-data-dir>" >&2
+  echo "       fm-claude-trust.sh --installation-scout <scratch> <task-id>" >&2
   echo "       fm-claude-trust.sh --lab-home <home>" >&2
-  echo "       fm-claude-trust.sh --overseer-dir <dir> <home>" >&2
   exit 2
 }
 
@@ -187,23 +188,21 @@ usage() {
 # names what the argument was expected to be so every shared refusal below reads
 # correctly in both modes.
 case "${1:-}" in
-  --overseer-dir)
-    [ "$#" -eq 3 ] || usage
-    MODE=overseer-dir
-    TARGET_ARG=$2
-    OVERSEER_HOME=$3
-    SUB_ID=
-    PROJ_ARG=
-    SCOPE_NOUN="overseer directory"
-    ;;
   --host-task)
     [ "$#" -eq 3 ] || usage
-    MODE=host-task
+    MODE='host-task'
     TARGET_ARG=$2
     HOST_TASK_DATA=$3
     SUB_ID=
     PROJ_ARG=
     SCOPE_NOUN="host task scratch"
+    ;;
+  --installation-scout)
+    [ "$#" -eq 3 ] || usage
+    MODE=installation-scout
+    TARGET_ARG=$2
+    ID=$3
+    SCOPE_NOUN="installation scout scratch"
     ;;
   --secondmate-home)
     [ "$#" -eq 3 ] || usage
@@ -236,8 +235,9 @@ esac
 
 refuse() { echo "error: refusing to pre-register Claude trust: $1" >&2; exit 1; }
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=bin/fm-gate-refuse-lib.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/fm-gate-refuse-lib.sh"
+. "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
 
 real_dir() { (cd -P -- "$1" 2>/dev/null && pwd -P); }
 
@@ -344,13 +344,20 @@ elif [ "$MODE" = host-task ]; then
   [ "$TARGET_REAL" = "$HOST_DATA_REAL/work" ] && [ ! -e "$TARGET_REAL/.git" ] \
     && [ -f "$HOST_DATA_REAL/host-paths" ] && [ -f "$HOST_DATA_REAL/brief.md" ] \
     || refuse 'host scratch must be the task data work directory with its brief and path manifest'
-elif [ "$MODE" = overseer-dir ]; then
-  OVERSEER_HOME=$(real_dir "$OVERSEER_HOME") || refuse 'overseen home is missing'
-  [ -f "$OVERSEER_HOME/SUPERVISOR.md" ] || refuse 'overseen home is not a Firstmate home'
-  [ -f "$TARGET_REAL/firstmate-home" ] && [ ! -L "$TARGET_REAL/firstmate-home" ] || refuse 'overseer directory has no home binding'
-  [ "$(cat "$TARGET_REAL/firstmate-home")" = "$OVERSEER_HOME" ] || refuse 'overseer directory belongs to another home'
-  OVERSEER_CONTRACT=$(real_file "$(dirname -- "$0")/../overseer/AGENTS.md") || refuse 'overseer contract is missing'
-  [ -L "$TARGET_REAL/CLAUDE.md" ] && [ "$(real_file "$TARGET_REAL/CLAUDE.md")" = "$OVERSEER_CONTRACT" ] || refuse 'overseer loader is not the contract'
+elif [ "$MODE" = installation-scout ]; then
+  # shellcheck source=bin/fm-pr-lib.sh
+  . "$SCRIPT_DIR/fm-pr-lib.sh"
+  # shellcheck source=bin/fm-host-task-lib.sh
+  . "$SCRIPT_DIR/fm-host-task-lib.sh"
+  fm_task_id_creation_valid "$ID" || refuse 'installation scout needs a valid task id'
+  case "${FM_HOME:-}" in /*) ;; *) refuse 'installation scout needs an absolute Firstmate home' ;; esac
+  DATA=${FM_DATA_OVERRIDE:-$FM_HOME/data}
+  STATE=${FM_STATE_OVERRIDE:-$FM_HOME/state}
+  [[ "$DATA" == /* && "$STATE" == /* && -d "$STATE" && ! -L "$STATE" ]] ||
+    refuse 'installation scout needs absolute task data and a regular state directory'
+  [ ! -L "$DATA" ] && [ "$TARGET_ARG" = "$DATA/$ID/work" ] &&
+    fm_host_scratch_valid "$TARGET_ARG" && [ ! -L "$TARGET_REAL/.git" ] && [ -O "$TARGET_REAL" ] ||
+    refuse 'installation scout scratch must be the named task data work directory'
 elif [ "$MODE" = lab-home ]; then
   LAB_MARKER="$TARGET_REAL/$FM_GATE_LAB_MARKER"
   [ ! -L "$LAB_MARKER" ] || refuse "'$LAB_MARKER' is a symlink; a lab home carries the marker as a regular file"
@@ -482,11 +489,16 @@ if [ "$MODE" = worktree ]; then
 else
   WRITE_ARGS=("$STORE" "$MODE" "$TARGET_REAL" "" "$TRUST_FLAG" "$IMPORT_FLAGS")
 fi
+if [ "$MODE" = installation-scout ]; then
+  WRITE_ARGS+=("$SCRIPT_DIR/fm-installation-scout-scope.cjs" "$DATA" "$STATE" "$ID" "$TARGET_ARG")
+fi
 if ! node - "${WRITE_ARGS[@]}" <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const [store, mode, target, project, trustFlag, importFlagsJson] = process.argv.slice(2);
+const [store, mode, initialTarget, project, trustFlag, importFlagsJson, scopeModule, ...scopeInputs] = process.argv.slice(2);
+let target = initialTarget;
+let confirmScoutScope = () => {};
 const importFlags = JSON.parse(importFlagsJson);
 const readStore = () => {
   try {
@@ -557,6 +569,7 @@ const attempt = () => {
   fs.writeFileSync(tmp, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600, flag: "wx" });
   let renamed = false;
   try {
+    confirmScoutScope();
     if (fingerprint(readStore()) !== before) return "moved";
     fs.renameSync(tmp, store);
     renamed = true;
@@ -568,6 +581,18 @@ const attempt = () => {
   return landed ? "recorded" : "dropped";
 };
 try {
+  if (mode === "installation-scout") {
+    const { snapshotInstallationScout } = require(scopeModule);
+    const snapshot = () => snapshotInstallationScout(...scopeInputs, initialTarget);
+    const initial = snapshot();
+    target = initial.target;
+    confirmScoutScope = () => {
+      const current = snapshot();
+      if (current.target !== target || current.signature !== initial.signature) {
+        throw new Error("installation scout scope changed before trust registration");
+      }
+    };
+  }
   for (let i = 0; i < 3; i += 1) {
     const result = attempt();
     if (result === "recorded") process.exit(0);

@@ -14,7 +14,7 @@ TMP_ROOT=$(fm_test_tmproot fm-codex-title-notify)
 cleanup() {
   local rc=$?
   trap - EXIT
-  "$HELPER" teardown "$SESSION" || rc=1
+  herdr_test_fleet "$HELPER" teardown "$SESSION" || rc=1
   fm_test_remove_tree "$TMP_ROOT"
   exit "$rc"
 }
@@ -22,7 +22,7 @@ trap cleanup EXIT
 mkdir -p "$TMP_ROOT/codex" "$TMP_ROOT/workspace" "$TMP_ROOT/state"
 install -m 600 "${CODEX_HOME:-$HOME/.codex}/auth.json" "$TMP_ROOT/codex/auth.json"
 GEN=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$TMP_ROOT/state" proof)
-"$HELPER" provision "$SESSION"
+herdr_test_fleet "$HELPER" provision "$SESSION"
 FM_TITLE_LAB="$TMP_ROOT" FM_TITLE_ROOT="$ROOT" FM_TITLE_HELPER="$HELPER" \
   FM_TITLE_SESSION="$SESSION" FM_TITLE_GEN="$GEN" python3 - <<'PY'
 import json, os, shlex, subprocess, sys, time

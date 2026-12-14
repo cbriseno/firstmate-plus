@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # fm-home-summary-refresh.sh - publish this home's structured summary ledger.
 #
-# Usage: fm-home-summary-refresh.sh [--best-effort]
+# Usage: fm-home-summary-refresh.sh [--best-effort | --request]
+# --request records a coalesced change for the owning watcher. It only applies
+# to secondmate homes and returns without running a producer.
 #
 # The published state/home-summary.json is the exact
 # `fm-fleet-snapshot.sh --secondmate-home-summary` document for this FM_HOME.
@@ -19,12 +21,14 @@
 # (default 60 seconds). No reader can observe temporary output through the
 # ledger path.
 #
+# FM_HOME_SUMMARY_IF_IDLE=1 marks an automatic trigger. It skips while another
+# refresh holds the lock, and publishes nothing in a main home (no
+# .fm-secondmate-home), which has no parent reading its summary.
+#
 # With --best-effort, a failure is appended to the bounded home-local
 # state/.home-summary-refresh.log when available, with stderr as the bounded
-# fallback, and the command exits zero. Session start, watcher, spawn, and
-# teardown use that mode so this side-band publication can never change their
-# result. Without it, failures are printed and returned to the direct caller
-# for tests and diagnostics.
+# fallback, and the command exits zero. The owner watcher uses that mode.
+# Without it, failures are printed and returned to the manual caller.
 set -u
 
 # Publication always uses the real observation time and live crew records.
@@ -40,9 +44,11 @@ PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
 LEDGER="$STATE/home-summary.json"
 ERROR_LOG="$STATE/.home-summary-refresh.log"
 REFRESH_LOCK="$STATE/.home-summary-refresh.lock"
+RUN_RECORD="$STATE/.home-summary-last-run"
 ERROR_LOG_MAX_BYTES=${FM_HOME_SUMMARY_ERROR_LOG_MAX_BYTES:-65536}
 HOME_SUMMARY_TIMEOUT=${FM_HOME_SUMMARY_TIMEOUT:-60}
 HOME_SUMMARY_IF_IDLE=${FM_HOME_SUMMARY_IF_IDLE:-0}
+HOME_SUMMARY_SPACED=${FM_HOME_SUMMARY_SPACED:-0}
 BEST_EFFORT=0
 HOME_SUMMARY_MODE=parent
 HOME_SUMMARY_ERROR=
@@ -50,6 +56,7 @@ HOME_SUMMARY_FAILURE_STAMP=
 HOME_SUMMARY_TMP=
 HOME_SUMMARY_ERR_TMP=
 HOME_SUMMARY_LOCK_HELD=0
+HOME_SUMMARY_RUN_START=
 
 # shellcheck source=bin/fm-timeout-lib.sh
 # shellcheck disable=SC1091
@@ -62,11 +69,18 @@ usage() {
 case "${1:-}" in
   '') ;;
   --best-effort) BEST_EFFORT=1 ;;
+  --request)
+    if [ -f "$FM_HOME/.fm-secondmate-home" ]; then
+      [ ! -L "$STATE/.home-summary-request" ] || exit 1
+      touch "$STATE/.home-summary-request"
+      exit $?
+    fi
+    exit 0 ;;
   --_worker)
     HOME_SUMMARY_MODE=worker
     BEST_EFFORT=${FM_HOME_SUMMARY_WORKER_BEST_EFFORT:-0}
     ;;
-  --_log-failure) HOME_SUMMARY_MODE=log-failure ;;
+  --_log-failure) HOME_SUMMARY_MODE='log-failure' ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -80,6 +94,16 @@ case "$HOME_SUMMARY_IF_IDLE" in
   0|1) ;;
   *) HOME_SUMMARY_IF_IDLE=0 ;;
 esac
+case "$HOME_SUMMARY_SPACED" in
+  0|1) ;;
+  *) HOME_SUMMARY_SPACED=0 ;;
+esac
+
+# Only the registered owner's watcher makes automatic publications.
+if [ "$HOME_SUMMARY_MODE" = parent ] && [ "$HOME_SUMMARY_IF_IDLE" -eq 1 ] &&
+  [ ! -f "$FM_HOME/.fm-secondmate-home" ]; then
+  exit 0
+fi
 
 if [ "$HOME_SUMMARY_MODE" != parent ]; then
   # shellcheck source=bin/fm-wake-lib.sh
@@ -92,6 +116,9 @@ home_summary_cleanup() {
   [ -z "$HOME_SUMMARY_TMP" ] || rm -f -- "$HOME_SUMMARY_TMP" 2>/dev/null || true
   [ -z "$HOME_SUMMARY_ERR_TMP" ] || rm -f -- "$HOME_SUMMARY_ERR_TMP" 2>/dev/null || true
   if [ "$HOME_SUMMARY_LOCK_HELD" -eq 1 ]; then
+    # Record how long this refresh held the lock, finished or cut short.
+    [ -z "$HOME_SUMMARY_RUN_START" ] ||
+      printf '%s %s\n' "$HOME_SUMMARY_RUN_START" "$(date +%s)" > "$RUN_RECORD" 2>/dev/null || true
     fm_lock_release "$REFRESH_LOCK" || true
     HOME_SUMMARY_LOCK_HELD=0
   fi
@@ -118,6 +145,7 @@ home_summary_refresh_once() {
     fm_lock_acquire_wait "$REFRESH_LOCK"
   fi
   HOME_SUMMARY_LOCK_HELD=1
+  HOME_SUMMARY_RUN_START=$(date +%s)
   # Only the refresh-lock holder creates these files, so any present now were
   # left by a predecessor killed before its own cleanup ran.
   rm -f -- "$STATE"/.home-summary.json.* "$STATE"/.home-summary-error.* 2>/dev/null || true
@@ -188,8 +216,7 @@ home_summary_refresh_once() {
     return 1
   fi
   HOME_SUMMARY_TMP=
-  fm_lock_release "$REFRESH_LOCK"
-  HOME_SUMMARY_LOCK_HELD=0
+  home_summary_cleanup
   trap - EXIT HUP INT TERM
   return 0
 }
@@ -218,6 +245,17 @@ if [ "$HOME_SUMMARY_MODE" = log-failure ]; then
   HOME_SUMMARY_ERROR=${FM_HOME_SUMMARY_PARENT_ERROR:-"refresh worker failed"}
   HOME_SUMMARY_FAILURE_STAMP=${FM_HOME_SUMMARY_PARENT_STAMP:-}
   home_summary_log_failure
+  exit 0
+fi
+
+# A spaced trigger (the watcher's) waits after the last refresh for as long as
+# that refresh took, so a slow host publishes at most half the time instead of
+# restarting a refresh that keeps missing its deadline, and a fast host is not
+# delayed.
+if [ "$HOME_SUMMARY_MODE" = parent ] && [ "$HOME_SUMMARY_SPACED" -eq 1 ] && [ -f "$RUN_RECORD" ] &&
+  read -r run_start run_end < "$RUN_RECORD" 2>/dev/null &&
+  [[ "$run_start" =~ ^[0-9]+$ ]] && [[ "$run_end" =~ ^[0-9]+$ ]] && [ "$run_end" -ge "$run_start" ] &&
+  [ $(( $(date +%s) - run_end )) -lt $(( run_end - run_start )) ]; then
   exit 0
 fi
 

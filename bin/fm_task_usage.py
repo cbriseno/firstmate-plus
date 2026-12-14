@@ -8,7 +8,8 @@ aggregated but are marked unknown until refreshed. Claude closing totals identif
 includes all rollouts sharing session_meta.session_id.
 Missing sessions/prices stay unknown. USD is API list-price equivalent, not a bill.
 Pricing is a pinned API list-price estimate, not a bill. The versioned price file
-is fm_task_prices.json; retain old snapshots in usage.json. FM_PRICE_MAX_AGE_DAYS
+is fm_task_prices.json; retain old snapshots in usage.json. Codex sibling lookup
+caches each rollout's session id in the data folder's .codex-rollout-index.json. FM_PRICE_MAX_AGE_DAYS
 sets the stale warning threshold (default 30 days). Standard API pricing is
 assumed; other service tiers and undisclosed cache retention are unknown.
 """
@@ -179,15 +180,52 @@ def codex(paths, session, pricing):
     return list(rows.values()), False, False
 
 
-def session_paths(session):
+class RolloutIndex:
+    """Session id of every Codex rollout under a sessions root. A rollout's first
+    record never changes, so ids persist in CACHE by path and only new files are
+    read: sibling lookup costs a directory listing, not a read of each rollout."""
+
+    def __init__(self, cache=None):
+        self.cache, self.roots, self.saved = cache, {}, None
+
+    def siblings(self, root, sid):
+        ids = self.roots.get(str(root))
+        if ids is None:
+            ids = self.roots[str(root)] = self.load(root)
+        return [Path(p) for p, known in ids.items() if known == sid]
+
+    def load(self, root):
+        if self.saved is None:
+            saved = read(self.cache, {}) if self.cache else {}
+            self.saved = saved if isinstance(saved, dict) else {}
+        known = self.saved.get(str(root))
+        known = known if isinstance(known, dict) else {}
+        ids = {}
+        for p in root.rglob('rollout-*.jsonl'):
+            sid = known.get(str(p))
+            if not sid:  # Unread, or its first record was not written yet.
+                sid = next(records(p), {}).get('payload', {}).get('session_id')
+            ids[str(p)] = sid
+        kept = {p: sid for p, sid in ids.items() if sid}
+        if self.cache and kept != known:
+            self.saved[str(root)] = kept
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', dir=Path(self.cache).parent, delete=False) as stream:
+                    json.dump(self.saved, stream)
+                Path(stream.name).replace(self.cache)
+            except OSError:
+                pass  # The index is only a cache; the next refresh reads again.
+        return ids
+
+
+def session_paths(session, index=None):
     path = Path(session['session'])
     if session['harness'] == 'claude':
         return [path] + sorted((path.parent / path.stem / 'subagents').glob('*.jsonl'))
     if session['harness'] == 'codex':
         sid = next(records(path), {}).get('payload', {}).get('session_id')
         root = next((p for p in path.parents if p.name == 'sessions'), path.parent)
-        return sorted(set([path] + [p for p in root.rglob('rollout-*.jsonl')
-            if sid and next(records(p), {}).get('payload', {}).get('session_id') == sid]))
+        return sorted(set([path] + ((index or RolloutIndex()).siblings(root, sid) if sid else [])))
     return []
 
 
@@ -200,6 +238,7 @@ def calculate(folder, sessions=None, force=False):
             return None
         sessions = list(records(source))
     inputs, unknown, seen = [], [], set()
+    index = RolloutIndex(folder.parent / '.codex-rollout-index.json')
     for session in sorted(sessions, key=lambda s: s.get('status') != 'active'):
         if not session.get('session'):
             unknown.append('no-session')
@@ -207,7 +246,7 @@ def calculate(folder, sessions=None, force=False):
         if str(Path(session['session']).resolve()) in seen:
             continue
         try:
-            paths = session_paths(session)
+            paths = session_paths(session, index)
             if paths and all(str(p.resolve()) in seen for p in paths):
                 continue
             seen.update(str(p.resolve()) for p in paths)

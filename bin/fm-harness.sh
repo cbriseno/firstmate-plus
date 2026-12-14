@@ -95,19 +95,28 @@ harness_marker() {
 #          (any node process holding a harness-shaped path matches it), so it is
 #          used only when no marker is present.
 harness_process_verdict() {  # <pid>
+  harness_process_verdict_set "$1"
+  [ -z "$HARNESS_VERDICT" ] || echo "$HARNESS_VERDICT"
+}
+
+# The same verdict in HARNESS_VERDICT, without a subshell: the ancestry walk
+# runs on every guarded tool call, so each level costs only its ps calls.
+harness_process_verdict_set() {  # <pid>
   local pid=$1 comm args
+  HARNESS_VERDICT=
   comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
-  case "$(basename -- "$comm")" in
-    *claude*) echo "comm claude"; return ;;
-    *codex*) echo "comm codex"; return ;;
+  case "${comm##*/}" in
+    *claude*) HARNESS_VERDICT="comm claude" ;;
+    *codex*) HARNESS_VERDICT="comm codex" ;;
     node*|python*)
       # Bare interpreter: match the harness name in its script path.
       args=$(ps -o args= -p "$pid" 2>/dev/null)
       case "$args" in
-        *claude*) echo "args claude"; return ;;
-        *codex*) echo "args codex"; return ;;
+        *claude*) HARNESS_VERDICT="args claude" ;;
+        *codex*) HARNESS_VERDICT="args codex" ;;
       esac ;;
   esac
+  return 0
 }
 
 # Print the verdict for the NEAREST harness process in the parent chain, or
@@ -117,11 +126,12 @@ harness_process_verdict() {  # <pid>
 # nine parents above session start's probe (login shell, run wrapper, the
 # timeout stage, and a command substitution).
 harness_ancestry() {  # [<pid>]
-  local pid=${1:-$$} verdict
+  local pid=${1:-$$}
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-    verdict=$(harness_process_verdict "$pid")
-    [ -z "$verdict" ] || { echo "$verdict"; return; }
-    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    harness_process_verdict_set "$pid"
+    [ -z "$HARNESS_VERDICT" ] || { echo "$HARNESS_VERDICT"; return; }
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null)
+    pid=${pid//[[:space:]]/}
     # Stop only once the walk has EXAMINED the top of the chain. Inside a PID
     # namespace the harness itself is pid 1 - a container, or the `codex sandbox`
     # this boundary was proven in - so breaking as soon as the next pid is 1

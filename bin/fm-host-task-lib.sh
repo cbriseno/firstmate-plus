@@ -14,8 +14,8 @@ fm_host_paths() {
   fi
   [ "$mode" = host ] || { echo 'error: host tasks disabled by config/primary-direct-ops' >&2; return 1; }
   [ "$#" -gt 0 ] || { echo 'error: --host requires at least one --path' >&2; return 1; }
-  args=(--tool HostPath --cwd "$FM_HOME" --projects "$PROJECTS" --home-checkout "$FM_ROOT" --home-checkout "$FM_HOME")
-  while IFS= read -r line; do args+=(--project-root "$line"); done < <(fm_host_project_roots "$PROJECTS")
+  args=(--tool HostPath --cwd "$FM_HOME" --projects "$PROJECTS" --home-checkout "$FM_ROOT" --home-checkout "$FM_HOME"
+    --projects-from "$PROJECTS")
   if [ -f "$DATA/secondmates.md" ]; then
     # shellcheck source=bin/fm-secondmate-registry-lib.sh
     . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
@@ -24,7 +24,7 @@ fm_host_paths() {
       [ "${SECONDMATE_REGISTRY_REMOTE:-0}" = 0 ] || continue
       case "${SECONDMATE_REGISTRY_HOME:-}" in /*) ;; *) continue ;; esac
       args+=(--home-checkout "$SECONDMATE_REGISTRY_HOME")
-      while IFS= read -r target; do args+=(--project-root "$target"); done < <(fm_host_project_roots "$SECONDMATE_REGISTRY_HOME/projects")
+      args+=(--projects-from "$SECONDMATE_REGISTRY_HOME/projects")
     done < "$DATA/secondmates.md"
   fi
   for target in "$@"; do
@@ -44,18 +44,6 @@ fm_host_scratch_valid() {
   [ "$actual" = "$expected" ] && [ ! -e "$actual/.git" ]
 }
 
-# Print registered clone roots and their linked worktrees; never inherit an
-# enclosing checkout when a projects entry is itself a non-repository folder.
-fm_host_project_roots() {
-  local project_dir=$1 clone clone_top line
-  printf '%s\n' "$project_dir"
-  for clone in "$project_dir"/*; do
-    [ -d "$clone" ] || continue
-    printf '%s\n' "$clone"
-    clone_top=$(git -C "$clone" rev-parse --show-toplevel 2>/dev/null) || continue
-    [ "$clone_top" = "$(CDPATH='' cd -- "$clone" && pwd -P)" ] || continue
-    while IFS= read -r line; do
-      case "$line" in 'worktree '*) printf '%s\n' "${line#worktree }" ;; esac
-    done < <(git -C "$clone" worktree list --porcelain 2>/dev/null)
-  done
+fm_installation_scout_brief_valid() {  # <task-data-dir>
+  node "$SCRIPT_DIR/fm-installation-scout-scope.cjs" "$1"
 }

@@ -1,18 +1,41 @@
 """Local integration evidence and overdue work, shared by the watcher and budgets."""
 import datetime as dt
+import functools
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 
-from fm_delivery import completion_receipt, home_path, read_presentation, read_text, task_creation
-from fm_progress import git
+from fm_delivery import completion_receipt, general_pause_applies, home_path, read_presentation, read_text_head, task_creation
+from fm_progress import probe
 
 
 MARKER = 'firstmate integrate '
 DEADLINE = 7200
+GIT_SECONDS = 15
+# Each relaunch appends a progress note to the durable brief, so a long-running
+# request's brief outgrows 64 KiB; the backlog owner already reads it up to 1 MiB.
+BRIEF_LIMIT = 1024 * 1024
+
+
+@functools.lru_cache(maxsize=256)
+def git(repo, *args):
+    """One bounded Git read for the integration clock.
+
+    The clock reads the default branch's reflog after the backlog owner has
+    loaded. fm_progress.git shares one five-second budget per process with that
+    load, so under load every read here returned nothing: the clock reported no
+    integration at all and the overdue notice could never fire (11 Dec)."""
+    if not repo:
+        return None
+    try:
+        result = probe(['git', '-C', repo, *args], GIT_SECONDS)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
 TASK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 
 
@@ -74,8 +97,9 @@ def local_events(owner, repo, project):
             continue
         if row.get('local_note') != 'local main':
             continue
-        receipt = completion_receipt(owner.home, row)
-        if receipt is None:
+        # The owner close's projected time; an unconfirmed close has none.
+        receipt = completion_receipt(owner.home, row).get('delivered_time')
+        if not isinstance(receipt, dict) or not receipt.get('value'):
             continue
         declaration = owner.presentations[task]
         gates = (declaration.get('progress_record') or {}).get('gates', {})
@@ -133,11 +157,14 @@ def captain_request(owner, request):
         return False
     script = '. "$1"; fm_brief_task_heading_body - "## Captain\x27s intent"'
     try:
-        brief = read_text(owner.home, f'data/{request}/brief.md', 65536)
+        brief, truncated = read_text_head(owner.home, f'data/{request}/brief.md', BRIEF_LIMIT)
+        marker = 'FM_INCOMPLETE_' + secrets.token_hex(16)
+        if truncated:
+            brief += '\n' + marker + '\n'
         result = subprocess.run(['bash', '-c', script, 'fm-integration',
                                  str(Path(__file__).with_name('fm-brief-heading-lib.sh'))],
                                 input=brief, capture_output=True, text=True, timeout=5, check=True)
-        return result.stdout.strip() not in ('', '{TASK}')
+        return marker not in result.stdout and result.stdout.strip() not in ('', '{TASK}')
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -179,6 +206,8 @@ def snapshot(home, now):
         covered_projects.add(project)
         if row['state'] == 'done' or owner.progress_reporting_held(task):
             continue
+        if general_pause_applies(home, task):
+            continue
         if any(block['open'] for block in owner.blockers(task, edges)):
             continue
         # A declared timed wait is the worker's own next opportunity: stay quiet
@@ -214,7 +243,8 @@ def snapshot(home, now):
         result['overdue'].sort(key=lambda item: requests.get(item['request'], len(requests)))
         ready = {key[5:]: rank for rank, key in enumerate(ordered['sigue'])}
         def priority(task):
-            gates = (owner.presentations[task].get('progress_record') or {}).get('gates', {})
+            lifecycle = owner.presentations[task].get('lifecycle', {})
+            gates = lifecycle.get('evidence', {}).get('applicable_gates', ())
             return ('branch-ready' not in gates, ready.get(task, len(ready)), task)
         for item in result['overdue']:
             item['tasks'].sort(key=priority)

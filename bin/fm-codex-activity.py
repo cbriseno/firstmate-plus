@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Codex activity for a locally launched, native Linux TUI.
+"""Codex activity for a task-owned native TUI or a private local app-server.
 
-launch STATE ID GEN WORKSPACE CODEX [ARGS...] normally records this process's
-kernel identity, then execs the verified CLI with --no-daemon. A distinct
-WORKSPACE/.claude/skills root uses an owned app-server: register that root with
-skills/extraRoots/set before the interactive client receives its task. The
-server owns the rollout and activity binding. CLI approval flags are retained;
-unavailable registration prints Unsupported and falls back to the normal CLI.
-The API call itself determines registration support. No hook, profile, repository
-file or shared daemon is changed. Repositories with CLAUDE.md and no native
-AGENTS file use the CLI project_doc_fallback_filenames setting on this launch.
+launch STATE ID GEN WORKSPACE CODEX [ARGS...] binds a local worker to its native
+process. Newer native clients can start with a task-owned local app-server.
+The observer checks its socket peer and polls every loaded thread. In direct
+CLI mode the observer checks the worker's rollout and matching writer lock.
+A distinct WORKSPACE/.claude/skills root uses skills/extraRoots/set on an
+owned server. The launch preserves the caller's approval arguments. Repositories
+with CLAUDE.md and no native AGENTS file use project_doc_fallback_filenames.
 
-classify STATE ID prints the shared busy classifier's two-field result. The
-generation-specific ID.codex-owner.GEN.json binding is immutable after launch;
+classify STATE ID prints the shared busy classifier's two-field result.
+observe STATE ID adds tab-separated identity, class and message fields when
+the current worker turn has a verified failure. It reports that failure
+separately from verified idleness.
+The generation-specific ID.codex-owner.GEN.json binding is immutable after launch;
 busy-gen selects it, so an old launcher cannot overwrite a replacement. The
 first validated session is pinned in ID.codex-session.GEN.json; an in-process
 conversation switch is unsupported until a new launch generation. Only
@@ -23,29 +24,39 @@ program and payload only for a verified idle primary, never a guardian turn.
 The ordinary CLI callback forwards only a persisted CLI thread in this workspace;
 ephemeral title-generation turns have no such rollout and cannot end the worker.
 Notifications also accept a parent-owned primary rollout on a newer runtime.
-On a qualified Linux runtime, a verified callback can bind the current owner
-for a launch made before that version was qualified.
+On supported systems an in-place upgrade can recover a running owner from its
+native executable, launch record, process scope and matching open transcript.
 Durable session discovery likewise does not require activity qualification.
 For activity classification, the native executable,
 boot/start identity, workspace, CLI version, session ID,
 and generation must all agree before and after the read. A partial last line
 or a size change triggers one reread from the same descriptor. A missing
 descriptor, conflicting lifecycle, unsupported version, or evidence still
-unreadable means unknown. Logs over 32 MiB are unsupported rather than folded
-incompletely.
+unreadable means unknown. A numbered release after every qualified one is
+classified only while its rollout keeps to the qualified event types. The fold streams complete records and rejects a record larger than 32 MiB.
 
-The semantic source is the rollout's task_started / task_complete / turn_aborted
-events, never the process's existence or its output. An error without a verified
+primary-turn-end PID WORKSPACE prints when a Codex primary's last turn ended,
+from the rollout its live process holds open, and nothing while a turn is open.
+
+turn-backstop STATE marks a turn end Codex did not report: a live direct-launch
+worker whose rollout reads idle, with a task_complete newer than its
+ID.turn-ended marker, gets that marker touched, as its notify callback would.
+With --failures, it also streams verified failure rows (task and observation).
+
+Direct launches use the rollout's task_started / task_complete / turn_aborted
+events. The private observer uses the native thread status. An error without a verified
 terminal event stays unknown. API consumers retain the busy|idle|unknown SOURCE
 interface. Endpoint death remains the caller's responsibility.
 """
 
+import datetime as dt
 import json
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -54,11 +65,20 @@ import threading
 import time
 from types import SimpleNamespace
 
+from fm_codex_process import native_image, peer_identity
 from fm_task_sessions import bind, metadata, unbound
 
 
-QUALIFIED_VERSIONS = {"0.166.0", "0.169.0"}
+QUALIFIED_VERSIONS = {"0.166.0", "0.169.0", "0.172.0"}
+# Every rollout event type the qualified releases write. A later release is
+# classified from its own rollout while that rollout keeps to these types and
+# its turns pair as fold requires: a renamed, added or dropped turn event
+# leaves its verdict unknown. Codex updates itself, so an exact-version pin
+# alone left every later worker unverified until someone re-qualified it.
+QUALIFIED_EVENTS = {"task_started", "task_complete", "turn_aborted", "error", "item_completed",
+                    "token_count", "thread_settings_applied", "thread_goal_updated"}
 LIMIT = 32 * 1024 * 1024
+TURN_TAIL = 1 << 20
 BIND_SECONDS = 120
 BIND_POLL_SECONDS = .5
 TOKEN = re.compile(r"[A-Za-z0-9._-]+\Z")
@@ -95,6 +115,13 @@ def owner_path(state, task, gen):
 
 
 def identity(pid):
+    if sys.platform == "darwin":
+        started = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="],
+                                          env=dict(os.environ, LC_ALL="C"), text=True, timeout=3).strip()
+        boot = subprocess.check_output(["sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=3).strip()
+        if not started or not boot:
+            raise ValueError("cannot identify process")
+        return [boot, started]
     proc = Path("/proc") / str(pid)
     fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
     if fields[0] in ("Z", "X"):
@@ -103,40 +130,117 @@ def identity(pid):
             os.readlink(proc / "ns/pid")]
 
 
-def record_owner(state, task, gen, workspace, command, pid, source="cli", session=None):
+def configured_codex_home():
+    return Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).resolve()
+
+
+def resume_header(command, workspace):
+    if "resume" not in command[1:]:
+        return None
+    remaining = command[command.index("resume") + 1:]
+    if not remaining or not re.fullmatch(UUID, remaining[0]):
+        return None
+    session = remaining[0]
+    directory = configured_codex_home() / "sessions"
+    files = list(directory.glob("*/*/*/rollout-*-" + session + ".jsonl"))
+    if len(files) != 1 or files[0].is_symlink() or directory not in files[0].resolve(strict=True).parents:
+        return None
+    with files[0].open("rb") as stream:
+        row = decode(stream.readline(LIMIT + 1))
+    meta = row["payload"]
+    if (row["type"] != "session_meta" or meta.get("id") != session
+            or meta.get("cwd") != str(Path(workspace).resolve(strict=True))
+            or meta.get("source") not in ("cli", "vscode") or meta.get("thread_source") not in (None, "user")):
+        return None
+    return meta
+
+
+def release(version):
+    return tuple(int(part) for part in version.split(".")) if re.fullmatch(r"[0-9]+(\.[0-9]+)*", version) else None
+
+
+def activity_qualified(version):
+    """A qualified release, or a numbered release after every qualified one
+    whose rollout fold also checks against QUALIFIED_EVENTS."""
+    if version in QUALIFIED_VERSIONS:
+        return True
+    later = release(version) if isinstance(version, str) else None
+    return later is not None and all(later > release(known) for known in QUALIFIED_VERSIONS)
+
+
+def owner_binding(state, task, gen, workspace, command, pid, source, *, runtime_api=False):
     binary = shutil.which(command[0])
-    if sys.platform != "linux" or not binary or generation(state, task) != gen:
+    if sys.platform not in ("linux", "darwin") or not binary or generation(state, task) != gen:
         raise ValueError("unsupported launch")
     binary = str(Path(binary).resolve(strict=True))
     with open(binary, "rb") as handle:
-        if handle.read(4) != b"\x7fELF":
+        magic = handle.read(4)
+        native = {b"\x7fELF"} if sys.platform == "linux" else {
+            bytes.fromhex(value) for value in ("cffaedfe", "feedfacf", "cafebabe", "cafebabf")}
+        if magic not in native:
             raise ValueError("non-native executable")
     result = subprocess.run([binary, "--version"], capture_output=True, timeout=5, check=True)
     product, _, version = result.stdout.decode().strip().partition(" ")
-    if product != "codex-cli" or version not in QUALIFIED_VERSIONS:
+    if (product != "codex-cli" or not TOKEN.fullmatch(version)
+            or (not runtime_api and not activity_qualified(version))):
         raise ValueError("unverified version")
     binding = {
         "schema": 1, "gen": gen, "pid": pid,
         "identity": identity(pid), "executable": binary,
         "workspace": str(Path(workspace).resolve(strict=True)),
-        "codex_home": str(Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).resolve()),
+        "codex_home": str(configured_codex_home()),
         "version": version,
         "source": source,
     }
+    archived = resume_header(command, workspace)
+    if archived:
+        meta = metadata(state, task)
+        if meta.get("busy_gen") == gen and meta.get("spawned_at"):
+            binding.update(source=archived["source"], resumed_session=archived["id"],
+                           resumed_at=timestamp(meta["spawned_at"]))
+    return binding
+
+
+def timestamp(value):
+    instant = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if instant.tzinfo is None:
+        raise ValueError("timestamp has no zone")
+    return instant.timestamp()
+
+
+def save_owner(state, task, gen, binding):
+    # Readers either see a complete immutable binding or compete to publish it.
+    with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(binding, handle)
+            handle.flush()
+            os.link(temporary, owner_path(state, task, gen))
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def record_owner(state, task, gen, workspace, command, pid, source="cli", session=None, endpoint=None):
+    binding = owner_binding(state, task, gen, workspace, command, pid, source, runtime_api=endpoint is not None)
+    if endpoint is not None:
+        path = Path(endpoint).resolve(strict=True)
+        info = path.stat()
+        binding["endpoint"] = str(path)
+        binding["endpoint_identity"] = [info.st_dev, info.st_ino]
+        verify_private_endpoint(binding, launch=True)
     if session is not None and (
         sample(binding)[1] != session or os.getppid() != pid or generation(state, task) != gen
     ):
         raise ValueError("callback does not own the current rollout")
-    with owner_path(state, task, gen).open("x") as handle:
-        json.dump(binding, handle)
-    return binary
+    save_owner(state, task, gen, binding)
+    return binding["executable"]
 
 
-def launch_with_skill_root(state, task, gen, workspace, command, root):
+def launch_with_server(state, task, gen, workspace, command, root=None, observe=False):
     # The native extraRoots API is process scoped. A private server retains it
     # across the bootstrap connection and the unchanged interactive client.
     with tempfile.TemporaryDirectory(prefix="fm-codex-roots-") as folder:
-        remote = "unix://" + str(Path(folder) / "server.sock")
+        remote = "unix://" + str(Path(folder).resolve() / "server.sock")
         server = None
         diagnostic = {"phase": "start"}
         try:
@@ -167,17 +271,26 @@ def launch_with_skill_root(state, task, gen, workspace, command, root):
                         client.request("initialize", {"clientInfo": {"name": "firstmate-worker-skills", "version": "1"},
                                                       "capabilities": {"experimentalApi": True}})
                         client.send({"method": "initialized"})
-                        client.request("skills/extraRoots/set", {"extraRoots": [str(root.resolve())]})
+                        if root is not None:
+                            client.request("skills/extraRoots/set", {"extraRoots": [str(root.resolve())]})
+                        if observe:
+                            inventory = client.request("thread/loaded/list", {"limit": 1})
+                            if inventory.get("data") != [] or inventory.get("nextCursor") is not None:
+                                raise ValueError("private server did not start empty")
                     finally:
                         client.close()
                 except (OSError, ValueError, EOFError, TimeoutError, KeyError, subprocess.SubprocessError):
-                    print("Unsupported: Codex native skill-root registration unavailable ("
-                          + diagnostic["phase"] + "); continuing with configured approval.", file=sys.stderr)
+                    print("Codex private worker initialization unavailable ("
+                          + diagnostic["phase"] + "); continuing with the configured approval.", file=sys.stderr)
                     return None
                 try:
-                    record_owner(state, task, gen, workspace, command, server.pid, "vscode")
+                    record_owner(state, task, gen, workspace, command, server.pid, "vscode",
+                                 endpoint=Path(folder) / "server.sock" if observe else None)
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    pass  # The existing activity capability limit does not restrict editing.
+                    if root is None:
+                        return None
+                    # Preserve an effective skill registration even when the
+                    # runtime cannot also prove its activity.
                 if shutil.which("lsof"):
                     threading.Thread(target=bind_open_session,
                                      args=(state, task, gen, workspace, server.pid, lambda: server.poll() is None, "vscode"),
@@ -213,12 +326,12 @@ def wrap_notify(state, task, gen, workspace, command, mode):
 
 
 def bind_notifying_owner(state, task, gen, workspace, source, session):
-    if sys.platform != "linux" or owner_path(state, task, gen).exists():
+    if sys.platform not in ("linux", "darwin") or owner_path(state, task, gen).exists():
         return
     pid = os.getppid()
     try:
         binary = shutil.which("codex")
-        if binary and os.path.samefile(Path("/proc") / str(pid) / "exe", binary):
+        if binary and os.path.samefile(native_image(pid), binary):
             record_owner(state, task, gen, workspace, [binary], pid, source, session)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         pass  # A safe callback can still notify without qualified activity.
@@ -232,16 +345,22 @@ def cli_notify(state, task, gen, workspace, program, payload):
         if (data.get("type") != "agent-turn-complete" or not re.fullmatch(UUID, session)
                 or generation(state, task) != gen):
             return
-        home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+        home = configured_codex_home()
         paths = list((home / "sessions").glob("*/*/*/rollout-*-" + session + ".jsonl"))
         if len(paths) != 1:
             return
         with paths[0].open("rb") as handle:
             header = decode(handle.readline(LIMIT + 1))
         meta = header["payload"]
+        expected_source = "cli"
+        owner = owner_path(state, task, gen)
+        if owner.is_file():
+            binding = decode(owner.read_text())
+            if binding.get("resumed_session") == session and os.getppid() == binding.get("pid"):
+                expected_source = binding["source"]
         if (header.get("type") == "session_meta" and meta.get("id") == session
-                and meta.get("source") == "cli" and meta.get("cwd") == workspace):
-            bind_notifying_owner(state, task, gen, workspace, "cli", session)
+                and meta.get("source") == expected_source and meta.get("cwd") == workspace):
+            bind_notifying_owner(state, task, gen, workspace, expected_source, session)
             try:
                 bind(state, task, gen, str(paths[0]))
             except (OSError, ValueError, KeyError):
@@ -255,14 +374,25 @@ def native_notify(state, task, gen, workspace, program, payload):
     """Keep guardian completions from invoking the worker's original notify."""
     try:
         data = decode(payload)
-        if sys.platform == "linux" and owner_path(state, task, gen).exists():
-            binding = decode(owner_path(state, task, gen).read_text())
+        owner = owner_path(state, task, gen)
+        binding = decode(owner.read_text()) if owner.is_file() else {}
+        if binding.get("endpoint"):
+            if binding["pid"] != os.getppid():
+                return
+            verify_private_endpoint(binding)
+            rollout = open_rollout(binding["pid"], binding["codex_home"], workspace, "vscode")
+            if not rollout:
+                return
+            entry = Path(rollout)
+            session = ROLLOUT.fullmatch(entry.name)[1]
+            version = binding["version"]
+        elif binding:
             if binding["pid"] != os.getppid():
                 return
             version = binding["version"]
             entry, session, _ = sample(binding)
         else:
-            home = os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))
+            home = str(configured_codex_home())
             # Registration can work beyond the activity classifier's version pin.
             # The callback still proves its parent's unique primary rollout.
             entry = Path(open_rollout(os.getppid(), home, workspace, "vscode"))
@@ -287,22 +417,59 @@ def native_notify(state, task, gen, workspace, program, payload):
         print("warning: native Codex completion could not be attributed to its worker", file=sys.stderr)
 
 
+def prefers_private_observer(command):
+    # Keep the previously qualified direct launch. For newer runtimes, the
+    # read-only protocol handshake and its typed responses determine support.
+    if sys.platform not in ("linux", "darwin") or Path(command[0]).name != "codex":
+        return False
+    try:
+        version = subprocess.check_output([command[0], "--version"], text=True, timeout=5,
+                                          stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    product, _, release = version.partition(" ")
+    return product == "codex-cli" and bool(TOKEN.fullmatch(release)) and release not in ("0.166.0", "0.169.0")
+
+
 def launch(state, task, gen, workspace, command):
     repo = Path(workspace)
     if (repo / "CLAUDE.md").is_file() and not any((repo / name).is_file()
                                                               for name in ("AGENTS.md", "AGENTS.override.md")):
         command = [command[0], "-c", 'project_doc_fallback_filenames=["CLAUDE.md"]', *command[1:]]
     root = Path(workspace) / ".claude/skills"
-    if root.is_dir() and root.resolve() != (Path(workspace) / ".agents/skills").resolve():
-        status = launch_with_skill_root(state, task, gen, workspace, command, root)
+    extra_root = root if root.is_dir() and root.resolve() != (repo / ".agents/skills").resolve() else None
+    config = Path(os.environ.get("FM_CONFIG_OVERRIDE") or state.parent / "config")
+    private_server = (config / "codex-worker-private-server").is_file() or prefers_private_observer(command)
+    # The private server is local to this worker. A real remote receiver is
+    # never converted into a local replay or started with different authority.
+    explicit_remote = any(arg == "--remote" or arg.startswith("--remote=") for arg in command[1:])
+    if explicit_remote:
+        # A caller-selected endpoint is never adopted or substituted by the
+        # local worker observer. Preserve its configured command and notify.
+        command = wrap_notify(state, task, gen, workspace, command, "notify-cli")
+        os.execvp(command[0], command)
+    resuming = "resume" in command[1:]
+    try:
+        archived = resume_header(command, workspace)
+    except (OSError, KeyError, TypeError, ValueError):
+        archived = None
+    if resuming and private_server and not archived:
+        raise SystemExit("Cannot reattach the private worker: its exact local session and workspace could not be verified.")
+    if extra_root is not None or (private_server and not resuming):
+        # An extra skills root is registered on the server that serves this
+        # workspace. Preserve that registration and every approval argument
+        # when the caller resumes a saved thread.
+        status = launch_with_server(state, task, gen, workspace, command, extra_root,
+                                    observe=private_server and not resuming)
         if status is not None:
             raise SystemExit(status)
+    source = archived["source"] if archived else "cli"
     command = wrap_notify(state, task, gen, workspace, command, "notify-cli")
     if shutil.which("lsof"):
         try:
             subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "bind-session",
                               str(state), task, gen, str(Path(workspace).resolve()),
-                              str(os.getpid())], stdin=subprocess.DEVNULL,
+                              str(os.getpid()), source], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              close_fds=True)
         except OSError:
@@ -364,7 +531,7 @@ def bind_open_session(state, task, gen, workspace, pid, alive=None, source="cli"
         return False
     if meta.get("busy_gen") != gen or meta.get("harness") != "codex":
         return False
-    codex_home = str(Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).resolve())
+    codex_home = str(configured_codex_home())
     deadline = time.monotonic() + BIND_SECONDS
     while time.monotonic() < deadline and alive():
         # Session ownership is independent of the busy classifier's version pin.
@@ -382,20 +549,59 @@ def bind_open_session(state, task, gen, workspace, pid, alive=None, source="cli"
     return False
 
 
+def darwin_open_descriptors(pid, home):
+    result = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), "-F0fDin"],
+                            capture_output=True, timeout=5, check=True)
+    record = {}
+    # NUL separates fields; a newline separates file records. Names may
+    # themselves contain spaces and newlines. Read only numeric descriptors.
+    for raw in [*result.stdout.split(b"\0"), b"f"]:
+        field = raw.lstrip(b"\n")
+        if not field:
+            continue
+        if field[:1] == b"f":
+            if record.get(b"f", b"").isdigit() and b"n" in record:
+                target = Path(os.fsdecode(record[b"n"]))
+                if target.parent == home / "thread-writer-locks" or ROLLOUT.fullmatch(target.name):
+                    info = target.lstat()
+                    if (not stat.S_ISREG(info.st_mode) or int(record[b"i"]) != info.st_ino
+                            or int(record[b"D"], 0) != info.st_dev):
+                        raise ValueError("descriptor identity changed")
+                    yield target, target
+            record = {}
+        record[field[:1]] = field[1:]
+
+
+def open_descriptors(pid, home):
+    if sys.platform == "darwin":
+        yield from darwin_open_descriptors(pid, home)
+    elif sys.platform == "linux":
+        for entry in (Path("/proc") / str(pid) / "fd").iterdir():
+            try:
+                yield Path(os.readlink(entry)), entry
+            except FileNotFoundError:
+                continue
+    else:
+        raise ValueError("unsupported process descriptor source")
+
+
+def header_version_ok(header_version, binding, session):
+    """A rollout header names the Codex that created the session. A resumed
+    session keeps that header while a later qualified Codex appends to it."""
+    if header_version == binding["version"]:
+        return True
+    return binding.get("resumed_session") == session and activity_qualified(header_version)
+
+
 def sample(binding):
     pid = binding["pid"]
     if type(pid) is not int or pid <= 1 or identity(pid) != binding["identity"]:
         raise ValueError("stale process")
-    proc = Path("/proc") / str(pid)
-    if not os.path.samefile(proc / "exe", binding["executable"]):
+    if not os.path.samefile(native_image(pid), binding["executable"]):
         raise ValueError("executable changed")
     home = Path(binding["codex_home"])
     logs, locks = {}, set()
-    for entry in (proc / "fd").iterdir():
-        try:
-            target = Path(os.readlink(entry))
-        except FileNotFoundError:
-            continue  # unrelated descriptors may close while sampling
+    for target, entry in open_descriptors(pid, home):
         if target.parent == home / "thread-writer-locks" and target.suffix == ".lock":
             locks.add(target.stem)
         match = ROLLOUT.fullmatch(target.name)
@@ -413,7 +619,8 @@ def sample(binding):
             raise ValueError("invalid session metadata")
         payload = header.get("payload", {})
         if (header.get("type") != "session_meta" or payload.get("id") != session
-                or payload.get("cli_version") != binding["version"] or payload.get("cwd") != binding["workspace"]):
+                or not header_version_ok(payload.get("cli_version"), binding, session)
+                or payload.get("cwd") != binding["workspace"]):
             raise ValueError("session identity mismatch")
         if payload.get("source") == binding.get("source", "cli"):
             primary[name] = (entry, session)
@@ -431,12 +638,34 @@ def sample(binding):
     return entry, session, (name, info.st_dev, info.st_ino)
 
 
-def fold(handle, binding, session, version):
-    data = handle.read(LIMIT + 1)
-    if len(data) > LIMIT:
-        raise ValueError("oversize rollout")
+def turn_failure(error):
+    if not isinstance(error, dict) or not error:
+        return None
+    category = error.get("codex_error_info") or error.get("codexErrorInfo")
+    if isinstance(category, dict) and len(category) == 1:
+        category = next(iter(category))
+    if not isinstance(category, str) or not TOKEN.fullmatch(category) or len(category) > 80:
+        category = "provider-error"
+    message = error.get("message")
+    if isinstance(message, str):
+        message = " ".join("".join(c if c.isprintable() else " " for c in message[:2048]).split())
+    return category, message if isinstance(message, str) and message else "Codex did not provide an error message."
+
+
+def check_event_binding(payload, session):
+    if "thread_id" in payload and payload["thread_id"] != session:
+        raise ValueError("conflicting thread")
+    attribution = payload.get("turn_attribution")
+    if isinstance(attribution, dict) and attribution.get("turn_id") != payload.get("turn_id"):
+        raise ValueError("conflicting turn attribution")
+
+
+def fold(handle, binding, session, version, events=None, *, failure=None):
+    """events, when given, is every event type the rollout may contain."""
     active, seen, settled, uncertain = None, set(), False, False
-    for number, line in enumerate(data.splitlines(keepends=True)):
+    for number, line in enumerate(iter(lambda: handle.readline(LIMIT + 1), b"")):
+        if len(line) > LIMIT:
+            raise ValueError("oversize rollout record")
         if not line.endswith(b"\n"):
             raise RolloutChanged("partial rollout")
         row = decode(line)
@@ -447,7 +676,8 @@ def fold(handle, binding, session, version):
             raise ValueError("invalid payload")
         if number == 0:
             if (row.get("type") != "session_meta" or payload.get("id") != session
-                    or payload.get("cli_version") != version or payload.get("source") != binding.get("source", "cli")
+                    or not header_version_ok(payload.get("cli_version"), dict(binding, version=version), session)
+                    or payload.get("source") != binding.get("source", "cli")
                     or payload.get("cwd") != binding["workspace"]):
                 raise ValueError("session identity mismatch")
             continue
@@ -455,12 +685,13 @@ def fold(handle, binding, session, version):
             raise ValueError("multiple sessions")
         if row.get("type") != "event_msg":
             continue
-        if "thread_id" in payload and payload["thread_id"] != session:
-            raise ValueError("conflicting thread")
+        check_event_binding(payload, session)
         event = payload.get("type")
-        attribution = payload.get("turn_attribution")
-        if isinstance(attribution, dict) and attribution.get("turn_id") != payload.get("turn_id"):
-            raise ValueError("conflicting turn attribution")
+        if events is not None and event not in events:
+            raise ValueError("unqualified rollout event")
+        if (binding.get("resumed_session") == session and event in ("task_started", "task_complete", "turn_aborted", "error")
+                and timestamp(row["timestamp"]) < binding["resumed_at"]):
+            continue
         if event == "task_started":
             turn = payload.get("turn_id")
             if not isinstance(turn, str) or not TOKEN.fullmatch(turn) or turn in seen or active:
@@ -468,9 +699,15 @@ def fold(handle, binding, session, version):
             active = turn
             seen.add(turn)
             settled, uncertain = False, False
+            if failure is not None:
+                failure.clear()
         elif event in ("task_complete", "turn_aborted"):
             if not active or payload.get("turn_id") != active:
                 raise ValueError("unmatched turn close")
+            if failure is not None:
+                detail = turn_failure(payload.get("error"))
+                if detail:
+                    failure[:] = [session, active, *detail]
             active, settled, uncertain = None, True, False
         elif event == "error":
             if "turn_id" in payload and payload["turn_id"] != active:
@@ -481,19 +718,242 @@ def fold(handle, binding, session, version):
     return "busy" if active else "idle" if settled else "unknown"
 
 
-def classify(state, task):
+def recent_turn_outcome(log, binding, session):
+    # The runtime already vouches for the thread and the caller verifies the
+    # rollout header and snapshot. Find the latest lifecycle event. Its start
+    # can be outside the window on a long turn; the native thread proves the
+    # worker is no longer active and a newer start would supersede that close.
+    size = os.fstat(log.fileno()).st_size
+    if size - log.tell() > TURN_TAIL:
+        log.seek(size - TURN_TAIL - 1)
+        if log.read(1) != b"\n":
+            log.readline(TURN_TAIL)
+    tail = log.read(TURN_TAIL)
+    if not tail.endswith(b"\n"):
+        return "-", None
+    for raw in reversed(tail.splitlines()):
+        if not any(token in raw for token in (b'"task_started"', b'"task_complete"', b'"turn_aborted"')):
+            continue
+        row = decode(raw)
+        if row.get("type") != "event_msg":
+            continue
+        payload = row["payload"]
+        event = payload.get("type")
+        if event not in ("task_started", "task_complete", "turn_aborted"):
+            continue
+        check_event_binding(payload, session)
+        turn = payload.get("turn_id")
+        if not isinstance(turn, str) or not TOKEN.fullmatch(turn):
+            raise ValueError("invalid turn")
+        if binding.get("resumed_session") == session and timestamp(row["timestamp"]) < binding["resumed_at"]:
+            break
+        return turn, None if event == "task_started" else turn_failure(payload.get("error"))
+    return "-", None
+
+
+def verify_private_endpoint(binding, launch=False):
+    path = Path(binding["endpoint"])
+    binary = Path(binding["executable"])
+    if not binary.is_absolute():
+        raise ValueError("different Codex executable")
+    # A launch binds the installed Codex. An upgrade then installs another
+    # release but leaves the worker on the one it launched; its server's own
+    # image, checked below, still proves the binding.
+    if launch:
+        installed = shutil.which("codex")
+        if not installed or not os.path.samefile(binary, installed):
+            raise ValueError("different Codex executable")
+    if not os.path.samefile(native_image(binding["pid"]), binary):
+        raise ValueError("server executable changed")
+    info = path.lstat()
+    folder = path.parent.lstat()
+    if (not stat.S_ISSOCK(info.st_mode) or path.resolve(strict=True) != path
+            or info.st_uid != os.getuid() or folder.st_uid != os.getuid() or folder.st_mode & 0o077
+            or [info.st_dev, info.st_ino] != binding["endpoint_identity"]
+            or identity(binding["pid"]) != binding["identity"]):
+        raise ValueError("private worker endpoint changed")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        connection.connect(str(path))
+        if peer_identity(connection) != (binding["pid"], os.geteuid()):
+            raise ValueError("different server process")
+
+
+def launch_transcript(meta):
+    launch = meta["spawn_gen"]
+    with Path(meta["sessions_file"]).open() as index:
+        rows = [row for row in map(decode, index) if row.get("launch") == launch
+                and row.get("status") == "active" and row.get("harness") == "codex"]
+    if len(rows) != 1 or not rows[0].get("session"):
+        raise ValueError("unbound launch")
+    return Path(rows[0]["session"])
+
+
+def native_thread_activity(client, session, workspace, *, observe=False):
+    def loaded():
+        page = client.request("thread/loaded/list", {"limit": 32})
+        ids = page["data"]
+        if (not isinstance(ids, list) or len(ids) > 32 or page.get("nextCursor") is not None
+                or any(not isinstance(i, str) or not re.fullmatch(UUID, i) for i in ids)
+                or len(set(ids)) != len(ids) or session not in ids):
+            raise ValueError("incomplete runtime inventory")
+        return set(ids)
+
+    threads = loaded()
+    active, primary_error, auxiliary_error = False, False, False
+    for thread in threads:
+        item = client.request("thread/read", {"threadId": thread, "includeTurns": False}, worker_activity=True)
+        if item["cwd"] != workspace:
+            raise ValueError("different worker workspace")
+        if thread == session and item["ephemeral"]:
+            raise ValueError("worker thread changed")
+        if thread != session and item["parent"] != session and not (item["ephemeral"] and item["parent"] is None):
+            raise ValueError("unrelated loaded thread")
+        if observe and item["status"] == "systemError":
+            primary_error |= thread == session
+            auxiliary_error |= thread != session
+        elif item["status"] not in ("idle", "active"):
+            raise ValueError("unverified runtime state")
+        active |= item["status"] == "active"
+    if loaded() != threads:
+        raise ValueError("loaded threads changed")
+    if active:
+        return "busy"
+    if primary_error:
+        return "systemError"
+    return "unknown" if auxiliary_error else "idle"
+
+
+def private_activity(binding, state, task, gen, observe=False):
+    # A task-owned server can attest even an auxiliary thread with no rollout.
+    # Every loaded thread must be accounted for before a worker can be idle.
+    verify_private_endpoint(binding)
+    meta = metadata(state, task)
+    path = launch_transcript(meta)
+    home = Path(binding["codex_home"]) / "sessions"
+    match = ROLLOUT.fullmatch(path.name)
+    if not match or path.is_symlink() or home not in path.resolve(strict=True).parents:
+        raise ValueError("invalid saved worker thread")
+    session = match[1]
+    with path.open("rb") as log:
+        snapshot = os.fstat(log.fileno())
+        header = decode(log.readline(LIMIT + 1))
+    first = header["payload"]
+    if (header.get("type") != "session_meta" or first.get("id") != session
+            or first.get("cwd") != binding["workspace"] or first.get("source") != binding["source"]
+            or not header_version_ok(first.get("cli_version"), binding, session) or meta.get("busy_gen") != gen):
+        raise ValueError("unrelated worker thread")
+    rpc = runpy.run_path(str(Path(__file__).with_name("fm-codex-native-rpc.py")))
+    client = rpc["Client"](SimpleNamespace(remote="unix://" + binding["endpoint"],
+                                            executable=binding["executable"], wait_for_idle=1), {})
+    try:
+        client.upgrade()
+        client.request("initialize", {"clientInfo": {"name": "firstmate-worker-observer", "version": "1"},
+                                       "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+        client.send({"method": "initialized"})
+        verdict = native_thread_activity(client, session, binding["workspace"], observe=observe)
+    finally:
+        client.close()
+    verify_private_endpoint(binding)
+    failure = []
+    # A failed auxiliary thread is terminal but cannot attest the outcome of
+    # the main turn. In that case only the main rollout can prove the failure.
+    if observe and verdict in ("idle", "systemError", "unknown"):
+        turn, detail = "-", None
+        try:
+            with path.open("rb") as log:
+                opened = os.fstat(log.fileno())
+                if (opened.st_dev, opened.st_ino) != (snapshot.st_dev, snapshot.st_ino):
+                    raise OSError("worker rollout replaced")
+                log.readline(LIMIT + 1)
+                turn, detail = recent_turn_outcome(log, binding, session)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass  # A native systemError still attests a failure without rollout details.
+        if not detail and verdict == "systemError":
+            detail = "systemError", "Codex reported a system error without turn error details."
+        if detail:
+            failure = [session, turn, *detail]
+    after = path.stat()
+    if ((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) !=
+            (snapshot.st_dev, snapshot.st_ino, snapshot.st_size, snapshot.st_mtime_ns)
+            or generation(state, task) != gen or metadata(state, task) != meta
+            or decode(owner_path(state, task, gen).read_text()) != binding):
+        raise ValueError("worker generation changed")
+    return activity_result(verdict, "codex-runtime", gen, failure)
+
+
+def running_owner_binding(state, task, gen):
+    """Recover a proven current worker binding after an in-place adapter upgrade."""
+    if sys.platform not in ("linux", "darwin"):
+        return
+    meta = metadata(state, task)
+    launch = meta.get("spawn_gen")
+    if (not launch or meta.get("busy_gen") != gen or meta.get("harness") != "codex"
+            or meta.get("process_scope") != f"{state.resolve()}/{task}:{launch}"):
+        return
+    path = launch_transcript(meta)
+    home = configured_codex_home()
+    match = ROLLOUT.fullmatch(path.name)
+    if not match or path.is_symlink() or home / "sessions" not in path.resolve(strict=True).parents:
+        return
+    result = subprocess.run(["lsof", "-t", "--", str(path)], capture_output=True, timeout=5, check=True)
+    binary = shutil.which("codex")
+    if not binary:
+        return
+    candidates = []
+    for raw_pid in set(result.stdout.splitlines()):
+        pid = int(raw_pid)
+        if not os.path.samefile(native_image(pid), binary):
+            continue
+        if sys.platform == "darwin":
+            host = runpy.run_path(str(Path(__file__).with_name("fm-worker-processes.py")))
+            raw = host["darwin_process_args"](pid)[1]
+        else:
+            raw = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+        command = [os.fsdecode(arg) for arg in raw if arg]
+        binding = owner_binding(state, task, gen, meta["worktree"], [binary, *command[1:]], pid, "cli")
+        entry, session, _ = sample(binding)
+        if session != match[1] or not os.path.samefile(entry, path):
+            continue
+        owned = subprocess.run([sys.executable, str(Path(__file__).with_name("fm-worker-processes.py")),
+                                "owns", str(state / (task + ".meta")), str(pid)], timeout=10)
+        if owned.returncode == 0 and identity(pid) == binding["identity"]:
+            candidates.append(binding)
+    if len(candidates) == 1 and metadata(state, task) == meta and generation(state, task) == gen:
+        return candidates[0]
+    return None
+
+
+def activity_result(verdict, source, gen, failure):
+    if failure:
+        session, turn, category, message = failure
+        return f"unknown {source}\t{gen}:{session}:{turn}\t{category}\t{message}"
+    return verdict + " " + source
+
+
+def classify(state, task, observe=False):
     source = "codex-unverified"
     try:
         gen = generation(state, task)
         path = owner_path(state, task, gen)
         if not path.is_file():
-            return "unknown " + source
+            recovered = running_owner_binding(state, task, gen)
+            if recovered is None:
+                return "unknown " + source
+            try:
+                save_owner(state, task, gen, recovered)
+            except FileExistsError:
+                pass
         source = "codex-rollout"
         binding = decode(path.read_text())
-        if (sys.platform != "linux" or binding["schema"] != 1
-                or binding["version"] not in QUALIFIED_VERSIONS or binding["gen"] != gen
+        if (binding["schema"] != 1
+                or ("endpoint" not in binding and not activity_qualified(binding["version"])) or binding["gen"] != gen
                 or binding.get("source", "cli") not in ("cli", "vscode")):
             raise ValueError("unsupported binding")
+        if "endpoint" in binding:
+            source = "codex-runtime"
+            return private_activity(binding, state, task, gen, observe)
+        failure = []
         entry, session, before = sample(binding)
         with entry.open("rb") as handle:
             info = os.fstat(handle.fileno())
@@ -501,7 +961,12 @@ def classify(state, task):
                 raise ValueError("descriptor replaced")
             for attempt in range(2):
                 try:
-                    verdict = fold(handle, binding, session, binding["version"])
+                    event_types = None if binding["version"] in QUALIFIED_VERSIONS else QUALIFIED_EVENTS
+                    if observe:
+                        failure.clear()
+                        verdict = fold(handle, binding, session, binding["version"], event_types, failure=failure)
+                    else:
+                        verdict = fold(handle, binding, session, binding["version"], event_types)
                     if os.fstat(handle.fileno()).st_size != info.st_size:
                         raise RolloutChanged("rollout changed during read")
                     break
@@ -529,9 +994,93 @@ def classify(state, task):
                 bind(state, task, gen, before[0])
         except (OSError, ValueError, KeyError) as error:
             print("warning: session record failed: " + str(error), file=sys.stderr)
-        return verdict + " " + source
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return activity_result(verdict, source, gen, failure if verdict == "idle" else [])
+    except (OSError, ValueError, EOFError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
         return "unknown " + source
+
+
+def last_turn_complete(rollout, window=4 << 20):
+    """Epoch seconds of the rollout's last task_complete within its tail, or None."""
+    finished = None
+    with open(rollout, "rb") as handle:
+        handle.seek(max(0, os.fstat(handle.fileno()).st_size - window))
+        for raw in handle:
+            if b'"task_complete"' not in raw:
+                continue
+            try:
+                row = json.loads(raw)
+                if row.get("type") == "event_msg" and row["payload"].get("type") == "task_complete":
+                    stamp = row["timestamp"].replace("Z", "+00:00")
+                    finished = dt.datetime.fromisoformat(stamp).timestamp()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return finished
+
+
+def last_turn_end(rollout, window=4 << 20):
+    """Epoch seconds of the rollout's last turn event within its tail when that
+    event ends the turn, or None while a turn is open."""
+    ended = None
+    with open(rollout, "rb") as handle:
+        handle.seek(max(0, os.fstat(handle.fileno()).st_size - window))
+        for raw in handle:
+            if b'"event_msg"' not in raw:
+                continue
+            try:
+                row = json.loads(raw)
+                event = row["payload"].get("type") if row.get("type") == "event_msg" else None
+                if event == "task_started":
+                    ended = None
+                elif event in ("task_complete", "turn_aborted"):
+                    ended = dt.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return ended
+
+
+def primary_turn_end(pid, workspace):
+    """The end of a Codex primary's last turn, read from the one rollout its live
+    process holds open for this workspace. Codex writes task_complete after its
+    Stop hooks, so a turn end here is final even when a Stop hook timed out."""
+    rollout = open_rollout(pid, configured_codex_home(), str(Path(workspace).resolve()), "cli")
+    if rollout is None:
+        return None
+    ended = last_turn_end(rollout)
+    return None if ended is None else int(ended)
+
+
+def turn_backstop(state, failures=False):
+    """Touch ID.turn-ended for live Codex workers whose last completed turn it missed."""
+    for meta in sorted(state.glob("*.meta")):
+        task = meta.name[:-len(".meta")]
+        if not TOKEN.fullmatch(task):
+            continue
+        try:
+            fields = dict(line.split("=", 1) for line in meta.read_text().splitlines() if "=" in line)
+            if (not fields.get("harness", "").startswith("codex") or fields.get("kind") == "secondmate"
+                    or (state / (task + ".parked")).exists()):
+                continue
+            gen = generation(state, task)
+            owner = decode(owner_path(state, task, gen).read_text())
+            os.kill(int(owner["pid"]), 0)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        observation = classify(state, task, observe=failures)
+        if "\t" in observation:
+            print(f"{task}\t{observation}", flush=True)
+        if observation != "idle codex-rollout":
+            continue
+        try:
+            pinned = decode((state / (task + ".codex-session." + gen + ".json")).read_text())
+            finished = last_turn_complete(pinned["rollout"][0])
+            marker = state / (task + ".turn-ended")
+            seen = marker.stat().st_mtime if marker.exists() else 0
+            if finished is None or finished <= seen or generation(state, task) != gen:
+                continue
+            marker.touch()
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+        print(task)
 
 
 def main():
@@ -544,6 +1093,14 @@ def main():
     if sys.argv[1:2] == ["notify-cli"] and len(sys.argv) == 8:
         cli_notify(Path(sys.argv[2]), *sys.argv[3:])
         return
+    if sys.argv[1:2] == ["turn-backstop"] and sys.argv[3:] in ([], ["--failures"]) and len(sys.argv) >= 3:
+        turn_backstop(Path(sys.argv[2]), failures=len(sys.argv) == 4)
+        return
+    if sys.argv[1:2] == ["primary-turn-end"] and len(sys.argv) == 4 and sys.argv[2].isdigit():
+        ended = primary_turn_end(int(sys.argv[2]), sys.argv[3])
+        if ended is not None:
+            print(ended)
+        return
     if len(sys.argv) < 4:
         raise SystemExit("usage: fm-codex-activity.py --help")
     action, state, task, *args = sys.argv[1:]
@@ -552,10 +1109,11 @@ def main():
     state = Path(state)
     if action == "launch" and len(args) >= 3 and TOKEN.fullmatch(args[0]):
         launch(state, task, args[0], args[1], args[2:])
-    elif action == "bind-session" and len(args) == 3:
-        bind_open_session(state, task, args[0], str(Path(args[1]).resolve()), int(args[2]))
-    elif action == "classify" and not args:
-        print(classify(state, task))
+    elif action == "bind-session" and (len(args) == 3 or (len(args) == 4 and args[3] in ("cli", "vscode"))):
+        bind_open_session(state, task, args[0], str(Path(args[1]).resolve()), int(args[2]),
+                          source=args[3] if len(args) == 4 else "cli")
+    elif action in ("classify", "observe") and not args:
+        print(classify(state, task, observe=action == "observe"))
     else:
         raise ValueError("usage: fm-codex-activity.py launch STATE ID GEN WORKSPACE CODEX [ARGS...] | classify STATE ID")
 

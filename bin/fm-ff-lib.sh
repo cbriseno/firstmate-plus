@@ -382,6 +382,30 @@ live_secondmate_meta_records() {
 FF_STATUS=""
 FF_INSTR=""
 ff_target() {
+  ff_target_git "$@"
+  local target=$1 label=$2 output
+  if [ -n "${6:-}" ] && { [ "$FF_STATUS" = updated ] || [ "$FF_STATUS" = current ]; } \
+    && [ -f "$target/bin/fm-config-defaults.py" ]; then
+    if ! output=$(python3 -I "$target/bin/fm-config-defaults.py" "$target" "$target/config" 2>&1) \
+      && [[ "$output" != *FACTORY_DEFAULTS:* ]]; then
+      output="FACTORY_DEFAULTS: could not run the factory configuration applicator"
+    fi
+    fm_factory_defaults_diagnostics "$label" "$output"
+  fi
+}
+
+# Keep factory diagnostics visible across the command substitutions used by
+# local and remote sync, while leaving their success lines machine-readable.
+fm_factory_defaults_diagnostics() {
+  local label=$1 output=$2 line
+  while IFS= read -r line; do
+    case "$line" in
+      FACTORY_DEFAULTS:*) printf 'FACTORY_DEFAULTS: %s:%s\n' "$label" "${line#FACTORY_DEFAULTS:}" >&2 ;;
+    esac
+  done <<< "$output"
+}
+
+ff_target_git() {
   local dir=$1 label=$2 base_mode=$3 allow_detached=${4:-no} ignore_seed_marker=${5:-no}
   local secondmate_id=${6:-} reconciliation_state=${7:-} recover_primary=${8:-no}
   FF_REASON=""
@@ -554,9 +578,6 @@ process_secondmate() {
   FF_SEEN_HOMES="$FF_SEEN_HOMES $home_real"
 
   ff_target "$home_real" "secondmate $id" "$base_mode" yes yes "$id" "${FM_STATE_OVERRIDE:-$FM_HOME/state}"
-  if { [ "$FF_STATUS" = "updated" ] || [ "$FF_STATUS" = "current" ]; } && [ -f "$home_real/bin/fm_nudge.py" ]; then
-    FM_HOME="$home_real" FM_STATE_OVERRIDE="$home_real/state" FM_DATA_OVERRIDE="$home_real/data" python3 "$home_real/bin/fm_nudge.py" import-legacy
-  fi
   if [ -n "$window" ] && { [ "$FF_STATUS" = "updated" ] || [ "$FF_STATUS" = "current" ]; } \
     && type fm_ff_after_secondmate_settled >/dev/null 2>&1; then
     fm_ff_after_secondmate_settled "$id" "$home_real" "$window" "$FF_STATUS" "$FF_INSTR"

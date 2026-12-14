@@ -165,15 +165,15 @@ pass 'workers get a recovery prompt before a bare terminal failure can change st
 
 # A worker may not give up on one failed path: blocked needs two distinct routes it tried.
 export FM_TASK_ID=giveup
-for bare in '' 'adb por usb' 'adb por wifi; adb por wifi'; do
+for bare in '' 'adb por cable' 'adb por wifi; adb por wifi'; do
   OUT=$(publish_status giveup blocked 'sin conexion al telefono' --tried "$bare" 2>&1) \
     && fail "blocked with tried '$bare' was accepted"
   assert_contains "$OUT" 'at least two distinct routes' 'blocked refusal gave no guidance'
 done
 OUT=$(publish_status giveup blocked 'sin conexion al telefono' 2>&1) && fail 'blocked without --tried was accepted'
 [ ! -e "$TASK_HOME/state/giveup.status" ] || fail 'a refused blocked changed the status'
-publish_status giveup blocked 'sin conexion al telefono' --tried 'adb por usb; adb por wifi local'
-assert_grep 'tried: adb por usb; adb por wifi local' "$TASK_HOME/state/giveup.status" 'tried routes were not recorded'
+publish_status giveup blocked 'sin conexion al telefono' --tried 'adb por cable; adb por wifi local'
+assert_grep 'tried: adb por cable; adb por wifi local' "$TASK_HOME/state/giveup.status" 'tried routes were not recorded'
 unset FM_TASK_ID
 publish_status firstmate-own blocked 'daemon error without a worker environment'
 pass 'a worker blocked report needs two distinct tried routes; firstmate own use is exempt'
@@ -202,11 +202,43 @@ pass 'decisions and terminal statuses queue immediately; progress and pauses sta
 
 # Use the live status fold and wake queue: acknowledgement alone cannot settle
 # a decision or failure, but its resolved record must clear the deadline.
+# The reminder cap defaults to the period: these cases check recurrence, and
+# tests/fm-wake-queue-retire.test.sh owns the backoff between reminders.
 run_obligation_status_tick() {
+  local interval=${FM_OBLIGATION_SECONDS:-900}
   FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" FM_DATA_OVERRIDE="$TASK_HOME/data" \
-    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_OBLIGATION_SECONDS="${FM_OBLIGATION_SECONDS:-900}" FM_DIAGNOSTICS=0 \
+    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_OBLIGATION_SECONDS="$interval" \
+    FM_OBLIGATION_MAX_SECONDS="${FM_OBLIGATION_MAX_SECONDS:-$interval}" FM_DIAGNOSTICS=0 \
     bash -c '. "$1"; wake() { printf "%s\n" "$1"; }; if [ "${FM_TEST_HELD:-0}" = 1 ]; then task_captain_call_open() { return 0; }; fi; if declare -F obligation_status_tick >/dev/null; then obligation_status_tick; fi' _ "$ROOT/bin/fm-watch.sh"
 }
+# A delivered blocker that remains open must recur before a ten-minute stall.
+printf 'kind=host\n' > "$TASK_HOME/state/default-deadline.meta"
+printf 'blocked: firstmate action required\n' > "$TASK_HOME/state/default-deadline.status"
+old=$(( $(date +%s) - 601 ))
+printf '%s\n%s\nblocked\n' "$old" "$old" > "$TASK_HOME/state/.obligation-status-default-deadline"
+# shellcheck disable=SC2016 # The child shell expands its positional arguments.
+OUT=$(env -u FM_OBLIGATION_SECONDS FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" \
+  FM_DATA_OVERRIDE="$TASK_HOME/data" FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_DIAGNOSTICS=0 \
+  bash -c '. "$1"; wake() { printf "%s\n" "$1"; }; obligation_status_tick' _ "$ROOT/bin/fm-watch.sh") || fail 'default deadline check failed'
+assert_contains "$OUT" 'still unattended for' 'default deadline left an acknowledged blocker silent for ten minutes'
+rm -f -- "$TASK_HOME/state/default-deadline.meta" "$TASK_HOME/state/default-deadline.status" "$TASK_HOME/state/.obligation-status-default-deadline"
+pass 'the default deadline repeats an unattended blocker before ten minutes'
+
+# Close bookkeeping for a task whose record is gone is retired; a live task keeps its own.
+printf 'kind=host\n' > "$TASK_HOME/state/close-live.meta"
+for marker in .worker-close-close-gone .worker-close-refused-close-gone .worker-idle-close-gone .worker-kept-close-gone \
+  .worker-close-close-live .worker-close-refused-close-live; do
+  : > "$TASK_HOME/state/$marker"
+done
+run_obligation_status_tick >/dev/null || fail 'obligation tick failed while retiring close markers'
+for marker in .worker-close-close-gone .worker-close-refused-close-gone .worker-idle-close-gone .worker-kept-close-gone; do
+  [ ! -e "$TASK_HOME/state/$marker" ] || fail "$marker outlived its task record"
+done
+[ -e "$TASK_HOME/state/.worker-close-close-live" ] && [ -e "$TASK_HOME/state/.worker-close-refused-close-live" ] \
+  || fail 'a live task lost its close bookkeeping'
+rm -f -- "$TASK_HOME/state/close-live.meta" "$TASK_HOME/state/.worker-close-close-live" "$TASK_HOME/state/.worker-close-refused-close-live"
+pass 'close bookkeeping of a task without a record is retired'
+
 for event in blocked needs-decision failed; do
   id="obligation-$event"
   printf 'kind=host\n' > "$TASK_HOME/state/$id.meta"
@@ -237,6 +269,48 @@ OUT=$(FM_TEST_HELD=1 FM_OBLIGATION_SECONDS=1 run_obligation_status_tick) || fail
 rm -f -- "$TASK_HOME/state/held-case.meta"
 pass 'a decision already held for a human answer does not recur as unattended'
 
+# The call can live on a separate captain row. Its explicit origin must match
+# the reporting worker, and another outstanding decision still needs attention.
+cat >> "$TASK_HOME/data/backlog.md" <<'BACKLOG'
+
+## In flight
+
+- [ ] decision-owner - Awaiting an answer (repo: fixture) (kind: host)
+- [ ] separate-call - Decide on compatibility (repo: fixture) (kind: captain) (hold: Waiting for the captain.) (hold-kind: captain)
+  Captain hold origin: decision-owner
+BACKLOG
+printf 'kind=host\n' > "$TASK_HOME/state/decision-owner.meta"
+printf 'needs-decision [key=separate-call]: waiting for the captain\n' > "$TASK_HOME/state/decision-owner.status"
+run_obligation_status_tick >/dev/null || fail 'linked decision tick failed'
+[ ! -e "$TASK_HOME/state/.obligation-status-decision-owner" ] || fail 'assigned captain call generated a worker reminder'
+FM_HOME="$TASK_HOME" bash "$ROOT/bin/fm-captain-hold.sh" open separate-call --origin other-worker &&
+  fail 'a different worker claimed the decision'
+printf 'needs-decision [key=independent]: another open question\n' >> "$TASK_HOME/state/decision-owner.status"
+run_obligation_status_tick >/dev/null || fail 'second decision tick failed'
+[ -s "$TASK_HOME/state/.obligation-status-decision-owner" ] || fail 'separate open question was hidden'
+rm -f -- "$TASK_HOME/state/decision-owner.meta"
+pass 'a captain call covers only the decisions assigned to it by its originating worker'
+
+printf '\n## Queued\n- [ ] parked-board - Board waiting (repo: fixture)\n' >> "$TASK_HOME/data/backlog.md"
+printf 'kind=host\n' > "$TASK_HOME/state/parked-board.meta"
+publish_status parked-board needs-decision 'waiting for the board'
+FM_HOME="$TASK_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" hold parked-board --kind parked --reason 'Waiting for a response' >/dev/null
+FM_OBLIGATION_SECONDS=1 run_obligation_status_tick >/dev/null
+sleep 2
+OUT=$(FM_OBLIGATION_SECONDS=1 run_obligation_status_tick) || fail 'parked board check failed'
+[ -z "$OUT" ] && [ ! -e "$TASK_HOME/state/.obligation-status-parked-board" ] || fail 'parked board repeated an unchanged status'
+count=$(wc -l < "$TASK_HOME/state/.wake-queue")
+publish_status parked-board blocked 'a new issue requires attention'
+[ "$(wc -l < "$TASK_HOME/state/.wake-queue")" -gt "$count" ] || fail 'new event was not delivered while parked'
+FM_OBLIGATION_SECONDS=1 run_obligation_status_tick >/dev/null
+sleep 2
+OUT=$(FM_OBLIGATION_SECONDS=1 run_obligation_status_tick) || fail 'new issue check failed'
+assert_contains "$OUT" 'a new issue requires attention' 'new issue did not retain its reminder'
+reminder=$(awk -F '\t' '$4 == "obligation:status-parked-board" {print $5}' "$TASK_HOME/state/.wake-queue")
+assert_contains "$reminder" 'a new issue requires attention' 'new issue reminder did not enter the wake queue'
+rm -f -- "$TASK_HOME/state/parked-board.meta"
+pass 'a parked board suppresses unchanged reminders while new events remain actionable'
+
 mkdir -p "$TASK_HOME/data/relay-case"
 printf 'kind=host\nbusy_gen=gen1\nsessions_file=%s\n' "$TASK_HOME/data/relay-case/sessions.jsonl" > "$TASK_HOME/state/relay-case.meta"
 printf 'working: handoff requested\n' > "$TASK_HOME/state/relay-case.status"
@@ -255,7 +329,7 @@ printf 'kind=host\n' > "$TASK_HOME/state/dead-case.meta"
 printf 'working: investigating\n' > "$TASK_HOME/state/dead-case.status"
 run_dead_obligation() {
   FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" FM_DATA_OVERRIDE="$TASK_HOME/data" \
-    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_OBLIGATION_SECONDS=1 FM_DIAGNOSTICS=0 \
+    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_OBLIGATION_SECONDS=1 FM_OBLIGATION_MAX_SECONDS=1 FM_DIAGNOSTICS=0 \
     bash -c '. "$1"; fm_busy_current_gen() { return 1; }; wake() { printf "%s\n" "$1"; }; wedge_dead_record fixture "$STATE/dead-since" stale 10 hash dead-case "$2"' _ "$ROOT/bin/fm-watch.sh" "$1"
 }
 OUT=$(run_dead_obligation dead) || fail "first dead-worker check failed: $OUT"
@@ -271,7 +345,7 @@ pass 'a dead worker resurfaces until its endpoint recovers'
 printf '100' > "$TASK_HOME/state/.paused-resumed-fixture"
 run_pause_obligation() {
   FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" FM_DATA_OVERRIDE="$TASK_HOME/data" \
-    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_OBLIGATION_SECONDS=1 FM_DIAGNOSTICS=0 \
+    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_OBLIGATION_SECONDS=1 FM_OBLIGATION_MAX_SECONDS=1 FM_DIAGNOSTICS=0 \
     bash -c '. "$1"; wake() { printf "%s\n" "$1"; }; paused_until_resume fixture pause-case "$2"' _ "$ROOT/bin/fm-watch.sh" "$1"
 }
 pause_line='paused [at=100]: waiting until 2020-01-01T00:00Z'
@@ -301,22 +375,29 @@ run_pause_obligation 'working: resumed' >/dev/null
 pass 'an expired declared wait resurfaces until the task resumes'
 
 # The parked record is a snapshot; a later undated status is authoritative.
-printf 'window=fixture\npark_wait=%s\n' "$pause_line" > "$TASK_HOME/state/pause-case.parked"
-printf '%s\n%s\n' "$pause_line" 'paused [key=pausa-capitan] [at=101]: waiting for the captain' > "$TASK_HOME/state/pause-case.status"
-printf '100' > "$TASK_HOME/state/.paused-resumed-fixture"
-parked_loop=$(awk '$0 == "  for parked in \"$STATE\"/*.parked; do" { on=1 } on { print } on && $0 == "  done" { exit }' "$ROOT/bin/fm-watch.sh")
-[ -n "$parked_loop" ] || fail 'parked worker watcher loop was not found'
-run_parked_loop() {
-  FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" FM_DATA_OVERRIDE="$TASK_HOME/data" \
-    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_OBLIGATION_SECONDS=1 FM_DIAGNOSTICS=0 \
-    bash -c '. "$1"; wake() { printf "%s\n" "$1"; }; eval "$2"' _ "$ROOT/bin/fm-watch.sh" "$parked_loop"
-}
-run_parked_loop >/dev/null
-sleep 2
-OUT=$(run_parked_loop) || fail "current parked wait check failed: $OUT"
-[ -z "$OUT" ] && [ ! -e "$TASK_HOME/state/.obligation-pause-pause-case" ] \
-  || fail 'old parked snapshot overrode a newer undated pause'
-rm -f -- "$TASK_HOME/state/pause-case.parked" "$TASK_HOME/state/pause-case.status"
+# Exercise the watcher's actual poll rather than extracting its source code.
+(
+  parked_home="$TMP_ROOT/parked-watch"
+  mkdir -p "$parked_home/state" "$parked_home/config" "$parked_home/data"
+  printf 'window=fixture\npark_wait=%s\n' "$pause_line" > "$parked_home/state/pause-case.parked"
+  printf '%s\n%s\n' "$pause_line" 'paused [key=pausa-capitan] [at=101]: waiting for the captain' > "$parked_home/state/pause-case.status"
+  printf '100' > "$parked_home/state/.paused-resumed-fixture"
+  PATH="$FAKEBIN:$PATH" FM_HOME="$parked_home" FM_STATE_OVERRIDE="$parked_home/state" \
+    FM_DATA_OVERRIDE="$parked_home/data" FM_CONFIG_OVERRIDE="$parked_home/config" \
+    FM_OBLIGATION_SECONDS=1 FM_DIAGNOSTICS=0 FM_BUDGETS=0 FM_POLL=1 FM_CHECK_INTERVAL=999999 \
+    FM_HEARTBEAT=600 bash "$ROOT/bin/fm-watch.sh" > "$parked_home/watch.out" 2>&1 &
+  parked_pid=$!
+  trap 'kill -TERM "$parked_pid" 2>/dev/null || true; wait "$parked_pid" 2>/dev/null || true' EXIT
+  beat="$parked_home/state/.last-watcher-beat"
+  i=0
+  while [ "$i" -lt 600 ] && ! grep -Eq "^$parked_pid:[1-9][0-9]*$" "$beat" 2>/dev/null; do
+    kill -0 "$parked_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -Eq "^$parked_pid:[1-9][0-9]*$" "$beat" || fail "parked watcher did not complete a poll: $(cat "$parked_home/watch.out")"
+  [ ! -e "$parked_home/state/.obligation-pause-pause-case" ] || fail 'old parked snapshot overrode a newer undated pause'
+)
 pass 'a new undated pause supersedes the parked snapshot deadline'
 
 # A later captain-ordered backlog hold supersedes the parked worker's old
@@ -359,11 +440,29 @@ FM_OBLIGATION_SECONDS=1 run_obligation_status_tick >/dev/null
 printf 'improved result\n' > "$TASK_HOME/data/progress-case/work/result.txt"
 OUT=$(FM_OBLIGATION_SECONDS=1 run_obligation_status_tick) || fail "progress check failed: $OUT"
 [ -z "$OUT" ] || fail "deliverable progress was treated as a stall: $OUT"
+! grep -F 'progress-case: no observable deliverable progress' "$TASK_HOME/state/.watch-triage.log" >/dev/null 2>&1 \
+  || fail 'changed deliverable was recorded as a stall'
 sleep 2
 printf 'working: activity without result\n' >> "$TASK_HOME/state/progress-case.status"
 printf 'activity only\n' > "$TASK_HOME/data/progress-case/work/activity.log"
 OUT=$(FM_OBLIGATION_SECONDS=1 run_obligation_status_tick) || fail "no-progress check failed: $OUT"
-assert_contains "$OUT" 'no observable deliverable progress' 'activity without deliverable progress was not surfaced'
+[ -z "$OUT" ] || fail "routine progress observation woke Firstmate: $OUT"
+assert_contains "$(cat "$TASK_HOME/state/.watch-triage.log")" 'progress-case: no observable deliverable progress' \
+  'activity without deliverable progress was not recorded for the routine batch'
+printf 'park_phase=stopping\n' > "$TASK_HOME/state/progress-case.parked"
+printf 'resolved [key=unrelated]: answer recorded\n' >> "$TASK_HOME/state/progress-case.status"
+run_obligation_status_tick >/dev/null
+[ -e "$TASK_HOME/state/.obligation-progress-progress-case" ] || fail 'incomplete parking suppressed a progress obligation'
+printf 'park_phase=parked\n' >> "$TASK_HOME/state/progress-case.parked"
+run_obligation_status_tick >/dev/null
+[ ! -e "$TASK_HOME/state/.obligation-progress-progress-case" ] || fail 'confirmed parking retained a stale progress obligation'
+printf 'needs-decision [key=still-open]: choose a route\n' >> "$TASK_HOME/state/progress-case.status"
+run_obligation_status_tick >/dev/null
+[ -e "$TASK_HOME/state/.obligation-status-progress-case" ] || fail 'confirmed parking suppressed an open decision'
+rm -f -- "$TASK_HOME/state/progress-case.parked"
+printf 'resolved [key=still-open]: route chosen\n' >> "$TASK_HOME/state/progress-case.status"
+run_obligation_status_tick >/dev/null
+[ -e "$TASK_HOME/state/.obligation-progress-progress-case" ] || fail 'removing the park receipt did not restore progress monitoring'
 printf '{"presentation":{"phase":"implementation","progress":{"steps":[{"label":"Work","state":"active"}]}}}\n' > "$TASK_HOME/data/progress-case/presentation.json"
 before=$(wc -l < "$TASK_HOME/state/.wake-queue")
 run_obligation_status_tick >/dev/null
@@ -381,14 +480,20 @@ pass 'deliverable changes reset no-progress while status activity does not, and 
 # Detection is unchanged; inject its verified-idle verdict and drive the real
 # close policy and teardown against the same disposable host fixture.
 run_completion_tick() {
+  # This fixture drives one tick without a live supervision loop.
   FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" \
     FM_DATA_OVERRIDE="$TASK_HOME/data" FM_CONFIG_OVERRIDE="$TASK_HOME/config" \
-    HOME="$TASK_HOME/user-home" PATH="$FAKEBIN:$PATH" FM_TEST_ACTIVITY="${1:-idle fixture}" bash -c '
+    FM_TEARDOWN_GUARD_DONE=1 HOME="$TASK_HOME/user-home" PATH="$FAKEBIN:$PATH" FM_TEST_ACTIVITY="${1:-idle fixture}" bash -c '
       . "$1"
+      completion_clock=$2
+      if [ -n "$completion_clock" ]; then
+        fm_platform_epoch() { printf "%s\n" "$completion_clock"; }
+        fm_epoch_seconds_to() { printf -v "$1" "%s" "$completion_clock"; }
+      fi
       fm_busy_classify_meta() { printf "%s" "$FM_TEST_ACTIVITY"; }
       wake() { printf "%s\n" "$1"; }
       worker_completion_tick
-    ' _ "$ROOT/bin/fm-watch.sh"
+    ' _ "$ROOT/bin/fm-watch.sh" "${2:-}"
 }
 run_brief auto-close --host --path "$TARGET" >/dev/null
 python3 - "$TASK_HOME/data/auto-close/brief.md" <<'PY'
@@ -416,28 +521,20 @@ p = pathlib.Path(sys.argv[1])
 p.write_text(p.read_text().replace('{TASK}', 'Finish host work.').replace('{FIRSTMATE_SPEC}', 'Close safely.').replace('{CAPTAIN_REQUIREMENTS}', '1. Fixture requirement.'))
 PY
 OUT=$(FM_MODEL_CATEGORY_OVERRIDE=1 fm_test_run_spawn "$TASK_HOME" "$TASK_HOME/data/close-report/work" "$FAKEBIN" close-report --host --harness 'printf fixture' --backend tmux) || fail "report fixture spawn failed: $OUT"
-printf 'report\n' > "$TASK_HOME/data/close-report/report.md"
+# The watcher must retain work when ordinary teardown refuses its scratch path.
+touch "$TASK_HOME/data/close-report/work/.git"
 publish_status close-report 'done' verified
-OUT=$(FM_OBLIGATION_SECONDS=9999 run_completion_tick) || fail "first close check failed: $OUT"
-assert_contains "$OUT" 'no nonempty HTML report' 'first refusal names the missing report'
-assert_contains "$OUT" 'deliver the HTML report' 'first refusal names the next step'
-python3 - "$TASK_HOME/state/.worker-close-close-report" <<'PY'
-import os, sys, time
-os.utime(sys.argv[1], (time.time() - 301, time.time() - 301))
-PY
-OUT=$(FM_OBLIGATION_SECONDS=9999 run_completion_tick) || fail "second close check failed: $OUT"
+# Advance the watcher clock across the retry interval and the saved deadline.
+close_clock=$(date +%s)
+OUT=$(FM_OBLIGATION_SECONDS=9999 run_completion_tick '' "$close_clock") || fail "first close check failed: $OUT"
+assert_contains "$OUT" 'host task scratch path is unsafe' 'first refusal names the unsafe scratch path'
+OUT=$(FM_OBLIGATION_SECONDS=9999 run_completion_tick '' "$((close_clock + 600))") || fail "second close check failed: $OUT"
 [ -z "$OUT" ] || fail "unchanged close refusal repeated early: $OUT"
 [ -e "$TASK_HOME/state/close-report.meta" ] && [ -d "$TASK_HOME/data/close-report/work" ] || fail 'refused close discarded work'
-python3 - "$TASK_HOME/state/.obligation-close-close-report" "$TASK_HOME/state/.worker-close-close-report" <<'PY'
-import os, pathlib, sys, time
-p = pathlib.Path(sys.argv[1]); lines = p.read_text().splitlines(); lines[:2] = [str(int(time.time()) - 10000)] * 2
-p.write_text('\n'.join(lines) + '\n')
-os.utime(sys.argv[2], (time.time() - 301, time.time() - 301))
-PY
-OUT=$(FM_OBLIGATION_SECONDS=9999 run_completion_tick) || fail "overdue close check failed: $OUT"
+OUT=$(FM_OBLIGATION_SECONDS=9999 run_completion_tick '' "$((close_clock + 10000))") || fail "overdue close check failed: $OUT"
 assert_contains "$OUT" 'still unattended for' 'unchanged refusal resurfaces after the deadline'
 [ -e "$TASK_HOME/state/close-report.meta" ] && [ -d "$TASK_HOME/data/close-report/work" ] || fail 'overdue refusal discarded work'
-pass 'a missing report is explained once and resurfaces only at the obligation deadline'
+pass 'a refused close is explained once and resurfaces only at the obligation deadline'
 
 # A synthetic pool record points both tasks at one ordinary fixture repository;
 # no worktree-provider or pool lifecycle command is run.
@@ -448,23 +545,14 @@ printf '{"worktrees":[]}\n' > "$TMP_ROOT/owner-pool/treehouse-state.json"
 printf 'window=firstmate:fm-owner-a\nendpoint_task_id=owner-a\nworktree=%s\nproject=%s\nkind=scout\n' "$OWNER_REPO" "$OWNER_REPO" > "$TASK_HOME/state/owner-a.meta"
 printf 'worktree=%s\nkind=scout\n' "$OWNER_REPO" > "$TASK_HOME/state/owner-b.meta"
 printf 'done: finished\n' > "$TASK_HOME/state/owner-a.status"
-OUT=$(FM_OBLIGATION_SECONDS=900 run_completion_tick) || fail "owner collision check failed: $OUT"
+close_clock=$(date +%s)
+OUT=$(FM_OBLIGATION_SECONDS=900 run_completion_tick '' "$close_clock") || fail "owner collision check failed: $OUT"
 assert_contains "$OUT" "also task owner-b's recorded worktree" 'owner collision reason'
 assert_contains "$OUT" 'Reconcile whichever record is wrong' 'owner collision next step'
-python3 - "$TASK_HOME/state/.worker-close-owner-a" <<'PY'
-import os, sys, time
-os.utime(sys.argv[1], (time.time() - 301, time.time() - 301))
-PY
-OUT=$(FM_OBLIGATION_SECONDS=900 run_completion_tick) || fail "repeat owner check failed: $OUT"
+OUT=$(FM_OBLIGATION_SECONDS=900 run_completion_tick '' "$((close_clock + 600))") || fail "repeat owner check failed: $OUT"
 case "$OUT" in *'owner-a'*) fail "unchanged owner collision repeated early: $OUT" ;; esac
 [ -f "$TASK_HOME/state/owner-a.meta" ] && [ -f "$TASK_HOME/state/owner-b.meta" ] && [ -d "$OWNER_REPO" ] || fail 'owner collision discarded work'
-python3 - "$TASK_HOME/state/.obligation-close-owner-a" "$TASK_HOME/state/.worker-close-owner-a" <<'PY'
-import os, pathlib, sys, time
-p = pathlib.Path(sys.argv[1]); lines = p.read_text().splitlines(); lines[:2] = [str(int(time.time()) - 901)] * 2
-p.write_text('\n'.join(lines) + '\n')
-os.utime(sys.argv[2], (time.time() - 301, time.time() - 301))
-PY
-OUT=$(FM_OBLIGATION_SECONDS=900 run_completion_tick) || fail "overdue owner collision check failed: $OUT"
+OUT=$(FM_OBLIGATION_SECONDS=900 run_completion_tick '' "$((close_clock + 901))") || fail "overdue owner collision check failed: $OUT"
 assert_contains "$OUT" 'still unattended for' 'owner collision did not resurface at its deadline'
 [ -f "$TASK_HOME/state/owner-a.meta" ] && [ -f "$TASK_HOME/state/owner-b.meta" ] && [ -d "$OWNER_REPO" ] || fail 'overdue collision discarded work'
 rm -f -- "$TASK_HOME/state/owner-a.meta" "$TASK_HOME/state/owner-b.meta"
@@ -595,7 +683,7 @@ bin_dir = lab / 'bin'
 state, data = lab / 'state', lab / 'data' / 'worker'
 for path in (bin_dir, state, data, lab / 'config'):
     path.mkdir(parents=True, exist_ok=True)
-for name in ('fm-worker-relay.py', 'fm-redact-log.py'):
+for name in ('fm-worker-relay.py', 'fm_relay_config.py', 'fm_config_defaults.py', 'fm-redact-log.py'):
     shutil.copy(root / 'bin' / name, bin_dir / name)
 for name, body in {
     'fm-send.sh': 'printf requested >> "$FM_HOME/requests"',
@@ -611,7 +699,7 @@ assert 'checker missing' in missing
 checker.write_text('import json,os; print(json.dumps({"schema":"relay-lite.check.v1","role":"worker","harness":"codex","state":"below","threshold_tokens":int(os.environ["RELAY_LIMIT"])}))')
 for limit, expected in [('0', 'worker thresholds disabled'), ('100', 'ready for requested model')]:
     result = subprocess.check_output(status_args, env=dict(os.environ, FM_RELAY_CHECK=str(checker), RELAY_LIMIT=limit), text=True)
-    assert expected in result and 'fm-extension install' in result
+    assert expected in result
 checker.write_text('import json,os; print(json.dumps({"schema":"relay-lite.check.v1","state":os.environ.get("RELAY_STATE","reached")}))')
 (lab / 'config/relay-lite.json').write_text('{}')
 (data / 'sessions.jsonl').write_text(json.dumps({'status':'active','session':'old-session'})+'\n')
@@ -652,7 +740,8 @@ result=state/'worker.relay-result'
 wait(result, 'replacement launched')
 assert 'replacement launched' in result.read_text()
 control=(data/'relay-control-launch1.log').read_text()
-assert '--note-file\n'+str(note) in control
+assert '--relay-generation\nlaunch1\n' in control
+assert note.read_text() == 'Finished ONCE. Continue pending inbox; never repeat ONCE.'
 assert '--harness\ncodex\n--model\nchosen\n--effort\nhigh' in control
 result.unlink()
 run()

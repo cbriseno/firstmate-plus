@@ -51,23 +51,15 @@ export FM_GATE_REFUSE_BYPASS=1
 # FM_TEST_HARNESS harness pin). Normal primary launches do not arm it, so a
 # leaked harness pin alone stays inert outside a suite.
 export FM_TEST_SEAM=1
-
 # Clear the task-worker marker bin/fm-spawn.sh exports into ship and scout
 # panes. This suite builds git-init fixture repositories whose primary checkout
 # it runs a copied bin/fm-test-run.sh in, and that runner refuses the primary
 # under the marker. A case that verifies the refusal sets FM_TASK_ID itself.
 unset FM_TASK_ID
-
-# Clear the tasks-axi env overrides. An operator shell exports TASKS_AXI_FILE
-# (and may export TASKS_AXI_BACKEND) at its real home's backlog, and tasks-axi
-# resolves that env AHEAD of the .tasks.toml a fixture copies, so a suite that
-# seeds a temp home with bare `tasks-axi` would silently write the operator's
-# live backlog instead - tests/fm-public-followup.test.sh did exactly that. Every
-# fixture addresses its own data/backlog.md through its copied .tasks.toml, an
-# explicit --file, or bin/fm-tasks-axi.sh; a case that verifies the wrapper
-# against an ambient override sets TASKS_AXI_FILE itself.
-unset TASKS_AXI_FILE TASKS_AXI_BACKEND
-
+# A worker pane also exports its live home's state, data and config paths and
+# its task scratch. A fixture that sets only FM_HOME would read and write that
+# live home through them, so every suite starts without them.
+unset FM_STATE_OVERRIDE FM_DATA_OVERRIDE FM_CONFIG_OVERRIDE FM_TASK_INBOX FM_TASK_WORK FM_WORKER_PROCESS_SCOPE
 
 # Write the tracked default backlog configuration into a fixture home. Never copy
 # "$ROOT/.tasks.toml": an operator's primary checkout keeps a gitignored override
@@ -311,6 +303,15 @@ fm_test_tmpdir() {
 FM_TEST_TMPDIR=$(fm_test_tmpdir) || fm_test_setup_failed 'no usable temporary directory'
 
 FM_TEST_CLEANUP_DIRS=()
+if [ -z "${FM_TEST_HOME_SCOPE:-}" ]; then
+  # Direct execution uses the same home-selection rules as a runner attempt.
+  # shellcheck source=tests/fm-test-home.sh
+  . "$ROOT/tests/fm-test-home.sh"
+  FM_TEST_DIRECT_SCOPE=$(mktemp -d "$FM_TEST_TMPDIR/fm-test-home.XXXXXX") ||
+    fm_test_setup_failed 'cannot create an isolated home'
+  fm_test_home_init "$ROOT" "$FM_TEST_DIRECT_SCOPE" ||
+    fm_test_setup_failed 'cannot initialize the isolated home'
+fi
 FM_TEST_CLEANUP_REGISTRY=$(mktemp "$FM_TEST_TMPDIR/.fm-test-cleanup.$$.XXXXXX") ||
   fm_test_setup_failed "cannot create the cleanup registry in $FM_TEST_TMPDIR"
 
@@ -501,6 +502,9 @@ fm_test_cleanup() {
     done < "$FM_TEST_CLEANUP_REGISTRY"
     rm -f "$FM_TEST_CLEANUP_REGISTRY"
   fi
+  if [ -n "${FM_TEST_DIRECT_SCOPE:-}" ]; then
+    fm_test_remove_tree "$FM_TEST_DIRECT_SCOPE"
+  fi
 }
 
 fm_test_tmproot() {
@@ -521,20 +525,37 @@ fm_test_tmproot() {
   return 1
 }
 
-trap fm_test_cleanup EXIT
+fm_test_exit() {
+  local rc=$1
+  if [ -n "${FM_TEST_DIRECT_SCOPE:-}" ] && [ -s "$FM_TEST_HOME_VIOLATION" ]; then
+    cat "$FM_TEST_HOME_VIOLATION" >&2
+    rc=1
+  fi
+  fm_test_cleanup
+  exit "$rc"
+}
+
+trap 'fm_test_exit "$?"' EXIT
 trap 'fm_test_cleanup; exit 130' INT
 trap 'fm_test_cleanup; exit 143' TERM
 trap 'fm_test_cleanup; exit 129' HUP
 trap 'fm_test_cleanup; exit 131' QUIT
 
-# Keep the suite's hook and startup timings out of the operator's diagnostic
-# log (bin/fm-diag.sh) while still exercising the recording path.
-FM_DIAGNOSTICS_HOME=$(fm_test_tmproot fm-test-diagnostics) ||
-  fm_test_setup_failed "cannot create the diagnostics fixture root"
-export FM_DIAGNOSTICS_HOME
 # Watcher fixtures must not receive behavior-budget alarms computed from the
 # suite's own timings; tests/fm-budgets.test.sh opts back in.
 export FM_BUDGETS=0
+# Tests drive completion passes back to back.
+export FM_WORKER_COMPLETION_REST_SECS=0
+# A suite's own fixture runners never lend suites to a remote test host
+# (bin/fm-test-remote.sh); a suite that tests that path turns it back on.
+export FM_TEST_REMOTE=0
+# A suite's fixtures never join the machine's resource governor pool or read
+# the operator's usage profile (bin/fm-governor.py); tests/fm-governor.test.sh
+# sets its own profile and pool.
+export FM_USAGE_PROFILE=off
+# Watcher fixtures must never start the real disk cleanup over the host's
+# temporary directories; tests/fm-cleanup.test.sh drives it with its own roots.
+export FM_CLEANUP_AUTO=0
 
 # fm_test_reap_orphans: best-effort sweep for fixture roots left behind by a
 # prior run that was killed hard enough to skip the traps above (e.g. a
@@ -1010,6 +1031,14 @@ fm_write_meta() {
   for kv in "$@"; do
     printf '%s\n' "$kv" >> "$file"
   done
+}
+
+fm_test_promotion_authority() {  # <fixture-home> <task-id>
+  local fixture_home=$1 task=$2 source scope='Ship the fix established by the investigation.'
+  source=$(printf '%s' "$scope" | FM_HOME="$fixture_home" FM_STATE_OVERRIDE="$fixture_home/state" FM_DATA_OVERRIDE="$fixture_home/data" \
+    bash "$ROOT/bin/fm-brief.sh" --record-source "$task" captain fixture/captain-decision) || return
+  printf '%s' "$scope" | FM_HOME="$fixture_home" FM_STATE_OVERRIDE="$fixture_home/state" FM_DATA_OVERRIDE="$fixture_home/data" \
+    bash "$ROOT/bin/fm-brief.sh" --authorize "$task" promotion "$source"
 }
 
 # fm_write_secondmate_meta <file> <home> [window] [projects] [harness]: write the

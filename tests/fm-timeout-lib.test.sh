@@ -186,6 +186,7 @@ test_a_signal_to_the_bounding_process_reaches_the_command() {
   # shellcheck disable=SC2016
   (
     . "$ROOT/bin/fm-timeout-lib.sh"
+    # shellcheck disable=SC2030 # The perl-only PATH is meant to stay inside this subshell.
     PATH=$PERL_ONLY
     fm_exec_timed 60 30 bash -c '
       trap "echo forwarded > \"\$2\"; exit 3" TERM
@@ -477,6 +478,37 @@ test_run_timed_keeps_stdout_and_nonzero_status_when_a_function_shadows_timeout()
   pass "fm_run_timed keeps stdout and nonzero status when a function shadows timeout"
 }
 
+# Every lookup forks; a sweep of sixty tasks once paid five per bounded call.
+# The runner is looked up once per PATH and again only when it stops being
+# executable or PATH changes.
+test_run_timed_looks_up_its_runner_once_per_path() {
+  command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 ||
+    { pass "skip: no timeout or gtimeout on this host (the lookup is external-runner only)"; return 0; }
+  local lookups="$TMP_ROOT/runner-lookups" shim="$TMP_ROOT/runner-shim" out rc=0 real
+  real=$(type -P timeout || type -P gtimeout)
+  mkdir -p "$shim"
+  : > "$lookups"
+  out=$(
+    unset FM_TIMEOUT_MECHANISM_OVERRIDE
+    # shellcheck disable=SC2329 # Counts every runner lookup, including those in subshells.
+    type() { printf '%s\n' "$*" >> "$lookups"; builtin type "$@"; }
+    . "$ROOT/bin/fm-timeout-lib.sh"
+    for i in 1 2 3 4 5; do fm_run_timed 5 bash -c "echo run$i" || exit 1; done
+    [ "$(grep -c . "$lookups")" -eq 1 ] || { echo "first PATH looked up $(grep -c . "$lookups") times"; exit 1; }
+    ln -s "$real" "$shim/${real##*/}"
+    # shellcheck disable=SC2030,SC2031 # The new PATH is meant to stay inside this case's subshell.
+    PATH="$shim:$PATH"
+    fm_run_timed 5 true || exit 1
+    [ "$_FM_TIMEOUT_PATH" = "$shim/${real##*/}" ] || { echo "a new PATH kept runner $_FM_TIMEOUT_PATH"; exit 1; }
+    rm -f -- "$shim/${real##*/}"
+    fm_run_timed 5 bash -c 'echo after-removal; exit 3'
+  ) || rc=$?
+  [ "$rc" -eq 3 ] || fail "the runner lookup was not kept per PATH (rc=$rc out=$out)"
+  [ "$(printf '%s\n' "$out" | tail -1)" = after-removal ] || fail "a removed runner was still used (out=$out)"
+  [ "$(grep -c . "$lookups")" -le 4 ] || fail "runner looked up $(grep -c . "$lookups") times for three PATH states"
+  pass "fm_run_timed looks up its runner once per PATH and again when it stops being executable"
+}
+
 test_load_scaled_seconds_stretches_a_default_bound_with_host_load() {
   local got
   (
@@ -498,6 +530,7 @@ test_system_bash_preserves_completion_and_signal_statuses
 test_run_timed_reports_the_bound_when_the_wrapper_records_a_signal_death
 test_run_timed_passes_a_natural_exit_through_a_fired_bound
 test_run_timed_keeps_stdout_and_nonzero_status_when_a_function_shadows_timeout
+test_run_timed_looks_up_its_runner_once_per_path
 test_term_ends_a_cooperative_command_at_the_bound
 test_kill_ends_a_term_ignoring_command_after_the_grace
 test_the_bound_replaces_the_calling_shell

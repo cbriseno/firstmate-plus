@@ -32,7 +32,7 @@ FM_CARD_TIME_JQ_DEFS='
     if .hold_bucket != null then card_time("asked"; .hold_set; "backlog.hold_set")
     else card_time("filed"; .since; "backlog.since") end;
   def delivered_card_time:
-    if landed_artifact != null then card_time("delivered"; .completion.date; ("backlog.completion." + (.completion.verb // "unknown")))
+    if landed_artifact != null or scout_result != null then card_time("delivered"; .completion.date; ("backlog.completion." + (.completion.verb // "unknown")))
     else null end;
 '
 

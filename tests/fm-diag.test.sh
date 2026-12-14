@@ -65,7 +65,7 @@ test_operation_stages() {
     ([.[] | select(.e == "operation.stage" and .operation == "stop-guard" and .stage == "input" and .rc == 0)] | length) == 1
     and ([.[] | select(.e == "operation.stage" and .operation == "protected-send" and .stage == "resolve" and .rc != 0)] | length) == 1
     and ([.[] | select(.e == "operation.stage" and .operation == "cleanup" and .rc != 0)] | length) == 1
-    and ([.[] | select(.e == "hook.run" and .hook == "stop-guard") | .run] == [.[] | select(.e == "operation.stage" and .operation == "stop-guard") | .run])
+    and ([.[] | select(.e == "hook.run" and .hook == "stop-guard") | .run] == ([.[] | select(.e == "operation.stage" and .operation == "stop-guard") | .run] | unique))
     and all(.[] | select(.e == "operation.stage"); (.ms | type) == "number" and .ms >= 0 and (.run | type) == "number")
   ' "$LOG" >/dev/null || fail "operation stage records missing: $(cat "$LOG")"
   "$DIAG" export "$archive" >/dev/null || fail "stage export failed"
@@ -113,22 +113,87 @@ time.sleep(30)
   pass "worker sample counts a scope's processes and its unreaped zombies"
 }
 
-test_wake_ack_records_attention_latency() {
-  local home="$TMP_ROOT/wake-home" out ack
+test_watcher_phase_parts() {
+  local home="$TMP_ROOT/phase-home"
+  mkdir -p "$home/state" "$home/config" "$home/data"
+  : > "$LOG"
+  # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
+    bash -c '. "$1"; WATCHER_PHASE=worker-signals WATCHER_PID=$$
+      watcher_phase_part slow; sleep 1.2; watcher_phase_part quick; watcher_phase_part ""' _ "$ROOT/bin/fm-watch.sh" \
+    || fail "phase parts failed"
+  jq -e -s '[.[] | select(.e == "operation.stage")] | length == 1 and .[0].operation == "worker-signals"
+    and .[0].stage == "slow" and .[0].ms >= 1000' "$LOG" >/dev/null \
+    || fail "a phase did not record exactly its slow part: $(cat "$LOG")"
+  pass "a watcher phase records the parts that take a second or more"
+}
+
+test_wake_presentation_and_acknowledgement() {
+  local home="$TMP_ROOT/wake-home" out seq generation home_id
+  local -x FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data"
+  local -x FM_WAKE_QUEUE='' FM_WAKE_QUEUE_LOCK=''
   mkdir -p "$home/state"
   : > "$LOG"
-  FM_HOME="$home" bash -c '. "$1/bin/fm-wake-lib.sh" && fm_wake_append check diag-test "test wake"' _ "$ROOT" \
+  bash -c '. "$1/bin/fm-wake-lib.sh" && fm_wake_append check diag-test "test wake"' _ "$ROOT" \
     || fail "wake append failed"
-  out=$(FM_HOME="$home" bash "$ROOT/bin/fm-wake-drain.sh" 2>&1)
+  out=$(bash "$ROOT/bin/fm-wake-drain.sh" 2>&1)
   seq=$(printf '%s\n' "$out" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }')
-  generation=$(printf '%s\n' "$out" | sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p')
-  ack="--ack $seq --recovery-generation $generation"
+  generation=$(printf '%s\n' "$out" | sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p' | sort -u)
   [ -n "$seq" ] && [ -n "$generation" ] || fail "drain printed no complete notice and acknowledgement generation: $out"
-  # shellcheck disable=SC2086 # the printed flags are split on purpose
-  FM_HOME="$home" bash "$ROOT/bin/fm-wake-drain.sh" $ack || fail "acknowledgement failed"
-  jq -e -s 'length == 1 and .[0].e == "wake.ack" and .[0].kind == "check" and (.[0].age_s | type) == "number"' \
-    "$LOG" >/dev/null || fail "an acknowledgement that empties the queue logged: $(cat "$LOG")"
-  pass "a wake acknowledgement records each consumed row's kind and wait"
+  home_id=$("$DIAG" id "home:$(cd "$home" && pwd -P)")
+  jq -e -s --arg home "$home_id" '[.[] | select(.e != "operation.stage")] | length == 1 and (first | .e == "wake.present" and
+    .home == $home and .actor == "main" and .kind == "check" and (.age_s | type) == "number")' \
+    "$LOG" >/dev/null || fail "first drain did not record presentation before acknowledgement: $(cat "$LOG")"
+  jq -e -s '([.[] | select(.e == "operation.stage" and .operation == "status-presentation") | .stage] as $parts
+    | ($parts | index("lock") != null and index("snapshot") != null and index("annotations") != null))
+    and any(.[]; .e == "operation.stage" and .operation == "wake-drain" and .stage == "status-presentation")' \
+    "$LOG" >/dev/null || fail "the status presentation was not timed by part: $(cat "$LOG")"
+  bash "$ROOT/bin/fm-wake-drain.sh" >/dev/null 2>&1 || fail "presentation replay failed"
+  sleep 1
+  bash "$ROOT/bin/fm-wake-drain.sh" --ack "$seq" --recovery-generation "$generation" \
+    || fail "acknowledgement failed"
+  jq -e -s --arg home "$home_id" '[.[] | select(.e != "operation.stage")] | length == 2 and .[1].e == "wake.ack" and
+    .[1].home == $home and .[1].row == .[0].row and .[1].after_present_s >= 1 and
+    .[1].age_s == .[0].age_s + .[1].after_present_s' "$LOG" >/dev/null \
+    || fail "replay or acknowledgement did not preserve the first delivery sample: $(cat "$LOG")"
+  assert_absent "$home/state/.wake-presented" "presentation bookkeeping is removed once all wakes are acknowledged"
+  pass "first presentation is sampled once and correlated with later acknowledgement"
+}
+
+test_pause_does_not_become_delivery_delay() {
+  local home="$TMP_ROOT/paused-home"
+  local -x FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data"
+  local -x FM_WAKE_QUEUE='' FM_WAKE_QUEUE_LOCK=''
+  mkdir -p "$home/state/primary-actions/fixture" "$home/data"
+  printf '%s\n' 'test wake' > "$home/state/primary-actions/fixture/notice"
+  : > "$LOG"
+  printf '%s\n' "$(date +%s)" "test pause" > "$home/state/.pause-general"
+  bash -c '. "$1/bin/fm-wake-lib.sh" && fm_wake_append check primary-action:fixture:notice "test wake"' _ "$ROOT" \
+    || fail "wake append during pause failed"
+  bash "$ROOT/bin/fm-pause-general.sh" --home-only off >/dev/null || fail "resume failed"
+  bash "$ROOT/bin/fm-wake-drain.sh" >/dev/null 2>&1 || fail "drain after resume failed"
+  jq -e -s '[.[] | select(.e != "operation.stage")] | length == 1 and
+    (first | .e == "wake.present" and .proof == "fallback-output" and
+      .eligible_age_s >= 0 and .eligible_age_s <= .age_s)' \
+    "$LOG" >/dev/null || fail "the elapsed pause was recorded as delivery delay: $(cat "$LOG")"
+  pass "a resumed wake records its observed eligible wait separately from its total age"
+}
+
+test_unavailable_wake_clock_preserves_delivery() {
+  local home="$TMP_ROOT/unavailable-clock" output generation
+  local -x FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data"
+  local -x FM_WAKE_QUEUE='' FM_WAKE_QUEUE_LOCK=''
+  mkdir -p "$home/state/.wake-presented" "$home/data"
+  bash -c '. "$1/bin/fm-wake-lib.sh" && fm_wake_append check fixture "deliver despite an unreadable clock"' _ "$ROOT" ||
+    fail "unavailable clock blocked enqueue"
+  output=$(bash "$ROOT/bin/fm-wake-drain.sh" 2> "$home/drain.err") ||
+    fail "unavailable clock blocked presentation"
+  assert_contains "$output" 'deliver despite an unreadable clock'
+  generation=$(fm_test_wake_generation "$home/drain.err")
+  bash "$ROOT/bin/fm-wake-drain.sh" --ack 1 --recovery-generation "$generation" >/dev/null 2>&1 ||
+    fail "unavailable clock blocked acknowledgement"
+  [ ! -s "$home/state/.wake-queue" ] || fail "acknowledgement did not retire the row"
+  pass "an unavailable diagnostic clock preserves enqueue, presentation and acknowledgement"
 }
 
 test_export_resalts_and_filters() {
@@ -159,6 +224,9 @@ test_hook_timing_keeps_exit_status
 test_operation_stages
 test_macos_stage_clock
 test_worker_sample_counts_unreaped_zombies
-test_wake_ack_records_attention_latency
+test_watcher_phase_parts
+test_wake_presentation_and_acknowledgement
+test_pause_does_not_become_delivery_delay
+test_unavailable_wake_clock_preserves_delivery
 
 test_export_resalts_and_filters

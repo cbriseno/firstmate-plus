@@ -25,7 +25,8 @@ with tempfile.TemporaryDirectory(prefix='fm-creation-time-') as folder:
     wrapper = ['bash', str(root / 'bin/fm-tasks-axi.sh')]
     def run(command, *args, payload=None, raw=False, success=True):
         p = subprocess.run(command + list(args), env=env, cwd=home, text=True, capture_output=True,
-                           input=json.dumps(payload) if payload is not None else None, timeout=30)
+                           input=json.dumps(payload) if payload is not None else None,
+                           timeout=90 if case == 'delegation' else 30)
         if success:
             assert p.returncode == 0, (args,p.stdout,p.stderr)
         return p if not success else p.stdout if raw else json.loads(p.stdout)
@@ -116,6 +117,136 @@ with tempfile.TemporaryDirectory(prefix='fm-creation-time-') as folder:
         absent=cli('presentation','absent','--presentation-file',str(request_input),success=False)
         assert absent.returncode != 0 and not (home/'data/absent').exists()
         print('ok - ordinary and minted creation retain original UTC instants; legacy and retries stay honest',flush=True)
+    if case == 'delegation':
+        pause = ['bash', str(root/'bin/fm-pause-general.sh')]
+        capacity = ['bash', str(root/'bin/fm-capacity.sh'), '--admit', '--task-brief']
+        def admitted(key):
+            result = run(capacity, str(home/'data'/key/'brief.md'), success=False)
+            assert result.returncode in (0,75), (key,result.stderr)
+            return result.returncode == 0
+        # The pause and the delegated worker are here. The exempt ancestor's
+        # backlog row exists only in the other home.
+        other = home/'other-home'
+        for name in ('data', 'state', 'config'):
+            (other/name).mkdir(parents=True)
+        (other/'.tasks.toml').write_text((home/'.tasks.toml').read_text()+'archive="data/done-archive.md"\n')
+        (other/'data/backlog.md').write_text('## In flight\n\n## Queued\n\n## Done\n')
+        (other/'data/done-archive.md').write_text(
+            '## Archived 2026-01-02\n- [x] fleet-archived - Archived ancestor (done 2026-01-02)\n')
+        env['FM_HOME'] = str(other)
+        cli('add','fleet-root','Exempt ancestor on another machine',raw=True)
+        cli('add','fleet-parent','Parent on another machine','--delegated-from','fleet-root',raw=True)
+        cli('add','fleet-uncovered','Unexempt parent on another machine',raw=True)
+        cli('add','fleet-homonym','Remote parent with a local namesake',raw=True)
+        env['FM_HOME'] = str(home)
+        cli('add','fleet-homonym','Local namesake','--delegated-from','fleet-root',raw=True)
+        cli('add','legacy-parent','Piece registered before the update','--delegated-from','fleet-root',raw=True)
+        (home/'data/secondmates.md').write_text(
+            f'- other - Test (host: test; root: {root}; home: {other}; scope: test; projects: alpha; added 2026-01-01)\n')
+        ssh = home/'test-ssh'
+        ssh.write_text('#!/usr/bin/env python3\n'
+            'import base64,os,sys\n'
+            'root,home,argv = [base64.b64decode(x).decode() for x in sys.argv[-3:]]\n'
+            'argv=argv.rstrip("\\0").split("\\0")\n'
+            'env={k:v for k,v in os.environ.items() if not k.startswith(("FM_", "TASKS_AXI_"))}\n'
+            'env.update(FM_HOME=home,FM_LIVE="0")\n'
+            'os.execve("/bin/bash",["bash",root+"/bin/"+argv[0],*argv[1:]],env)\n')
+        ssh.chmod(0o700)
+        env['FM_SSH_BIN'] = str(ssh)
+        run(pause,'--home-only','on','--except','fleet-root','fleet-archived',raw=True)
+        marker = home/'state/.pause-general'
+        pause_before = marker.read_bytes()
+        assert cli('show','fleet-root','--full',success=False).returncode != 0
+        cli('add','legacy-child','Piece from existing lineage','--delegated-from','legacy-parent',raw=True)
+        assert admitted('legacy-child')
+        cli('add','fleet-piece','Piece on the paused machine','--delegated-from','other:fleet-parent',raw=True)
+        assert admitted('fleet-piece'), 'the remote grandparent exemption was lost'
+        cli('add','archive-piece','Piece of archived work','--delegated-from','other:fleet-archived',raw=True)
+        assert admitted('archive-piece'), 'the archived ancestor exemption was lost'
+        cli('add','fleet-child','Nested piece here','--delegated-from','fleet-piece',raw=True)
+        assert admitted('fleet-child')
+        alias = home/'data-alias'
+        alias.symlink_to(home/'data', target_is_directory=True)
+        run(capacity, str(alias/'fleet-child'/'brief.md'), raw=True)
+        foreign = run(capacity, str(other/'data/fleet-child/brief.md'), success=False)
+        assert foreign.returncode == 75, (foreign.returncode, foreign.stderr)
+        for key, parent, expected, message in (
+            ('unknown-remote','other:absent',2,'cannot verify delegation ancestry'),
+            ('covered','other:fleet-uncovered',75,'cannot prove an exemption'),
+            ('foreign-shadow','other:fleet-homonym',2,'conflicts with the carried ancestry'),
+            ('empty','',2,'requires one parent task reference'),
+        ):
+            attempt = cli('add',key,'Refused delegation','--delegated-from',parent,success=False)
+            assert attempt.returncode == expected and message in attempt.stderr, (key,attempt.stderr)
+            assert cli('show',key,'--full',success=False).returncode != 0
+            assert not receipt(key).exists() and not (home/'data/.delegations'/key).exists()
+        empty_flag = cli('add','empty-flag','Empty long option','--delegated-from=',success=False)
+        assert empty_flag.returncode == 2 and 'one parent task reference' in empty_flag.stderr, empty_flag.stderr
+        assert cli('show','empty-flag','--full',success=False).returncode != 0
+        assert not receipt('empty-flag').exists()
+        env['FM_TASK_ID'] = 'worker'
+        refusal = run(pause,'allow-task','covered',success=False)
+        assert refusal.returncode == 2 and 'cannot grant pause admission' in refusal.stderr, refusal.stderr
+        del env['FM_TASK_ID']
+        assert marker.read_bytes() == pause_before
+        run(pause,'--home-only','on','--remove','fleet-root',raw=True)
+        assert not admitted('fleet-child')
+        assert admitted('archive-piece')
+        run(pause,'--home-only','off',raw=True)
+        (home/'data/secondmates.md').unlink()
+        del env['FM_SSH_BIN']
+        cli('add','mother','Parent task','--repo','alpha',raw=True)
+        cli('add','old','Previously created task','--repo','alpha',raw=True)
+        cli('add','pruned','Previously closed task','--repo','alpha',raw=True)
+        original = receipt('pruned').read_bytes()
+        cli('done','pruned',raw=True)
+        cli('prune','--keep','0',raw=True)
+        assert cli('show','pruned','--full',success=False).returncode != 0
+        run(pause,'on','--except','mother','remote-parent',raw=True)
+        assert not admitted('pruned')
+        cli('add','pruned','Previously closed task','--delegated-from','mother',raw=True)
+        assert admitted('pruned') and receipt('pruned').read_bytes() == original
+        # An older failed recreation may have left a second, later receipt in
+        # staging. A duplicate add must still be able to register the parent.
+        retry = json.loads(original)
+        retry['created_at'] = '2026-01-01T00:00:00Z'
+        (home/'data/.task-creation-old.json').write_text(json.dumps(retry | {'id': 'old'}))
+        original_old = receipt('old').read_bytes()
+        cli('add','old','Previously created task','--repo','alpha','--delegated-from','mother',raw=True)
+        assert receipt('old').read_bytes() == original_old
+        cli('add','child','Delegated during pause','--delegated-from','mother',raw=True)
+        for key in ('old','child','pruned'):
+            assert '  delegated_from: mother' in cli('show',key,'--full',raw=True).splitlines()
+        cli('add','grandchild','Nested delegation','--delegated-from','child',raw=True)
+        cli('add','remote','Remote parent','--delegated-from','remote-parent',raw=True)
+        # Capture the actual remote argv at the SSH boundary. The remote
+        # parent lives elsewhere; its relationship must travel with this add.
+        (home/'data/secondmates.md').write_text(f'- other - Test (host: test; root: {root}; home: /tmp/fm-test-other; scope: test; projects: alpha; added 2026-01-01)\n')
+        ssh = home/'capture-ssh'
+        ssh.write_text('#!/usr/bin/env python3\nimport base64,json,sys\nprint(json.dumps(base64.b64decode(sys.argv[-1]).decode().rstrip("\\0").split("\\0")))\n')
+        ssh.chmod(0o700)
+        env['FM_SSH_BIN'] = str(ssh)
+        forwarded = run(['bash',str(root/'bin/fm-on.sh')],'other','fm-tasks-axi.sh','add','abroad','Abroad','--delegated-from','child')
+        assert forwarded[-2:] == ['--delegated-from','child/mother'], forwarded
+        cli('add','remote-grandchild','Nested across homes','--delegated-from','remote-piece/remote-parent',raw=True)
+        cli('add','independent','Another task','--repo','alpha',raw=True)
+        cli('add','grouped','Presentation group only','--request-from','mother',raw=True)
+        run(pause,'on','--except','mother','remote-parent',raw=True)
+        assert all(admitted(k) for k in ('old','child','grandchild','remote','remote-grandchild'))
+        assert not any(admitted(k) for k in ('independent','grouped','mothers'))
+        closure = home/'criteria.json'
+        closure.write_text(json.dumps([dict(id='check-child', title='Verify the delegated work', kind='scout', owner='Local lead')]))
+        cli('accept','mother','Parent task','--closure-file',str(closure),'--repo','alpha')
+        assert admitted('check-child')
+        # A duplicate is idempotent. Another parent cannot silently take the child.
+        cli('add','child','Delegated during pause','--delegated-from','mother',raw=True)
+        assert cli('add','child','Delegated during pause','--delegated-from','independent',success=False).returncode
+        assert cli('add','mother','Parent task','--delegated-from','grandchild',success=False).returncode
+        run(pause,'on','--except','independent',raw=True)
+        assert all(admitted(k) for k in ('independent','old','child','grandchild','remote','remote-grandchild'))
+        run(pause,'on','--remove','mother','remote-parent',raw=True)
+        assert admitted('independent') and not any(admitted(k) for k in ('old','child','grandchild','remote','remote-grandchild'))
+        print('ok: existing, new and nested pieces follow the parent, including remote delegation and revocation')
     if case == 'calls':
         # Probe the real binary once, then reuse its verified one-hop verdict.
         # Capability compatibility is not the subject of these receipt cases.

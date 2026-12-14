@@ -46,6 +46,8 @@
 #       watchdog is still starting is detected too. The timeout/gtimeout
 #       fallback does not track the owner: it bounds the command only by its
 #       deadline and grace, so owner death alone does not stop the command.
+#       FM_EXEC_TIMED_OWNER_PID=none opts a detached job out of owner tracking;
+#       the deadline and signal forwarding still apply.
 #       Exit status is the command's own, except 124 (the bound was hit) or
 #       137 (GNU timeout's status when its KILL had to fire); fm_timed_out
 #       accepts both. The seconds and grace values must be positive integers
@@ -94,37 +96,75 @@
 # bounded child its own process group before signaling its negative pid.
 set -u
 
-# Print the PATH path of timeout, else gtimeout, when that path is executable.
-fm_external_timeout_path() {
+# Every bounded call used to fork three subshells to find its runner and one
+# for its grace, so a sweep of sixty tasks paid hundreds of processes before any
+# work. The lookup is kept per process for the PATH it was made with; a found
+# runner is used only while it is still executable.
+_FM_TIMEOUT_PATH_FOR=
+_FM_TIMEOUT_PATH_SET=0
+_FM_TIMEOUT_PATH=
+
+# Set _FM_TIMEOUT_PATH to the PATH path of timeout, else gtimeout, when that
+# path is executable; empty when neither is.
+_fm_timeout_path_resolve() {
   local name timeout_path
+  if [ "$_FM_TIMEOUT_PATH_SET" = 1 ] && [ "$_FM_TIMEOUT_PATH_FOR" = "${PATH-}" ] &&
+    { [ -z "$_FM_TIMEOUT_PATH" ] || [ -x "$_FM_TIMEOUT_PATH" ]; }; then
+    return 0
+  fi
+  _FM_TIMEOUT_PATH=
   for name in timeout gtimeout; do
     timeout_path=$(type -P "$name" 2>/dev/null) || true
     if [ -n "$timeout_path" ] && [ -x "$timeout_path" ]; then
-      printf '%s\n' "$timeout_path"
-      return 0
+      _FM_TIMEOUT_PATH=$timeout_path
+      break
     fi
   done
-  return 1
+  _FM_TIMEOUT_PATH_FOR=${PATH-}
+  _FM_TIMEOUT_PATH_SET=1
 }
 
-fm_timeout_mechanism() {
-  local timeout_path
+# Print the PATH path of timeout, else gtimeout, when that path is executable.
+fm_external_timeout_path() {
+  _fm_timeout_path_resolve
+  [ -n "$_FM_TIMEOUT_PATH" ] || return 1
+  printf '%s\n' "$_FM_TIMEOUT_PATH"
+}
+
+# Set _FM_TIMEOUT_MECHANISM to what fm_timeout_mechanism prints.
+_fm_timeout_mechanism_resolve() {
   if [ "${FM_TIMEOUT_MECHANISM_OVERRIDE:-}" = bash ]; then
-    printf 'bash\n'
-  elif timeout_path=$(fm_external_timeout_path); then
-    printf '%s\n' "${timeout_path##*/}"
+    _FM_TIMEOUT_MECHANISM=bash
+    return 0
+  fi
+  _fm_timeout_path_resolve
+  if [ -n "$_FM_TIMEOUT_PATH" ]; then
+    _FM_TIMEOUT_MECHANISM=${_FM_TIMEOUT_PATH##*/}
   elif command -v perl >/dev/null 2>&1; then
-    printf 'perl\n'
+    _FM_TIMEOUT_MECHANISM=perl
   else
-    printf 'bash\n'
+    _FM_TIMEOUT_MECHANISM=bash
   fi
 }
 
-fm_timeout_grace() {
+fm_timeout_mechanism() {
+  local _FM_TIMEOUT_MECHANISM
+  _fm_timeout_mechanism_resolve
+  printf '%s\n' "$_FM_TIMEOUT_MECHANISM"
+}
+
+# Set _FM_TIMEOUT_GRACE to what fm_timeout_grace prints.
+_fm_timeout_grace_resolve() {
   case "${FM_TIMEOUT_GRACE:-}" in
-    '' | 0* | *[!0-9]*) printf '5\n' ;;
-    *) printf '%s\n' "$FM_TIMEOUT_GRACE" ;;
+    '' | 0* | *[!0-9]*) _FM_TIMEOUT_GRACE=5 ;;
+    *) _FM_TIMEOUT_GRACE=$FM_TIMEOUT_GRACE ;;
   esac
+}
+
+fm_timeout_grace() {
+  local _FM_TIMEOUT_GRACE
+  _fm_timeout_grace_resolve
+  printf '%s\n' "$_FM_TIMEOUT_GRACE"
 }
 
 fm_load_scaled_seconds() {  # <seconds>
@@ -160,8 +200,14 @@ fm_scratch_owner_gone() {
   [ -r "/proc/$pid/stat" ] && IFS= read -r stat < "/proc/$pid/stat" 2>/dev/null || return 1
   read -r -a stat <<< "${stat##*)}"
   start=${stat[19]:-}
-  btime=$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null)
-  ticks=$(getconf CLK_TCK 2>/dev/null)
+  # Boot time and clock ticks cannot change while this process runs.
+  if [ -z "${_FM_SCRATCH_BTIME:-}" ]; then
+    while read -r value btime _; do
+      [ "$value" != btime ] || { _FM_SCRATCH_BTIME=$btime; break; }
+    done 2>/dev/null < /proc/stat
+  fi
+  [ -n "${_FM_SCRATCH_TICKS:-}" ] || _FM_SCRATCH_TICKS=$(getconf CLK_TCK 2>/dev/null)
+  btime=${_FM_SCRATCH_BTIME:-} ticks=${_FM_SCRATCH_TICKS:-}
   mtime=$(stat -c %Y "$owned" 2>/dev/null)
   for value in "$start" "$btime" "$ticks" "$mtime"; do
     case "$value" in '' | *[!0-9]*) return 1 ;; esac
@@ -185,7 +231,9 @@ fm_scratch_sweep() {  # <dir> <prefix>
 
 fm_run_bash_timeout() {
   local seconds=$1 command_status deadline_status child_pid watchdog_pid command_rc recorded_rc monitor_was_on=0
+  local _FM_TIMEOUT_GRACE
   shift
+  _fm_timeout_grace_resolve
   command_status=$(mktemp "${TMPDIR:-/tmp}/fm-bash-timeout-command.XXXXXX" 2>/dev/null) || return 124
   deadline_status="${command_status}.deadline"
   case $- in *m*) monitor_was_on=1 ;; esac
@@ -203,7 +251,7 @@ fm_run_bash_timeout() {
     sleep "$seconds"
     printf 'expired\n' > "$deadline_status"
     kill -TERM -- "-$child_pid" 2>/dev/null || true
-    sleep "$(fm_timeout_grace)"
+    sleep "$_FM_TIMEOUT_GRACE"
     kill -KILL -- "-$child_pid" 2>/dev/null || true
     exit 124
   ) &
@@ -221,7 +269,8 @@ fm_run_bash_timeout() {
   else
     kill -TERM -- "-$watchdog_pid" 2>/dev/null || kill "$watchdog_pid" 2>/dev/null || true
     wait "$watchdog_pid" 2>/dev/null || true
-    recorded_rc=$(cat "$command_status" 2>/dev/null || true)
+    recorded_rc=
+    { IFS= read -r recorded_rc < "$command_status"; } 2>/dev/null || true
     case "$recorded_rc" in ''|*[!0-9]*) ;; *) command_rc=$recorded_rc ;; esac
   fi
   rm -f "$command_status" "$deadline_status" 2>/dev/null || true
@@ -229,8 +278,9 @@ fm_run_bash_timeout() {
 }
 
 fm_run_external_timeout() {
-  local runner=$1 seconds=$2 status_file runner_pid runner_rc command_rc
+  local runner=$1 seconds=$2 status_file runner_pid runner_rc command_rc _FM_TIMEOUT_GRACE
   shift 2
+  _fm_timeout_grace_resolve
   # The owner pid is read here: inside $(...) BASHPID names the subshell.
   local owner=${BASHPID:-$$}
   fm_scratch_sweep "${TMPDIR:-/tmp}" fm-timeout-status
@@ -243,7 +293,7 @@ fm_run_external_timeout() {
   # ignores TERM; timeout then considers the command finished and does not send
   # its configured KILL. Explicitly reap that leftover group on a real timeout.
   # shellcheck disable=SC2016  # Expansion is deliberately deferred to the child shell.
-  "$runner" -k "$(fm_timeout_grace)" "$seconds" bash -c '
+  "$runner" -k "$_FM_TIMEOUT_GRACE" "$seconds" bash -c '
     status_file=$1
     shift
     "$@"
@@ -257,7 +307,8 @@ fm_run_external_timeout() {
   else
     runner_rc=$?
   fi
-  command_rc=$(cat "$status_file" 2>/dev/null || true)
+  command_rc=
+  { IFS= read -r command_rc < "$status_file"; } 2>/dev/null || true
   rm -f "$status_file" 2>/dev/null || true
   case "$command_rc" in
     ''|*[!0-9]*) ;;
@@ -276,7 +327,7 @@ fm_run_external_timeout() {
       # Other callers kill leftovers immediately so they cannot keep acting.
       if [ "${FM_TIMEOUT_WAIT_CLEANUP:-0}" = 1 ]; then
         local waited=0 grace_ticks
-        grace_ticks=$(( $(fm_load_scaled_seconds "$(fm_timeout_grace)") * 10 ))
+        grace_ticks=$(( $(fm_load_scaled_seconds "$_FM_TIMEOUT_GRACE") * 10 ))
         while kill -0 -- "-$runner_pid" 2>/dev/null && [ "$waited" -lt "$grace_ticks" ]; do
           sleep 0.1
           waited=$((waited + 1))
@@ -290,20 +341,22 @@ fm_run_external_timeout() {
 }
 
 fm_run_timed() {  # <seconds> <command...>
-  local seconds=$1 timeout_path
+  local seconds=$1 _FM_TIMEOUT_MECHANISM _FM_TIMEOUT_GRACE
   shift
   if [ -n "${FM_TIMEOUT_ACTIVE_RESULT:-}" ]; then
     fm_run_active_timed "$seconds" "$@"
     return
   fi
-  case "$(fm_timeout_mechanism)" in
+  _fm_timeout_mechanism_resolve
+  case "$_FM_TIMEOUT_MECHANISM" in
     timeout|gtimeout)
-      timeout_path=$(fm_external_timeout_path) || return 127
-      fm_run_external_timeout "$timeout_path" "$seconds" "$@"
+      [ -n "$_FM_TIMEOUT_PATH" ] || return 127
+      fm_run_external_timeout "$_FM_TIMEOUT_PATH" "$seconds" "$@"
       ;;
     perl)
+      _fm_timeout_grace_resolve
       perl -e 'my $t = shift; my $g = shift; my $pid = fork; die "fork failed" unless defined $pid; if (!$pid) { setpgrp(0, 0); exec @ARGV } local $SIG{ALRM} = sub { kill "TERM", -$pid; select undef, undef, undef, $g; kill "KILL", -$pid; exit 124 }; alarm $t; waitpid $pid, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8)' \
-        "$seconds" "$(fm_timeout_grace)" "$@"
+        "$seconds" "$_FM_TIMEOUT_GRACE" "$@"
       ;;
     bash) fm_run_bash_timeout "$seconds" "$@" ;;
     *) return 124 ;;
@@ -419,7 +472,8 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
       my ($bound, $grace, $owner, $shell_parent) = (shift, shift, shift, shift);
       # exec preserves the shell PID, including in Bash 3.2 subshells where
       # BASHPID is unavailable. Keep the pre-exec parent for startup races.
-      $owner = $shell_parent if $owner == $$;
+      my $track_owner = $owner ne "none";
+      $owner = $shell_parent if $track_owner && $owner == $$;
       my $parent = getppid();
       my ($pid, $pending, $kill_at, $timed_out) = (0, "", 0, 0);
       for my $sig (qw(TERM INT HUP)) {
@@ -460,7 +514,7 @@ fm_exec_timed() {  # <seconds> <grace-seconds> <command...>
           $timed_out = 1;
           $kill_at = time + $grace;
           kill "TERM", -$pid;
-        } elsif (getppid() != $parent || !kill(0, $owner)) {
+        } elsif ($track_owner && (getppid() != $parent || !kill(0, $owner))) {
           $kill_at = time + $grace;
           kill "TERM", -$pid;
         }

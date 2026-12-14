@@ -151,27 +151,37 @@ fm_parent_channel_clean_note() {  # <text>
   printf '%s' "$1" | LC_ALL=C tr '\t\r\n' '   ' | cut -c1-1200
 }
 
-# Append <line> once, using fm-classify-lib.sh's retry contract. Time-insensitive:
-# the caller declaring a new event is the one that stamps it.
-fm_parent_channel_append_once() {  # <path> <line>
-  local path=$1 line=$2
+# Append <line> once. A terminal result's immutable header identifies its event
+# even when a report link has changed since the first append.
+fm_parent_channel_append_once() {  # <path> <line> [terminal-header]
+  local path=$1 line=$2 header=${3:-} recorded
   if [ -e "$path" ] || [ -L "$path" ]; then
     [ -f "$path" ] && [ ! -L "$path" ] || return 1
   else
     mkdir -p "$(dirname "$path")" || return 1
   fi
-  if status_event_recorded "$path" "$line"; then
+  if [ -n "$header" ] && [ -f "$path" ]; then
+    recorded=$(LC_ALL=C awk -v header="$header" 'index($0, header) == 1 {
+      suffix = substr($0, length(header) + 1)
+      if (suffix ~ /^:/ || suffix ~ /^ \[at=[0-9]+\]:/) { print 1; exit }
+    }' "$path") || return 1
+    [ -z "$recorded" ] || return 0
+  elif status_event_recorded "$path" "$line"; then
     return 0
   fi
   printf '%s\n' "$line" >> "$path"
 }
 
 # Publish one parent-facing line from <home>. See the return codes above.
-fm_parent_channel_report() {  # <home> <state> <line>
-  local home=$1 state=$2 line=$3 destination rc=0 ledger_home config
+fm_parent_channel_report() {  # <home> <state> <line> [--terminal-outcome]
+  local home=$1 state=$2 line=$3 destination rc=0 ledger_home config header='' projection=''
   destination=$(fm_parent_channel_destination "$home" "$state") || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
-  fm_parent_channel_append_once "$destination" "$(status_stamp_line "$line")" || return 4
+  if [ "${4:-}" = --terminal-outcome ]; then
+    header=${line%%:*}
+    projection=--without-observation
+  fi
+  fm_parent_channel_append_once "$destination" "$(status_stamp_line "$line")" "$header" || return 4
   ledger_home=$home
   config=${FM_CONFIG_OVERRIDE:-$home/config}
   if [ "${destination%/*}" != "$state" ]; then
@@ -181,6 +191,6 @@ fm_parent_channel_report() {  # <home> <state> <line>
   fi
   if [ -e "$config/fleet-ledger" ]; then
     FM_HOME="$ledger_home" FM_CONFIG_OVERRIDE="$config" \
-      bash "$_FM_PARENT_CHANNEL_LIB_DIR/fm-fleet-ledger.sh" appended "$config" "$destination" || return 4
+      bash "$_FM_PARENT_CHANNEL_LIB_DIR/fm-fleet-ledger.sh" appended "$config" "$destination" ${projection:+"$projection"} || return 4
   fi
 }

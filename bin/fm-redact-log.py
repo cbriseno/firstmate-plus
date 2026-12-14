@@ -11,10 +11,10 @@ import sys
 # Drop the whole line so quoted values, multiple fields, and shell trace output
 # cannot leave a suffix of a credential behind. Preserve ordinary log lines.
 CREDENTIAL = re.compile(
-    r"(?i)(?:authorization|proxy-authorization|set-cookie|cookie)\s*['\"]?\s*[:=]"
+    r"(?i)(?:authorization|proxy-authorization|set-cookie|cookie)(?:\s*['\"])?\s*[:=]"
     r"|\bbearer\s+\S+"
-    r"|(?:[\w-]*(?:token|password|secret|crumb|csrf|xsrf)[\w-]*|api[_-]?key)"
-    r"\s*['\"]?\s*[:=]"
+    r"|(?:(?<![\w-])(?=[\w-]*(?:token|password|secret|crumb|csrf|xsrf))[\w-]+|api[_-]?key)"
+    r"(?:\s*['\"])?\s*[:=]"
 )
 
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=bin/fm-hook-checkout-lib.sh # A conflicted task checkout stands down first.
+[ "${1:-}" != hook ] || { . "${BASH_SOURCE[0]%/*}/fm-hook-checkout-lib.sh" 2>/dev/null && fm_hook_conflicted_task_checkout && exit 0; }
 # fm-host-mirror.sh - the supervision host's dialog mirror: what the captain and
 # MAIN said in the captain's conversation, carried to the host's headless
 # engine session at the head of each attended wake, while an away wake carries
@@ -86,7 +88,9 @@
 # and prints nothing.
 set -u
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+[ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ] || SCRIPT_DIR=.
+SCRIPT_DIR="$(cd "${SCRIPT_DIR:-/}" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
@@ -133,7 +137,7 @@ case "${1:-}" in
     [ "$MIRROR_ENABLED$LEDGER_ENABLED" != 00 ] || exit 0
     ;;
   feed|commit|check) ;;
-  -h|--help) sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '4,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) usage ;;
 esac
 
@@ -239,7 +243,7 @@ append_entry() {  # <captain|main> <text> [<id>]
 case "$1" in
   hook|final)
     case "$1:$#" in
-      hook:2|final:2) PAYLOAD=$(cat 2>/dev/null || true) ;;
+      hook:2|final:2) PAYLOAD=''; IFS= read -r -d '' PAYLOAD || true ;;
       final:3) PAYLOAD=$3 ;;
       *) exit 0 ;;
     esac
@@ -250,6 +254,9 @@ case "$1" in
       # Cursor loads the tracked Claude settings too; its own entries mirror it.
       fm_hook_payload_is_foreign_host "$PAYLOAD" && exit 0
     fi
+    # Every path below exits 0 for a writer out of scope, so check it before
+    # parsing: a crewmate's hook stands down without starting jq.
+    writer_in_scope || exit 0
     # The ledger keeps the full JSON string. The mirror retains its existing
     # whitespace and length policy. Separate the JSON, tag and id by lines.
     PARSED=$(printf '%s' "$PAYLOAD" | jq -r --arg harness "$2" \
@@ -281,7 +288,6 @@ case "$1" in
     } <<< "$PARSED"
     TEXT=${TEXT%.$'\n'}
     [ -n "$RECORD$TEXT" ] || { [ "$1:$LEDGER_ENABLED" = final:1 ] || exit 0; }
-    writer_in_scope || exit 0
     if [ -n "$TEXT" ]; then
       append_entry "$TAG" "$TEXT" "$ID" || true
     fi

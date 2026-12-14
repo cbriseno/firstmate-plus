@@ -1,0 +1,29 @@
+# Pre-existing failures on main: suite TAB fixed failure text TAB owning root task.
+# bin/fm-test-run.sh marks a failing suite whose output contains its text
+# (FM_TEST_KNOWN_RED); worker/AGENTS.md owns how workers use and extend it.
+# The change that fixes a recorded failure removes its row.
+tests/fm-work.test.sh	resume at capacity stays queued	raiz-fm-work-reanudar-cupo-20261212
+tests/fm-autodispatch.test.sh	the fault does not name the task and its cause	raiz-suites-rojas-host-remoto-20261212
+tests/fm-autodispatch.test.sh	the busy reader did not schedule a prompt retry	raiz-suites-rojas-host-remoto-20261212
+tests/fm-autodispatch.test.sh	ready work was duplicated or announced by the wrong producer	raiz-suites-rojas-host-remoto-20261212
+tests/fm-autodispatch.test.sh	the watcher did not launch the newly eligible task: check: rearm-resurface	raiz-suites-rojas-host-remoto-20261212
+tests/fm-watch-triage.test.sh	new result did not deliver	raiz-suites-rojas-host-remoto-20261212
+tests/fm-watch-triage-part02.test.sh	the actionable reason did not name the queued result: check: rearm-resurface	raiz-suites-rojas-host-remoto-20261212
+tests/fm-watch-triage-part02.test.sh	the next generation was not presented (missing: 'procevent:fixture-src:393')	raiz-suites-rojas-host-remoto-20261212
+tests/fm-pause-general.test.sh	exact count lost an eligible row	raiz-prueba-presencia-cola-conteo-20261211
+tests/fm-backend.test.sh	fm-spawn did not name the rejected backend (missing: 'unknown backend 'bogus'')	raiz-rendimiento-codigo-rojo-20261211
+tests/fm-wake-queue.test.sh	a watcher stopped in the drain-ring idle capture left that capture running	raiz-rendimiento-codigo-rojo-20261211
+tests/fm-fleet-snapshot-view.test.sh	terminal snapshot revived a completed decision or lost a current one	raiz-rendimiento-codigo-rojo-20261211
+tests/fm-worktree-archive.test.sh	replacement instructions omitted the new copy	raiz-esperas-sin-alarma-20261212
+tests/fm-remote-backlog-handoff.test.sh	missing preferences had no diagnostic	raiz-suites-rojas-host-remoto-20261212
+tests/fm-remote-secondmate-parent-binding.test.sh	remote provisioning never reached its completion marker	raiz-suites-rojas-host-remoto-20261212
+tests/fm-remote-secondmate-trace-context.test.sh	remote seed did not provision the traced route	raiz-suites-rojas-host-remoto-20261212
+tests/fm-spawn-compact-adviser-disable-remote.test.sh	remote seed did not provision the route under test	raiz-suites-rojas-host-remoto-20261212
+tests/fm-remote-job-launchagent.test.sh	Darwin did not recover the untracked stale-code owner	raiz-suites-rojas-host-remoto-20261212
+tests/fm-remote-reply-part05.test.sh	generation 1 was not captured	raiz-suites-rojas-host-remoto-20261212
+tests/fm-remote-reply-part10.test.sh	generation 1 was not captured	raiz-suites-rojas-host-remoto-20261212
+tests/fm-delegated-pause.test.sh	JSONDecodeError: Extra data: line 2 column 1 (char 63)	raiz-suites-rojas-host-remoto-20261212
+tests/fm-captain-hold-lifecycle-part50.test.sh	the local merge did not reach the post-validation synchronization point	herdr-lab-sesion-flota-20261125
+tests/fm-captain-hold-lifecycle-part65.test.sh	question guard: offers must end silently; an unheld decision with options blocks once (exit 25)	herdr-lab-sesion-flota-20261125
+tests/fm-teardown.test.sh	descendant-locks: refusal did not name the contended descendant	raiz-suites-rojas-host-remoto-20261212
+tests/fm-work-history.test.sh	File "<string>", line 12, in <module>	raiz-rendimiento-codigo-rojo-20261211

@@ -2,7 +2,11 @@
 """Observe only the deliverable files named in the existing progress declaration.
 
 Usage: fm-observed-progress.py PRESENTATION WORKTREE DATA_DIRECTORY
+       fm-observed-progress.py --tasks STATE_DIRECTORY DATA_DIRECTORY
 Print ``unknown`` when there is no usable declaration or an observation fails.
+--tasks prints ``<task>\t<progress>`` for every host, scout or ship task record
+in STATE_DIRECTORY, reading each record's last ``kind=`` and ``worktree=`` as
+fm_meta_get does, so a watcher poll starts one process instead of one a task.
 """
 import hashlib
 import json
@@ -48,8 +52,39 @@ def observe(presentation, worktree, data):
     return digest.hexdigest()
 
 
-if __name__ == '__main__':
+def guarded(*arguments):
     try:
-        print(observe(*sys.argv[1:4]))
+        return observe(*arguments)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
-        print('unknown')
+        return 'unknown'
+
+
+def meta_values(path):
+    values = {}
+    for line in path.read_text(encoding='utf-8', errors='surrogateescape').splitlines():
+        key, separator, value = line.partition('=')
+        if separator:
+            values[key] = value
+    return values
+
+
+def tasks(state, data):
+    for meta in sorted(Path(state).glob('*.meta')):
+        task = meta.name[:-len('.meta')]
+        if not task or not all(c.isalnum() or c in '_.-' for c in task) or not task.isascii():
+            continue
+        try:
+            values = meta_values(meta)
+        except OSError:
+            continue
+        if values.get('kind') not in ('host', 'scout', 'ship'):
+            continue
+        task_data = Path(data) / task
+        print(f"{task}\t{guarded(task_data / 'presentation.json', values.get('worktree', ''), task_data)}")
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--tasks']:
+        tasks(*sys.argv[2:4])
+    else:
+        print(guarded(*sys.argv[1:4]))

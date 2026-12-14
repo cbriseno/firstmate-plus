@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=bin/fm-hook-checkout-lib.sh # A conflicted task checkout stands down first.
+. "${BASH_SOURCE[0]%/*}/fm-hook-checkout-lib.sh" 2>/dev/null && fm_hook_conflicted_task_checkout && exit 0
 # PreToolUse guard against primary-session delegation outside the fleet.
 #
 # A firstmate primary that delegates through a harness's own delegation,
@@ -136,36 +138,65 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Set MATCHED and return 0 when tool name $1 is delegation-shaped.
+delegation_shaped() {  # <tool>
+  local lower allowed stem LC_ALL=C
+  MATCHED=''
+  # An MCP tool belongs to an external integration, not to the harness's own
+  # delegation surface, and its name is chosen by that server. Never classify
+  # one here: an MCP server with a task or agent noun in a tool name is common
+  # and blocking it would be a false positive with no bearing on fleet dispatch.
+  case "$1" in
+    mcp__*) return 1 ;;
+  esac
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+    lower=${1,,}
+  else
+    lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  fi
+  NORMALIZED=${lower//[!a-z0-9]/}
+  for allowed in $OBSERVE_ONLY_TOOLS $PLAN_ONLY_TOOLS; do
+    [ "$NORMALIZED" != "$allowed" ] || return 1
+  done
+  for stem in $DELEGATION_STEMS; do
+    case "$NORMALIZED" in
+      *"$stem"*) MATCHED=$stem; return 0 ;;
+    esac
+  done
+  return 1
+}
+
 if [ "$TOOL_SET" -eq 0 ]; then
-  PAYLOAD=$(cat 2>/dev/null || true)
+  PAYLOAD=''
+  IFS= read -r -d '' PAYLOAD || true
   [ -n "$PAYLOAD" ] || exit 0
+  # This hook runs on every tool call. A payload that names its tool once, as
+  # plain text and with no Grok field beside it, is the same name jq would
+  # read, so an ordinary tool is allowed without starting a process. Every
+  # other shape, and every delegation-shaped name, is read by jq.
+  FAST=''
+  case "$PAYLOAD" in
+    *'"toolName"'*) ;;
+    *)
+      REST=${PAYLOAD#*'"tool_name":"'}
+      case "${PAYLOAD#*'"tool_name"'}" in
+        *'"tool_name"'*) ;;
+        *)
+          FAST=${REST%%'"'*}
+          case "$FAST" in "$REST"|*\\*) FAST='' ;; esac
+          [ "$REST" != "$PAYLOAD" ] || FAST=''
+          ;;
+      esac
+      ;;
+  esac
+  if [ -n "$FAST" ] && ! delegation_shaped "$FAST"; then exit 0; fi
   command -v jq >/dev/null 2>&1 || exit 0
   TOOL=$(printf '%s' "$PAYLOAD" | jq -r '(.tool_name // .toolName // empty)' 2>/dev/null) || exit 0
 fi
 
 [ -n "$TOOL" ] || exit 0
 
-LC_ALL=C NORMALIZED=$(printf '%s' "$TOOL" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
-
-# An MCP tool belongs to an external integration, not to the harness's own
-# delegation surface, and its name is chosen by that server. Never classify one
-# here: an MCP server with a task or agent noun in a tool name is common and
-# blocking it would be a false positive with no bearing on fleet dispatch.
-case "$TOOL" in
-  mcp__*) exit 0 ;;
-esac
-
-for allowed in $OBSERVE_ONLY_TOOLS $PLAN_ONLY_TOOLS; do
-  [ "$NORMALIZED" != "$allowed" ] || exit 0
-done
-
-MATCHED=""
-for stem in $DELEGATION_STEMS; do
-  case "$NORMALIZED" in
-    *"$stem"*) MATCHED=$stem; break ;;
-  esac
-done
-[ -n "$MATCHED" ] || exit 0
+delegation_shaped "$TOOL" || exit 0
 
 # The single deliberate escape hatch. It is an environment variable rather than
 # a flag or a state file so it must be set when the session is launched, which

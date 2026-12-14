@@ -6,7 +6,9 @@ The current directory and PATH/HOME/temporary-directory settings are captured.
 Other environment comes from the owning watcher, excluding the retiring
 process scope and private session bus. Do not put credentials in arguments.
 The owning watcher starts the command; NAME must be unique within this task.
-STATE/TASK.jobs/NAME.json records pending/starting/running/done/failed, PID and exit code;
+STATE/TASK.jobs/NAME.json records pending/starting/running/stopping/stopped/done/failed,
+PID and exit code. Parking keeps pending jobs queued and records the interruption
+of running jobs as stopped with a stop_reason. Submit a new name to rerun a stopped job.
 NAME.log holds redacted combined output. Poll the record before taking a safe
 point, record it in the relay note, and wait for completion before task teardown.
 Jobs survive conversation relaunch, not machine restart or task teardown;
@@ -14,29 +16,223 @@ Jobs survive conversation relaunch, not machine restart or task teardown;
 retry (the one job submitted before TASK.meta exists) is pending or running.
 Temporary children should continue using the normal worker process scope.
 Internal: --dispatch STATE (owning watcher), --run RECORD (outside worker scope),
+--stop STATE TASK REASON (park controller with a pause marker or checkpoint),
+--lifecycle STATE TASK NAME COMMAND [ARG...] (owning review adapter's park/resume),
 --autodispatch STATE TASK HOME CONFIG (queued allocation retry).
+Dispatchers share a nonblocking lock in STATE so a replacement watcher can
+leave an in-flight pass to finish and try remaining pending jobs next poll.
 """
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import runpy
+import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
+ACTIVE = ('starting', 'running', 'stopping')
+SCOPE = 'FM_TASK_JOB_SCOPE'
 
 
 def write(path, value):
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(value))
-    tmp.replace(path)
+    fd, name = tempfile.mkstemp(prefix=f'.{path.stem}-', suffix='.tmp', dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(value, stream)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def dispatch_lock(state):
+    return (state / '.task-job-dispatch.lock').open('a')
+
+
+def job_kind(item):
+    if 'kind' in item:
+        return item['kind']
+    # Existing review records were ordinary jobs. These exact adapter entry
+    # points are lifecycle operations, including across an installed upgrade.
+    argv = item.get('argv', [])
+    for script, verb in (('fm-procevent.sh', '_deliver-parked'),
+                         ('fm-procevent-lavish.sh', '_park-owner')):
+        if any(os.path.basename(arg) == script and next_arg == verb
+               for arg, next_arg in zip(argv, argv[1:])):
+            return 'lifecycle'
+    return 'worker'
+
+
+def paused(path, item):
+    state = path.parent.parent
+    task = path.parent.name[:-5]
+    kind = job_kind(item)
+    if kind == 'autodispatch':
+        return False  # fm-autodispatch-retry.sh owns its admission
+    if (state / '.pause-general').is_file():
+        rc = subprocess.run(['bash', '-c', '. "$1"; fm_general_pause_admit "$2" "$3"',
+                             '_', str(ROOT / 'fm-autodispatch-pause-lib.sh'), str(state), task],
+                            stderr=subprocess.DEVNULL, check=False).returncode
+        if rc == 75:
+            return True
+        if rc != 0:
+            raise RuntimeError(f'cannot read pause admission for {task}')
+    return kind != 'lifecycle' and (state / (task + '.parked')).is_file()
+
+
+def dispatch(state):
+    for directory in state.glob('*.jobs'):
+        # Only a queued autodispatch retry runs before TASK.meta exists, so
+        # without TASK.meta and without a live retry the task was torn down.
+        if not (state / (directory.name[:-5] + '.meta')).exists() and not any(
+                item.get('kind') == 'autodispatch' and item.get('state') in ('pending', 'starting', 'running')
+                for item in (json.loads(path.read_text()) for path in directory.glob('*.json'))):
+            shutil.rmtree(directory)
+    for path in state.glob('*.jobs/*.json'):
+        item = json.loads(path.read_text())
+        if item['state'] != 'pending' or paused(path, item):
+            continue
+        if os.environ.get('FM_WORKER_PROCESS_SCOPE'):
+            raise RuntimeError('job dispatch must run outside a worker scope')
+        item.update(state='starting', scope=secrets.token_hex(16))
+        write(path, item)
+        try:
+            subprocess.Popen([sys.executable, __file__, '--run', str(path)],
+                             start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             env=dict(os.environ, **{SCOPE: item['scope']}))
+        except OSError as error:
+            item.update(state='failed', error=str(error))
+            write(path, item)
+
+
+def legacy_runner(path, processes):
+    """Find a pre-upgrade wrapper by the exact --run record in its argv."""
+    rows = processes['snapshot']()
+    for pid, (_, stamp) in rows.items():
+        try:
+            _, args = processes['executable_and_args'](pid)
+        except (OSError, ValueError, IndexError, struct.error):
+            continue
+        if (len(args) < 4 or os.path.basename(args[1]) != b'fm-task-job.py'
+                or args[2] != b'--run' or Path(os.fsdecode(args[3])).resolve() != path):
+            continue
+        try:
+            if os.getsid(pid) == pid:
+                return pid, stamp
+        except ProcessLookupError:
+            continue
+    return None, None
+
+
+def stop_jobs(state, task, reason):
+    if not re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9._-]*', task):
+        raise ValueError('invalid task name')
+    if reason not in ('park', 'general-pause') or not (state / (task + '.parked')).is_file():
+        raise ValueError('stopping task jobs requires a parking checkpoint')
+    directory = state / (task + '.jobs')
+    jobs = []
+    with dispatch_lock(state) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for path in directory.glob('*.json'):
+            item = json.loads(path.read_text())
+            kind = job_kind(item)
+            if (kind == 'autodispatch' or (kind == 'lifecycle' and reason != 'general-pause')
+                    or item['state'] not in ACTIVE):
+                continue
+            item.update(state='stopping', stop_reason=reason)
+            write(path, item)
+            jobs.append((path, item))
+    if not jobs:
+        return
+    processes = runpy.run_path(str(ROOT / 'fm-worker-processes.py'))
+    for path, item in jobs:
+        scope = item.get('scope')
+        root, identity = (None, None) if scope else legacy_runner(path, processes)
+        processes['cleanup'](scope, root, key=os.fsencode(SCOPE + '='),
+                             stop_tests=True, root_identity=identity)
+        # A legacy wrapper has no stop handshake. It may have written its
+        # final result as it exited, so publish the pause after it is gone.
+        with dispatch_lock(state) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            item['state'] = 'stopped'
+            write(path, item)
+
+
+def run_job(path):
+    state = path.parent.parent
+    with dispatch_lock(state) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        item = json.loads(path.read_text())
+        if item['state'] != 'starting' or item.get('scope') != os.environ.get(SCOPE):
+            return
+        if paused(path, item):
+            item['state'] = 'pending'
+            write(path, item)
+            return
+        try:
+            if job_kind(item) != 'autodispatch':
+                # A job runs outside its worker but at the same priority.
+                runpy.run_path(str(ROOT / 'fm-worker-processes.py'))['enable_subreaper']()
+                try:
+                    os.nice(int(os.environ.get('FM_WORKER_NICE', '10')))
+                except (OSError, ValueError):
+                    pass
+            with path.with_suffix('.log').open('w') as log:
+                redact = subprocess.Popen([sys.executable, str(ROOT / 'fm-redact-log.py')],
+                                          stdin=subprocess.PIPE, stdout=log)
+            argv = item['argv']
+            env = dict(os.environ, **item['env'])
+            env['FM_GOVERNOR_OWNER_STATE'] = str(path.parent.parent.resolve())
+            if job_kind(item) not in ('autodispatch', 'lifecycle') and env.get('FM_USAGE_PROFILE') != 'off':
+                # An ordinary job is one unit of the machine's resource
+                # governor: it queues for the shared pool and runs at the
+                # usage profile's priority; off passes straight through.
+                argv = [sys.executable, '-B', str(ROOT / 'fm-governor.py'), 'run', 'job',
+                        '--owner', path.parent.name[:-len('.jobs')], '--'] + list(argv)
+            try:
+                child = subprocess.Popen(argv, cwd=item['cwd'], env=env,
+                                         stdin=subprocess.DEVNULL, stdout=redact.stdin, stderr=subprocess.STDOUT)
+            finally:
+                redact.stdin.close()
+        except OSError as error:
+            item.update(state='failed', error=str(error))
+            write(path, item)
+            return
+        item.update(state='running', pid=child.pid)
+        write(path, item)
+    # This runner is a subreaper: orphaned descendants of the job become its
+    # children. Reap every child that exits until the job and its log filter
+    # are both done; waiting on the job alone left the remote host with 139
+    # defunct processes on 11 Dec.
+    pending = {child.pid: None, redact.pid: None}
+    while None in pending.values():
+        try:
+            pid, status = os.waitpid(-1, 0)
+        except ChildProcessError:
+            break
+        if pid in pending:
+            pending[pid] = os.waitstatus_to_exitcode(status)
+    child.returncode = rc = 1 if pending[child.pid] is None else pending[child.pid]
+    redact.returncode = 0 if pending[redact.pid] is None else pending[redact.pid]
+    with dispatch_lock(state) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if json.loads(path.read_text()).get('state') == 'running':
+            item.update(state='done' if rc == 0 else 'failed', exit_code=rc)
+            write(path, item)
 
 
 def main():
     if sys.argv[1] == '--autodispatch':
-        _, _, state, task, home, config = sys.argv
+        _, _, state, task, home, config, *order = sys.argv
+        if len(order) > 1 or order and order[0] and not re.fullmatch(r'[0-9a-f]{64}', order[0]):
+            raise ValueError('invalid automatic dispatch order revision')
         if not re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9._-]*', task):
             raise ValueError('invalid task name')
         directory = Path(state) / (task + '.jobs')
@@ -47,7 +243,7 @@ def main():
                 return
         env = {k: os.environ[k] for k in ('PATH', 'HOME', 'TMPDIR', 'GOTMPDIR', 'LANG') if k in os.environ}
         item = dict(kind='autodispatch', state='pending',
-                    argv=['bash', str(ROOT / 'fm-autodispatch-retry.sh'), task, home, state, config],
+                    argv=['bash', str(ROOT / 'fm-autodispatch-retry.sh'), task, home, state, config, *order],
                     cwd=str(ROOT.parent), env=env)
         fd, stage = tempfile.mkstemp(prefix='.autodispatch-', suffix='.submit', dir=directory)
         path = directory / (Path(stage).name[1:-len('.submit')] + '.json')
@@ -59,52 +255,23 @@ def main():
             os.unlink(stage)
         return
     if sys.argv[1] == '--dispatch':
-        for directory in Path(sys.argv[2]).glob('*.jobs'):
-            # Only a queued autodispatch retry runs before TASK.meta exists, so
-            # without TASK.meta and without a live retry the task was torn down.
-            if not (directory.parent / (directory.name[:-5] + '.meta')).exists() and not any(
-                    item.get('kind') == 'autodispatch' and item.get('state') in ('pending', 'starting', 'running')
-                    for item in (json.loads(path.read_text()) for path in directory.glob('*.json'))):
-                shutil.rmtree(directory)
-        for path in Path(sys.argv[2]).glob('*.jobs/*.json'):
-            item = json.loads(path.read_text())
-            if item['state'] != 'pending':
-                continue
-            if os.environ.get('FM_WORKER_PROCESS_SCOPE'):
-                raise RuntimeError('job dispatch must run outside a worker scope')
-            item['state'] = 'starting'
-            write(path, item)
+        state = Path(sys.argv[2]).resolve()
+        with dispatch_lock(state) as lock:
             try:
-                subprocess.Popen([sys.executable, __file__, '--run', str(path)],
-                                 start_new_session=True, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except OSError as error:
-                item.update(state='failed', error=str(error))
-                write(path, item)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            dispatch(state)
         return
     if sys.argv[1] == '--run':
-        path = Path(sys.argv[2])
-        item = json.loads(path.read_text())
-        try:
-            with path.with_suffix('.log').open('w') as log:
-                redact = subprocess.Popen([sys.executable, str(ROOT / 'fm-redact-log.py')],
-                                          stdin=subprocess.PIPE, stdout=log)
-                try:
-                    child = subprocess.Popen(item['argv'], cwd=item['cwd'], env=dict(os.environ, **item['env']),
-                                             stdin=subprocess.DEVNULL, stdout=redact.stdin,
-                                             stderr=subprocess.STDOUT)
-                    item.update(state='running', pid=child.pid)
-                    write(path, item)
-                    rc = child.wait()
-                finally:
-                    redact.stdin.close()
-                    redact.wait()
-            item.update(state='done' if rc == 0 else 'failed', exit_code=rc)
-        except OSError as error:
-            item.update(state='failed', error=str(error))
-        write(path, item)
+        run_job(Path(sys.argv[2]))
         return
-    state, task, name, *argv = sys.argv[1:]
+    if sys.argv[1] == '--stop':
+        state, task, reason = sys.argv[2:]
+        stop_jobs(Path(state).resolve(), task, reason)
+        return
+    lifecycle = sys.argv[1] == '--lifecycle'
+    state, task, name, *argv = sys.argv[2 if lifecycle else 1:]
     if not argv or not all(re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9._-]*', s) for s in (task, name)):
         raise ValueError('task, unique job name and command required')
     record = dict(line.split('=', 1) for line in (Path(state) / (task + '.meta')).read_text().splitlines() if '=' in line)
@@ -121,7 +288,10 @@ def main():
     fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         with os.fdopen(fd, 'w') as stream:
-            json.dump(dict(state='pending', argv=argv, cwd=os.getcwd(), env=env), stream)
+            item = dict(state='pending', argv=argv, cwd=os.getcwd(), env=env)
+            if lifecycle:
+                item['kind'] = 'lifecycle'
+            json.dump(item, stream)
         os.link(stage, path)
     finally:
         stage.unlink()

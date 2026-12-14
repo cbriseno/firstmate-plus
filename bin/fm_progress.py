@@ -17,12 +17,29 @@ import time
 from pathlib import Path
 
 
+_ROOT = Path(__file__).resolve().parent.parent
+_PARSED = {}
+
+
+def _parsed(path, parse):
+    """Parse a file once per version of it (a checkout replaces the file)."""
+    stat = path.stat()
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    cached = _PARSED.get(path)
+    if cached and cached[0] == version:
+        return cached[1]
+    value = parse(path.read_text(encoding='utf-8'))
+    _PARSED[path] = (version, value)
+    return value
+
+
 # Installation language for fixed control copy; protocols and user data stay intact.
 def tr(message):
     language = os.environ.get('FM_LANGUAGE')
     if language is None:
-        home = Path(os.environ.get('FM_HOME', Path(__file__).resolve().parent.parent))
+        home = Path(os.environ['FM_HOME']) if 'FM_HOME' in os.environ else _ROOT
         try:
+            # Read on every call: a same-size rewrite can keep its mtime.
             language = (home / 'config/language').read_text(encoding='utf-8').strip()
         except OSError:
             language = 'en'
@@ -30,8 +47,9 @@ def tr(message):
     if language.replace('_', '-').split('-')[0].lower() != 'es':
         return message
     try:
-        catalog = json.loads((Path(__file__).resolve().parent.parent / 'locales/es.json').read_text(encoding='utf-8'))
-        return catalog.get(message, message)
+        # Callers evaluate tr eagerly, thousands of times per owner load:
+        # decoding the catalog on each call took seconds of every drain.
+        return _parsed(_ROOT / 'locales/es.json', json.loads).get(message, message)
     except (OSError, ValueError):
         return message
 
@@ -232,11 +250,29 @@ fm_pr_poll_merge_already_notified "$2" "$3" "$FM_PR_PROVIDER" "$FM_PR_HOST" "$FM
     return facts
 
 
+def review_allows_ready(home, task_id, head):
+    state = home / 'state'
+    directory = state / 'local-reviews'
+    record = directory / (task_id + '.json')
+    if directory.is_symlink():
+        return False
+    if not record.exists() and not record.is_symlink():
+        return True
+    try:
+        result = probe(['bash', str(BIN / 'fm-local-review.sh'), 'landing', task_id, head],
+                       read_timeout(3), env={**os.environ, 'FM_HOME': str(home), 'FM_STATE_OVERRIDE': str(state)})
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def reconcile(home, task_id, fields, record, read, verify=True):
     meta, events, token, context = sources(home, task_id, read)
     record = record or {}
     facts = gate_facts(home, task_id, meta, events, record.get('gates')) if verify else record.get('gates', {})
-    head = code_head(meta) if meta.get('kind') == 'ship' else None
+    # A read-only reconciliation needs a code observation only to compare a
+    # saved head or establish whether a saved gate still applies.
+    head = code_head(meta) if meta.get('kind') == 'ship' and (verify or record.get('head') or facts) else None
     phase = fields.get('phase') or {'scout': 'investigation', 'ship': 'implementation'}.get(meta.get('kind'))
     reasons = []
     if context != record.get('context') and record:
@@ -257,6 +293,12 @@ def reconcile(home, task_id, fields, record, read, verify=True):
         freshness = 'stale' if reasons else 'current'
     applicable = {key: value for key, value in facts.items()
                   if value['head'] == head or (not head and not meta.get('kind'))}
+    if (meta.get('mode') == 'local-only' and 'branch-ready' in applicable and 'integrated' not in applicable
+            and not review_allows_ready(home, task_id, head)):
+        del applicable['branch-ready']
+        facts = {key: value for key, value in facts.items() if key != 'branch-ready'}
+        if phase == 'branch-ready':
+            phase = 'implementation'
     if _budget_exhausted or (meta.get('kind') == 'ship' and record.get('head') and not head):
         reasons.append('progress-evidence-budget-exhausted' if _budget_exhausted else 'code-identity-unavailable')
         if freshness == 'current':

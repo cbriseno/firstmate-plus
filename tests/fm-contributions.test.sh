@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# FM_CONTRIBUTIONS_TEST_CASE=startup-arm selects the local registration path.
 # Published-contribution behavior through Bearings and the authenticated checks.
 set -u
 # shellcheck source=tests/lib.sh
@@ -1074,6 +1075,9 @@ test_next_url_does_not_inherit_a_forge_diagnostic() {
   # fails on its reviews read before it checks comments.
   printf '{}\n' > "$home/forge/comments.json"
   printf 'fail\n' > "$home/forge/fault"
+  # This case tests diagnostic isolation between URLs. Keep both reads
+  # eligible even when host scheduling consumes the real poll budget.
+  /bin/date +%s > "$home/forge/clock"
   # This rotation bucket reads the failing PR before the issue.
   out=$(with_home "$home" env FM_CONTRIBUTIONS_NOW=2026-09-16T08:05:00Z "$ROOT/bin/fm-contributions.sh" poll) \
     || fail 'poll failed while a GitHub issue followed a failed PR read'
@@ -1436,6 +1440,30 @@ test_arm_plumbs_a_configured_budget_into_the_check_shim() {
       || fail "generated check failed to preserve the $mode one-second budget"
   done
   pass 'generated checks enforce configured and inherited budgets at runtime'
+}
+
+test_arm_reuses_only_the_current_trusted_check() {
+  local home check trust stamp
+  home=$(new_home startup-arm)
+  record "$home" delivery 8 open mergeable
+  check="$home/state/contributions.check.sh"
+  trust="$home/state/contributions.check-trust"
+  stamp="$home/old-stamp"
+  with_home "$home" env FM_CONTRIBUTIONS_BUDGET=12 "$ROOT/bin/fm-contributions.sh" arm --if-owned >/dev/null \
+    || fail 'startup did not adopt the contribution'
+  [ -f "$check" ] && [ -f "$trust" ] || fail 'adoption did not register the check'
+  touch -t 200001010000 "$stamp" "$check" "$trust"
+  with_home "$home" env FM_CONTRIBUTIONS_BUDGET=12 "$ROOT/bin/fm-contributions.sh" arm --if-owned >/dev/null \
+    || fail 'startup did not retain the valid registration'
+  [ ! "$check" -nt "$stamp" ] && [ ! "$trust" -nt "$stamp" ] || fail 'startup rewrote a current trusted check'
+  with_home "$home" env FM_CONTRIBUTIONS_BUDGET=16 "$ROOT/bin/fm-contributions.sh" arm --if-owned >/dev/null \
+    || fail 'startup did not refresh the changed configuration'
+  grep -Fxq 'export FM_CONTRIBUTIONS_BUDGET=16' "$check" || fail 'startup kept the old configuration'
+  printf '%s\n' invalid > "$trust"
+  with_home "$home" env FM_CONTRIBUTIONS_BUDGET=16 "$ROOT/bin/fm-contributions.sh" arm --if-owned >/dev/null \
+    || fail 'startup did not recover invalid trust'
+  grep -Fxq fm-custom-check-v1 "$trust" || fail 'startup left the check untrusted'
+  pass 'startup reuses an exact trusted registration and repairs changed or invalid registrations'
 }
 
 test_unavailable_forge_records_error_and_wakes_once_per_episode() { # genuine outage, two consecutive cycles
@@ -1852,8 +1880,13 @@ test_arm_plumbs_the_reply_age_into_the_check_shim() {
   pass 'arm copies a configured reply age into the generated check'
 }
 
+if [ "${FM_CONTRIBUTIONS_TEST_CASE:-}" = startup-arm ]; then
+  test_arm_reuses_only_the_current_trusted_check
+  exit
+fi
+
 failures=0
-for test_name in test_actor_coverage test_stale_verdict test_unchecked_is_not_silence test_newest_check_has_no_verdict test_comment_wake test_review_wake test_inline_wake test_ready_issue_wake test_fresh_issue_requires_maintainer test_missing_lane_remains_missing test_partial_freshness_keeps_measured_rows test_malformed_record_cannot_prove_silence test_issue_timeline_and_exact_ack test_verdict_retains_judged_head test_verdict_actor_values_are_discoverable test_observed_replacement_refreshes_verdict test_unobserved_head_leaves_verdict_unknown test_away_yolo_is_fleet_work test_away_yolo_cross_home_is_fleet_work test_retired_and_unsupported_coverage test_unsupported_forge_is_not_fleet_work test_held_unsupported_forge_is_not_captain_work test_unsupported_poll_is_silent_and_clears_legacy_errors test_legacy_cleanup_preserves_supported_failure test_shared_contribution_signal_wakes_once test_watcher_keeps_diagnostics_separate_from_contribution_wakes test_expired_child_unsupported_forge_stays_unmeasured test_watcher_surfaces_new_contribution_once test_home_summary_coverage test_unreadable_pending_is_not_empty test_record_task_identity_matches_dirname_basename test_read_only_views_create_no_state test_budget_refusal_between_calls test_budget_bounded_call_timeout test_genuine_failure_near_deadline_is_unavailable test_http_500_once_retries_without_waking test_http_500_twice_records_the_failed_read test_http_404_is_not_retried test_real_gh_errors_drive_retry_and_summary test_next_url_does_not_inherit_a_forge_diagnostic test_shared_url_observed_once test_terminal_contribution_settles test_late_owner_inherits_terminal_observation test_interrupted_multi_owner_poll_settles_every_owner test_done_task_open_pr_still_observed test_reservation_defers_later_url_when_fifteen_seconds_do_not_remain test_three_second_pr_reads_complete_fresh_in_one_cycle test_slow_read_deadline_kill_is_budget_refusal test_unmeasured_url_does_not_starve_the_tail test_budget_is_cut_down_to_the_watcher_check_bound test_arm_plumbs_a_configured_budget_into_the_check_shim test_unavailable_forge_records_error_and_wakes_once_per_episode test_late_owner_keeps_failure_episode_suppressed test_retire_ends_observation_of_a_gone_contribution test_late_owner_of_a_retired_final_contribution_is_not_retired test_retire_is_idempotent_and_refuses_unknown_pairs test_unanswered_thread_is_raised_again_under_hold test_resolved_thread_is_answered test_reply_rules test_reply_age_is_configurable_and_validated test_closed_pull_request_drops_its_threads test_unanswered_reraise_is_off_unless_configured test_arm_plumbs_the_reply_age_into_the_check_shim test_many_reviews_stay_readable; do
+for test_name in test_actor_coverage test_stale_verdict test_unchecked_is_not_silence test_newest_check_has_no_verdict test_comment_wake test_review_wake test_inline_wake test_ready_issue_wake test_fresh_issue_requires_maintainer test_missing_lane_remains_missing test_partial_freshness_keeps_measured_rows test_malformed_record_cannot_prove_silence test_issue_timeline_and_exact_ack test_verdict_retains_judged_head test_verdict_actor_values_are_discoverable test_observed_replacement_refreshes_verdict test_unobserved_head_leaves_verdict_unknown test_away_yolo_is_fleet_work test_away_yolo_cross_home_is_fleet_work test_retired_and_unsupported_coverage test_unsupported_forge_is_not_fleet_work test_held_unsupported_forge_is_not_captain_work test_unsupported_poll_is_silent_and_clears_legacy_errors test_legacy_cleanup_preserves_supported_failure test_shared_contribution_signal_wakes_once test_watcher_keeps_diagnostics_separate_from_contribution_wakes test_expired_child_unsupported_forge_stays_unmeasured test_watcher_surfaces_new_contribution_once test_home_summary_coverage test_unreadable_pending_is_not_empty test_record_task_identity_matches_dirname_basename test_read_only_views_create_no_state test_budget_refusal_between_calls test_budget_bounded_call_timeout test_genuine_failure_near_deadline_is_unavailable test_http_500_once_retries_without_waking test_http_500_twice_records_the_failed_read test_http_404_is_not_retried test_real_gh_errors_drive_retry_and_summary test_next_url_does_not_inherit_a_forge_diagnostic test_shared_url_observed_once test_terminal_contribution_settles test_late_owner_inherits_terminal_observation test_interrupted_multi_owner_poll_settles_every_owner test_done_task_open_pr_still_observed test_reservation_defers_later_url_when_fifteen_seconds_do_not_remain test_three_second_pr_reads_complete_fresh_in_one_cycle test_slow_read_deadline_kill_is_budget_refusal test_unmeasured_url_does_not_starve_the_tail test_budget_is_cut_down_to_the_watcher_check_bound test_arm_plumbs_a_configured_budget_into_the_check_shim test_arm_reuses_only_the_current_trusted_check test_unavailable_forge_records_error_and_wakes_once_per_episode test_late_owner_keeps_failure_episode_suppressed test_retire_ends_observation_of_a_gone_contribution test_late_owner_of_a_retired_final_contribution_is_not_retired test_retire_is_idempotent_and_refuses_unknown_pairs test_unanswered_thread_is_raised_again_under_hold test_resolved_thread_is_answered test_reply_rules test_reply_age_is_configurable_and_validated test_closed_pull_request_drops_its_threads test_unanswered_reraise_is_off_unless_configured test_arm_plumbs_the_reply_age_into_the_check_shim test_many_reviews_stay_readable; do
   ( "$test_name" ) || failures=$((failures + 1))
 done
 [ "$failures" -eq 0 ] || fail "$failures contribution regressions"

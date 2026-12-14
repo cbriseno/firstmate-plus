@@ -1773,6 +1773,36 @@ test_landed_accepts_only_kind_owned_delivery_artifacts() {
     --file "$main_backlog" >/dev/null \
     || fail "could not complete the longer-word scout"
 
+  "$TASKS_AXI_BIN" add brief-scout "Verify the two rows" --kind scout \
+    --repo firstmate --start --file "$main_backlog" >/dev/null \
+    || fail "could not create the brief scout"
+  FM_HOME="$home" "$ROOT/bin/fm-tasks-axi.sh" 'done' brief-scout \
+    --note "Result: Both rows were verified." >/dev/null \
+    || fail "could not close the brief scout"
+  "$TASKS_AXI_BIN" add admin-scout "Close the abandoned check" --kind scout \
+    --body "Result: This line was part of the original task description." \
+    --repo firstmate --start --file "$main_backlog" >/dev/null \
+    || fail "could not create the administratively closed scout"
+  FM_HOME="$home" "$ROOT/bin/fm-tasks-axi.sh" 'done' admin-scout >/dev/null \
+    || fail "could not close the scout administratively"
+  local mate_home
+  mate_home=$(fixture_mate_home "$home")
+  "$TASKS_AXI_BIN" add mate-brief "Verify the other rows" --kind scout --start \
+    --file "$mate_home/data/backlog.md" >/dev/null \
+    || fail "could not create the secondmate's scout"
+  FM_HOME="$mate_home" "$ROOT/bin/fm-tasks-axi.sh" 'done' mate-brief \
+    --note "Result: The secondmate verified the other rows." >/dev/null \
+    || fail "could not close the secondmate's scout"
+  local history
+  history=$(FM_HOME="$home" python3 "$ROOT/bin/fm_delivery.py" history --json) \
+    || fail "could not read canonical delivery history"
+  printf '%s' "$history" | jq -e '
+    .records | any(.id == "brief-scout" and .result == "Both rows were verified."
+      and .card_time.precision == "second" and .presentation.outcome == {role:"final",review:null})
+  ' >/dev/null || failures="${failures}brief scout result or completion instant was missing from history; "
+  printf '%s' "$history" | jq -e '.records | all(.id != "admin-scout")' >/dev/null \
+    || failures="${failures}work description was recorded as a delivered result; "
+
   report_path="data/reported-scout/report.md"
   report_pr="https://github.com/o/r/pull/8"
   mkdir -p "$home/data/reported-scout"
@@ -1844,6 +1874,14 @@ EOF
   printf '%s' "$json" | jq -e --arg report "$shipping_report" \
     '.landed | any(.id == "shipping-scout" and .artifact == $report)' >/dev/null \
     || failures="${failures}longer-word explicit scout kind was lost; "
+  printf '%s' "$json" | jq -e '
+    .landed | any(.id == "brief-scout" and .result == "Both rows were verified." and .artifact == "-")
+  ' >/dev/null || failures="${failures}brief scout result was missing from Recently Landed; "
+  printf '%s' "$json" | jq -e '
+    .landed | any(.id == "mate-brief" and .owner == "mate" and .result == "The secondmate verified the other rows.")
+  ' >/dev/null || failures="${failures}the secondmate brief result was missing from Recently Landed; "
+  printf '%s' "$json" | jq -e '.landed | all(.id != "admin-scout")' >/dev/null \
+    || failures="${failures}work description appeared as a result in Recently Landed; "
   [ -z "$failures" ] || fail "$failures$json"
   [ ! -s "$home/net.log" ] \
     || fail "kind-owned landed selection made a network call: $(cat "$home/net.log")"
@@ -3518,7 +3556,7 @@ EOF
   pass "remote ledgers collect concurrently under one budget, reuse aged cache, and cancel wedged collectors"
 }
 
-test_stale_remote_read_keeps_its_first_copy_when_refresh_times_out() {
+test_stale_remote_read_preserves_the_publication() {
   local parent fakebin remote_home json
   parent=$(make_home remote-stale-refresh)
   make_remote_ledger_fleet "$parent" 1
@@ -3529,13 +3567,12 @@ test_stale_remote_read_keeps_its_first_copy_when_refresh_times_out() {
   : > "$parent/ledger-calls.log"
   : > "$parent/ledger-pids.log"
   json=$(run_remote_ledger_bearings "$parent" "$fakebin" 2000)
-  [ -f "$remote_home/state/refresh-attempted" ] || fail "stale remote summary was not refreshed"
+  [ ! -e "$remote_home/state/refresh-attempted" ] || fail "parent view launched a remote publisher"
+  [ "$(wc -l < "$parent/ledger-calls.log")" -eq 1 ] || fail "stale read issued more than one transfer"
   printf '%s' "$json" | jq -e '
     .secondmates[0].age_seconds == 1000 and .secondmates[0].provenance == "structured-home"
-  ' >/dev/null || fail "timed out refresh lost the old remote summary or its age: $json"
-  jq -e '.age_seconds == 1000' "$parent/state/.home-summary-read.json" >/dev/null \
-    || fail "remote read age was not recorded"
-  pass "a slow remote refresh returns the first copy with its real age"
+  ' >/dev/null || fail "remote view lost the old summary or its age: $json"
+  pass "a stale remote read returns the published generation with its real age"
 }
 
 test_a_remote_home_without_any_ledger_is_explicitly_unreadable_without_remote_compute() {
@@ -3667,6 +3704,13 @@ if [ "${FM_TEST_ONLY:-}" = test_current_landed_baseline_is_repeatable_and_prior_
   exit 0
 fi
 
+if [ "${FM_TEST_ONLY:-}" = home-summary-routes ]; then
+  test_remote_ledgers_share_one_concurrent_budget_and_fall_back_to_cache
+  test_stale_remote_read_preserves_the_publication
+  test_a_remote_home_without_any_ledger_is_explicitly_unreadable_without_remote_compute
+  exit 0
+fi
+
 test_card_time_preserves_source_precision_and_lifecycle
 [ "${1:-}" != --card-time-only ] || exit 0
 
@@ -3677,7 +3721,7 @@ test_current_state_uses_captured_status_observation
 test_relaunched_task_does_not_inherit_reused_endpoint_state
 test_large_local_snapshot_overlaps_local_reads_without_projection_drift
 test_remote_ledgers_share_one_concurrent_budget_and_fall_back_to_cache
-test_stale_remote_read_keeps_its_first_copy_when_refresh_times_out
+test_stale_remote_read_preserves_the_publication
 test_a_remote_home_without_any_ledger_is_explicitly_unreadable_without_remote_compute
 test_domain_alpha_stale_parent_event_does_not_become_current_work
 test_gnu_stat_uses_file_formats_without_bsd_fallback_pollution

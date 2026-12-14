@@ -91,6 +91,27 @@ fm_gate_lab_home() {
   [ "$(sed -n '1p' "$home/$FM_GATE_LAB_MARKER" 2>/dev/null || true)" = "$FM_GATE_LAB_TOKEN" ]
 }
 
+# Confine the watcher and its delegated maintenance to a marked lab. Validate
+# all selected paths before creating directories or sourcing lab configuration.
+fm_lab_maintenance_env() {  # <home> <tracked code root>
+  if [ -L "$1/$FM_GATE_LAB_MARKER" ] || ! fm_gate_lab_home "$1"; then
+    printf 'lab isolation: invalid marker in %s\n' "$1" >&2
+    return 1
+  fi
+  local home
+  home=$(cd -P -- "$1" && pwd -P) || return 1
+  export FM_CLEANUP_TEMP_ROOTS="${FM_CLEANUP_TEMP_ROOTS:-$home/tmp}"
+  STATE="${STATE:-}" CONFIG="${CONFIG:-}" DATA="${DATA:-}" PROJECTS="${PROJECTS:-}" \
+    python3 "$2/bin/fm-lab-paths.py" "$home" "$2" || return 1
+  export TMPDIR="$home/tmp" TMP="$home/tmp" TEMP="$home/tmp"
+  export HOME="$home/.profile" XDG_CONFIG_HOME="$home/.profile/config" \
+    XDG_DATA_HOME="$home/.profile/data" XDG_STATE_HOME="$home/.profile/state" \
+    XDG_CACHE_HOME="$home/.profile/cache" XDG_RUNTIME_DIR="$home/.profile/runtime"
+  export FM_DIAGNOSTICS_HOME="${FM_DIAGNOSTICS_HOME:-$home/state/diagnostics}" \
+    FM_PROCEVENT_CLAIM_ROOT="${FM_PROCEVENT_CLAIM_ROOT:-$home/state/procevent-claims}"
+  (umask 077; mkdir -p "$TMPDIR" "$XDG_RUNTIME_DIR")
+}
+
 # fm_gate_lab_mark <dir>: stamp <dir> as a disposable lab home. Fails closed on
 # any dir that is not empty, so this can never mark a populated real home.
 fm_gate_lab_mark() {

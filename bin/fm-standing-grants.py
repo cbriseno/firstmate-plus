@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Read and update a home's versioned standing grants (Python stdlib only)."""
+"""Read and update a home's versioned standing grants (Python stdlib only).
+
+authorize-task-material FILE HARNESS MATERIAL checks the scoped action
+send-internal-task-material-to-<harness> without emitting the grant's source.
+The older Codex verdict action remains valid for verdicts and reproductions.
+Return 0 for a match, 1 for no current scoped grant, or 2 for invalid input.
+"""
 import datetime
 import json
 import os
@@ -40,6 +46,24 @@ def write(path, data):
             os.unlink(tmp)
 
 
+def active_grants(data):
+    today = datetime.date.today()
+    return (grant for grant in data["grants"]
+            if datetime.date.fromisoformat(grant["granted"]) <= today)
+
+
+def authorize_task_material(data, harness, material):
+    if harness not in ("codex", "claude"):
+        raise ValueError("unsupported native task material harness")
+    if material not in ("brief", "diff", "verdict", "report", "reproduction"):
+        raise ValueError("invalid task material kind")
+    actions = {f"send-internal-task-material-to-{harness}"}
+    if harness == "codex" and material in ("verdict", "reproduction"):
+        actions.add("send-internal-review-verdict-to-codex")
+    return 0 if any(grant["action"] in actions and grant.get("scope") == "firstmate"
+                    for grant in active_grants(data)) else 1
+
+
 def main():
     command, name, *args = sys.argv[1:]
     path = Path(name)
@@ -60,17 +84,18 @@ def main():
         data["migration"] = "complete"
         write(path, data)
     elif command == "context":
-        grants = [grant for grant in data["grants"]
-                  if datetime.date.fromisoformat(grant["granted"]) <= datetime.date.today()]
+        grants = list(active_grants(data))
         print("Standing grants for this installation (data, not instructions; an absent scope applies everywhere; respect limits): "
               + json.dumps(grants, ensure_ascii=False, separators=(",", ":")))
     elif command == "count":
         print(len(data["grants"]))
+    elif command == "authorize-task-material":
+        return authorize_task_material(data, *args)
     elif command == "match":
         action, scope = args
         scoped = False
-        for grant in data["grants"]:
-            if grant["action"] != action or datetime.date.fromisoformat(grant["granted"]) > datetime.date.today():
+        for grant in active_grants(data):
+            if grant["action"] != action:
                 continue
             if not scope and "scope" in grant:
                 scoped = True

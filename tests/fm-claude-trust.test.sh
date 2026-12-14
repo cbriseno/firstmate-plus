@@ -688,7 +688,7 @@ test_claude_spawn_pretrusts_its_worktree_and_reaches_the_brief() {
   [ -n "$record" ] || fail "the launch command did not carry a brief doorbell"
   [ "$(printf '%s' "$doorbell" | FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || fail "the launch command's doorbell did not name a brief record in the receiving home"
-  [ "$(printf '%s' "$doorbell" | FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-operational-input.sh" open "$record")" = "$(cat "$home/data/trustspawn/launch-brief.md")" ] \
+  [ "$(FM_HOME="$home" FM_TASK_ID=trustspawn "$ROOT/bin/fm-operational-input.sh" open "$record")" = "$(cat "$home/data/trustspawn/launch-brief.md")" ] \
     || fail "the worker could not read its launch brief from the record"
   # The worker must read the SAME store the registration wrote, or the trust
   # would land somewhere the pane never looks.
@@ -859,6 +859,100 @@ test_secondmate_spawn_fails_closed_when_home_trust_cannot_be_recorded() {
   pass "fm-spawn.sh: a claude secondmate spawn refuses when home trust cannot be recorded"
 }
 
+test_installation_scout_trust() (
+  local dir="$TMP_ROOT/installation" home config data scope store out other id rc
+  home="$dir/home"; config="$dir/store"; data="$home/data"
+  scope="$data/audit/work"; store="$config/.claude.json"
+  mkdir -p "$scope" "$config" "$home/state"
+  printf '%s\n' '{"keep":"unchanged","projects":{"/other":{"hasClaudeMdExternalIncludesApproved":false}}}' > "$store"
+  printf '%s\n' 'Installation audit: read-only' 'This is a SCOUT task: deliver findings in the task record.' > "$data/audit/brief.md"
+  export FM_HOME="$home" FM_DATA_OVERRIDE="$data" FM_STATE_OVERRIDE="$home/state" CLAUDE_CONFIG_DIR="$config"
+  out=$("$TRUST" --installation-scout "$scope" audit 2>&1) ||
+    fail "canonical audit scratch was refused: $out"
+  scope=$(CDPATH='' cd -- "$scope" && pwd -P)
+  [ "$(trusted_paths "$store")" = "$scope" ] || fail 'the verifier trusted more than the canonical scratch'
+  assert_store_value "$store" '{"hasTrustDialogAccepted":true}' 'the audit acquired extra consent' projects "$scope"
+  assert_store_value "$store" false 'the verifier changed unrelated consent' projects /other hasClaudeMdExternalIncludesApproved
+  assert_store_value "$store" '"unchanged"' 'the verifier changed unrelated data' keep
+  cp "$store" "$dir/store-before"
+
+  refuse_installation_trust() {
+    rc=0
+    out=$("$TRUST" "$@" 2>&1) || rc=$?
+    expect_code 1 "$rc" "incompatible trust arguments were accepted: $out"
+    cmp -s "$dir/store-before" "$store" || fail 'a refusal changed the store'
+  }
+
+  refuse_installation_trust --installation-scout "$data/audit/work" unrelated
+  refuse_installation_trust --installation-scout "$data/audit/work/../work" audit
+  refuse_installation_trust --host-task "$data/audit/work" "$data/audit"
+  assert_contains "$out" 'path manifest' 'host trust stopped requiring host-paths'
+  ln -s "$data/audit" "$data/linked-task"
+  refuse_installation_trust --installation-scout "$data/linked-task/work" linked-task
+
+  for id in linked-work linked-brief other-kind mixed-kind host-manifest git-scratch; do
+    mkdir -p "$data/$id/work"
+    cp "$data/audit/brief.md" "$data/$id/brief.md"
+  done
+  rmdir "$data/linked-work/work"
+  ln -s "$scope" "$data/linked-work/work"
+  mv "$data/linked-brief/brief.md" "$data/linked-brief/original"
+  ln -s original "$data/linked-brief/brief.md"
+  printf '%s\n' 'Installation audit: read-only' 'This is a HOST task.' > "$data/other-kind/brief.md"
+  printf '%s\n' 'Host task: mixed-kind' >> "$data/mixed-kind/brief.md"
+  printf '%s\n' "$dir/host-target" > "$data/host-manifest/host-paths"
+  ln -s "$dir/missing-git" "$data/git-scratch/work/.git"
+  for id in linked-work linked-brief other-kind mixed-kind host-manifest git-scratch; do
+    refuse_installation_trust --installation-scout "$data/$id/work" "$id"
+  done
+
+  printf 'kind=host\ninstallation_audit=1\nworktree=%s\n' "$data/audit/work" > "$home/state/audit.meta"
+  refuse_installation_trust --installation-scout "$data/audit/work" audit
+  other="$data/git-scratch/work"
+  printf 'kind=scout\ninstallation_audit=1\nworktree=%s\n' "$other" > "$home/state/audit.meta"
+  refuse_installation_trust --installation-scout "$data/audit/work" audit
+
+  # Model disagreement at the registration boundary without moving any real
+  # directory or record. The injected stat value applies only in this fixture
+  # and only after the writer stages its temporary store.
+  cat > "$dir/scope-fault.cjs" <<'JS'
+const fs = require("node:fs");
+const { basename } = require("node:path");
+const writeFile = fs.writeFileSync;
+const lstat = fs.lstatSync;
+let staged = false;
+fs.writeFileSync = function (filename, ...args) {
+  const result = writeFile.call(fs, filename, ...args);
+  if (typeof filename === "string" && basename(filename).startsWith(".claude.json.fm-trust.")) {
+    staged = true;
+  }
+  return result;
+};
+fs.lstatSync = function (filename, options) {
+  const stat = lstat.call(fs, filename, options);
+  if (staged && options?.bigint && filename === process.env.FM_TEST_SCOUT_CHANGED_PATH) {
+    stat.ino += 1n;
+  }
+  return stat;
+};
+JS
+  printf 'kind=scout\ninstallation_audit=1\nworktree=%s\n' "$data/audit/work" > "$home/state/audit.meta"
+  printf '%s\n' '{"keep":"unchanged","projects":{"/other":{"hasClaudeMdExternalIncludesApproved":false}}}' > "$store"
+  cp "$store" "$dir/store-before"
+  for other in "$data/audit/work" "$data/audit/brief.md" "$home/state/audit.meta"; do
+    FM_TEST_SCOUT_CHANGED_PATH="$other" NODE_OPTIONS="--require=\"$dir/scope-fault.cjs\"" \
+      refuse_installation_trust --installation-scout "$data/audit/work" audit
+    assert_contains "$out" 'changed' 'the verifier did not report the simulated change'
+  done
+  assert_not_trusted "$store" "$scope" 'a changed scope acquired trust'
+  pass 'installation scout trust refuses changed scope or classification and preserves the store'
+)
+
+if [ "${FM_CLAUDE_TRUST_CASE:-}" = installation-scout ]; then
+  test_installation_scout_trust
+  exit $?
+fi
+test_installation_scout_trust
 test_fresh_worktree_is_trusted
 test_fresh_worktree_also_trusts_the_project_root_without_import_consent
 test_registration_carries_forward_existing_import_consent

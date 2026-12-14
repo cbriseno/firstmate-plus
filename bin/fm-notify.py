@@ -1,45 +1,44 @@
 #!/usr/bin/env python3
 """Optional notification command, disabled unless configured by the installation.
 
-Usage: python3 bin/fm-notify.py --home HOME --event EVENT --text TEXT [--link URL]
+Usage: python3 bin/fm-notify.py --home HOME --event EVENT --text TEXT [--link URL] [--task ID]
 config/notification-command.json is a JSON argv array. An explicit absolute
 --command-file can select an installation adapter for this invocation only;
 it changes no configuration and is never supplied by a model. No shell is involved.
 The command receives EVENT and TEXT as its final arguments and a JSON record on
 stdin; an optional absolute http(s) --link is passed only in that record.
-It has a five-second deadline. For overseer-alert, the command must first record
-delivery acceptance at its destination and then print one JSON object with
-"event": "overseer-alert" and "receipt": a reference to that record (1 to 200
-ASCII letters/digits and ._:-, starting with a letter or digit). No secrets.
-Firstmate returns the validated object on stdout. A missing command, failed
-command, or missing/invalid receipt for this event returns 1. For other events,
-missing configuration is a successful no-op and command exit 0 is sufficient.
-Exit 2 indicates invalid input/config. Receipt means destination acceptance.
+It has a five-second deadline. Missing configuration is a successful no-op,
+command exit 0 is success, and a failed or timed-out command returns 1.
+Exit 2 indicates invalid input/config.
 
 Optional quiet hours: config/notification-quiet-hours holds one line HH:MM-HH:MM in
 local time (for example 23:00-07:00, which may span midnight). While inside it, an
 event sent with the configured command is held in state/notification-held.jsonl.
-Held alerts return 1 with a pending-delivery message. On flush, each held alert
-is sent intact and kept pending until it has a receipt. Other events keep their
-existing quiet-digest behavior. `--home HOME --flush` delivers without a new
-event; the overseer watch calls it when the window ends. A missing or invalid file
-means no quiet hours. FM_NOTIFY_NOW=HH:MM replaces the clock for tests.
+After the window, held events are sent as one quiet digest when there is more
+than one, and kept held if delivery fails. The next event sends them, and
+`--home HOME --flush` delivers them without a new event. Review events with a
+task ID are checked against its creation receipt before enqueue and delivery.
+A missing or invalid
+file means no quiet hours. FM_NOTIFY_NOW=HH:MM replaces the clock for tests.
 """
 import argparse
 from datetime import datetime
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
-RECEIPT_EVENTS = {'overseer-alert'}
+from fm_notice_task import disposable_task
 
 
 def quiet_now(home):
     try:
-        start, end = (datetime.strptime(p, '%H:%M') for p in (home / 'config/notification-quiet-hours').read_text(encoding='utf-8').strip().split('-'))
+        schedule = (home / 'config/notification-quiet-hours').read_text(encoding='utf-8').strip()
+        if schedule == 'adapter':
+            # The adapter checks the originating session before holding its alert.
+            return False
+        start, end = (datetime.strptime(p, '%H:%M') for p in schedule.split('-'))
         now = datetime.strptime(os.environ.get('FM_NOTIFY_NOW') or datetime.now().strftime('%H:%M'), '%H:%M')
     except (OSError, ValueError):
         return False
@@ -50,48 +49,27 @@ def held_file(home):
     return Path(os.environ.get('FM_STATE_OVERRIDE') or home / 'state') / 'notification-held.jsonl'
 
 
-def deliver(command, event, text, link=None, *, emit_receipt=True):
-    requires_receipt = event in RECEIPT_EVENTS
+def deliver(command, event, text, link=None):
     try:
         result = subprocess.run(
             command + [event, text], input=json.dumps(dict(event=event, text=text, **({'link': link} if link else {}))),
-            text=True, timeout=5, stdout=subprocess.PIPE if requires_receipt else subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            text=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        if result.returncode == 0:
-            if not requires_receipt:
-                return True
-            response = json.loads(result.stdout)
-            if isinstance(response, dict) and response.get('event') == event:
-                receipt = response.get('receipt')
-                if isinstance(receipt, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,199}', receipt):
-                    if emit_receipt:
-                        print(json.dumps(dict(event=event, receipt=receipt)))
-                    return True
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    if requires_receipt:
-        print(f'notification: {event} has no valid delivery receipt', file=sys.stderr)
-    return False
+        return False
+    return result.returncode == 0
 
 
-def flush_held(home, command, *, emit_receipts):
+def flush_held(home, command):
     held, taken = held_file(home), held_file(home).with_suffix('.sending')
     try:
         os.replace(held, taken)
     except OSError:
         return True
     pending = []
-    digest = []
-    for line in taken.read_text(encoding='utf-8').splitlines():
-        if not line.strip():
-            continue
-        entry = json.loads(line)
-        if entry['event'] in RECEIPT_EVENTS:
-            if not deliver(command, entry['event'], entry['text'], emit_receipt=emit_receipts):
-                pending.append(entry)
-        else:
-            digest.append(entry)
+    digest = [json.loads(line) for line in taken.read_text(encoding='utf-8').splitlines() if line.strip()]
+    digest = [entry for entry in digest if not (entry.get('event') == 'captain-review'
+              and disposable_task(home, entry.get('task')))]
     if digest:
         event, text = digest[0]['event'], digest[0]['text']
         if len(digest) > 1:
@@ -116,6 +94,7 @@ def main():
     parser.add_argument('--text')
     parser.add_argument('--flush', action='store_true')
     parser.add_argument('--link')
+    parser.add_argument('--task')
     args = parser.parse_args()
     if args.flush and (args.event or args.text or args.command_file):
         parser.error('--flush takes only --home')
@@ -128,12 +107,15 @@ def main():
         parser.error('link must be one absolute http(s) URL without spaces')
     if args.command_file is not None and not args.command_file.is_absolute():
         parser.error('command file must be absolute')
+    if args.event == 'captain-review' and disposable_task(args.home, args.task):
+        return 0
+    # A home in local operation keeps its existing queue and adapter intact.
+    marker = Path(os.environ.get('FM_CONFIG_OVERRIDE') or args.home / 'config') / 'local-operation'
+    if marker.exists() or marker.is_symlink():
+        return 0
     try:
         command = json.loads((args.command_file or args.home / 'config/notification-command.json').read_text(encoding='utf-8'))
     except FileNotFoundError:
-        if args.event in RECEIPT_EVENTS:
-            print(f'notification: {args.event} requires a configured delivery command', file=sys.stderr)
-            return 1
         return 2 if args.command_file else 0
     except (OSError, ValueError):
         print('notification: invalid command configuration', file=sys.stderr)
@@ -146,12 +128,9 @@ def main():
         if quiet and not args.flush:
             held_file(args.home).parent.mkdir(parents=True, exist_ok=True)
             with held_file(args.home).open('a', encoding='utf-8') as out:
-                out.write(json.dumps(dict(event=args.event, text=args.text)) + '\n')
-            if args.event in RECEIPT_EVENTS:
-                print(f'notification: {args.event} held during quiet hours; delivery pending', file=sys.stderr)
-                return 1
+                out.write(json.dumps(dict(event=args.event, text=args.text, **({'task': args.task} if args.task else {}))) + '\n')
             return 0
-        if not quiet and not flush_held(args.home, command, emit_receipts=args.flush) and args.flush:
+        if not quiet and not flush_held(args.home, command) and args.flush:
             return 1
     if args.flush:
         return 0

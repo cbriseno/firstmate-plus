@@ -29,6 +29,43 @@ FAKEBIN=$(fm_fakebin "$TMP_ROOT/fakebin")
 SSH_LOG="$TMP_ROOT/ssh.log"
 SSH_COUNT="$TMP_ROOT/ssh.count"
 mkdir -p "$LOCAL_HOME/data" "$REMOTE_ROOT/bin" "$REMOTE_HOME"
+
+test_launch_brief_source_refusal() {
+  local manifest="$TMP_ROOT/brief-manifest.json" payload="$TMP_ROOT/brief-payload.json" path digest output
+  # A historical launch brief has one link after the latest view advances.
+  path="data/source-task/launch-brief.$(printf '%064d' 0).md"
+  mkdir -p "$LOCAL_HOME/data/source-task" "$REMOTE_HOME/data"
+  printf 'Historical launch instructions\n' > "$LOCAL_HOME/$path"
+  digest=$(python3 - "$manifest" "$payload" "$path" <<'PY'
+import base64
+import hashlib
+import json
+from pathlib import Path
+import sys
+manifest, payload = map(Path, sys.argv[1:3])
+path = sys.argv[3]
+batch = dict(recipient='ios', task='existing-task', batch='reviewed')
+manifest.write_text(json.dumps(dict(batch, files=[path])))
+entry = dict(path=path, content=base64.b64encode(b'Historical launch instructions\n').decode('ascii'))
+wire = json.dumps(dict(batch, files=[entry])).encode('ascii')
+payload.write_bytes(wire)
+print(hashlib.sha256(wire).hexdigest())
+PY
+  ) || fail "could not build the managed source fixture"
+  output=$(FM_HOME="$LOCAL_HOME" FM_DATA_OVERRIDE="$LOCAL_HOME/data" FM_SSH_BIN=false \
+    "$ROOT/bin/fm-remote-file.sh" send-task-sources "$manifest" 2>&1) &&
+    fail "the sender accepted a historical launch brief"
+  assert_contains "$output" 'private or managed source path' "the sender must reject the brief before transport"
+  output=$(FM_HOME="$REMOTE_HOME" FM_DATA_OVERRIDE="$REMOTE_HOME/data" \
+    "$ROOT/bin/fm-remote-file.sh" receive-task-sources ios existing-task "$digest" < "$payload" 2>&1) &&
+    fail "the receiver accepted a historical launch brief"
+  assert_contains "$output" 'private or managed source path' "the receiver must independently reject the brief"
+  pass "source transfer refuses a single-link historical launch brief at both ends"
+}
+
+test_launch_brief_source_refusal
+[ "${FM_TEST_ONLY:-}" != test_launch_brief_source_refusal ] || exit 0
+
 printf 'fixture\n' > "$REMOTE_ROOT/AGENTS.md"
 cp "$ROOT/bin/fm-remote-entrypoint.sh" "$ROOT/bin/fm-remote-job-lib.sh" \
   "$ROOT/bin/fm-remote-job-worker.sh" "$REMOTE_ROOT/bin/"
@@ -82,6 +119,7 @@ git -C "$REMOTE_ROOT" commit -qm 'tracked remote fixture'
 cat > "$FAKEBIN/fake-ssh" <<'SH'
 #!/usr/bin/env bash
 count=$(cat "$FM_FAKE_SSH_COUNT" 2>/dev/null || echo 0)
+count=${count:-0}
 printf '%s\n' "$((count + 1))" > "$FM_FAKE_SSH_COUNT"
 printf '%s\n' "$*" >> "$FM_FAKE_SSH_LOG"
 while [ "$#" -gt 0 ]; do
@@ -96,11 +134,21 @@ entry=$2
 shift 2
 [ "$host" = remote-mac ] || exit 91
 [ "$entry" = fm-remote-entrypoint.sh ] || exit 92
+# SSH does not forward the local Bash startup hook. Inheriting the test-home
+# guard here would reject the remote account HOME before the worker can start.
+unset BASH_ENV
 case "${FM_FAKE_SSH_MODE:-normal}" in
   unreachable) exit 255 ;;
   ambiguous)
     "$FM_FAKE_REMOTE_ENTRYPOINT" "$@"
     exit 255
+    ;;
+  lose-batch-receipt)
+    if [ "$count" -ne 0 ]; then
+      "$FM_FAKE_REMOTE_ENTRYPOINT" "$@" >/dev/null
+      exit 255
+    fi
+    exec "$FM_FAKE_REMOTE_ENTRYPOINT" "$@"
     ;;
   *) exec "$FM_FAKE_REMOTE_ENTRYPOINT" "$@" ;;
 esac
@@ -125,6 +173,32 @@ fm_on() {
   FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" \
   "$ROOT/bin/fm-on.sh" "$@"
 }
+
+# An assertion failure must finish the suite even when its EXIT cleanup runs.
+# Exercise the real first transport case with a deliberately unreachable peer.
+if [ "${FM_ON_FAILURE_PROBE:-0}" != 1 ]; then
+  python3 - "$ROOT/tests/fm-on.test.sh" <<'PYTEST' || fail "a failing transport case did not terminate promptly"
+import os
+import subprocess
+import sys
+import tempfile
+
+env = os.environ.copy()
+env.update(FM_ON_FAILURE_PROBE="1", FM_FAKE_SSH_MODE="unreachable")
+# A leaked descendant may keep a pipe open after the suite is killed.
+with tempfile.TemporaryFile(mode="w+") as output:
+    try:
+        result = subprocess.run(["bash", sys.argv[1]], env=env, stdout=output,
+                                stderr=subprocess.STDOUT, timeout=120, text=True)
+    except subprocess.TimeoutExpired:
+        sys.exit("failing transport case exceeded 120 seconds")
+    output.seek(0)
+    captured = output.read()
+if result.returncode == 0 or "remote exit status was not preserved" not in captured:
+    sys.exit("failing transport case did not report its assertion: " + captured)
+PYTEST
+  pass "a failing transport case terminates the suite"
+fi
 
 # The pre-feature user path had no executable transport at all. The regression
 # exercises the adopted public surface end to end through a deterministic SSH
@@ -182,9 +256,28 @@ DEFAULT_WINDOW=$((DEFAULT_INTERVAL * DEFAULT_COUNT))
   || fail "the default dead-peer detection window is not bounded to a sane ceiling (got ${DEFAULT_WINDOW}s = ${DEFAULT_INTERVAL}s x $DEFAULT_COUNT)"
 pass "fm-on arms a bounded SSH dead-peer detection window by default (${DEFAULT_INTERVAL}s x $DEFAULT_COUNT = ${DEFAULT_WINDOW}s)"
 
+# A host off the route (another system booted, a firewall dropping packets)
+# must fail the call within a bounded connect time, not the kernel's TCP retry.
+DEFAULT_CONNECT=$(printf '%s\n' "$LAST_SSH_ARGV" | grep -oE 'ConnectTimeout=[0-9]+' | cut -d= -f2)
+[ -n "$DEFAULT_CONNECT" ] && [ "$DEFAULT_CONNECT" -gt 0 ] && [ "$DEFAULT_CONNECT" -le 30 ] ||
+  fail "the ssh transport did not bound its connection time (ConnectTimeout=${DEFAULT_CONNECT:-unset})"
+pass "fm-on bounds the SSH connection time by default (${DEFAULT_CONNECT}s)"
+
+# Every call shares one connection per host through a private control socket.
+assert_contains "$LAST_SSH_ARGV" 'ControlMaster=auto' "fm-on opened a new ssh connection for every call"
+CONTROL_DIR=$(printf '%s\n' "$LAST_SSH_ARGV" | grep -oE 'ControlPath=[^ ]+' | cut -d= -f2)
+CONTROL_DIR=${CONTROL_DIR%/*}
+[ -n "$CONTROL_DIR" ] && [ -d "$CONTROL_DIR" ] && [ -O "$CONTROL_DIR" ] && [ ! -L "$CONTROL_DIR" ] ||
+  fail "the ssh control directory is not a private directory of this user (${CONTROL_DIR:-unset})"
 : > "$SSH_LOG"
-FM_SSH_ALIVE_INTERVAL=7 FM_SSH_ALIVE_COUNT_MAX=2 fm_on ios fm-probe-two.sh >/dev/null
+FM_SSH_CONTROL=off fm_on ios fm-probe-two.sh >/dev/null
+if grep -q 'ControlMaster' "$SSH_LOG"; then fail "FM_SSH_CONTROL=off still shared the ssh connection"; fi
+pass "fm-on shares one ssh connection per host unless FM_SSH_CONTROL=off"
+
+: > "$SSH_LOG"
+FM_SSH_ALIVE_INTERVAL=7 FM_SSH_ALIVE_COUNT_MAX=2 FM_SSH_CONNECT_TIMEOUT=4 fm_on ios fm-probe-two.sh >/dev/null
 OVERRIDE_ARGV=$(tail -n 1 "$SSH_LOG")
+assert_contains "$OVERRIDE_ARGV" 'ConnectTimeout=4' "FM_SSH_CONNECT_TIMEOUT override was not honored on the ssh transport"
 assert_contains "$OVERRIDE_ARGV" 'ServerAliveInterval=7' "FM_SSH_ALIVE_INTERVAL override was not honored on the ssh transport"
 assert_contains "$OVERRIDE_ARGV" 'ServerAliveCountMax=2' "FM_SSH_ALIVE_COUNT_MAX override was not honored on the ssh transport"
 pass "fm-on's dead-peer detection window is env-overridable"
@@ -543,5 +636,167 @@ set -e
 [ "$(cat "$SSH_COUNT")" -eq 1 ] || fail "ambiguous completion was retried"
 [ "$(grep -c mutation "$REMOTE_HOME/mutations")" -eq 1 ] || fail "ambiguous mutation did not execute exactly once"
 pass "unreachable and ambiguous transport failures are surfaced without retry"
+
+if command -v tasks-axi >/dev/null 2>&1; then
+  mkdir -p "$LOCAL_HOME/data/older-task" "$LOCAL_HOME/data/new-task" "$LOCAL_HOME/config" \
+    "$REMOTE_HOME/data/existing-task" "$REMOTE_HOME/config"
+  cat > "$LOCAL_HOME/data/secondmates.md" <<EOF
+- ios - iOS delivery (host: remote-mac; root: $ROOT; home: $REMOTE_HOME; scope: iOS work; projects: alpha; added 2026-08-02)
+EOF
+  printf 'ios\n' > "$REMOTE_HOME/.fm-secondmate-home"
+  cat > "$REMOTE_HOME/data/backlog.md" <<'EOF'
+## Queued
+
+- [ ] existing-task - Existing ticket
+EOF
+  printf 'an existing report\n' > "$REMOTE_HOME/data/existing-task/report.md"
+  printf 'historical evidence\n' > "$LOCAL_HOME/data/older-task/evidence.md"
+  printf 'metric,value\nexample,5\n' > "$LOCAL_HOME/data/new-task/measurements.csv"
+  printf 'only selected artifacts are sent\n' > "$LOCAL_HOME/data/new-task/unlisted.md"
+  SOURCE_MANIFEST="$TMP_ROOT/sources.json"
+  SOURCE_BATCH="$REMOTE_HOME/data/existing-task/sources/reviewed"
+  source_manifest() {
+    python3 - "$SOURCE_MANIFEST" "$@" <<'PY'
+import json
+import sys
+path, task, *files = sys.argv[1:]
+with open(path, 'w') as stream:
+    json.dump(dict(recipient='ios', task=task, batch='reviewed', files=files), stream)
+PY
+  }
+  send_sources() {
+    FM_HOME="$LOCAL_HOME" FM_ROOT_OVERRIDE="$ROOT" \
+      FM_SSH_BIN="$FAKEBIN/fake-ssh" FM_FAKE_SSH_COUNT="$SSH_COUNT" FM_FAKE_SSH_LOG="$SSH_LOG" \
+      FM_FAKE_REMOTE_ENTRYPOINT="$REMOTE_ROOT/bin/fm-remote-entrypoint.sh" \
+      FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" \
+      "$ROOT/bin/fm-remote-file.sh" send-task-sources "$SOURCE_MANIFEST"
+  }
+  refuse_sources() {
+    local reason=$1
+    if send_sources > "$TMP_ROOT/source.out" 2>&1; then
+      fail "source transfer accepted invalid input ($reason)"
+    fi
+    assert_grep "$reason" "$TMP_ROOT/source.out" "wrong reason for refusing the source batch"
+    [ -s "$SOURCE_MANIFEST" ] || fail "source transfer removed its request"
+  }
+
+  source_manifest existing-task data/older-task/evidence.md data/new-task/measurements.csv
+  touch "$LOCAL_HOME/config/local-operation"
+  refuse_sources 'remote transport deferred'
+  rm -- "$LOCAL_HOME/config/local-operation"
+  printf 'other-mate\n' > "$REMOTE_HOME/.fm-secondmate-home"
+  : > "$SSH_COUNT"
+  refuse_sources 'configured home does not match the recipient'
+  [ "$(cat "$SSH_COUNT")" -eq 1 ] || fail "payload was sent after the wrong-home refusal"
+  printf 'ios\n' > "$REMOTE_HOME/.fm-secondmate-home"
+  source_manifest unknown-task data/older-task/evidence.md
+  : > "$SSH_COUNT"
+  refuse_sources 'destination task is not registered'
+  [ "$(cat "$SSH_COUNT")" -eq 1 ] || fail "payload was sent for an unknown task"
+  assert_absent "$REMOTE_HOME/data/unknown-task" "source transfer created an unknown task"
+  source_manifest existing-task data/older-task/evidence.md data/new-task/measurements.csv
+  : > "$SSH_COUNT"
+  rc=0
+  FM_FAKE_SSH_MODE=lose-batch-receipt send_sources || rc=$?
+  [ "$rc" -eq 255 ] || fail "lost source receipt failed with $rc instead of unknown completion"
+  [ "$(cat "$SSH_COUNT")" -eq 2 ] || fail "source transfer retried after losing its receipt"
+  out=$(send_sources) || fail "source batch retry failed"
+  assert_contains "$out" 'already-received: 2 files' "retry did not recognize the received batch"
+  cmp -s "$SOURCE_BATCH/evidence.md" "$LOCAL_HOME/data/older-task/evidence.md" || fail "historical source changed"
+  cmp -s "$SOURCE_BATCH/measurements.csv" "$LOCAL_HOME/data/new-task/measurements.csv" || fail "new source changed"
+  assert_absent "$SOURCE_BATCH/unlisted.md" "unselected source was copied"
+  assert_grep 'an existing report' "$REMOTE_HOME/data/existing-task/report.md" "the task's old report changed"
+
+  printf 'a different version\n' > "$LOCAL_HOME/data/older-task/evidence.md"
+  refuse_sources 'batch already exists with different contents'
+  assert_grep 'historical evidence' "$SOURCE_BATCH/evidence.md" "conflicting retry overwrote the received source"
+  pass "task sources verify the recipient and task, preserve the manifest and reconcile a lost receipt"
+
+  ssh_before_refusals=$(cat "$SSH_COUNT")
+  source_manifest existing-task data/../outside.md
+  refuse_sources 'source must be a plain path'
+  source_manifest existing-task state/host/note.md
+  refuse_sources 'source must be a plain path'
+  touch "$LOCAL_HOME/data/new-task/private-notes.md"
+  source_manifest existing-task data/new-task/private-notes.md
+  refuse_sources 'private or managed source path'
+  printf '{"visibility":"private","note":"unreleased"}\n' > "$LOCAL_HOME/data/new-task/unlisted.md"
+  source_manifest existing-task data/new-task/unlisted.md
+  refuse_sources 'source is marked private'
+  # Synthetic credential-shaped text. Refusal must not echo it.
+  printf 'password: fixture-value-never-printed\n' > "$LOCAL_HOME/data/new-task/unlisted.md"
+  refuse_sources 'source contains a credential indicator'
+  if grep -q 'fixture-value-never-printed' "$TMP_ROOT/source.out"; then
+    fail "source rejection echoed rejected data"
+  fi
+  ln -s "$LOCAL_HOME/data/older-task/evidence.md" "$LOCAL_HOME/data/new-task/link.md"
+  source_manifest existing-task data/new-task/link.md
+  refuse_sources 'file #1:'
+  ln -s older-task "$LOCAL_HOME/data/linked-task"
+  source_manifest existing-task data/linked-task/evidence.md
+  refuse_sources 'file #1:'
+  ln "$LOCAL_HOME/data/older-task/evidence.md" "$LOCAL_HOME/data/new-task/hardlink.md"
+  source_manifest existing-task data/new-task/hardlink.md
+  refuse_sources 'exactly one link'
+  cp "$LOCAL_HOME/data/new-task/measurements.csv" "$LOCAL_HOME/data/older-task/MEASUREMENTS.CSV"
+  source_manifest existing-task data/new-task/measurements.csv data/older-task/MEASUREMENTS.CSV
+  refuse_sources 'duplicate destination filename'
+  python3 - "$LOCAL_HOME/data/new-task" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for index in range(5):
+    (root / f'large-{index}.txt').write_bytes(b'x' * (131073 if index == 0 else 131072))
+(root / 'one-more.txt').write_bytes(b'x')
+PY
+  source_manifest existing-task data/new-task/large-0.txt
+  refuse_sources 'per-file byte limit exceeded'
+  source_manifest existing-task data/new-task/large-{1,2,3,4}.txt data/new-task/one-more.txt
+  refuse_sources 'batch byte limit exceeded'
+  [ "$(cat "$SSH_COUNT")" -eq "$ssh_before_refusals" ] || fail "source filtering ran after opening SSH"
+  pass "source selection, privacy and size checks reject the whole batch locally"
+
+  DIRECT_WIRE="$TMP_ROOT/direct-source.json"
+  direct_wire() {
+    python3 - "$DIRECT_WIRE" "$@" <<'PY'
+import base64
+import hashlib
+import json
+import sys
+path, recipient, task, text = sys.argv[1:]
+payload = json.dumps(dict(recipient=recipient, task=task, batch='wire-test', files=[
+    dict(path='data/source/evidence.txt', content=base64.b64encode(text.encode()).decode())
+])).encode()
+with open(path, 'wb') as stream:
+    stream.write(payload)
+print(hashlib.sha256(payload).hexdigest())
+PY
+  }
+  refuse_wire() {
+    if FM_HOME="$REMOTE_HOME" "$ROOT/bin/fm-remote-file.sh" receive-task-sources ios existing-task "$1" \
+      < "$DIRECT_WIRE" > "$TMP_ROOT/source.out" 2>&1; then
+      fail "receiver accepted invalid input ($2)"
+    fi
+    assert_grep "$2" "$TMP_ROOT/source.out" "wrong receiver refusal"
+    assert_absent "$REMOTE_HOME/data/existing-task/sources/wire-test" "receiver published rejected bytes"
+  }
+  wire_sha=$(direct_wire ios existing-task 'safe evidence')
+  refuse_wire "${wire_sha}0" 'SHA-256 commitment'
+  wire_sha=$(direct_wire other-mate existing-task 'safe evidence')
+  refuse_wire "$wire_sha" 'addressed to a different recipient'
+  wire_sha=$(direct_wire ios existing-task 'password: fixture-value-never-printed')
+  refuse_wire "$wire_sha" 'source contains a credential indicator'
+  # A renamed directory and symlink at the original destination must not let
+  # an otherwise valid payload create files via that ambiguous path.
+  mv "$REMOTE_HOME/data/existing-task/sources" "$REMOTE_HOME/previous-sources"
+  ln -s "$REMOTE_HOME/previous-sources" "$REMOTE_HOME/data/existing-task/sources"
+  wire_sha=$(direct_wire ios existing-task 'safe evidence')
+  refuse_wire "$wire_sha" 'error: task source transfer'
+  assert_grep 'historical evidence' "$REMOTE_HOME/previous-sources/reviewed/evidence.md" \
+    "an unsafe destination attempt changed a previously received batch"
+  pass "receiver independently rejects altered, misaddressed, secret-bearing and ambiguous deliveries"
+else
+  echo "skip: task source flow requires tasks-axi"
+fi
 
 echo "ALL TESTS PASSED"
