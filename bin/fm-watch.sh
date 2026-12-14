@@ -4501,7 +4501,7 @@ worker_review_herdr_pane() {
   if fm_task_parking_confirmed "$STATE/$task.parked" && [ "$presence" = present ]; then
     fm_obligation_observe "parked-pane-$task" parked-pane "$generation:$target" \
       "the parked worker $task still has its recorded Herdr pane $target; reconcile the current owner and pending work" || return 1
-  elif [ "$presence" != unknown ]; then
+  elif [ "$presence" != unknown ] && [ "$presence" != cwd-mismatch ]; then
     fm_obligation_clear "parked-pane-$task" || return 1
   fi
 }

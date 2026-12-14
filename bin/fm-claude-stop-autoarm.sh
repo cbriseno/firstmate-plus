@@ -32,8 +32,9 @@
 #     bin/fm-supervision-lib.sh defines it; an idle home exits 0.
 #   - Single-flight: Claude does not dedupe async hooks, so exactly one
 #     GENERATION owner arms per event epoch: the epoch ledger's monotonic
-#     sequence is the claim generation, every firing defers (exit 0) to a live
-#     open claim, and a stuck, dead, identity-mismatched, or finished claim is
+#     sequence is the claim generation. A live claim excludes another arm.
+#     A confirmed partial delivery can send just its next part before this
+#     gate. A stuck, dead, identity-mismatched, or finished claim is
 #     superseded by taking the next generation instead of being unlocked or
 #     revoked. No mutex is ever held across arming or output - the owner lock
 #     survives only as the micro-mutex serializing individual ledger writes -
@@ -242,6 +243,13 @@ NATIVE_SESSION=$(fm_session_lock_trusted_session_id 2>/dev/null || true)
 
 if [ "$RECOVER_SESSION_LOCK" -eq 0 ]; then
   claude_reconcile_delivery >/dev/null 2>&1 || :
+  # The watcher already announced this row. It may be waiting on unrelated
+  # new work, so finish a confirmed part before deferring to its open claim.
+  if [ -n "$NATIVE_SESSION" ] && [ -s "$DELIVERY_RECORD" ] &&
+    DELIVERY_BODY=$(claude_emit_delivery continue-part 2>/dev/null) && [ -n "$DELIVERY_BODY" ]; then
+    printf '%s\n' "$DELIVERY_BODY" >&2
+    exit 2
+  fi
 fi
 
 # --- need: whatever bin/fm-supervision-lib.sh counts as supervision need ------

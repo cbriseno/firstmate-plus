@@ -658,9 +658,85 @@ PY
   pass "auto-arm: a receipt confirmed after the ledger advanced retires its row once and measures presentation at the native event"
 }
 
-# 12 Dec: rows already due waited 17 min because an announced downtime episode
-# is not offered again until a new append. A Stop delivers them itself, but
-# only after a confirmed attempt, so an unproven body never repeats each Stop.
+# A background hook can already be waiting on the next event while this
+# session receives the first part of a large notice.
+test_confirmed_part_continues_during_open_arm() {
+  local dir
+  dir=$(make_primary_dir "$TMP_ROOT/multipart-open-arm")
+  write_arm_fixture "$dir" actionable
+  cp "$ROOT/bin/fm-claude-wake-ack.py" "$ROOT/bin/fm-wake-scope.py" "$ROOT/bin/fm-diag.sh" "$dir/bin/"
+  python3 - "$dir" "$FAKE_CLAUDE" <<'PY' || fail 'partial native delivery stalled or overrode a live arm'
+import json, os, subprocess, sys, time, uuid
+from pathlib import Path
+
+home, client = sys.argv[1:]
+state = Path(home) / "state"
+session = str(uuid.uuid4())
+transcript = state / (session + ".jsonl")
+transcript.write_bytes(b'{"type":"assistant"}\n')
+payload = json.dumps(dict(session_id=session, hook_event_name="Stop", transcript_path=str(transcript)))
+queue = state / ".wake-queue"
+notice = f"{int(time.time())}\t1\tsignal\tfixture\t" + "x" * 93034 + "END\n"
+queue.write_text(notice)
+(state / ".lock-session").write_text(session + "\n")
+(state / ".watcher-down").write_text("announced:downtime:fixture-generation\n")
+(state / "task.meta").touch()
+record = state / ".claude-autoarm-delivery"
+env = dict(os.environ, FM_HOME=home, FM_STATE_OVERRIDE=str(state), CLAUDE_CODE_SESSION_ID=session)
+script = r"""
+export CLAUDE_PID=$$
+echo "$$" > "$FM_STATE_OVERRIDE/.lock"
+if [ "$1" = open ]; then
+    sleep 60 &
+    owner=$!
+    trap 'kill "$owner" 2>/dev/null || :' EXIT
+    identity=$(. "$FM_HOME/bin/fm-wake-lib.sh"; fm_pid_identity "$owner") || exit 97
+    printf "epoch=464 owner_pid=%s outcome=arming updated_at=1\n%s\n" "$owner" "$identity" \
+        > "$FM_STATE_OVERRIDE/.claude-autoarm-epoch"
+fi
+"$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+exit $?
+"""
+def stop(mode="open"):
+    return subprocess.run([client, "-c", script, "_", mode], env=env, input=payload, text=True,
+                          capture_output=True, timeout=30)
+
+def acknowledge(result):
+    output = result.stderr
+    body = output[output.index("Firstmate notices ("):].rstrip("\n")
+    text = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+            '<system-reminder>\nStop hook blocking error from command "Stop": '
+            + body + '\n\n</system-reminder>')
+    event = dict(type="user", sessionId=session, isSidechain=False, promptSource="system",
+                 turnOrigin="task_notification", origin={"kind":"task-notification","producer":"session-task"},
+                 uuid=str(uuid.uuid4()), parentUuid=str(uuid.uuid4()), message={"role":"user","content":text})
+    with transcript.open("a") as log:
+        log.write(json.dumps(event) + "\n")
+
+def header():
+    return json.loads(record.read_bytes().splitlines()[0])
+
+first = stop("initial")
+assert first.returncode == 2 and "wait for the next part" in first.stderr, first.stderr[:240]
+offset = header()["part"][1]
+assert stop().returncode == 0 and queue.read_text() == notice
+acknowledge(first)
+second = stop()
+assert second.returncode == 2 and "final part" in second.stderr, (second.returncode, second.stderr[:240])
+assert header()["part"][0] == offset and header()["token"] in second.stderr
+assert queue.read_text() == notice and not (state / "arm-ran").exists()
+pending = record.read_bytes()
+assert stop().returncode == 0 and record.read_bytes() == pending
+acknowledge(second)
+assert stop().returncode == 0 and not queue.read_bytes()
+assert "token" not in header() and not header()["progress"]
+assert (state / ".claude-autoarm-epoch").read_text().startswith("epoch=464 ")
+assert not (state / "arm-ran").exists()
+PY
+  pass 'auto-arm: confirmed multipart notices continue once through an open watcher claim without new input'
+}
+
+# An announced downtime episode is not offered again until a new append.
 test_due_rows_are_delivered_without_a_watcher_close() {
   local dir session transcript payload out status
   dir=$(make_primary_dir "$TMP_ROOT/due-delivery")
@@ -2444,6 +2520,7 @@ test_fm_lock_status_still_works_with_shared_lib() {
 }
 
 if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = receipt ]; then
+  test_confirmed_part_continues_during_open_arm
   test_native_delivery_receipt
   test_superseded_generation_receipt_retires_once
   test_queued_command_receipt_retires_once
@@ -2464,6 +2541,7 @@ test_inert_when_afk
 test_stale_lock_recovery_preserves_afk_and_need_gates
 test_resolves_outermost_claude_pid_in_nested_bgspare_chain
 test_inert_when_fleet_idle
+test_confirmed_part_continues_during_open_arm
 test_native_delivery_receipt
 test_superseded_generation_receipt_retires_once
 test_queued_command_receipt_retires_once

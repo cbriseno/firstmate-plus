@@ -83,15 +83,32 @@ def pane_checker():
                 command = '. "$1"; fm_backend_herdr_cli "$2" pane list'
                 result = subprocess.run(['bash', '-c', command, '_', str(adapter), session],
                                         capture_output=True, text=True, timeout=5, check=True)
-                panes = json.loads(result.stdout)['result']['panes']
+                response = json.loads(result.stdout)
+                if not isinstance(response, dict) or response.get('error') is not None:
+                    raise ValueError('unavailable pane list')
+                panes = response['result']['panes']
                 if not isinstance(panes, list) or any(not isinstance(p, dict) or
-                        not isinstance(p.get('pane_id'), str) for p in panes):
+                        not isinstance(p.get('pane_id'), str) or not p['pane_id'] for p in panes):
                     raise ValueError('invalid pane list')
                 sessions[session] = {p['pane_id'] for p in panes}
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
                 sessions[session] = None
         return None if sessions[session] is None else pane in sessions[session]
     return presence
+
+
+def worker_fields(path):
+    fields = {}
+    for line in path.read_text().splitlines():
+        key, separator, value = line.partition('=')
+        if not separator:
+            continue
+        if key in fields and key in ('backend', 'kind', 'window', 'spawn_gen', 'endpoint_task_id',
+                                     'remote_host', 'worktree', 'process_scope', 'park_phase',
+                                     'herdr_session', 'herdr_pane_id'):
+            raise ValueError('ambiguous worker metadata')
+        fields[key] = value
+    return fields
 
 
 def worker_review_gaps(state, max_age, defer_to_pass=False):
@@ -120,14 +137,7 @@ def worker_review_gaps(state, max_age, defer_to_pass=False):
         if record.is_symlink() or not SLUG.fullmatch(task):
             continue
         try:
-            fields = {}
-            for line in record.read_text().splitlines():
-                key, separator, value = line.partition('=')
-                if not separator:
-                    continue
-                if key in fields and key in ('backend', 'kind', 'window', 'spawn_gen', 'endpoint_task_id', 'remote_host'):
-                    raise ValueError('ambiguous worker metadata')
-                fields[key] = value
+            fields = worker_fields(record)
         except (OSError, ValueError, UnicodeError):
             gaps.append((task, 'unreadable or ambiguous worker metadata'))
             continue
@@ -152,14 +162,38 @@ def worker_review_gaps(state, max_age, defer_to_pass=False):
             parked = state / (task + '.parked')
             saved = {}
             if parked.is_file() and not parked.is_symlink():
-                saved = dict(line.split('=', 1) for line in parked.read_text().splitlines() if '=' in line)
+                saved = worker_fields(parked)
+            registered = fields.get('window', '')
             confirmed_park = (saved.get('park_phase') == 'parked'
                               and saved.get('spawn_gen', '') == expected_generation
-                              and saved.get('window') == target)
-            if generation != expected_generation or not target or target != fields.get('window'):
+                              and saved.get('endpoint_task_id', task) == task
+                              and saved.get('backend', 'herdr') == 'herdr'
+                              and registered and saved.get('window') == registered)
+            # A missing checkout prevents endpoint control. The registered
+            # pane can still be checked for absence without granting control
+            # or importing a terminal identity from an unbound observation.
+            unbound = not target and presence == 'unknown' and not fields.get('worktree')
+            if generation != expected_generation or not registered or (not unbound and target != registered):
                 reason = 'endpoint or launch changed'
             elif not 0 <= now - int(timestamp) <= (3 * max_age if renewing else max_age):
                 reason = 'observation expired'
+            elif unbound:
+                session, _, pane = registered.partition(':')
+                terminal = '-'
+                if (fields.get('endpoint_task_id') != task or fields.get('herdr_session') != session
+                        or fields.get('herdr_pane_id') != pane):
+                    reason = 'unverified registration and missing worktree identity'
+                else:
+                    live = pane_present(registered)
+                    if live is None:
+                        reason = 'current pane state unavailable'
+                    elif live:
+                        reason = ('parked worker still has a pane' if confirmed_park or held.get(task) == 'parked'
+                                  else 'live pane has no registered worktree identity')
+                    else:
+                        presence = 'dead'
+            elif presence == 'cwd-mismatch':
+                reason = 'pane foreground directory differs from the registered worktree'
             elif presence == 'reused':
                 reason = 'pane terminal changed within the same launch'
             elif presence == 'present':
@@ -191,7 +225,9 @@ def worker_review_gaps(state, max_age, defer_to_pass=False):
                     else:
                         continue
                 else:
-                    reason = 'registered worker pane is absent'
+                    reason = 'registered worker pane is absent, no matching park receipt'
+                    if unbound:
+                        reason += ' and worktree identity is missing'
         except FileNotFoundError:
             pass
         except (OSError, ValueError, UnicodeError):

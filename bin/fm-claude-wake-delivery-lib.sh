@@ -82,23 +82,50 @@ claude_delivery_settled() {
     and ((.token | type) != "string" or .session != $session)' <<< "$header" >/dev/null 2>&1
 }
 
-claude_emit_delivery() (
+# The receipt for a partial body grants exactly its next part. It remains
+# bound to the original delivery generation even if another Stop is already
+# waiting on the watcher. The session and epoch locks serialize replacement
+# of that receipt without changing ownership of the watcher.
+claude_emit_delivery() (  # [continue-part]
+  local scratch session_held=0 epoch_held=0 generation=${MY_GEN:-} RECEIPT_HEADER='' RECEIPT_GENERATION
+  if [ "${1:-}" = continue-part ]; then
+    [ -s "$DELIVERY_RECORD" ] && IFS= read -r RECEIPT_HEADER < "$DELIVERY_RECORD" || return 1
+    RECEIPT_GENERATION=$(jq -er --arg session "$NATIVE_SESSION" '
+      select(.session == $session and (has("token") | not) and (.progress | type) == "object"
+        and (.event | type) == "string" and .progress.event == .event) | .generation | strings
+    ' <<< "$RECEIPT_HEADER") || return 1
+    case "$RECEIPT_GENERATION" in ''|*[!0-9]*) return 1 ;; esac
+    generation=$RECEIPT_GENERATION
+  else
+    # Reconcile a body that arrived after this Stop began.
+    claude_reconcile_delivery >/dev/null 2>&1 || :
+    [ ! -s "$DELIVERY_RECORD" ] || IFS= read -r RECEIPT_HEADER < "$DELIVERY_RECORD" || return 1
+  fi
   declare -F fm_wake_delivery_snapshot >/dev/null && claude_delivery_session_owned || return 1
-  # Settle an attempt whose body arrived since this Stop began before a new
-  # attempt replaces its record, so a delivered row is not presented again.
-  claude_reconcile_delivery >/dev/null 2>&1 || :
-  local scratch session_held=0 epoch_held=0
   scratch=$(mktemp -d "$STATE/.claude-autoarm-send.XXXXXX") || return 1
   trap 'claude_delivery_unlock; rm -rf -- "$scratch"' EXIT
   fm_wake_delivery_snapshot main > "$scratch/manifest" || return 1
   [ -s "$scratch/manifest" ] || return 2
-  python3 -B "$RECEIPT_HELPER" prepare "$NATIVE_SESSION" "$MY_GEN" "$scratch/attempt" \
+  python3 -B "$RECEIPT_HELPER" prepare "$NATIVE_SESSION" "$generation" "$scratch/attempt" \
     "$scratch/manifest" --previous "$DELIVERY_RECORD" <<< "$PAYLOAD" > "$scratch/message" || return 1
+  if [ "${1:-}" = continue-part ]; then
+    # prepare normally starts over after a cursor, row or eligibility change.
+    # A continuation cannot issue a different notice or restart the first part.
+    head -n 1 "$scratch/attempt" | jq -e --argjson prior "$RECEIPT_HEADER" '
+      .progress == $prior.progress and .part[0] == $prior.progress.offset and .part[0] > 0
+    ' >/dev/null || return 1
+  fi
   claude_delivery_locks || return 1
-  # The subshell has its own PID. Verify the parent hook's claim.
-  claude_delivery_session_owned && fm_autoarm_ledger_read "$STATE" &&
-    [ "$FM_AUTOARM_GEN" = "$MY_GEN" ] && [ "$FM_AUTOARM_OWNER" = "$$" ] &&
-    [ "$FM_AUTOARM_OUTCOME" = arming ] || return 1
+  if [ "${1:-}" = continue-part ]; then
+    claude_delivery_verified || return 1
+  else
+    # The subshell has its own PID. Verify the parent hook's claim and
+    # refuse to overwrite a newer attempt from a racing Stop.
+    claude_delivery_session_owned && fm_autoarm_ledger_read "$STATE" &&
+      [ "$FM_AUTOARM_GEN" = "$MY_GEN" ] && [ "$FM_AUTOARM_OWNER" = "$$" ] &&
+      [ "$FM_AUTOARM_OUTCOME" = arming ] &&
+      [ "$(head -n 1 "$DELIVERY_RECORD" 2>/dev/null)" = "$RECEIPT_HEADER" ] || return 1
+  fi
   mv -f -- "$scratch/attempt" "$DELIVERY_RECORD" || return 1
   claude_delivery_unlock
   cat "$scratch/message"

@@ -2123,18 +2123,20 @@ fm_backend_herdr_pane_presence_state() {  # <session> <pane_id>
 
 # Read the terminal and the foreground directory from the same pane snapshot.
 fm_backend_herdr_worker_pane_sample() {  # <session> <pane> <canonical worktree>
-  local session=$1 pane=$2 worktree=$3 out code terminal
+  local session=$1 pane=$2 worktree=$3 out code
   out=$(fm_backend_herdr_cli "$session" pane get "$pane" 2>&1) || :
   code=$(jq -r '.error.code // empty' <<< "$out" 2>/dev/null) || return 1
   if [ "$code" = pane_not_found ]; then
     printf 'dead\t-\n'
     return 0
   fi
-  terminal=$(jq -er --arg pane "$pane" --arg tree "$worktree" '
-    .result.pane | select(.pane_id == $pane and $tree != "" and .foreground_cwd == $tree)
-    | .terminal_id | select(type == "string" and test("^[a-zA-Z0-9_.:-]+$"))
-  ' <<< "$out" 2>/dev/null) || return 1
-  printf 'present\t%s\n' "$terminal"
+  [ -z "$code" ] || return 1
+  jq -er --arg pane "$pane" --arg tree "$worktree" '
+    .result.pane | select(.pane_id == $pane and $tree != "")
+    | select(.terminal_id | type == "string" and test("^[a-zA-Z0-9_.:-]+$"))
+    | select(.foreground_cwd | type == "string" and length > 0)
+    | if .foreground_cwd == $tree then "present\t" + .terminal_id else "cwd-mismatch\t-" end
+  ' <<< "$out" 2>/dev/null
 }
 
 fm_backend_herdr_workspace_presence_state() {  # <session> <workspace_id>

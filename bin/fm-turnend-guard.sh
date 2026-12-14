@@ -272,6 +272,14 @@ if { compgen -G "$STATE/*.meta" >/dev/null || [ -f "$FM_HOME/.tasks.toml" ] || [
       review=$(python3 -B "$SCRIPT_DIR/fm-overseer-observations.py" worker-review "$STATE" 900 --defer-to-pass) || review='inventory unavailable'
       if [ -n "$review" ]; then
         printf 'Reconcile the current home worker inventory before ending this turn:\n%s\n' "$review" >&2
+        case "$review" in
+          *'pane is absent'*|*'missing worktree identity'*)
+            printf '%s\n' 'Preserve the worktree, edits, handoff and holds. Verify the checkout against the launch record and the saved park note. For an authorized active task with a verified checkout and no live worker, use bin/fm-control.sh TASK relaunch --if-dead --note-file HANDOFF. Keep unresolved or held tasks intact.' >&2 ;;
+        esac
+        case "$review" in
+          *'foreground directory differs'*)
+            printf '%s\n' 'Check the foreground command and directory in that pane. Recheck after the worker returns to its registered checkout. Do not rebind or close it based on this observation.' >&2 ;;
+        esac
         continuation_status=2
       fi
     fi

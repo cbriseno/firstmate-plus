@@ -2345,11 +2345,36 @@ SH
   # accepted once no process carries it, refused while one still does.
   printf 'process_scope=%s/example:example\n' "$(cd "$dir/state" && pwd -P)" >> "$dir/state/example.meta"
   [ -z "$(inventory)" ] || fail 'a parked worker with no process left was refused for its missing terminal'
+  # A returned checkout can leave an empty sample endpoint. Bind a parked
+  # launch to its own registration and an independent, current pane list.
+  cp "$dir/state/example.meta" "$dir/saved-meta"
+  cp "$dir/state/worker-inventory/example" "$dir/saved-sample"
+  printf 'endpoint_task_id=example\nherdr_session=lab\nherdr_pane_id=w1:p2\nworktree=\n' >> "$dir/state/example.meta"
+  printf '%s\texample\t\tunknown\tresolved\t-\n' "$now" > "$dir/state/worker-inventory/example"
+  assert_contains "$(inventory)" 'still has a pane' 'an unbound observation hid a live pane'
+  printf '%s\n' '{"result":{"panes":[]}}' > "$FM_PANE_LIST"
+  [ -z "$(inventory)" ] && [ -z "$(inventory)" ] || fail 'a verified park with a returned checkout blocked repeated Stops'
+  printf '%s\n' '{"error":{"code":"unavailable"}}' > "$FM_PANE_LIST"
+  assert_contains "$(inventory)" 'current pane state unavailable' 'a failed pane lookup proved an empty endpoint'
+  printf '%s\n' '{"result":{"panes":[]}}' > "$FM_PANE_LIST"
+  mv "$dir/data/example/park-note.md" "$dir/note"
+  assert_contains "$(inventory)" 'lacks preservation evidence' 'a missing park note was accepted'
+  mv "$dir/note" "$dir/data/example/park-note.md"
+  mv "$dir/state/example.parked" "$dir/park"
+  assert_contains "$(inventory)" 'worktree identity is missing' 'empty worktree went unreported'
+  printf 'window=lab:w1:p2\nspawn_gen=other\npark_phase=parked\n' > "$dir/state/example.parked"
+  assert_contains "$(inventory)" 'park receipt' 'a prior launch proved the current park'
+  mv "$dir/park" "$dir/state/example.parked"
+  printf 'process_scope=foreign\n' >> "$dir/state/example.meta"
+  assert_contains "$(inventory)" 'ambiguous' 'a repeated scope claimed a verified absence'
+  mv "$dir/saved-meta" "$dir/state/example.meta"
+  mv "$dir/saved-sample" "$dir/state/worker-inventory/example"
   FM_WORKER_PROCESS_SCOPE="$(cd "$dir/state" && pwd -P)/example:example" sleep 30 &
   scoped=$!
   gaps=$(inventory)
   kill "$scoped" 2>/dev/null; wait "$scoped" 2>/dev/null || :
   assert_contains "$gaps" 'no verified terminal' 'a parked worker with a live scoped process passed without a terminal'
+  sed -i.bak '/^process_scope=/d' "$dir/state/example.meta" && rm -f "$dir/state/example.meta.bak"
   printf 'process_scope=%s/other:example\n' "$(cd "$dir/state" && pwd -P)" >> "$dir/state/example.meta"
   gaps=$(inventory)
   assert_contains "$gaps" 'no verified terminal' 'a scope naming another task proved the park'
@@ -2381,6 +2406,23 @@ SH
     cut -f4 "$dir/state/worker-inventory/example"
   )
   [ "$output" = "dead"$'\n'"unknown" ] || fail "a returned worktree hid the pane's absence or vouched for a present pane: $output"
+  mkdir -p "$dir/returned-worktree"
+  # shellcheck disable=SC2030,SC2031,SC2034,SC2329 # Sourced watcher calls these adapters.
+  (
+    export FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" \
+      FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0
+    # shellcheck source=/dev/null
+    . "$dir/bin/fm-watch.sh"
+    fm_backend_source herdr || exit 1
+    fm_backend_source() { return 0; }
+    fm_backend_validate_task_endpoint() { FM_BACKEND_VALIDATED_TARGET=lab:w1:p2; }
+    fm_backend_herdr_server_running_state() { echo running; }
+    fm_backend_herdr_cli() { printf '%s\n' '{"result":{"pane":{"pane_id":"w1:p2","foreground_cwd":"/different","terminal_id":"term-x"}}}'; }
+    worker_completion_owner_current() { return 0; }
+    worker_review_herdr_pane example "$dir/state/example.meta" example resolved
+  ) || fail 'directory mismatch could not be sampled'
+  assert_contains "$(inventory)" 'foreground directory differs' 'a wrong foreground directory became a generic backend error'
+  [ "$(cut -f6 "$dir/state/worker-inventory/example")" = - ] || fail 'directory mismatch vouched for a terminal'
   sed -i.bak '/^worktree=/d' "$dir/state/example.meta" && rm -f "$dir/state/example.meta.bak"
   printf '%s\texample\tlab:w1:p2\tdead\tresolved\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
   printf '# Backlog\n\n## In flight\n\n- [ ] parent-review - Primary action (kind: primary) (hold: Waiting) (hold-kind: parked)\n\n## Queued\n\n## Done\n' \
