@@ -18,7 +18,7 @@
 # A home-local refresh lock serializes concurrent triggers so an older in-flight
 # summary cannot overwrite one computed after a later status change. The shared
 # timeout owner bounds the complete refresh with FM_HOME_SUMMARY_TIMEOUT
-# (default 60 seconds). No reader can observe temporary output through the
+# (default 60 seconds). A timeout reports the last stage reached. No reader can observe temporary output through the
 # ledger path.
 #
 # FM_HOME_SUMMARY_IF_IDLE=1 marks an automatic trigger. It skips while another
@@ -129,8 +129,15 @@ home_summary_fail() {
   return 1
 }
 
+# The parent reads the last completed line on timeout. A missing diagnostic
+# descriptor cannot prevent a refresh or cause it to acquire a different lock.
+home_summary_stage() {
+  { printf '%s\n' "$1" >&8; } 2>/dev/null || :
+}
+
 home_summary_refresh_once() {
   local producer_rc producer_error
+  home_summary_stage initialization
   if ! mkdir -p "$STATE" 2>/dev/null; then
     home_summary_fail "state directory is unavailable: $STATE"
     return 1
@@ -139,12 +146,14 @@ home_summary_refresh_once() {
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  home_summary_stage lock
   if [ "$HOME_SUMMARY_IF_IDLE" -eq 1 ]; then
     fm_lock_try_acquire "$REFRESH_LOCK" || return 0
   else
     fm_lock_acquire_wait "$REFRESH_LOCK"
   fi
   HOME_SUMMARY_LOCK_HELD=1
+  home_summary_stage staging
   HOME_SUMMARY_RUN_START=$(date +%s)
   # Only the refresh-lock holder creates these files, so any present now were
   # left by a predecessor killed before its own cleanup ran.
@@ -158,6 +167,7 @@ home_summary_refresh_once() {
     return 1
   }
 
+  home_summary_stage snapshot
   if env \
     FM_ROOT_OVERRIDE="$FM_ROOT" \
     FM_HOME="$FM_HOME" \
@@ -183,6 +193,7 @@ home_summary_refresh_once() {
   fi
   rm -f -- "$HOME_SUMMARY_ERR_TMP"
   HOME_SUMMARY_ERR_TMP=
+  home_summary_stage validation
   if ! jq -e --arg home "$FM_HOME" '
     .schema == "fm-secondmate-home-summary.v1"
     and .hold_classifier_schema == "fm-captain-hold-buckets.v1"
@@ -207,6 +218,7 @@ home_summary_refresh_once() {
     home_summary_fail "summary producer returned a malformed ledger document"
     return 1
   fi
+  home_summary_stage publication
   if ! chmod 600 "$HOME_SUMMARY_TMP" 2>/dev/null; then
     home_summary_fail "could not set the publication file mode"
     return 1
@@ -261,17 +273,27 @@ fi
 
 if [ "$HOME_SUMMARY_MODE" = parent ]; then
   attempt_stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || attempt_stamp=
+  stages=$(mktemp "${TMPDIR:-/tmp}/fm-summary-stages.XXXXXX" 2>/dev/null) || stages=
+  trap '[ -z "$stages" ] || rm -f -- "$stages"' EXIT
   if fm_run_timed "$HOME_SUMMARY_TIMEOUT" env \
     FM_HOME_SUMMARY_WORKER_BEST_EFFORT="$BEST_EFFORT" \
     FM_HOME_SUMMARY_IF_IDLE="$HOME_SUMMARY_IF_IDLE" \
-    "$SCRIPT_DIR/fm-home-summary-refresh.sh" --_worker; then
+    "$SCRIPT_DIR/fm-home-summary-refresh.sh" --_worker 8>"${stages:-/dev/null}"; then
     exit 0
   else
     refresh_rc=$?
   fi
+  stage_hint=
+  if [ "$refresh_rc" -eq 124 ] && [ -s "$stages" ]; then
+    while IFS= read -r stage; do
+      case "$stage" in
+        initialization|lock|staging|snapshot|validation|publication) stage_hint=" during $stage" ;;
+      esac
+    done < "$stages"
+  fi
   if [ "$BEST_EFFORT" -eq 1 ]; then
     if [ "$refresh_rc" -eq 124 ]; then
-      parent_error="refresh exceeded its ${HOME_SUMMARY_TIMEOUT}-second deadline"
+      parent_error="refresh exceeded its ${HOME_SUMMARY_TIMEOUT}-second deadline$stage_hint"
     else
       parent_error="refresh worker failed with exit $refresh_rc"
     fi
@@ -282,8 +304,8 @@ if [ "$HOME_SUMMARY_MODE" = parent ]; then
     exit 0
   fi
   if [ "$refresh_rc" -eq 124 ]; then
-    printf 'fm-home-summary-refresh: refresh exceeded its %s-second deadline\n' \
-      "$HOME_SUMMARY_TIMEOUT" >&2
+    printf 'fm-home-summary-refresh: refresh exceeded its %s-second deadline%s\n' \
+      "$HOME_SUMMARY_TIMEOUT" "$stage_hint" >&2
   fi
   exit "$refresh_rc"
 fi

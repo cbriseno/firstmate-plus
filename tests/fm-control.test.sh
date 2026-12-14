@@ -552,6 +552,14 @@ test_park_declared_waits_preserves_work() {
     [ "$(cat "$dir/wt-t1/pending")" = 'unsaved change' ] || fail 'park changed dirty work'
     [ "$(git -C "$dir/wt-t1" rev-parse HEAD)" = "$head" ] || fail 'park moved HEAD'
     grep -q '^park_phase=parked$' "$dir/home/state/t1.parked" || fail 'parking not recorded'
+    python3 -B - "$ROOT/bin/fm-overseer-observations.py" "$dir/home/state/t1.parked" <<'PY' ||
+from pathlib import Path
+import runpy, sys
+read_fields = runpy.run_path(sys.argv[1])['worker_fields']
+receipt = read_fields(Path(sys.argv[2]), park_receipt=True)
+assert receipt['park_phase'] == 'parked' and receipt['window']
+PY
+      fail 'inventory rejected the park record written by the controller'
     grep -qF "$declaration" "$dir/home/data/t1/park-note.md" || fail 'wait absent from progress note'
     out=$(FM_HOME="$dir/home" bash "$ROOT/bin/fm-crew-state.sh" t1 --json)
     assert_contains "$out" '"source":"parking"' 'parked has explicit provenance'

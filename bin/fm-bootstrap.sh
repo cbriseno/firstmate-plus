@@ -1716,11 +1716,9 @@ detect_code_root_backlog_fork() {
   done
 }
 
-# This home's ledger publication is deliberately best-effort: every lifecycle
-# trigger calls it with --best-effort so a failure can never change the result
-# of a session start, a spawn, a teardown, or a watcher poll. That is correct,
-# and it also means a home that never manages to publish says nothing at all -
-# the failures land only in the bounded home-local record nobody reads.
+# Only secondmate homes have an automatic publisher. Standalone homes can
+# retain failure logs from earlier releases or a manual refresh. Such logs
+# cannot establish that an automatic publication is overdue.
 #
 # So read that same record here, where a session start already looks, and say so
 # once when the evidence is a pattern rather than a blip: the ledger has not
@@ -1730,6 +1728,7 @@ detect_code_root_backlog_fork() {
 detect_home_summary_publication() {
   local log="$STATE/.home-summary-refresh.log" ledger="$STATE/home-summary.json"
   local since='' counted failures last threshold
+  [ -f "$FM_HOME/.fm-secondmate-home" ] || return 0
   threshold=${FM_HOME_SUMMARY_FAILURE_REPORT:-2}
   case "$threshold" in ''|*[!0-9]*|0) threshold=2 ;; esac
   [ -f "$log" ] && [ -r "$log" ] && [ ! -L "$log" ] || return 0

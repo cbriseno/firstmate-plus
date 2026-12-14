@@ -2331,6 +2331,19 @@ SH
   mkdir -p "$dir/data/example"
   printf 'Resume from the preserved copy.\n' > "$dir/data/example/park-note.md"
   [ -z "$(inventory)" ] || fail 'confirmed parked worker not recognized'
+  # The writer saves the stopping checkpoint and appends the completed
+  # phase. A legacy receipt with one phase was checked above.
+  printf 'window=lab:w1:p2\nspawn_gen=example\npark_phase=stopping\npark_wait=paused\n' > "$dir/state/example.parked"
+  assert_contains "$(inventory)" 'park' 'an unfinished checkpoint passed the inventory'
+  printf 'park_phase=parked\n' >> "$dir/state/example.parked"
+  [ -z "$(inventory)" ] || fail "the writer's completed park journal was refused: $(inventory)"
+  cp "$dir/state/example.parked" "$dir/complete-park"
+  printf 'spawn_gen=other\n' >> "$dir/state/example.parked"
+  assert_contains "$(inventory)" 'ambiguous park receipt' 'duplicate launch identity passed the inventory'
+  cp "$dir/complete-park" "$dir/state/example.parked"
+  printf 'park_phase=stopping\n' >> "$dir/state/example.parked"
+  assert_contains "$(inventory)" 'park' 'a restarted checkpoint was treated as complete'
+  mv "$dir/complete-park" "$dir/state/example.parked"
   printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
   printf '%s\n' '{"result":{"panes":[]}}' > "$FM_PANE_LIST"
   [ -z "$(inventory)" ] || fail 'stale present observation blocked an absent parked pane'

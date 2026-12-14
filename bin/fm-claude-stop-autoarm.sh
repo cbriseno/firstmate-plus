@@ -33,8 +33,9 @@
 #   - Single-flight: Claude does not dedupe async hooks, so exactly one
 #     GENERATION owner arms per event epoch: the epoch ledger's monotonic
 #     sequence is the claim generation. A live claim excludes another arm.
-#     A confirmed partial delivery can send just its next part before this
-#     gate. A stuck, dead, identity-mismatched, or finished claim is
+#     A confirmed partial delivery can send its next part. A verified relay
+#     successor can receive its first due batch under the existing claim.
+#     A stuck, dead, identity-mismatched, or finished claim is
 #     superseded by taking the next generation instead of being unlocked or
 #     revoked. No mutex is ever held across arming or output - the owner lock
 #     survives only as the micro-mutex serializing individual ledger writes -
@@ -289,11 +290,21 @@ fi
 # pre-generation build (or the guard's own terminal-check), which the legacy
 # shim defers to while genuinely deciding and reclaims once when proven
 # abandoned.
-fm_autoarm_claim_open "$STATE" "$GRACE" && exit 0
+defer_to_open_arm() {
+  # An already-announced episode waits for a new append. The original
+  # primary cannot retire until this successor receives the existing rows.
+  if [ -n "$NATIVE_SESSION" ] && [ -s "$FM_WAKE_QUEUE" ] &&
+    DELIVERY_BODY=$(claude_emit_delivery first-relay 2>/dev/null) && [ -n "$DELIVERY_BODY" ]; then
+    printf '%s\n' "$DELIVERY_BODY" >&2
+    exit 2
+  fi
+  exit 0
+}
+fm_autoarm_claim_open "$STATE" "$GRACE" && defer_to_open_arm
 fm_autoarm_claim_next "$STATE" "$GRACE"
 CLAIM_RC=$?
 if [ "$CLAIM_RC" -ne 0 ]; then
-  [ "$CLAIM_RC" -eq 2 ] && exit 0
+  [ "$CLAIM_RC" -eq 2 ] && defer_to_open_arm
   ROLE=$(fm_lock_role "$OWNER_LOCK" 2>/dev/null || true)
   [ -n "$ROLE" ] || exit 0
   fm_autoarm_release_abandoned "$STATE" "$GRACE" || exit 0
@@ -470,7 +481,7 @@ HOST_DEADLINE=$((SECONDS + HOST_PARK_SECONDS))
 # previous attempt allows this, so a body Claude never showed cannot repeat
 # every Stop; the arm below handles that case. The banner is printed only
 # after the commit wins, because a later exit 2 would deliver it too.
-if [ "$HOST_MODE" -eq 0 ] && [ -n "$NATIVE_SESSION" ] && claude_delivery_settled &&
+if { [ "$HOST_MODE" -eq 0 ] || claude_first_relay_due; } && [ -n "$NATIVE_SESSION" ] && claude_delivery_settled &&
   fm_wake_stop_delivery_due && DELIVERY_BODY=$(claude_emit_delivery) && [ -n "$DELIVERY_BODY" ]; then
   if autoarm_commit rewake; then
     {

@@ -639,7 +639,7 @@ elapsed=$(( $(date +%s) - started ))
 PATH="$FAKEBIN:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$HOME_DIR" \
   FM_HOME_SUMMARY_TIMEOUT=1 "$WRITER" --best-effort \
   || fail "repeated lock timeout changed the best-effort caller result"
-[ "$(grep -c 'refresh exceeded its 1-second deadline' "$HOME_DIR/state/.home-summary-refresh.log" 2>/dev/null || true)" -ge 2 ] \
+[ "$(grep -c 'refresh exceeded its 1-second deadline during lock' "$HOME_DIR/state/.home-summary-refresh.log" 2>/dev/null || true)" -ge 2 ] \
   || fail "repeated publication lock timeouts vanished from failure reporting"
 kill "$LOCK_HOLDER_PID" >/dev/null 2>&1 || true
 wait "$LOCK_HOLDER_PID" >/dev/null 2>&1 || true
@@ -666,7 +666,7 @@ PATH="$HANGBIN:$FAKEBIN:$PATH" FM_TEST_REAL_JQ="$REAL_JQ" \
   || fail "validation timeout changed the best-effort caller result"
 elapsed=$(( $(date +%s) - started ))
 [ "$elapsed" -lt 4 ] || fail "best-effort refresh waited $elapsed seconds on validation"
-grep -F 'refresh exceeded its 1-second deadline' \
+grep -F 'refresh exceeded its 1-second deadline during validation' \
   "$HOME_DIR/state/.home-summary-refresh.log" >/dev/null \
   || fail "publication validation timeout was not logged"
 pass "best-effort refresh bounds validation and publication"
@@ -1229,6 +1229,10 @@ case "$order_out" in
 esac
 pass "failure records preserve refresh attempt ordering"
 
+mv "$REPORT_HOME/.fm-secondmate-home" "$REPORT_HOME/role-saved"
+report_out=$(run_bootstrap_detect "$REPORT_HOME") || fail 'standalone bootstrap failed'
+case "$report_out" in *HOME_SUMMARY:*) fail 'standalone home reported an overdue automatic publication' ;; esac
+mv "$REPORT_HOME/role-saved" "$REPORT_HOME/.fm-secondmate-home"
 report_out=$(run_bootstrap_detect "$REPORT_HOME")
 printf '%s\n' "$report_out" \
   | grep -F 'HOME_SUMMARY: this home has never published state/home-summary.json' \

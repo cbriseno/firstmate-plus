@@ -97,11 +97,17 @@ def pane_checker():
     return presence
 
 
-def worker_fields(path):
+def worker_fields(path, *, park_receipt=False):
     fields = {}
     for line in path.read_text().splitlines():
         key, separator, value = line.partition('=')
         if not separator:
+            continue
+        # park_save_checkpoint writes stopping. The control plane appends
+        # parked after verifying closure. Match fm_task_parking_confirmed:
+        # only the last phase is effective. Identity fields stay unique.
+        if park_receipt and key == 'park_phase':
+            fields[key] = value
             continue
         if key in fields and key in ('backend', 'kind', 'window', 'spawn_gen', 'endpoint_task_id',
                                      'remote_host', 'worktree', 'process_scope', 'park_phase',
@@ -162,7 +168,14 @@ def worker_review_gaps(state, max_age, defer_to_pass=False):
             parked = state / (task + '.parked')
             saved = {}
             if parked.is_file() and not parked.is_symlink():
-                saved = worker_fields(parked)
+                try:
+                    saved = worker_fields(parked, park_receipt=True)
+                except (OSError, ValueError, UnicodeError):
+                    gaps.append((task, 'unreadable or ambiguous park receipt'))
+                    continue
+                if saved.get('park_phase') != 'parked':
+                    gaps.append((task, 'worker parking is incomplete, verify the preserved checkpoint'))
+                    continue
             registered = fields.get('window', '')
             confirmed_park = (saved.get('park_phase') == 'parked'
                               and saved.get('spawn_gen', '') == expected_generation

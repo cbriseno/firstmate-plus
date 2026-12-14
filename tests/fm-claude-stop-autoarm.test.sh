@@ -658,6 +658,69 @@ PY
   pass "auto-arm: a receipt confirmed after the ledger advanced retires its row once and measures presentation at the native event"
 }
 
+test_first_relay_delivery_during_open_arm() {
+  local dir session transcript payload
+  dir=$(make_primary_dir "$TMP_ROOT/relay-open-arm")
+  write_arm_fixture "$dir" actionable
+  cp "$ROOT/bin/fm-claude-wake-ack.py" "$ROOT/bin/fm-wake-scope.py" "$ROOT/bin/fm-diag.sh" \
+    "$ROOT/bin/fm-lock-transfer-ack-lib.sh" "$dir/bin/"
+  session=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  transcript="$dir/$session.jsonl"
+  printf '{"type":"assistant"}\n' > "$transcript"
+  payload=$(jq -cn --arg s "$session" --arg t "$transcript" \
+    '{hook_event_name:"Stop",session_id:$s,transcript_path:$t}')
+  cat > "$dir/receiver" <<'SH'
+export CLAUDE_PID=$$
+cd "$FM_HOME" || exit 1
+. bin/fm-wake-lib.sh
+. bin/fm-session-lock-lib.sh
+echo "$$" > state/.lock
+echo "$CLAUDE_CODE_SESSION_ID" > state/.lock-session
+echo 'announced:downtime:fixture' > state/.watcher-down
+sleep 90 &
+owner=$!
+trap 'kill "$owner" 2>/dev/null || :' EXIT
+identity=$(fm_pid_identity "$owner") || exit 1
+printf 'epoch=7 owner_pid=%s outcome=arming updated_at=1\n%s\n' "$owner" "$identity" > state/.claude-autoarm-epoch
+cp state/.claude-autoarm-epoch ledger
+now=$(date +%s)
+for ((i=1; i<=46; i++)); do printf '%s\t%s\tsignal\tkey-%s\tmessage %s\n' "$now" "$i" "$i" "$i"; done > state/.wake-queue
+cp state/.wake-queue before
+marker="$STATE/relay-start.fixture"
+printf started > "$marker"
+retired="$STATE/.lock-retired.99999999"
+stop() { printf '%s\n' "$PAYLOAD" | bin/fm-claude-stop-autoarm.sh 2>"$1"; }
+silent() { stop silent && [ ! -s silent ] && [ ! -e state/.claude-autoarm-delivery ]; }
+silent || exit 10
+birth=$(fm_session_lock_retirement_identity "$$") || exit 11
+printf 'former\n%s\n%s\n%s\n' "$$" "$marker" "$birth" > prepared
+cp prepared "$retired"
+silent || exit 12
+echo "$$" > state/.session-start-complete
+echo acknowledged >> "$retired"
+silent || exit 13
+printf 'former\n%s\n%s\nother birth\n' "$$" "$marker" > "$retired"
+silent || exit 14
+cp prepared "$retired"
+stop first &
+one=$!
+stop second &
+two=$!
+rc1=0; wait "$one" || rc1=$?
+rc2=0; wait "$two" || rc2=$?
+case "$rc1:$rc2" in 2:0) sent=first ;; 0:2) sent=second ;; *) exit 15 ;; esac
+grep -q 'message 46' "$sent" || exit 16
+token=$(head -n1 state/.claude-autoarm-delivery | jq -er 'select(.generation == "7") | .token') || exit 17
+grep -Fq "End of Firstmate notices ($token)" "$sent" || exit 18
+stop duplicate && [ ! -s duplicate ] || exit 19
+cmp ledger state/.claude-autoarm-epoch && cmp before state/.wake-queue &&
+  cmp prepared "$retired" && [ ! -e state/arm-ran ]
+SH
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" PAYLOAD="$payload" CLAUDE_CODE_SESSION_ID="$session" \
+    "$FAKE_CLAUDE" "$dir/receiver" || fail "first relay offer violated its ownership or pending-wake checks (exit $?)"
+  pass 'auto-arm: concurrent Stops offer the first relay batch once and preserve the live claim and unacknowledged queue'
+}
+
 # A background hook can already be waiting on the next event while this
 # session receives the first part of a large notice.
 test_confirmed_part_continues_during_open_arm() {
@@ -2520,6 +2583,7 @@ test_fm_lock_status_still_works_with_shared_lib() {
 }
 
 if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = receipt ]; then
+  test_first_relay_delivery_during_open_arm
   test_confirmed_part_continues_during_open_arm
   test_native_delivery_receipt
   test_superseded_generation_receipt_retires_once
@@ -2541,6 +2605,7 @@ test_inert_when_afk
 test_stale_lock_recovery_preserves_afk_and_need_gates
 test_resolves_outermost_claude_pid_in_nested_bgspare_chain
 test_inert_when_fleet_idle
+test_first_relay_delivery_during_open_arm
 test_confirmed_part_continues_during_open_arm
 test_native_delivery_receipt
 test_superseded_generation_receipt_retires_once
