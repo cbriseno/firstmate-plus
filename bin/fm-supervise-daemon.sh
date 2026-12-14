@@ -684,7 +684,7 @@ mark_status_seen() {  # <state> <task> <captured-end-offset> <captured-identity>
 mark_escalated_seen() {  # <state> <captured-endpoint-file>
   local state=$1 capture=$2 task endpoint ident rc=0
   [ -f "$capture" ] || return 1
-  while IFS=$(printf '\t') read -r task endpoint ident; do
+  while IFS=$'\t' read -r task endpoint ident; do
     [ -n "$task" ] || continue
     if [ "$task" = ERROR ]; then
       status_presentation_marker_report "$(_seen_status_path "$state" "$endpoint")" "$ident" || rc=1
@@ -1760,6 +1760,8 @@ handle_wake() {  # <reason> <state>
 }
 
 handle_durable_wakes() {  # <watcher-reason> <state>
+  local FM_WAKE_DIAG_ACTOR=daemon
+  export FM_WAKE_DIAG_ACTOR
   local fallback_reason=$1 state=$2 out err tab epoch sequence kind key payload rest
   local handled=0 failed=0 ack_generation
   out=$(mktemp "$state/.subsuper-wake-drain.XXXXXX") || return 1

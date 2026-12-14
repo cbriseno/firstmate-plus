@@ -360,6 +360,111 @@ test_codex_unverified_gate() {
 # A real holder process opens both files. The fixture pins the kernel/session
 # join and fold through the executable interface, not vendor behavior (the live
 # Codex guard proves that separately). No harness, account, or backend is used.
+test_private_codex_runtime_threads() {
+  python3 - "$ROOT/bin" <<'PYRUNTIME' || fail 'private worker activity regression'
+import runpy,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+probe=runpy.run_path(str(Path(sys.argv[1])/'fm-codex-activity.py'))['native_thread_activity']
+main='11111111-1111-1111-1111-111111111111'
+aux='22222222-2222-2222-2222-222222222222'
+class Runtime:
+    def __init__(self):
+        self.states={main:dict(cwd='/worker',ephemeral=False,parent=None,status='idle'),
+                     aux:dict(cwd='/worker',ephemeral=True,parent=None,status='idle')}
+        self.page=None
+        self.reads=0
+        self.change=False
+    def request(self, method, params, *, worker_activity=False):
+        if method=='thread/loaded/list':
+            self.reads+=1
+            return dict(data=list(self.states) if not self.change or self.reads==1 else [main], nextCursor=self.page)
+        assert method=='thread/read' and worker_activity and params['includeTurns'] is False
+        return self.states[params['threadId']]
+r=Runtime()
+assert probe(r,main,'/worker')=='idle'
+r.states[aux]['status']='active'
+assert probe(r,main,'/worker')=='busy'
+def reject(runtime, *, observe=False):
+    try: probe(runtime,main,'/worker',observe=observe)
+    except ValueError: return
+    raise AssertionError('ambiguous state admitted')
+r=Runtime();r.states[aux]['ephemeral']=False;reject(r)
+r.states[aux]['parent']=main
+assert probe(r,main,'/worker')=='idle'
+r=Runtime();r.states[aux]['cwd']='/other-worker';reject(r)
+r=Runtime();r.states[aux]['parent']='33333333-3333-3333-3333-333333333333';reject(r)
+r=Runtime();r.page='another-page';reject(r)
+r=Runtime();r.change=True;reject(r)
+r=Runtime();r.states[main]['status']='systemError';reject(r)
+assert probe(r,main,'/worker',observe=True)=='systemError'
+r.states[aux]['status']='active'
+assert probe(r,main,'/worker',observe=True)=='busy'
+r.states[aux]['status']='systemError'
+assert probe(r,main,'/worker',observe=True)=='systemError'
+reject(r)
+r.states[main]['status']='idle'
+assert probe(r,main,'/worker',observe=True)=='unknown'
+reject(r)
+r.states[main]['status']='active'
+assert probe(r,main,'/worker',observe=True)=='busy'
+r.states[main]['status']='systemError'
+r.states[aux]['status']='notLoaded'
+reject(r,observe=True)
+r.states[aux]['status']='systemError'
+r.states[aux]['parent']='33333333-3333-3333-3333-333333333333'
+reject(r,observe=True)
+r=Runtime();r.states[main]['cwd']='/other';reject(r)
+PYRUNTIME
+  pass 'private activity accounts for every loaded worker thread and rejects stale, partial or foreign state'
+}
+
+# A Codex upgrade installs a new release while a worker keeps running the one
+# it launched. The worker's server image still attests it; only a launch must
+# bind the Codex that PATH installs. A real server process holds the socket.
+test_private_endpoint_survives_codex_upgrade() {
+  python3 - "$ROOT/bin" "$TMP_ROOT" <<'PYUPGRADE' || fail 'Codex upgrade regression'
+import os,runpy,subprocess,sys,tempfile,time
+from pathlib import Path
+if sys.platform not in ('linux','darwin'):
+    print('skip: private Codex endpoints are attested on Linux and macOS only'); sys.exit(0)
+sys.path.insert(0,sys.argv[1])
+probe=runpy.run_path(str(Path(sys.argv[1])/'fm-codex-activity.py'))
+verify=probe['verify_private_endpoint']
+folder=Path(tempfile.mkdtemp(prefix='fmcx',dir='/tmp')).resolve(); folder.chmod(0o700)
+sock=folder/'s'; ready=folder/'ready'
+listen=('import pathlib,socket,sys\n'
+        's=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4)\n'
+        'pathlib.Path(sys.argv[2]).touch()\n'
+        'while True: s.accept()[0].close()\n')
+server=subprocess.Popen([sys.executable,'-c',listen,str(sock),str(ready)])
+try:
+    for _ in range(100):
+        if ready.exists(): break
+        time.sleep(.05)
+    assert ready.exists(),'server did not listen'
+    image=str(Path(probe['native_image'](server.pid)).resolve())
+    upgraded=Path(sys.argv[2])/'upgraded-bin'; upgraded.mkdir()
+    (upgraded/'codex').write_text('#!/bin/sh\nexit 0\n'); (upgraded/'codex').chmod(0o755)
+    os.environ['PATH']=str(upgraded)+os.pathsep+os.environ['PATH']
+    info=sock.lstat()
+    binding=dict(endpoint=str(sock),executable=image,pid=server.pid,
+                 endpoint_identity=[info.st_dev,info.st_ino],identity=probe['identity'](server.pid))
+    verify(binding)  # the running release still attests after an upgrade
+    def refused(binding,launch,reason):
+        try: verify(binding,launch=launch)
+        except ValueError as error: assert str(error)==reason,(reason,error); return
+        raise AssertionError('admitted: '+reason)
+    refused(binding,True,'different Codex executable')
+    refused(dict(binding,executable=str(upgraded/'codex')),False,'server executable changed')
+    refused(dict(binding,executable='codex'),False,'different Codex executable')
+finally:
+    server.kill(); server.wait()
+    sock.unlink(missing_ok=True); ready.unlink(missing_ok=True); folder.rmdir()
+PYUPGRADE
+  pass 'a worker launched before a Codex upgrade still attests through its own server image'
+}
+
 test_codex_process_owned_rollout() {
   CODEX_ACTIVITY_ROOT="$ROOT" CODEX_ACTIVITY_TMP="$TMP_ROOT" python3 - <<'PY' || fail 'Codex process-owned rollout regression failed'
 import json, os, pathlib, runpy, signal, subprocess, sys, time
@@ -452,12 +557,36 @@ try:
     assert len(saved)==1 and saved[0]['session']==str(log), saved
     # A long, completely quiet tool has no synthetic activity or refresh events.
     time.sleep(.2); check('busy codex-rollout')
-    append(row('task_complete')); check('idle codex-rollout')
+    backstop = lambda: subprocess.check_output([sys.executable, str(root/'bin/fm-codex-activity.py'),
+        'turn-backstop', str(state)], text=True).split()
+    assert backstop() == [], 'a busy worker got a turn end'
+    completed = row('task_complete'); completed['timestamp'] = '2000-01-01T00:00:00.000Z'
+    append(completed); check('idle codex-rollout')
+    # A turn end the notify callback never reported is marked once from the rollout.
+    marker = state / 'codex.turn-ended'
+    assert backstop() == ['codex'] and marker.exists(), 'a missed turn end was not marked'
+    assert backstop() == [], 'an already marked turn end was marked again'
+    marker.unlink()
     append(row('task_started','turn-2')); check('busy codex-rollout')
     append(row('turn_aborted','turn-2')); check('idle codex-rollout')
     append(row('task_started','turn-3'),row('error','turn-3')); check('unknown codex-rollout')
     append(row('task_complete','turn-3')); check('idle codex-rollout')
     append(row('task_complete','foreign-turn')); check('unknown codex-rollout')
+    observe = lambda: subprocess.check_output([sys.executable, str(root/'bin/fm-codex-activity.py'),
+        'observe', str(state), 'codex'], text=True).strip().split('\t')
+    for terminal in ('task_complete', 'turn_aborted'):
+        bad = row(terminal, 'failed')
+        bad['payload']['error'] = dict(codex_error_info='cyber_policy', message='Rejected\nby provider.')
+        write(meta,row('task_started','failed'),bad)
+        assert observe() == ['unknown codex-rollout', gen+':'+session+':failed',
+                             'cyber_policy','Rejected by provider.']
+        append(row('task_started','retry'))
+        assert observe() == ['busy codex-rollout'], 'a new turn kept the previous failure actionable'
+        append(row('turn_aborted','retry'))
+        assert observe() == ['idle codex-rollout'], 'ordinary cancellation became a provider error'
+        bad['payload']['turn_id'] = 'foreign'
+        write(meta,row('task_started','failed'),bad)
+        assert observe() == ['unknown codex-rollout'], 'an unmatched close conferred a failure outcome'
     write(meta,row('task_started'))
     with log.open('a') as f:f.write('{"type":"event_msg","payload":{"type":"token_count"}}')
     check('unknown codex-rollout')
@@ -513,6 +642,47 @@ try:
     write(meta,row('task_started'))
     with log.open('ab') as f:f.truncate(32*1024*1024+1)
     check('unknown codex-rollout')
+    write(meta,row('task_started'))
+    # A resumed generation can inherit a turn interrupted before this process
+    # started, but overlapping starts in its own lifetime still refuse.
+    version = '0.172.0'
+    resume_header = dict(meta, payload=dict(meta['payload'], cli_version=version))
+    old_turn = dict(row('task_started', 'prior'), timestamp='2026-10-30T00:00:00Z')
+    new_turn = dict(row('task_started', 'current'), timestamp='2026-10-30T02:00:00Z')
+    finished_turn = dict(row('task_complete','current'), timestamp='2026-10-30T02:01:00Z')
+    resume_owner = dict(binding, version=version, resumed_session=session, resumed_at=1793322000)
+    owner.write_text(json.dumps(resume_owner))
+    write(resume_header,old_turn,new_turn,finished_turn)
+    check('idle codex-rollout')
+    append(dict(row('task_started','a'), timestamp='2026-10-30T03:00:00Z'),
+           dict(row('task_started','b'), timestamp='2026-10-30T04:00:00Z'))
+    check('unknown codex-rollout')
+    write(resume_header,old_turn,new_turn)
+    padding = json.dumps({'type':'response_item', 'payload':{'text':'x' * 262144}})+'\n'
+    with log.open('a') as stream:
+        for _ in range(128): stream.write(padding)
+    append(finished_turn)
+    check('idle codex-rollout')
+    # The resumed rollout keeps the header of the qualified Codex that created
+    # it; an unqualified creator still refuses.
+    write(meta,old_turn,new_turn,finished_turn)
+    check('idle codex-rollout')
+    write(dict(meta, payload=dict(meta['payload'], cli_version='future')),old_turn,new_turn,finished_turn)
+    check('unknown codex-rollout')
+    # Codex updates itself. A numbered release after every qualified one is
+    # classified from its own rollout while that rollout keeps to the qualified
+    # event types; an older or unnumbered unqualified release stays unknown.
+    later = dict(meta, payload=dict(meta['payload'], cli_version='0.999.0'))
+    owner.write_text(json.dumps(dict(binding, version='0.999.0')))
+    write(later,row('task_started'),row('token_count'),row('task_complete'))
+    check('idle codex-rollout')
+    append(row('task_started','turn-2')); check('busy codex-rollout')
+    append(row('turn_begun','turn-2')); check('unknown codex-rollout')
+    for version in ('0.170.0','0.999.0-alpha.1'):
+        owner.write_text(json.dumps(dict(binding, version=version)))
+        write(dict(meta, payload=dict(meta['payload'], cli_version=version)),row('task_started'),row('task_complete'))
+        check('unknown codex-rollout')
+    owner.write_text(json.dumps(binding))
     write(meta,row('task_started'))
     original = binding.copy()
     for key,value in [('identity',['other-boot','other-start']),('workspace','/wrong'),('version','future'),('gen','old')]:
@@ -726,6 +896,8 @@ test_launch_prompt_never_shortens_a_working_launch
 test_launch_prompt_never_reclassifies_an_advanced_record
 test_launch_prompt_requires_a_captured_tail
 test_codex_unverified_gate
+test_private_codex_runtime_threads
+test_private_endpoint_survives_codex_upgrade
 test_codex_process_owned_rollout
 
 # The migration reads real transcript shapes through its CLI, scoped to the

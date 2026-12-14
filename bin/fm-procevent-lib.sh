@@ -36,7 +36,6 @@ fm_procevent_claim_root() {
 }
 
 fm_procevent_registry_dir() { printf '%s\n' "$1/procevent"; }
-fm_procevent_inbox_dir()    { printf '%s\n' "$1/procevent-inbox"; }
 fm_procevent_capture_reservation_dir() { printf '%s\n' "$1/procevent-capture-reservations"; }
 
 # A source id names a private file and a bounded wake slug, so it is held to the
@@ -179,7 +178,9 @@ fm_procevent_owner_lease_seconds() {
 }
 
 # Detection-interval semantics: docs/configuration.md, Process-to-event sources.
-FM_PROCEVENT_OWNER_CHECK_DEFAULT_SECONDS=15
+# Each check forks about thirty processes. At 15 s a guard cost 3-5 processes
+# per second for a 600 s lease (11 Dec); 120 s bounds detection at 720 s.
+FM_PROCEVENT_OWNER_CHECK_DEFAULT_SECONDS=120
 FM_PROCEVENT_OWNER_CHECK_MIN_SECONDS=1
 FM_PROCEVENT_OWNER_CHECK_MAX_SECONDS=3600
 
@@ -208,6 +209,36 @@ fm_procevent_launch_floor_seconds() {
   case "$value" in ''|*[!0-9]*) return 1 ;; esac
   [ "$value" -ge "$FM_PROCEVENT_LAUNCH_FLOOR_MIN_SECONDS" ] || return 1
   [ "$value" -le "$FM_PROCEVENT_LAUNCH_FLOOR_MAX_SECONDS" ] || return 1
+  printf '%s\n' "$value"
+}
+
+# Launch spacing for a source whose adapter reports its transport unavailable
+# (the `unavailable` seam in bin/fm-procevent.sh's header). The Nth consecutive
+# such failure spaces the next launch of that source BASE * 2^(N-1) seconds from
+# the previous one, capped at MAX; any other outcome restores the launch floor.
+# Each attempt starts a runner, its guard and a transport call (about 75
+# processes for a remote reply source), so an unreachable host must not cost a
+# full attempt every watcher cycle (12 Dec 2026 code red).
+FM_PROCEVENT_UNAVAILABLE_BACKOFF_DEFAULT_SECONDS=30
+FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_DEFAULT_SECONDS=300
+FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MIN=1
+FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MAX=3600
+
+fm_procevent_unavailable_backoff_seconds() {  # [cap]
+  local value default=$FM_PROCEVENT_UNAVAILABLE_BACKOFF_DEFAULT_SECONDS
+  if [ "${1-}" = cap ]; then
+    value=${FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_SECONDS-}
+    default=$FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_DEFAULT_SECONDS
+  else
+    value=${FM_PROCEVENT_UNAVAILABLE_BACKOFF_SECONDS-}
+  fi
+  if [ -z "$value" ]; then
+    printf '%s\n' "$default"
+    return 0
+  fi
+  case "$value" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$value" -ge "$FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MIN" ] || return 1
+  [ "$value" -le "$FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MAX" ] || return 1
   printf '%s\n' "$value"
 }
 
@@ -345,8 +376,7 @@ fm_procevent_source_lock_acquire() {
 }
 
 # fm_procevent_source_lock_try_acquire <source-id>
-# Non-blocking acquisition for release_start_claim in bin/fm-procevent.sh;
-# that caller owns the exit-cleanup lock-order invariant.
+# Non-blocking acquisition for exit cleanup and reconciliation.
 fm_procevent_source_lock_try_acquire() {
   local id=$1 root
   fm_procevent_source_id_valid "$id" || return 1
@@ -1123,6 +1153,21 @@ fm_procevent_capture_reservation_remove_claim() {  # <state> <claim-token>
   done
 }
 
+# The acknowledgement still reserves its sequence after the body is retired.
+# The extension capture helper applies the same rule in its pinned directory.
+fm_procevent_next_sequence() {  # <inbox> <source-id>
+  local inbox=$1 id=$2 seq=1 base
+  while :; do
+    base="$inbox/$id.$seq"
+    if [ ! -e "$base.result" ] && [ ! -L "$base.result" ] \
+      && [ ! -e "$base.handled" ] && [ ! -L "$base.handled" ]; then
+      printf '%s\n' "$seq"
+      return
+    fi
+    seq=$((seq + 1))
+  done
+}
+
 # fm_procevent_capture <state> <source-id> <adapter> <output-file> [<task-id>]
 #   [<extension-id> <extension-version> <capability-version> <package-digest> <binding-digest>]
 # Atomically store the completed output at 0600 and print its durable path. The
@@ -1164,8 +1209,7 @@ fm_procevent_capture() {
     inbox=$(fm_procevent_inbox_dir "$state")
     (umask 077; mkdir -p "$inbox") || return 1
   fi
-  seq=1
-  while [ -e "$inbox/$id.$seq.result" ]; do seq=$((seq + 1)); done
+  seq=$(fm_procevent_next_sequence "$inbox" "$id")
   dest="$inbox/$id.$seq.result"
   adapter_dest="$inbox/$id.$seq.adapter"
   if [ "$#" -eq 5 ]; then
@@ -1283,21 +1327,6 @@ fm_procevent_event_line() {
   printf 'procevent %s %s %s\n' "$adapter" "$id" "$seq"
 }
 
-# fm_procevent_handled_marker <state> <source-id> <sequence>
-fm_procevent_handled_marker() {
-  if [ "${FM_PROCEVENT_CAPTURE_PINNED_INBOX:-}" = 1 ]; then
-    printf './%s.%s.handled\n' "$2" "$3"
-    return
-  fi
-  printf '%s/%s.%s.handled\n' "$(fm_procevent_inbox_dir "$1")" "$2" "$3"
-}
-
-# fm_procevent_is_handled <state> <source-id> <sequence>
-fm_procevent_is_handled() {
-  local marker; marker=$(fm_procevent_handled_marker "$1" "$2" "$3")
-  [ -f "$marker" ] && [ ! -L "$marker" ]
-}
-
 # fm_procevent_mark_handled <state> <source-id> <sequence>
 # The one durable handled acknowledgement per captured generation: keyed by the
 # exact source id and sequence, private at mode 0600, and path-safe through the
@@ -1320,10 +1349,15 @@ fm_procevent_mark_handled() {
   fi
   result="$inbox/$id.$seq.result"
   adapter_file="$inbox/$id.$seq.adapter"
-  [ -f "$result" ] && [ ! -L "$result" ] || return 2
   [ -f "$adapter_file" ] && [ ! -L "$adapter_file" ] || return 2
   marker=$(fm_procevent_handled_marker "$state" "$id" "$seq")
-  [ ! -L "$marker" ] || return 2
+  [ ! -L "$result" ] && [ ! -L "$marker" ] || return 2
+  [ ! -e "$marker" ] || { [ -f "$marker" ] && return 1; return 2; }
+  if [ ! -f "$result" ]; then
+    # A concurrent acknowledger may have retired the body after the check.
+    fm_procevent_is_handled "$state" "$id" "$seq" && return 1
+    return 2
+  fi
   tmp=$(umask 077; mktemp "$inbox/.handled.XXXXXX") || return 2
   if ! chmod 0600 "$tmp"; then
     rm -f -- "$tmp"
@@ -1336,6 +1370,35 @@ fm_procevent_mark_handled() {
   rm -f -- "$tmp"
   [ -f "$marker" ] && [ ! -L "$marker" ] && return 1
   return 2
+}
+
+# A Lavish choice carries its own effects and the inbox rendering omits its
+# structured context. Keep it and any body the reader cannot account for.
+fm_procevent_lavish_retirement_view() {
+  local rendered
+  rendered=$("${BASH_SOURCE[0]%/*}/fm-procevent-lavish.sh" read "$1") || return 1
+  case "$rendered" in
+    *$'\ntag: choice\n'*) return 1 ;;
+    *$'\ncomplete: yes\n'*) printf '%s\n' "$rendered" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Only the Lavish effect owners call this after a successful effect at the
+# exact capture. A write failure or uncertain body leaves it for recovery.
+fm_procevent_lavish_record_effect() {  # <result-path> <effect>
+  local result=$1 effect=$2 dest="${1%.result}.lavish-applied" tmp
+  fm_procevent_lavish_retirement_view "$result" >/dev/null || return 0
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$(cat -- "$dest")" = "$effect" ]
+    return
+  fi
+  tmp=$(umask 077; mktemp "${result%/*}/.lavish-effect.XXXXXX") || return 1
+  if printf '%s\n' "$effect" > "$tmp" && mv -f -- "$tmp" "$dest"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
 }
 
 # fm_procevent_result_source_id <result-path>

@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# shellcheck source=bin/fm-hook-checkout-lib.sh # A conflicted task checkout stands down first.
+. "${BASH_SOURCE[0]%/*}/fm-hook-checkout-lib.sh" 2>/dev/null && fm_hook_conflicted_task_checkout && exit 0
+# ShellCheck's fast analysis follows shared library assignments into their
+# subshells and attributes them to the hook's globals. Each guard reads globals
+# initialized in its own process or the durable ledger.
+# shellcheck disable=SC2031
 # Claude Stop-owned watcher auto-arm (asyncRewake hook).
 #
 # Registered in tracked .claude/settings.json as a Stop command hook with
@@ -84,7 +90,12 @@
 #   - Translation: while supervision is still needed and AFK remains inactive,
 #     an actionable arm close (signal:/stale:/check:/heartbeat) prints one
 #     rewake banner to stderr and exits 2, which wakes Claude even while idle
-#     ("Stop hook feedback"). The irrevocable commit point is the EXIT STATUS:
+#     ("Stop hook feedback"). The banner carries the complete eligible queue
+#     snapshot. .claude-autoarm-delivery holds the latest attempt, bound to
+#     its own session and generation, or its consumed Claude event UUID. Every
+#     later own Stop checks the transcript for it, even after the epoch has
+#     advanced, before a new attempt replaces it. Emission and the rewake
+#     outcome alone never retire queue rows. The EXIT STATUS controls delivery:
 #     the harness delivers the collected stderr only on exit 2, so an owned
 #     terminal commit decides the exit. Markerless outcomes commit with the
 #     ledger write; the failure notice additionally requires its marker write.
@@ -172,6 +183,9 @@ esac
 # owner of that max(300, poll+60) derivation.
 GRACE=${FM_GUARD_GRACE:-$(fm_poll_derived_grace)}
 
+# shellcheck source=/dev/null # The transport has its own lint target.
+. "$SCRIPT_DIR/fm-claude-wake-delivery-lib.sh"
+
 # Consume the Stop payload once. The decisions below are state-based; the
 # payload is read so a slow writer can never wedge on a full pipe, and its host
 # is inspected before anything else runs.
@@ -221,11 +235,30 @@ fi
 # --- AFK: the away daemon owns the watcher and triage; never rewake ----------
 [ -e "$STATE/.afk" ] && exit 0
 
+# Reconcile the preceding generation even if this Stop has nothing to arm.
+# The payload's session must agree with trusted ancestry and the recorded
+# session-lock owner before the transcript can prove receipt.
+NATIVE_SESSION=$(fm_session_lock_trusted_session_id 2>/dev/null || true)
+
+if [ "$RECOVER_SESSION_LOCK" -eq 0 ]; then
+  claude_reconcile_delivery >/dev/null 2>&1 || :
+fi
+
 # --- need: whatever bin/fm-supervision-lib.sh counts as supervision need ------
 need_supervision() {
-  fm_supervision_needed "$STATE" "$GRACE"
+  fm_supervision_needed "$STATE" "$GRACE" ||
+    { [ -n "$NATIVE_SESSION" ] && [ "$(fm_wake_actor_pending_presence main)" = 1 ]; }
 }
-need_supervision || exit 0
+continuity_owned() {
+  local owner identity
+  [ -r "$STATE/.watch-continuity.lock/session-identity" ] || return 1
+  read -r owner < "$STATE/.lock" || return 1
+  identity=$(fm_pid_identity "$owner") || return 1
+  # shellcheck source=bin/fm-primary-wake-lib.sh
+  . "$SCRIPT_DIR/fm-primary-wake-lib.sh"
+  fm_primary_continuity_owns "$STATE" "$identity"
+}
+need_supervision || { [ "$RECOVER_SESSION_LOCK" -eq 0 ] && continuity_owned; } || exit 0
 
 # --- stale session-lock recovery ---------------------------------------------
 # Delegate the claim to fm-lock.sh so its live-owner refusal and write semantics
@@ -271,6 +304,7 @@ MY_GEN=$FM_AUTOARM_MY_GEN
 autoarm_commit() {  # <outcome> [marker-file]
   local outcome=$1 marker=${2:-} session_pid recovery
   if [ "$outcome" = rewake ]; then
+    [ ! -e "$STATE/.afk" ] || return 2
     fm_session_lock_owned_by_self "$STATE" || return 2
     session_pid=$(sed -n '1p' "$STATE/.lock" 2>/dev/null || true)
     fm_recovery_marker_snapshot "$STATE/.watcher-down" || return 2
@@ -422,6 +456,24 @@ HOST_PARK_SECONDS=${FM_SUPERVISION_HOST_PARK_SECONDS:-27000}
 case "$HOST_PARK_SECONDS" in ''|0*|*[!0-9]*) HOST_PARK_SECONDS=27000 ;; esac
 [ "$HOST_PARK_SECONDS" -lt 28800 ] 2>/dev/null || HOST_PARK_SECONDS=27000
 HOST_DEADLINE=$((SECONDS + HOST_PARK_SECONDS))
+
+# --- due notices: deliver now, not after a watcher announcement ----------------
+# fm_wake_stop_delivery_due (bin/fm-wake-lib.sh) owns why. Only a confirmed
+# previous attempt allows this, so a body Claude never showed cannot repeat
+# every Stop; the arm below handles that case. The banner is printed only
+# after the commit wins, because a later exit 2 would deliver it too.
+if [ "$HOST_MODE" -eq 0 ] && [ -n "$NATIVE_SESSION" ] && claude_delivery_settled &&
+  fm_wake_stop_delivery_due && DELIVERY_BODY=$(claude_emit_delivery) && [ -n "$DELIVERY_BODY" ]; then
+  if autoarm_commit rewake; then
+    {
+      printf 'firstmate queued wake - notices already due are delivered at this turn end.\n'
+      printf 'Handle the notices supplied in this turn. The receiving Stop hook records delivery. The next needed watcher cycle arms automatically when this turn ends.\n'
+      printf '%s\n' "$DELIVERY_BODY"
+    } >&2
+    exit 2
+  fi
+  fm_autoarm_still_owner "$STATE" "$MY_GEN" || exit 0
+fi
 attempt=0
 while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
   # A superseded owner must not start or attach another watcher or mutate any
@@ -432,7 +484,7 @@ while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
     exit 0
   fi
   attempt=$((attempt + 1))
-  OUT=$(mktemp "$STATE/.claude-autoarm-output.XXXXXX") || OUT=
+  OUT=$(mktemp "$STATE/.claude-autoarm-output.$$.XXXXXX") || OUT=
   if [ "$HOST_MODE" -eq 1 ]; then
     HOST_RC=0
     HOST_REMAINING=$((HOST_DEADLINE - SECONDS))
@@ -520,7 +572,8 @@ if [ "$HOST_MODE" -eq 1 ] && [ "$ACTIONABLE" -eq 1 ] && [ -n "$OUT" ] \
   && grep -q '^supervision-host:' "$OUT" 2>/dev/null; then
   HOST_HANDBACK=1
 fi
-if [ "$HOST_HANDBACK" -eq 0 ] && ! need_supervision; then
+if [ "$HOST_HANDBACK" -eq 0 ] && ! need_supervision &&
+  ! { [ "$ACTIONABLE" -eq 1 ] && [ -s "$FM_WAKE_QUEUE" ] && continuity_owned; }; then
   autoarm_record clean
   [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
   exit 0
@@ -562,6 +615,16 @@ if [ "$ACTIONABLE" -eq 1 ]; then
     [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
     exit 0
   fi
+  NATIVE_BATCH=
+  if [ -z "$NATIVE_SESSION" ] && [ "$HOST_HANDBACK" -eq 0 ] \
+    && [ -s "$STATE/.primary-wake-batch" ] && continuity_owned; then
+    read -r NATIVE_BATCH _ < "$STATE/.primary-wake-batch" || :
+    if fm_primary_wake_native_batch "$NATIVE_BATCH" check; then
+      autoarm_record clean
+      [ -z "$OUT" ] || rm -f "$OUT"
+      exit 0
+    fi
+  fi
   # The host owns its own successors and stops its cycle before handing back.
   if [ "$HOST_MODE" -eq 0 ]; then
     start_handling_successor "$CLOSED_ARM_PID" || true
@@ -578,9 +641,15 @@ if [ "$ACTIONABLE" -eq 1 ]; then
       printf 'This wake comes from automatic supervision under the away-posture record, not from the captain: it is not a return, so handle it under the away posture.\n'
     fi
     [ -z "$SUCCESSOR_FAILURE" ] || printf '%s\n' "$SUCCESSOR_FAILURE"
-    printf 'Run bin/fm-wake-drain.sh first, handle the wake, then acknowledge each notice using its sequence and the generation in WAKE_ACK_REQUIRED. Until that post-handling acknowledgement, interruption leaves the wake durable for idempotent re-handling. This Stop hook owns watcher continuity: when the handling turn ends, the next needed cycle arms automatically - do NOT run bin/fm-watch-arm.sh after an ordinary wake.\n'
+    printf 'Handle the notices supplied in this turn. The receiving Stop hook records delivery. The next needed watcher cycle arms automatically when this turn ends.\n'
+    DELIVERY_RC=0
+    claude_emit_delivery || DELIVERY_RC=$?
+    if [ "$DELIVERY_RC" -eq 1 ] && [ -s "$FM_WAKE_QUEUE" ]; then
+      printf 'The Stop hook could not prepare its notice batch. Queued notices remain pending for a later delivery.\n'
+    fi
   } >&2
   if autoarm_commit rewake; then
+    [ -z "$NATIVE_BATCH" ] || fm_primary_wake_native_batch "$NATIVE_BATCH" record || :
     [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
     exit 2
   fi

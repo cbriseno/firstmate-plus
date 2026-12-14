@@ -247,7 +247,7 @@ fm_busy_record_read() {  # <state-dir> <id>
 }
 
 # shellcheck source=bin/fm-busy-render-lib.sh
-. "$(dirname "${BASH_SOURCE[0]}")/fm-busy-render-lib.sh"
+. "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-busy-render-lib.sh"
 
 # fm_busy_classify: semantic classification for a task whose endpoint the
 # caller has already established as present. Prints "<verdict> <source>":
@@ -258,13 +258,14 @@ fm_busy_record_read() {  # <state-dir> <id>
 # while the launch-prompt backstop below has no capture fallback of its own -
 # without a supplied tail40 it is skipped entirely and a record still pinned
 # at the fm-spawn seed keeps reading busy fm-spawn, unchanged.
-fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
-  local backend=$1 target=$2 harness=$3 id=$4 state=$5 tail40=${6-}
+fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40] [observe]
+  local backend=$1 target=$2 harness=$3 id=$4 state=$5 tail40=${6-} action=classify
   local out rc r_state r_source native
   case "$harness" in
     codex*)
+      [ "${7:-}" != observe ] || action=observe
       if command -v python3 >/dev/null 2>&1; then
-        python3 "${BASH_SOURCE[0]%/*}/fm-codex-activity.py" classify "$state" "$id" 2>/dev/null \
+        python3 "${BASH_SOURCE[0]%/*}/fm-codex-activity.py" "$action" "$state" "$id" 2>/dev/null \
           || printf 'unknown codex-unverified'
       else
         printf 'unknown codex-unverified'
@@ -333,17 +334,25 @@ fm_busy_classify_live() {  # <backend> <target> <harness> <id> <state-dir> [expe
 # re-deriving them. Requires fm-backend.sh to be sourced. <tail40> is
 # optional pre-captured plain output reused by the contract's rendered-text
 # checks: the Grok busy fallback and the launch-prompt backstop.
-fm_busy_classify_meta() {  # <meta-file> <id> <state-dir> [tail40]
+fm_busy_classify_meta() {  # <meta-file> <id> <state-dir> [tail40] [observe]
   local meta=$1 id=$2 state=$3 tail40=${4-} backend target harness
   [ -f "$meta" ] || { printf 'unknown missing'; return 0; }
-  backend=$(fm_backend_of_meta "$meta")
-  target=$(fm_backend_target_of_meta "$meta")
-  harness=$(fm_meta_get "$meta" harness)
-  if [ -z "$target" ]; then
+  fm_backend_of_meta "$meta" backend
+  if ! fm_backend_target_of_meta "$meta" target; then
     printf 'unknown no-target'
     return 0
   fi
-  fm_busy_classify "$backend" "$target" "$harness" "$id" "$state" "$tail40"
+  fm_meta_get "$meta" harness harness
+  fm_busy_classify "$backend" "$target" "$harness" "$id" "$state" "$tail40" "${5:-}"
+}
+
+# An exact current Codex failure can authorize explicit parking. The ordinary
+# activity probe still decides every other use of busy, idle or unknown.
+fm_busy_turn_failure() {  # <meta-file> <id> <state-dir>
+  local observation occurrence category
+  observation=$(fm_busy_classify_meta "$@" '' observe)
+  IFS=$'\t' read -r _ occurrence category _ <<< "$observation"
+  [ -n "$occurrence" ] && [ -n "$category" ] && printf '%s\t%s\n' "$occurrence" "$category"
 }
 
 # Native observation shared by crew-state and work bootstrap/events. The raw

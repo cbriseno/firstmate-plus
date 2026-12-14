@@ -61,6 +61,40 @@ test_host_stopped_right_after_a_handled_wake_exits_and_frees_the_queue() {
   pass "host: a host stopped right after a handled wake exits and leaves the wake queue usable"
 }
 
+# The session's continuity owner (bin/fm-watch-arm.sh --maintain) starts the
+# home's watcher, so the host's successor only attaches to it. Handing a close
+# to main retires that successor without stopping the owner's watcher.
+test_close_for_main_leaves_the_continuity_owner_watcher_running() {
+  local home owner keeper
+  home=$(make_home keeper-watcher attended)
+  echo captain > "$home/stub-mode"
+  start_host "$home"
+  wait_until 150 watcher_live "$home" || fail "keeper: the host never started a watcher cycle"
+  owner=$(cat "$home/state/.lock")
+  mkdir -p "$home/state/.watch-continuity.lock"
+  FM_HOME="$home" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_pid_identity "$2"' _ "$ROOT" "$owner" \
+    > "$home/state/.watch-continuity.lock/session-identity"
+  : > "$home/keeper.run"
+  FM_HOME="$home" FM_CREW_STATE_BIN="$home/fakebin/fm-crew-state.sh" PATH="$home/fakebin:$PATH" bash -c '
+    printf "%s\n" "$$" > "$1/state/.watch-continuity.lock/pid"
+    while [ -e "$1/keeper.run" ]; do "$2" >> "$1/keeper.out" 2>&1; done' _ "$home" "$ROOT/bin/fm-watch-arm.sh" &
+  keeper=$!
+  wait_until 100 grep -q '^watcher: attached' "$home/keeper.out" \
+    || fail "keeper: the owner's arm never attached: $(cat "$home/keeper.out" 2>/dev/null)"
+  append_status "$home" 'ready for review'
+  wait_until "$TURN_WAIT_POLLS" host_exited "$home" || fail "keeper: the captain outcome did not wake main: $(cat "$home/state/.supervision-host.log")"
+  assert_re '^supervision-host: ' "$home/host.out" "keeper: the close must reach main"
+  sleep 2
+  assert_no_re 'reason=signal-exit' "$home/state/.watch-cycle-exits.log" \
+    "keeper: handing the close to main stopped the continuity owner's watcher"
+  watcher_live "$home" || fail "keeper: no watcher runs after the close reached main"
+  rm -f "$home/keeper.run"
+  FM_HOME="$home" "$ROOT/bin/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  wait "$keeper" 2>/dev/null || true
+  stop_home_processes "$home"
+  pass "host: a close for main leaves the continuity owner's watcher running"
+}
+
 test_attended_captain_outcome_reaches_main_through_branch_outcomes() {
   local home drained
   home=$(make_home attended-captain attended)
@@ -143,6 +177,39 @@ test_quiet_record_without_its_daemon_is_a_present_captain() {
   [ "$(engine_calls "$home")" -eq 0 ] || fail "quiet main-only: the engine took a decision close from a present captain"
   assert_re '	pass-through	attended	main-only	signal:' "$home/state/.supervision-host.log" "the ledger must record the attended main-only pass-through"
   pass "host: a quiet record without its daemon is a present captain, so outcomes and decisions reach main"
+}
+
+# A parked host's arm keeps one identity after its exec, so a quiet park must
+# not keep re-reading it: each read forked an identity probe and an awk scan.
+arm_output_written() {  # <home>
+  local out
+  for out in "$1"/state/.supervision-host-arm.*; do
+    [ -s "$out" ] && return 0
+  done
+  return 1
+}
+
+test_parked_host_does_not_reread_its_arm_identity_every_poll() {
+  local home before after
+  home=$(make_home parked-identity attended)
+  {
+    printf '#!/bin/sh\n'
+    printf 'case " $* " in *" %s/state/.supervision-host "*) printf x >> "%s/record-scans" ;; esac\n' "$home" "$home"
+    printf 'exec %s "$@"\n' "$(command -v awk)"
+  } > "$home/fakebin/awk"
+  chmod +x "$home/fakebin/awk"
+  start_host "$home"
+  wait_until 150 watcher_live "$home" || fail "parked identity: the host never started a watcher cycle: $(cat "$home/host.out")"
+  # The host's last refresh follows the arm's first output by up to one poll.
+  wait_until 150 arm_output_written "$home" || fail "parked identity: the arm never wrote its status line"
+  sleep 2
+  before=$(wc -c < "$home/record-scans" 2>/dev/null || echo 0)
+  sleep 4
+  after=$(wc -c < "$home/record-scans" 2>/dev/null || echo 0)
+  stop_home_processes "$home"
+  [ "$((after - before))" -le 1 ] \
+    || fail "a parked host re-read its arm identity on every poll ($((after - before)) record scans in 4 s)"
+  pass "host: a quiet park does not re-read its arm's identity every poll"
 }
 
 test_attended_main_only_close_passes_straight_to_main() {
@@ -965,9 +1032,11 @@ test_empty_recovery_needs_neither_main_nor_engine
 
 test_attended_routine_wake_is_handled_on_the_engine_and_stays_off_main
 test_host_stopped_right_after_a_handled_wake_exits_and_frees_the_queue
+test_close_for_main_leaves_the_continuity_owner_watcher_running
 test_attended_captain_outcome_reaches_main_through_branch_outcomes
 test_captain_leaving_mid_turn_keeps_its_captain_outcome_for_the_return
 test_quiet_record_without_its_daemon_is_a_present_captain
+test_parked_host_does_not_reread_its_arm_identity_every_poll
 test_attended_main_only_close_passes_straight_to_main
 test_off_written_while_parked_passes_the_next_attended_close_to_main
 test_main_only_pass_through_leaves_the_successor_watcher_running

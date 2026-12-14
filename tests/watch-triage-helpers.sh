@@ -35,6 +35,22 @@ watch_bg() {  # <state> <fakebin> <out> [extra env assignments...]
     FM_SECONDMATE_LIVENESS_SECS=99999999 "$@" "$WATCH" > "$out" &
 }
 
+# The pane producer can finish after its watcher's foreground round. Wait for
+# a completed observation by this watcher when asserting pane effects.
+wait_pane_observation() {  # <state> <pid> [limit-ticks]
+  local state=$1 pid=$2 limit=${3:-1200} i seen
+  for ((i=0; i<limit; i++)); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    { IFS= read -r seen < "$state/.pane-observed"; } 2>/dev/null || seen=''
+    if [[ "$seen" == "$pid:"[1-9]* ]] && [ "$seen" != "${PANE_OBSERVATION_SEEN:-}" ]; then
+      PANE_OBSERVATION_SEEN=$seen
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
 # Wait up to <limit> 0.1s ticks while <pid> stays alive; 0 if still alive, 1 if it died.
 wait_live() {
   local pid=$1 limit=${2:-30} i=0
@@ -66,14 +82,18 @@ wait_numeric_file() {
 # Set <file>'s mtime to exactly <epoch> seconds, for aging a busy-turn marker by
 # a precise amount (touch -t takes a local-time stamp, not an epoch, on both
 # platforms, so convert via BSD `date -r` or GNU `date -d @`).
+# Moving a status log's time backward fabricates a timeline production never
+# has, so drop the watcher's memos of that log (bin/fm-classify-lib.sh).
 set_mtime() {  # <epoch> <file>
-  local epoch=$1 f=$2 stamp
+  local epoch=$1 f=$2 stamp memo
   if stamp=$(date -r "$epoch" +%Y%m%d%H%M.%S 2>/dev/null); then
     touch -t "$stamp" "$f"
   else
     stamp=$(date -d "@$epoch" +%Y%m%d%H%M.%S)
     touch -t "$stamp" "$f"
   fi
+  case "$f" in */*) memo=${f%/*} ;; *) memo=. ;; esac
+  rm -f -- "$memo/.status-memo/${f##*/}".*
 }
 
 # Signature a primed .seen-* marker must hold so the signal scan does not fire
@@ -157,7 +177,7 @@ parked_watch_round() {  # <state> <fakebin> <out> <capture> <window> <exit|absor
     return 0
   fi
   while [ "$cycles" -lt 4 ]; do
-    wait_poll_cycle "$state" "$pid" 300 || { reap "$pid"; return 1; }
+    wait_pane_observation "$state" "$pid" 300 || { reap "$pid"; return 1; }
     cycles=$((cycles + 1))
   done
   reap "$pid"

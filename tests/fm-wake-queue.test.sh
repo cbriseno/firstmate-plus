@@ -15,8 +15,11 @@ WATCH="$ROOT/bin/fm-watch.sh"
 DRAIN="$ROOT/bin/fm-wake-drain.sh"
 GRANT="$ROOT/bin/fm-wake-grant.sh"
 GUARD="$ROOT/bin/fm-guard.sh"
+CLASSIFICATION_WAIT_POLLS=400
+LIVENESS_WAIT_POLLS=1200
 
 TMP_ROOT=$(fm_test_tmproot fm-wake-tests)
+export LAVISH_AXI_STATE_DIR="$TMP_ROOT/lavish-state"
 
 monotonic_ms() {
   python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
@@ -126,10 +129,11 @@ test_stale_alive_then_dead_enqueues_before_dead_marker() {
   printf '1\n' > "$state/.count-$key"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_FAKE_TMUX_CURRENT_COMMAND_FILE="$agent_file" FM_STATE_OVERRIDE="$state" \
+    FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)' \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$dir/repo/bin/fm-watch.sh" > "$out" &
   pid=$!
   i=0
-  while [ "$i" -lt 100 ] && [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" != "$pane_hash" ]; do
+  while [ "$i" -lt "$CLASSIFICATION_WAIT_POLLS" ] && [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" != "$pane_hash" ]; do
     is_live_non_zombie "$pid" || fail "watcher exited before recording the live stale pane: $(cat "$out")"
     sleep 0.05
     i=$((i + 1))
@@ -170,7 +174,7 @@ test_unknown_stale_endpoint_stays_silent() {
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   i=0
-  while [ "$i" -lt 100 ] && [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" != "$pane_hash" ]; do
+  while [ "$i" -lt "$CLASSIFICATION_WAIT_POLLS" ] && [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" != "$pane_hash" ]; do
     is_live_non_zombie "$pid" || fail "watcher exited while endpoint state was unknown: $(cat "$out")"
     sleep 0.05
     i=$((i + 1))
@@ -380,6 +384,9 @@ SH
 #
 #   progress <task> <body>     progress marker body is exactly <body>
 #   tick                        one stall cycle finished
+#   cleared-with-receipt <empty-task> <stalled-task> <row-key>
+#                               empty task was processed and the other task's
+#                               stall marker records the acknowledged row
 #   cleared                     paused queue observation cleared its progress marker
 #   defer <task> <row-key> [hold]
 #                              a cycle at least the stall threshold, or [hold]
@@ -414,6 +421,10 @@ stall_watch_record_met() { # <mode> <marker> <want> <progress> <progress-start> 
     ring)
       [ "$(cat "$marker" 2>/dev/null || true)" = "$want" ] \
         && [ "$(cat "$progress" 2>/dev/null || true)" != "$start" ]
+      ;;
+    cleared-with-receipt)
+      [ ! -e "$progress" ] && [ -f "$marker" ] && [ ! -L "$marker" ] \
+        && [ "$(cat "$marker" 2>/dev/null || true)" = "$want" ]
       ;;
     stall-file)
       [ -f "$marker" ] && [ ! -L "$marker" ] \
@@ -458,6 +469,11 @@ secondmate_stall_watch_leg() { # <dir> <leg> <mode> [arg...]
       marker="$dir/state/.secondmate-wake-ring-$1"
       want=$2
       progress="$dir/state/.secondmate-wake-progress-$1"
+      ;;
+    cleared-with-receipt)
+      progress="$dir/state/.secondmate-wake-progress-$1"
+      marker="$dir/state/.secondmate-wake-stall-$2"
+      want=$3
       ;;
     stall-file)
       marker="$dir/state/.secondmate-wake-stall-$1"
@@ -607,6 +623,10 @@ test_secondmate_declared_pause_rows_do_not_feed_stall_escalation() {
   mkdir -p "$sub/state"
   printf 'mate\n' > "$sub/.fm-secondmate-home"
   printf 'window=firstmate:fm-mate\nkind=secondmate\nhome=%s\n' "$sub" > "$state/mate.meta"
+  # The clock moves past an hour, which a home without a backlog reports as a
+  # ready-work fault of its own: give this home an empty one.
+  mkdir -p "$dir/data"
+  printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
   fakebin="$dir/fakebin"
   real_date=$(command -v date)
   cat > "$fakebin/date" <<SH
@@ -1254,7 +1274,7 @@ test_empty_prefix_mate_preserves_other_mate_receipt() {
       FM_FAKE_TMUX_LOG="$dir/tmux.log" FM_FAKE_TMUX_CAPTURE="$dir/fake-tmux/pane.txt" \
       FM_SECONDMATE_WAKE_STALL_SECS=1 FM_POLL=1 FM_SIGNAL_GRACE=0 \
       FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
-      secondmate_stall_watch_leg "$dir" "$round" tick
+      secondmate_stall_watch_leg "$dir" "$round" cleared-with-receipt ios ios-ui "$epoch-9"
     [ ! -e "$state/.secondmate-wake-progress-ios" ] \
       || fail "empty ios queue was not observed on round $round"
     [ -f "$state/.secondmate-wake-stall-ios-ui" ] && [ ! -L "$state/.secondmate-wake-stall-ios-ui" ] \
@@ -1758,32 +1778,45 @@ test_branch_grant_refuses_rows_already_claimed_by_main() {
   pass "branch grant cannot take a row already claimed by main"
 }
 
+test_inline_ack_survives_truncated_drain() {
+  local dir state command
+  dir=$(make_case inline-ack)
+  state="$dir/state"
+  append_wake "$state" check first 'check: first' || fail "first append failed"
+  append_wake "$state" check second 'check: second' || fail "second append failed"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/out" 2> "$dir/err" || fail "drain failed"
+  command=$(sed -n '1s/^WAKE_ACK_REQUIRED: after handling all notices and reconciling sections run //p' "$dir/err")
+  [ -n "$command" ] || fail "first notice lacks a complete acknowledgement before truncation"
+  FM_STATE_OVERRIDE="$state" bash -c "$command" > "$dir/ack.out" 2> "$dir/ack.err" || fail "inline acknowledgement failed"
+  assert_equals 2 "$(cut -f2 "$state/.wake-queue")" "inline acknowledgement consumed another notice"
+  pass "each notice carries a complete acknowledgement before later output"
+}
+
 # A wake that lands between main's drain and its acknowledgement was never
 # presented to main and sits above the printed cutoff, so the acknowledgement
 # must leave it unowned: an away-session grant can still take it, and main's
 # next drain still presents it. Claiming it for main instead handed every later
 # away wake back to main until main drained again.
 test_main_ack_leaves_a_row_that_arrived_after_its_drain_unclaimed() {
-  local dir state sequence generation rc
+  local dir state generation rc
   dir=$(make_case main-ack-leaves-late-row)
   state="$dir/state"
 
   append_wake "$state" signal "task-a.status" "signal: task-a" || fail "first signal append failed"
+  append_wake "$state" signal "task-c.status" "signal: task-c" || fail "second signal append failed"
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/main.out" 2> "$dir/main.err" \
     || fail "main presentation failed"
-  sequence=$(fm_test_wake_sequence_or_recovery "$dir/main.out" "$dir/main.err")
   generation=$(fm_test_wake_generation "$dir/main.err")
-  [ "$sequence" = 1 ] || fail "main was not asked to acknowledge exactly its presented row: $(cat "$dir/main.err")"
+  assert_equals '1,2' "$(awk -F '\t' 'NF >= 5 {print $2}' "$dir/main.out" | paste -sd , -)" "main did not present both rows"
 
   append_wake "$state" signal "task-b.status" "signal: task-b" || fail "late signal append failed"
-  FM_STATE_OVERRIDE="$state" "$DRAIN" --ack "$sequence" --recovery-generation "$generation" \
+  FM_STATE_OVERRIDE="$state" "$DRAIN" --ack 1,2,3 --recovery-generation "$generation" \
     > "$dir/ack.out" 2> "$dir/ack.err" || fail "main acknowledgement failed: $(cat "$dir/ack.err")"
-  grep -Fq "$(printf '\tsignal\ttask-b.status\t')" "$state/.wake-queue" \
-    || fail "main's acknowledgement consumed a row it was never shown"
+  assert_equals 3 "$(cut -f2 "$state/.wake-queue")" "batch must consume exactly the presented rows"
 
   FM_STATE_OVERRIDE="$state" "$GRANT" activate "$$" late-row || fail "branch owner activation failed"
   rc=0
-  FM_STATE_OVERRIDE="$state" "$GRANT" publish late-row 2 || rc=$?
+  FM_STATE_OVERRIDE="$state" "$GRANT" publish late-row 3 || rc=$?
   [ "$rc" -eq 0 ] || fail "an away-session grant could not take a row main never saw: rc=$rc"
   FM_STATE_OVERRIDE="$state" "$GRANT" release late-row || fail "branch grant release failed"
   FM_STATE_OVERRIDE="$state" "$GRANT" deactivate "$$" late-row || fail "branch owner deactivation failed"
@@ -1793,7 +1826,8 @@ test_main_ack_leaves_a_row_that_arrived_after_its_drain_unclaimed() {
   grep -Fq "$(printf '\tsignal\ttask-b.status\t')" "$dir/main2.out" \
     || fail "main's next drain did not present the late row: $(cat "$dir/main2.out" "$dir/main2.err")"
 
-  pass "main's acknowledgement leaves a row that arrived after its drain for whichever actor takes it next"
+  assert_equals 3 "$(awk -F '\t' 'NF >= 5 {print $2}' "$dir/main2.out")" "the next drain repeated acknowledged rows"
+  pass "main acknowledges handled rows in a batch and leaves the late row unclaimed"
 }
 
 test_actor_filter_precedes_same_key_deduplication() {
@@ -2009,11 +2043,11 @@ test_large_sequences_stay_exact_decimal_identifiers() {
         || fail "drain did not present the queued row at sequence $start"
       grep -F "$(printf '\t%s\tcheck\tinbox:next\t' "$expected")" "$dir/drain.out" >/dev/null \
         || fail "drain did not present the appended row at sequence $expected"
-      sequence=$(fm_test_wake_sequence_or_recovery "$dir/drain.out" "$dir/drain.err")
+      sequence=$(fm_test_wake_sequence_for_key "$dir/drain.out" "inbox:next")
       generation=$(fm_test_wake_generation "$dir/drain.err")
       [ "$sequence" = "$expected" ] && [ -n "$generation" ] \
         || fail "drain named acknowledgement '$sequence', not $expected"
-      FM_STATE_OVERRIDE="$state" "$DRAIN" --ack "$sequence" \
+      FM_STATE_OVERRIDE="$state" "$DRAIN" --ack "$start,$sequence" \
         --recovery-generation "$generation" \
         || fail "acknowledgement through $expected failed"
       [ ! -s "$state/.wake-queue" ] || fail "acknowledgement through $expected left rows queued"
@@ -2806,8 +2840,10 @@ SH
 # mutation lock keeps its blocking all-or-nothing acknowledgement contract.
 test_live_presentation_holder_is_deadlined_without_weakening_ack() {
   local dir state status queue_out queue_err first_out first_err second_out second_err replay_out replay_err
-  local queue_holder presentation_holder ack_holder drain_pid i rc advisory_count
+  local queue_holder presentation_holder ack_holder drain_pid i rc advisory_count start elapsed
+  local FM_HOME FM_ROOT_OVERRIDE
   dir=$(make_case presentation-lock-deadline)
+  export FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir"
   state="$dir/state"
   status="$state/task.status"
   queue_out="$dir/queue.out"
@@ -2838,11 +2874,15 @@ test_live_presentation_holder_is_deadlined_without_weakening_ack() {
   [ -s "$dir/queue.ready" ] \
     || { kill "$queue_holder" 2>/dev/null || true; fail "queue holder never acquired its lock"; }
 
+  start=$(monotonic_ms)
   FM_STATE_OVERRIDE="$state" FM_STATUS_PRESENTATION_LOCK_TIMEOUT=1 \
     "$DRAIN" > "$queue_out" 2> "$queue_err" &
   drain_pid=$!
   wait_for_exit "$drain_pid" 400 \
     || { kill "$queue_holder" 2>/dev/null || true; fail "bounded queue presentation drain did not finish"; }
+  elapsed=$(( $(monotonic_ms) - start ))
+  [ "$elapsed" -le 4000 ] \
+    || { kill "$queue_holder" 2>/dev/null || true; fail "queue lock delayed the drain for ${elapsed}ms"; }
   is_live_non_zombie "$queue_holder" \
     || fail "the queue holder exited before the drain returned"
   advisory_count=$(grep -Fc \
@@ -2878,11 +2918,15 @@ test_live_presentation_holder_is_deadlined_without_weakening_ack() {
   [ -s "$dir/presentation.ready" ] \
     || { kill "$presentation_holder" 2>/dev/null || true; fail "presentation holder never acquired its lock"; }
 
+  start=$(monotonic_ms)
   FM_STATE_OVERRIDE="$state" FM_STATUS_PRESENTATION_LOCK_TIMEOUT=1 \
     "$DRAIN" > "$first_out" 2> "$first_err" &
   drain_pid=$!
   wait_for_exit "$drain_pid" 400 \
     || { kill "$presentation_holder" 2>/dev/null || true; fail "bounded presentation drain did not finish"; }
+  elapsed=$(( $(monotonic_ms) - start ))
+  [ "$elapsed" -le 4000 ] \
+    || { kill "$presentation_holder" 2>/dev/null || true; fail "presentation lock delayed the drain for ${elapsed}ms"; }
   is_live_non_zombie "$presentation_holder" \
     || fail "the presentation holder exited before the drain returned"
   advisory_count=$(grep -Fc \
@@ -3244,7 +3288,7 @@ test_secondmate_liveness_tick_relaunches_dead_endpoint_once() {
   state="$dir/state"
 
   run_liveness_leg "$dir" dead FM_FAKE_TMUX_CURRENT_COMMAND=zsh; pid=$LIVENESS_PID
-  wait_for_exit "$pid" 300 || fail "the watcher did not exit on its auto-relaunch wake"
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || fail "the watcher did not exit on its auto-relaunch wake"
   out="$dir/watch-dead.out"
   grep -F 'check: secondmate sm1 auto-relaunched after confirmed agent absence on existing endpoint (backend=tmux)' "$out" >/dev/null \
     || fail "a confirmed-dead secondmate was not auto-relaunched: $(cat "$out" "$dir/watch-dead.err")"
@@ -3284,7 +3328,7 @@ test_secondmate_liveness_tick_relaunches_missing_endpoint() {
   state="$dir/state"
 
   run_liveness_leg "$dir" missing FM_FAKE_WINDOW_GONE=1; pid=$LIVENESS_PID
-  wait_for_exit "$pid" 300 || fail "the watcher did not exit on its auto-relaunch wake"
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || fail "the watcher did not exit on its auto-relaunch wake"
   out="$dir/watch-missing.out"
   grep -F 'check: secondmate sm1 auto-relaunched after recorded endpoint confidently missing (backend=tmux)' "$out" >/dev/null \
     || fail "a missing secondmate endpoint was not auto-relaunched: $(cat "$out" "$dir/watch-missing.err")"
@@ -3310,7 +3354,7 @@ test_secondmate_liveness_tick_relaunches_every_dead_mate_before_waking() {
     "$home" > "$state/sm2.meta"
 
   run_liveness_leg "$dir" several FM_FAKE_WINDOW_GONE=1; pid=$LIVENESS_PID
-  wait_for_exit "$pid" 300 || fail "the watcher did not exit on its auto-relaunch wake"
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || fail "the watcher did not exit on its auto-relaunch wake"
   out="$dir/watch-several.out"
   [ "$(grep -c 'check: secondmate sm[12] auto-relaunched' "$out")" -eq 1 ] \
     || fail "one liveness tick did not wake exactly once: $(cat "$out" "$dir/watch-several.err")"
@@ -3386,7 +3430,7 @@ test_secondmate_liveness_tick_cadence_gates_the_probe() {
   drain_liveness_wakes "$dir"
   rm -f "$state/.secondmate-liveness-tick"
   run_liveness_leg "$dir" ungated FM_FAKE_TMUX_CURRENT_COMMAND=zsh; pid=$LIVENESS_PID
-  wait_for_exit "$pid" 300 || fail "the lapsed-cadence watcher did not auto-relaunch"
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || fail "the lapsed-cadence watcher did not auto-relaunch"
   grep -F 'check: secondmate sm1 auto-relaunched' "$dir/watch-ungated.out" >/dev/null \
     || fail "the lapsed cadence did not recover the dead secondmate: $(cat "$dir/watch-ungated.out")"
   pass "watch liveness: the cadence marker gates probing and survives across legs"
@@ -3403,7 +3447,7 @@ test_secondmate_liveness_tick_attempt_bound_parks_then_rearm_on_alive() {
   now=$(date +%s)
   printf '%s\tattempt\n%s\tattempt\n%s\tattempt\n' "$now" "$now" "$now" > "$ledger"
   run_liveness_leg "$dir" bound FM_FAKE_TMUX_CURRENT_COMMAND=zsh; pid=$LIVENESS_PID
-  wait_for_exit "$pid" 300 || fail "the watcher did not exit on its bound wake"
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || fail "the watcher did not exit on its bound wake"
   grep -F 'check: secondmate sm1 auto-relaunch paused after 3 attempts in 3600s' "$dir/watch-bound.out" >/dev/null \
     || fail "a mate past its relaunch bound was not escalated once: $(cat "$dir/watch-bound.out" "$dir/watch-bound.err")"
   [ -e "$state/.secondmate-relaunch-bound-sm1" ] || fail "the bound marker was not written"
@@ -3441,7 +3485,7 @@ test_secondmate_liveness_tick_attempt_bound_parks_then_rearm_on_alive() {
   # The three seeded attempts still sit inside the window, yet the rearm
   # restores the full default budget: the next death relaunches, not re-parks.
   run_liveness_leg "$dir" rearmed-dead FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_FAKE_WINDOW_GONE=1; pid=$LIVENESS_PID
-  wait_for_exit "$pid" 300 || fail "a rearmed mate was not auto-relaunched on its next death"
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || fail "a rearmed mate was not auto-relaunched on its next death"
   grep -F 'check: secondmate sm1 auto-relaunched' "$dir/watch-rearmed-dead.out" >/dev/null \
     || fail "the rearmed mate's relaunch did not wake: $(cat "$dir/watch-rearmed-dead.out" "$dir/watch-rearmed-dead.err")"
   [ ! -e "$state/.secondmate-relaunch-bound-sm1" ] \
@@ -3458,7 +3502,7 @@ test_secondmate_liveness_tick_relaunch_failure_reports_once() {
   ledger="$state/.secondmate-relaunch-sm1"
 
   run_liveness_leg "$dir" failed FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_TEST_FAIL_NEW_WINDOW=1; pid=$LIVENESS_PID
-  wait_for_exit "$pid" 300 || fail "the watcher did not exit on its relaunch-failure wake"
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || fail "the watcher did not exit on its relaunch-failure wake"
   grep -F 'check: secondmate sm1 auto-relaunch failed after confirmed agent absence on existing endpoint:' \
     "$dir/watch-failed.out" >/dev/null \
     || fail "a failed auto-relaunch did not wake with its cause: $(cat "$dir/watch-failed.out" "$dir/watch-failed.err")"
@@ -3485,7 +3529,7 @@ test_secondmate_liveness_tick_fails_closed_on_ledger_errors() {
     chmod "$mode" "$ledger"
     run_liveness_leg "$dir" ledger FM_FAKE_TMUX_CURRENT_COMMAND=zsh; pid=$LIVENESS_PID
     rc=0
-    wait_for_exit "$pid" 300 || rc=$?
+    wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || rc=$?
     chmod 644 "$ledger"
     [ "$rc" -eq 1 ] || fail "a mode-$mode relaunch ledger did not fail the watcher (rc=$rc): $(cat "$dir/watch-ledger.out" "$dir/watch-ledger.err")"
     grep -F 'secondmate liveness check failed' "$dir/watch-ledger.err" >/dev/null \
@@ -3522,7 +3566,7 @@ test_secondmate_liveness_tick_error_keeps_scanning_and_wakes() {
   # sm1 errors first; the tick must still recover sm2 and surface its wake.
   run_liveness_leg "$dir" mid-error FM_FAKE_WINDOW_GONE=1; pid=$LIVENESS_PID
   rc=0
-  wait_for_exit "$pid" 300 || rc=$?
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || rc=$?
   chmod 644 "$state/.secondmate-relaunch-sm1"
   out="$dir/watch-mid-error.out"
   [ "$rc" -eq 0 ] || fail "a per-mate ledger error discarded the tick's pending wake (rc=$rc): $(cat "$out" "$dir/watch-mid-error.err")"
@@ -3551,7 +3595,7 @@ test_secondmate_liveness_tick_unqueued_outcome_is_an_error_not_a_wake() {
   chmod 444 "$state/.wake-queue"
   run_liveness_leg "$dir" unqueued FM_FAKE_WINDOW_GONE=1; pid=$LIVENESS_PID
   rc=0
-  wait_for_exit "$pid" 300 || rc=$?
+  wait_for_exit "$pid" "$LIVENESS_WAIT_POLLS" || rc=$?
   chmod 644 "$state/.wake-queue"
   [ "$rc" -eq 1 ] \
     || fail "an outcome whose check row was never queued did not fail the watcher (rc=$rc): $(cat "$dir/watch-unqueued.out" "$dir/watch-unqueued.err")"
@@ -3639,6 +3683,18 @@ SH
   pass "watch liveness: an unreachable remote secondmate is probed, preserved, and never failed over"
 }
 
+if [ "${FM_TEST_ONLY:-}" = actor_ack ]; then
+  test_branch_actor_scoped_ack_never_swallows_a_main_owned_row
+  test_main_drain_excludes_rows_already_granted_to_branch
+  test_main_is_never_told_to_drain_rows_only_the_branch_owns
+  test_main_ack_leaves_a_row_that_arrived_after_its_drain_unclaimed
+  exit 0
+fi
+if [ "${FM_WAKE_PREFIX_RECEIPT_ONLY:-0}" = 1 ]; then
+  test_empty_prefix_mate_preserves_other_mate_receipt
+  exit 0
+fi
+
 test_self_held_lock_reclaims_instead_of_deadlocking
 test_monotonic_measurement_keeps_fractional_seconds
 test_lock_wait_returns_when_its_directory_is_removed
@@ -3683,6 +3739,7 @@ test_main_is_never_told_to_drain_rows_only_the_branch_owns
 test_uncountable_queue_still_raises_the_pending_alarm
 test_unconsumable_rows_are_retired_instead_of_wedging_the_queue
 test_branch_grant_refuses_rows_already_claimed_by_main
+test_inline_ack_survives_truncated_drain
 test_main_ack_leaves_a_row_that_arrived_after_its_drain_unclaimed
 test_actor_filter_precedes_same_key_deduplication
 test_main_reclaims_a_grant_whose_branch_owner_exited

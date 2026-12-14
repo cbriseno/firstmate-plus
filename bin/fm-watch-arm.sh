@@ -63,6 +63,12 @@
 # --start-continuity: after session-lock acquisition, start the detached,
 # session-bound owner of coverage between harness turns. It runs ordinary
 # arm cycles. Harness owners still receive a cycle's durable close by attaching.
+# While that owner is live, any other arm leaves starting the watcher to it and
+# attaches, starting its own only when none appears within the confirmation
+# window: a watcher a harness hook starts dies with the hook's process tree, and
+# two arms starting at once race for the singleton lock.
+# --idle-ready: prove that this primary's Codex terminal and its session-bound
+# watcher can use the ordinary idle wake path.
 #
 # --restart: stop ONLY this FM_HOME's watcher (the pid recorded in THIS home's
 # state/.watch.lock) and own a fresh cycle, or attach if a verified live peer
@@ -134,6 +140,11 @@ if [ "${FM_GATE_REFUSE_BYPASS:-}" != 1 ]; then
       fi ;;
   esac
 fi
+LAB_HOME_CANDIDATE=${FM_HOME:-${FM_ROOT_OVERRIDE:-${SCRIPT_DIR%/bin}}}
+LAB_MARKER="$LAB_HOME_CANDIDATE/.fm-lab-home"
+if [ -e "$LAB_MARKER" ] || [ -L "$LAB_MARKER" ]; then
+  fm_lab_maintenance_env "$LAB_HOME_CANDIDATE" "${SCRIPT_DIR%/bin}" || exit 1
+fi
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 
@@ -145,6 +156,10 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 [ -f "$CONFIG/watch.env" ] && . "$CONFIG/watch.env"
 # shellcheck source=/dev/null
 [ -f "$CONFIG/x-mode.env" ] && . "$CONFIG/x-mode.env"
+if [ -e "$LAB_MARKER" ] || [ -L "$LAB_MARKER" ]; then
+  [ "$FM_HOME" = "$LAB_HOME_CANDIDATE" ] || { echo 'lab isolation: watcher configuration changed FM_HOME' >&2; exit 1; }
+  fm_lab_maintenance_env "$FM_HOME" "${SCRIPT_DIR%/bin}" || exit 1
+fi
 
 WATCH="$SCRIPT_DIR/fm-watch.sh"
 ARM_SCRIPT="$SCRIPT_DIR/${BASH_SOURCE[0]##*/}"
@@ -170,6 +185,7 @@ ARM_CONFIRM_DEFAULT=$(fm_load_scaled_seconds "$ARM_CONFIRM_DEFAULT")
 CONFIRM_TIMEOUT=${FM_ARM_CONFIRM_TIMEOUT:-$ARM_CONFIRM_DEFAULT}
 # Poll interval while attached to an existing healthy watcher.
 ATTACH_POLL=${FM_ARM_ATTACH_POLL:-0.5}
+ATTACH_FULL_CHECK=${FM_ARM_ATTACH_FULL_CHECK:-15}
 # The beacon age at which the watcher's own re-arm evicts a live holder; an
 # attached arm follows a slow holder up to it (attach_and_wait).
 STALL_BOUND=$(fm_watcher_stall_bound)
@@ -374,7 +390,7 @@ arm_ground_gone() {
 }
 
 fail_arm_ground_gone() {
-  cycle_log_append unknown unknown arm-ground-removed none
+  [ ! -d "$STATE" ] || cycle_log_append unknown unknown arm-ground-removed none
   echo "watcher: FAILED - arm ground removed: $ARM_GROUND_MISSING no longer exists"
   return 1
 }
@@ -456,12 +472,21 @@ attached_holder_live() {
 # Only at the stall bound, where the watcher's own re-arm evicts a live holder,
 # does it fail with the typed stalled-holder line so its owner's retry replaces it.
 attach_and_wait() {
-  local attached_pid=$1 age
+  local attached_pid=$1 age full_at=0
   while :; do
     if arm_ground_gone; then
       fail_arm_ground_gone
       return 1
     fi
+    # The full health check forks about a dozen processes. At one poll every
+    # half second it cost 13-16 processes per second on 11 Dec. The prompt
+    # event, the followed watcher's exit, needs only a liveness read. Lock
+    # replacement and the stall bound are checked every ATTACH_FULL_CHECK.
+    if [ "$SECONDS" -lt "$full_at" ] && fm_pid_alive "$attached_pid"; then
+      sleep "$ATTACH_POLL"
+      continue
+    fi
+    full_at=$((SECONDS + ATTACH_FULL_CHECK))
     if healthy_watcher; then
       if [ "$HEALTHY_PID" != "$attached_pid" ] || [ "$HEALTHY_IDENTITY" != "$cycle_watcher_identity" ]; then
         # A successor can win the lock before this poll. The preceding
@@ -575,6 +600,27 @@ maintain_continuity() {
   done
 }
 
+idle_ready() {
+  # shellcheck source=bin/fm-session-lock-lib.sh
+  . "$SCRIPT_DIR/fm-session-lock-lib.sh"
+  # shellcheck source=bin/fm-primary-wake-lib.sh
+  . "$SCRIPT_DIR/fm-primary-wake-lib.sh"
+  local owner phase stopped turn_owner identity endpoint deadline
+  fm_session_lock_owned_by_self "$STATE" && read -r owner < "$STATE/.lock" || return 1
+  [ -r "$STATE/.primary-turn" ] &&
+    IFS=$'\t' read -r phase stopped turn_owner identity < "$STATE/.primary-turn" &&
+    [ "$turn_owner" = "$owner" ] && [ "$(fm_pid_identity "$owner")" = "$identity" ] || return 1
+  endpoint=$("$SCRIPT_DIR/fm-overseer-primary.sh" --locate "$owner" 2>/dev/null) || return 1
+  case "$endpoint" in 'tmux '%*|'herdr '*:*) ;; *) return 1 ;; esac
+  deadline=$((SECONDS + CONFIRM_TIMEOUT))
+  until fm_primary_continuity_owns "$STATE" "$identity" &&
+    fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME"; do
+    [ "$SECONDS" -lt "$deadline" ] && [ "$(cat "$STATE/.lock" 2>/dev/null)" = "$owner" ] || return 1
+    sleep "$ATTACH_POLL"
+  done
+  printf 'watcher: idle delivery ready\n'
+}
+
 # shellcheck disable=SC2329 # Invoked indirectly by the signal traps below.
 handle_attached_signal() {
   local signal=$1 rc=$2
@@ -626,6 +672,7 @@ take_over_arm_pid=
 case "${1:-}" in
   ''|arm|--arm) mode=arm ;;
   --start-continuity) start_continuity; exit $? ;;
+  --idle-ready) idle_ready; exit $? ;;
   --maintain)
     [ "$#" -eq 3 ] || exit 2
     maintain_continuity "$2" "$3"
@@ -647,7 +694,7 @@ case "${1:-}" in
     case "$handling_watcher_pid" in ''|*[!0-9]*) echo "watcher: invalid successor watcher pid" >&2; exit 2 ;; esac
     [ "$#" -eq 4 ] || { echo "watcher: unexpected handling delivery arguments" >&2; exit 2; }
     ;;
-  *) echo "usage: $(basename "$0") [--start-continuity | --restart | --stop | --take-over ARM_PID | --handling-delivered GENERATION --watcher-pid PID]" >&2; exit 2 ;;
+  *) echo "usage: $(basename "$0") [--start-continuity | --idle-ready | --restart | --stop | --take-over ARM_PID | --handling-delivered GENERATION --watcher-pid PID]" >&2; exit 2 ;;
 esac
 
 if [ "$mode" = handling-delivered ]; then
@@ -770,6 +817,27 @@ if [ "$mode" = arm ] && healthy_watcher; then
   exit $?
 fi
 
+# The live continuity owner of this session starts the watcher (header,
+# --start-continuity) through the arms it runs as its own children. It re-arms
+# within about a second of a close; an arm of its own past the confirmation
+# window covers an owner that stopped starting.
+continuity_keeper_live() {
+  local owner identity current pid
+  [ ! -e "$STATE/.afk" ] || return 1
+  read -r owner 2>/dev/null < "$STATE/.lock" || return 1
+  read -r current 2>/dev/null < "$CONTINUITY_LOCK/session-identity" || return 1
+  read -r pid 2>/dev/null < "$CONTINUITY_LOCK/pid" && [ "$pid" != "$PPID" ] && fm_pid_alive "$pid" || return 1
+  identity=$(fm_pid_identity "$owner" 2>/dev/null) && [ "$current" = "$identity" ]
+}
+
+if [ "$mode" = arm ] && [ "$TAKEN_OVER" -eq 0 ] && continuity_keeper_live && wait_for_healthy_successor; then
+  cycle_mark_predecessor_successor "attached:$HEALTHY_PID"
+  cycle_begin "$HEALTHY_PID" attached "$HEALTHY_IDENTITY"
+  report_attached
+  attach_and_wait "$HEALTHY_PID"
+  exit $?
+fi
+
 # Start a watcher as a tracked child and confirm it before settling in. The child
 # stays our child for its whole life: we wait on it, so killing this arm (the
 # harness-tracked task) tears the watcher down too, and the watcher's eventual
@@ -814,7 +882,7 @@ trap 'handle_arm_signal HUP 129' HUP
 trap 'handle_arm_signal TERM 143' TERM
 trap 'handle_arm_signal INT 130' INT
 
-child_out=$(mktemp "$STATE/.watch-arm-output.XXXXXX") || {
+child_out=$(mktemp "$STATE/.watch-arm-output.$$.XXXXXX") || {
   echo "watcher: FAILED - no live watcher with a fresh beacon"
   exit 1
 }

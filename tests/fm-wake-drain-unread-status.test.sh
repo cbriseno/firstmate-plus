@@ -491,10 +491,13 @@ test_acknowledges_only_the_named_presented_notice() {
   FM_STATE_OVERRIDE="$state" bash "$DRAIN" > "$out" 2> "$err" || fail 'drain failed'
   grep -E '^[0-9]+[[:space:]]+1[[:space:]]+signal[[:space:]]+first[[:space:]]+first complete notice$' "$out" >/dev/null || fail 'first notice missing'
   grep -E '^[0-9]+[[:space:]]+2[[:space:]]+signal[[:space:]]+second[[:space:]]+second complete notice$' "$out" >/dev/null || fail 'second notice missing'
-  generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p' "$err")
-  [ -n "$generation" ] || fail 'missing generation'
-  if grep '^WAKE_ACK_REQUIRED:' "$err" | grep -E -- '--ack [0-9]+' >/dev/null; then fail 'filtered instructions exposed a notice sequence'; fi
-  FM_STATE_OVERRIDE="$state" bash "$DRAIN" --ack 2 --recovery-generation "$generation" >/dev/null 2>&1 || fail 'individual ack failed'
+  # Every notice carries its own ready acknowledgement, all in one generation.
+  generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p' "$err" | sort -u)
+  [ -n "$generation" ] && [ "$(printf '%s\n' "$generation" | wc -l)" -eq 1 ] || fail "missing or mixed generation: $generation"
+  grep '^WAKE_ACK_REQUIRED:' "$err" | grep -F -- '--ack 1 ' >/dev/null || fail 'the first notice has no ready acknowledgement'
+  grep '^WAKE_ACK_REQUIRED:' "$err" | grep -F -- '--ack 2 ' >/dev/null || fail 'the second notice has no ready acknowledgement'
+  FM_STATE_OVERRIDE="$state" bash "$DRAIN" --ack 2 --recovery-generation "$generation" >/dev/null 2>"$err" ||
+    fail "individual ack failed: $(cat "$err")"
   grep -F 'first complete notice' "$state/.wake-queue" >/dev/null || fail 'ack consumed another notice'
   if grep -F 'second complete notice' "$state/.wake-queue" >/dev/null; then fail 'named notice remains'; fi
   FM_STATE_OVERRIDE="$state" bash "$DRAIN" --ack-through 1 --recovery-generation "$generation" >/dev/null 2>&1 && fail 'global ack accepted'

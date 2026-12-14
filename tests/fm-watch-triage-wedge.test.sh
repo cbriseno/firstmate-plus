@@ -22,8 +22,10 @@ set -u
 TMP_ROOT=$(fm_test_tmproot fm-watch-triage-wedge-tests)
 
 test_parked_decision_signal_wakes_without_stale_repeats() {
-  local dir state window key round mode
+  local dir state window key round pid
   dir=$(make_case parked-decision); state="$dir/state"
+  # Periodic checks are outside these pane-observation scenarios.
+  : > "$state/.last-check"
   window=test:fm-parked; key=test_fm-parked
   printf 'window=%s\nkind=ship\nharness=grok\nbackend=tmux\n' "$window" > "$state/parked.meta"
   printf 'needs-decision [key=review]: captain reviews the board\n' > "$state/parked.status"
@@ -32,13 +34,28 @@ test_parked_decision_signal_wakes_without_stale_repeats() {
   parked_watch_round "$state" "$dir/fakebin" "$dir/watch.out" "$dir/pane.txt" "$window" exit || fail "decision signal lost"
   grep -q '^signal:' "$dir/watch.out" || fail "unattended decision did not wake"
   ack_stopped_cycle "$state" || fail "decision acknowledgement failed"
+  printf 'parked, elapsed 1s' > "$dir/pane.txt"
+  watch_bg "$state" "$dir/fakebin" "$dir/watch.out" env \
+    FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: paused · source: status-log · parked' \
+    FM_WATCH_HANDLING_SUCCESSOR=1 FM_PAUSE_RESURFACE_SECS=999
+  pid=$!
   for round in 1 2 3; do
     printf 'parked, elapsed %ss' "$round" > "$dir/pane.txt"
-    mode=absorb
-    parked_watch_round "$state" "$dir/fakebin" "$dir/watch.out" "$dir/pane.txt" "$window" "$mode" \
-      || fail "decision stale did not honor its episode on round $round: $(cat "$dir/watch.out")"
+    # Observe the changed text and its next stable sample before aging the
+    # same episode. A new process for every sample repeats watcher startup.
+    if ! wait_poll_cycle "$state" "$pid" 300 || ! wait_poll_cycle "$state" "$pid" 300; then
+      reap "$pid"
+      fail "decision churn escaped on round $round: $(cat "$dir/watch.out")"
+    fi
     set_mtime "$(( $(date +%s) - 2000 ))" "$state/.paused-resurfaced-$key"
   done
+  reap "$pid"
+  assert_not_contains "$(cat "$dir/watch.out")" "stale: $window" "decision churn produced a stale wake"
+  if [ -s "$state/.wake-queue" ]; then
+    awk -F '\t' -v window="$window" '$3 == "stale" && $4 == window { found=1 } END { exit found }' \
+      "$state/.wake-queue" || fail "decision churn queued a stale wake"
+  fi
   printf 'resolved [key=review]: approved\nworking: resumed\n' >> "$state/parked.status"
   printf '%s' "$(seen_sig "$state/parked.status")" > "$state/.seen-parked_status"
   printf '#!/usr/bin/env bash\necho "state: stopped · source: pane · agent exited"\n' > "$dir/fakebin/fm-crew-state.sh"
@@ -116,8 +133,8 @@ wedge_threshold_round() {  # <state> <fakebin> <out> <capture> <window> <verdict
     fi
     return 0
   fi
-  while [ "$cycles" -lt 3 ]; do
-    wait_poll_cycle "$state" "$pid" 300 || { reap "$pid"; return 1; }
+  while [ "$cycles" -lt 2 ]; do
+    wait_pane_observation "$state" "$pid" 300 || { reap "$pid"; return 1; }
     cycles=$((cycles + 1))
   done
   reap "$pid"
@@ -136,6 +153,8 @@ wedge_threshold_round() {  # <state> <fakebin> <out> <capture> <window> <verdict
 wedge_threshold_fixture() {  # <name> <status-log> <status-age-secs> [<wedge-timer-age-secs>]
   local name=$1 log=$2 age=$3 timer=${4-} dir state statusf window key text back
   dir=$(make_case "$name"); state="$dir/state"
+  # Periodic checks are outside these pane-observation scenarios.
+  : > "$state/.last-check"
   window="test:fm-wedge"
   statusf="$state/wedge.status"
   text='waiting at the gate'
@@ -880,18 +899,24 @@ test_wedge_threshold_defers_to_an_executing_validation_run() {
 # ladder even where the flag is armed: a parked gate, a terminal run, a ci
 # monitor, a coarse ledger row, a verdict naming no run, no run at all, and an
 # unreadable verdict.
+not_executing_named_runs=(
+  'parked|state: parked · source: run-step · parked at awaiting_approval: 2 finding(s) · run: 01RUNLIVE'
+  'failed|state: failed · source: run-step · run failed · run: 01RUNLIVE'
+  'done|state: done · source: run-step · checks green: PR ready for review · run: 01RUNLIVE'
+  'ci|state: working · source: run-step · ci running · run: 01RUNLIVE'
+)
+not_executing_unattributed_runs=(
+  'coarse|state: working · source: run-step · validating (background run)'
+  'runless|state: working · source: run-step · validating (running)'
+  'absent|state: working · source: pane · busy'
+  'unreadable|error: no-mistakes status timed out'
+)
+
 test_wedge_threshold_escalates_when_no_run_is_executing() {
   local dir state fakebin out capture window key n spec name verdict
   window="test:fm-wedge"; key=$(printf '%s' "$window" | tr ':/.' '___')
-  for spec in \
-    'parked|state: parked · source: run-step · parked at awaiting_approval: 2 finding(s) · run: 01RUNLIVE' \
-    'failed|state: failed · source: run-step · run failed · run: 01RUNLIVE' \
-    'done|state: done · source: run-step · checks green: PR ready for review · run: 01RUNLIVE' \
-    'ci|state: working · source: run-step · ci running · run: 01RUNLIVE' \
-    'coarse|state: working · source: run-step · validating (background run)' \
-    'runless|state: working · source: run-step · validating (running)' \
-    'absent|state: working · source: pane · busy' \
-    'unreadable|error: no-mistakes status timed out'; do
+  [ "$#" -ne 0 ] || set -- "${not_executing_named_runs[@]}" "${not_executing_unattributed_runs[@]}"
+  for spec in "$@"; do
     name=${spec%%|*}; verdict=${spec#*|}
     dir=$(wedge_threshold_fixture "not-executing-$name" 'working: handed to validation' 0)
     arm_validating "$dir"
@@ -910,7 +935,7 @@ test_wedge_threshold_escalates_when_no_run_is_executing() {
     [ ! -e "$state/.validating-since-$key" ] \
       || fail "a $name run started a validating deferral chain"
   done
-  pass "parked, terminal, ci-monitoring, coarse, runless, absent and unreadable runs keep the unchanged wedge ladder"
+  pass "validation verdicts without an executing run keep the unchanged ladder ($# cases)"
 }
 
 # Absent config/wedge-defer-validating an executing run is no deferral at all:
@@ -1451,30 +1476,69 @@ SH
   pass 'dead workers relaunch twice at most and done workers stay stopped'
 }
 
+# Every phase before pane observation ends the watcher's cycle on an actionable
+# wake, so with a wake for the primary on each cycle pane triage never ran, and
+# a worker left at a bare shell by a failed relaunch went unseen for hours.
+test_overdue_pane_pass_survives_other_wakes() {
+  local dir state fakebin out capture window i
+  window="test:fm-wedge"
+  dir=$(wedge_threshold_fixture overdue-pane-pass 'working: still compiling' 0)
+  state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"; capture="$dir/pane.txt"
+  gone_endpoint_env dead
+  export FM_TEST_PANE_COMMAND FM_TEST_TMUX_WINDOWS
+  # Another worker's fresh completion: its signal ends the cycle before the
+  # pane pass, as the primary's own reminders did on every cycle.
+  printf 'window=test:fm-other\nkind=ship\nharness=claude\nbackend=tmux\n' > "$state/other.meta"
+  printf 'done: other work finished\n' > "$state/other.status"
+  touch -t 202001010000 "$state/.pane-observed"
+  wedge_threshold_round "$state" "$fakebin" "$out" "$capture" "$window" 'state: failed · source: run-step · run failed' exit \
+    || fail "the watcher did not end its cycle: $(cat "$out")"
+  for ((i=0; i<600; i++)); do
+    grep -Fq 'agent dead' "$state/.wake-queue" 2>/dev/null && break
+    sleep 0.1
+  done
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/drain.out" ||
+    fail 'could not drain wake results after the foreground cycle'
+  grep -Fq 'agent dead' "$dir/drain.out" ||
+    fail "a dead endpoint went unseen after a competing wake: $(cat "$out" "$dir/drain.out")"
+  unset FM_TEST_PANE_COMMAND FM_TEST_TMUX_WINDOWS
+  pass "an overdue pane pass reports a dead endpoint across a competing wake"
+}
+
 if [ -n "${FM_TEST_ONLY:-}" ]; then
   "$FM_TEST_ONLY"
   exit $?
 fi
 
-test_dead_worker_auto_relaunch_bound
-test_parked_decision_signal_wakes_without_stale_repeats
-
-test_gone_endpoint_reports_once_instead_of_escalating_forever
-test_live_and_unproven_endpoints_stay_informational
-test_wedge_guards_absent_config_keeps_the_unchanged_ladder
-test_wedge_guard_critical_defers_one_window_at_a_time_up_to_the_cap
-test_wedge_guard_failures_fail_open
-test_wedge_guard_never_defers_a_gone_endpoint
-test_gone_report_rearms_when_the_endpoint_comes_back
-test_second_death_after_a_same_window_relaunch_reports_in_full
-test_identical_dead_display_of_a_successor_still_reports
-test_wedge_threshold_defers_to_a_backlog_captain_hold
-test_wedge_threshold_defers_to_a_parked_gate_awaiting_a_human
-test_wedge_threshold_parked_gate_needs_an_unanswered_decision
-test_wedge_threshold_parked_gate_is_off_until_armed
-test_wedge_threshold_defers_to_a_worker_blocker
-test_wedge_threshold_worker_wait_is_off_until_armed
-test_wedge_defer_refuses_a_half_filled_wait_record
-test_wedge_threshold_defers_to_an_executing_validation_run
-test_wedge_threshold_escalates_when_no_run_is_executing
-test_wedge_threshold_validating_run_is_off_until_armed
+case "${FM_TEST_SUITE_PART:-0}" in
+  0)
+    test_dead_worker_auto_relaunch_bound
+    test_parked_decision_signal_wakes_without_stale_repeats
+    test_gone_endpoint_reports_once_instead_of_escalating_forever
+    test_overdue_pane_pass_survives_other_wakes
+    test_live_and_unproven_endpoints_stay_informational
+    test_wedge_guards_absent_config_keeps_the_unchanged_ladder
+    test_wedge_guard_critical_defers_one_window_at_a_time_up_to_the_cap
+    test_wedge_guard_failures_fail_open
+  test_wedge_threshold_escalates_when_no_run_is_executing "${not_executing_named_runs[@]}"
+    ;;
+  1)
+    test_wedge_guard_never_defers_a_gone_endpoint
+    test_gone_report_rearms_when_the_endpoint_comes_back
+    test_second_death_after_a_same_window_relaunch_reports_in_full
+    test_identical_dead_display_of_a_successor_still_reports
+    test_wedge_threshold_defers_to_a_backlog_captain_hold
+    test_wedge_threshold_defers_to_a_parked_gate_awaiting_a_human
+    test_wedge_threshold_parked_gate_needs_an_unanswered_decision
+  test_wedge_threshold_escalates_when_no_run_is_executing "${not_executing_unattributed_runs[@]}"
+    ;;
+  2)
+    test_wedge_threshold_parked_gate_is_off_until_armed
+    test_wedge_threshold_defers_to_a_worker_blocker
+    test_wedge_threshold_worker_wait_is_off_until_armed
+    test_wedge_defer_refuses_a_half_filled_wait_record
+    test_wedge_threshold_defers_to_an_executing_validation_run
+      test_wedge_threshold_validating_run_is_off_until_armed
+    ;;
+  *) fail "invalid suite part: $FM_TEST_SUITE_PART" ;;
+esac

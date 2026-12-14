@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=bin/fm-hook-checkout-lib.sh # A conflicted task checkout stands down first.
+. "${BASH_SOURCE[0]%/*}/fm-hook-checkout-lib.sh" 2>/dev/null && fm_hook_conflicted_task_checkout && exit 0
 # Turn-end guard for any firstmate PRIMARY session: the main home OR a
 # secondmate's own home. A secondmate runs its own primary firstmate session and
 # is guarded exactly like the main primary; only child crew/scout worktrees are
@@ -105,6 +107,8 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 GRACE=${FM_GUARD_GRACE:-300}
 WATCH="$SCRIPT_DIR/fm-watch.sh"
 CLAUDE_MODE=0
+PRIMARY_TURN_OWNER=
+PRIMARY_TURN_IDENTITY=
 SYNC_WAIT_MS=${FM_CLAUDE_AUTOARM_SYNC_WAIT_MS:-30000}
 EPOCH_FRESH=${FM_CLAUDE_AUTOARM_EPOCH_FRESH:-15}
 BLOCK_BUDGET=${FM_CLAUDE_TURNEND_BLOCK_BUDGET:-3}
@@ -126,7 +130,7 @@ done
 # second Stop writer could land after this one and flip the verdict.
 # shellcheck disable=SC2329 # Invoked by the EXIT trap below.
 record_parent_stop_state() {
-  local status=$? pointer="$FM_ROOT/.fm-busy-stop" key value writer='' state='' id='' gen='' verdict=idle event=stop
+  local status=$1 pointer="$FM_ROOT/.fm-busy-stop" key value writer='' state='' id='' gen='' verdict=idle event=stop
   [ "$CLAUDE_MODE" -eq 1 ] || return 0
   [ -f "$pointer" ] && [ ! -L "$pointer" ] || return 0
   while IFS='=' read -r key value; do
@@ -144,17 +148,21 @@ record_parent_stop_state() {
   fi
   "$writer" apply "$state" "$id" "$verdict" --gen "$gen" --source claude-hook --event "$event" >/dev/null 2>&1 || true
 }
-if declare -F fm_diag_hook_end >/dev/null; then
-  guard_diag_exit() {
-    local guard_status=$?
+guard_exit() {
+  local guard_status=$?
+  if [ -n "$PRIMARY_TURN_IDENTITY" ] && [ "$guard_status" -eq 0 ]; then
+    # shellcheck source=bin/fm-primary-wake-lib.sh
+    . "$SCRIPT_DIR/fm-primary-wake-lib.sh"
+    fm_primary_turn_record_for_owner idle "$PRIMARY_TURN_OWNER" "$PRIMARY_TURN_IDENTITY" || :
+  fi
+  if declare -F fm_diag_hook_end >/dev/null; then
+    if [ -n "${FM_DIAG_STEP:-}" ]; then fm_diag_step stop-guard ''; fi
     fm_diag_stage_end "$guard_status"
     fm_diag_hook_end "$guard_status"
-    record_parent_stop_state
-  }
-  trap guard_diag_exit EXIT
-else
-  trap record_parent_stop_state EXIT
-fi
+  fi
+  record_parent_stop_state "$guard_status"
+}
+trap guard_exit EXIT
 
 # shellcheck source=bin/fm-supervision-lib.sh
 . "$SCRIPT_DIR/fm-supervision-lib.sh"
@@ -182,39 +190,115 @@ if fm_hook_payload_is_foreign_host "$PAYLOAD"; then
   exit 0
 fi
 
-# Review explicit questions once; ordinary final answers need no continuation.
+# Decode the common fields once. The strict value still controls the native
+# loop guard, and the continuation check also honors either true spelling.
+stop_fields=$(jq -r '
+  if type != "object" then error("payload")
+  else [
+    ((.hook_event_name // .hookEventName // "Stop") == "Stop"),
+    (.hook_event_name == "Stop"),
+    (.stopHookActive == true or .stop_hook_active == true),
+    (if has("stopHookActive") then .stopHookActive
+     elif has("stop_hook_active") then .stop_hook_active
+     else false end | if type == "boolean" then . else "invalid" end)
+  ] | @tsv end
+' <<< "$PAYLOAD" 2>/dev/null) || exit 0
+IFS=$'\t' read -r is_stop native_stop continued STOP_HOOK_ACTIVE <<< "$stop_fields"
+primary_scope=0
+fm_primary_scope_matches "$FM_ROOT" "$STATE" && primary_scope=1
+
+primary_owns_session_lock() {
+  [ -s "$STATE/.lock" ] || return 1
+  fm_harness_cache_ancestry
+  fm_session_lock_owned_by_self "$STATE"
+}
+
+# Block an unheld decision with options or a substantive closing question once.
+# A bare offer to continue is not a decision; options before a question may be
+# a report's numbered list and do not by themselves make it one.
 # Turn state is cleared at the next user prompt, not at an intermediate Stop.
 case "$PAYLOAD" in
   *'"last_assistant_message"'*|*'"last-assistant-message"'*) has_primary_final=1 ;;
   *) has_primary_final=0 ;;
 esac
-if [ "$has_primary_final" = 1 ] && fm_primary_scope_matches "$FM_ROOT" "$STATE"; then
+if [ "$has_primary_final" = 1 ] && [ "$primary_scope" = 1 ]; then
   # shellcheck source=bin/fm-session-lock-lib.sh
   . "$SCRIPT_DIR/fm-session-lock-lib.sh"
-  fm_harness_cache_ancestry
-  if fm_session_lock_owned_by_self "$STATE"; then
+  if primary_owns_session_lock; then
     owner=$(cat "$STATE/.lock" 2>/dev/null || true)
     held=$(cat "$STATE/.captain-hold-turn" 2>/dev/null || true)
-    blocked=$(cat "$STATE/.captain-question-block" 2>/dev/null || true)
-    question=$(printf '%s' "$PAYLOAD" | jq -r '(.last_assistant_message // .["last-assistant-message"] // "") | test("\\?\\s*$"; "m")' 2>/dev/null || true)
-    if [ "$question" = true ] && [ -n "$owner" ] && [ "$held" != "$owner" ] && [ "$blocked" != "$owner" ]; then
-      printf '%s\n' "$owner" > "$STATE/.captain-question-block"
-      echo 'If your response asks the captain for a decision, use fm-captain-hold.sh hold to check authorization or decide and report it. Otherwise, finish normally.' >&2
+    blocked=$(cat "$STATE/.captain-decision-block" 2>/dev/null || true)
+    decision=$(printf '%s' "$PAYLOAD" | jq -r '
+      def option: test("^\\s*(?:[-*+]\\s+)?(?:\\*\\*)?\\(?(?:[0-9]{1,2}|[A-Za-z])[.)](?:\\*\\*)?\\s+\\S");
+      def offer: test("^\\s*¿?(?:(?:should|shall|can|may)\\s+i\\s+(?:continue|proceed|go on)|(?:do you want me to|would you like me to)\\s+(?:continue|proceed|go on)|seguimos|continuamos|quieres que (?:siga|continúe|continue))\\?[*_\\s]*$"; "i");
+      (.last_assistant_message // .["last-assistant-message"] // "") | split("\n") as $l
+      | ([range(0; $l | length) | select(($l[.] | test("\\?[*_\\s]*$")) and ($l[.] | option | not))] | last) as $q
+      | ([$l[] | select(test("\\S"))] | last) as $end
+      # Options after the question, or a reply that ends on the question itself.
+      | $q != null and (([$l[$q + 1:][] | select(option)] | length) >= 2 or ($end == $l[$q] and ($end | offer | not)))' 2>/dev/null || true)
+    if [ "$decision" = true ] && [ -n "$owner" ] && [ "$held" != "$owner" ] && [ "$blocked" != "$owner" ]; then
+      printf '%s\n' "$owner" > "$STATE/.captain-decision-block"
+      echo 'Your reply ends on a question or asks the captain to choose between options with no hold this turn: register it with fm-captain-hold.sh hold, which checks standing grants and puts it in the panel, or decide and report it.' >&2
       exit 2
     fi
+  fi
+fi
+
+# A verified primary checks its worker observations and current work before
+# handing a normal Stop to the harness-specific supervision mechanism.
+if { compgen -G "$STATE/*.meta" >/dev/null || [ -f "$FM_HOME/.tasks.toml" ] || [ -s "$STATE/.primary-backlog-next" ] ||
+     compgen -G "$STATE/.post-install-continuations/*.pending" >/dev/null; } &&
+  [ "$is_stop" = true ] && [ "$primary_scope" = 1 ]; then
+  # shellcheck source=bin/fm-wake-lib.sh
+  . "$SCRIPT_DIR/fm-wake-lib.sh"
+  if ! declare -F fm_session_lock_owned_by_self >/dev/null; then
+    # shellcheck source=bin/fm-session-lock-lib.sh
+    . "$SCRIPT_DIR/fm-session-lock-lib.sh"
+  fi
+  if primary_owns_session_lock; then
+    continuation_active=0
+    [ "$continued" != true ] || continuation_active=1
+    # shellcheck source=bin/fm-primary-wake-lib.sh
+    . "$SCRIPT_DIR/fm-primary-wake-lib.sh"
+    # shellcheck source=bin/fm-timeout-lib.sh
+    . "$SCRIPT_DIR/fm-timeout-lib.sh"
+    # shellcheck source=/dev/null # Canonical lint root.
+    . "$SCRIPT_DIR/fm-post-install-lib.sh"
+    continuation_status=0
+    if [ "$continuation_active" -eq 0 ] && compgen -G "$STATE/*.meta" >/dev/null; then
+      if [ "${FM_DIAGNOSTICS:-1}" != 0 ] && declare -F fm_diag_step >/dev/null; then
+        fm_diag_step stop-guard worker-review
+      fi
+      review=$(python3 -B "$SCRIPT_DIR/fm-overseer-observations.py" worker-review "$STATE" 900 --defer-to-pass) || review='inventory unavailable'
+      if [ -n "$review" ]; then
+        printf 'Reconcile the current home worker inventory before ending this turn:\n%s\n' "$review" >&2
+        continuation_status=2
+      fi
+    fi
+    if [ "${FM_DIAGNOSTICS:-1}" != 0 ] && declare -F fm_diag_step >/dev/null; then
+      fm_diag_step stop-guard continuations
+    fi
+    if [ "$continuation_active" -eq 0 ] && compgen -G "$STATE/.post-install-continuations/*.pending" >/dev/null; then
+      fm_post_install_stop || continuation_status=$?
+    fi
+    fm_primary_backlog_stop "$continuation_active" || continuation_status=$?
+    if [ -n "${FM_DIAG_STEP:-}" ]; then fm_diag_step stop-guard ''; fi
+    [ "$continuation_status" != 2 ] || exit 2
   fi
 fi
 
 # The already-registered Stop entrypoint must enforce the same opt-in boundary
 # as the new shim. This does not establish that either definition was loaded.
 if [ "$CLAUDE_MODE" -eq 0 ] \
-  && [ -f "$CONFIG/codex-native-supervision.json" ]; then
+  && { [ -n "${FM_CODEX_NATIVE_ENDPOINT:-}" ] || [ -f "$CONFIG/codex-native-supervision.json" ]; }; then
+  # shellcheck source=bin/fm-wake-lib.sh
+  . "$SCRIPT_DIR/fm-wake-lib.sh"
   # shellcheck source=bin/fm-codex-native-lib.sh
   . "$SCRIPT_DIR/fm-codex-native-lib.sh"
   if fm_codex_native_required "$FM_ROOT" "$STATE" "$CONFIG" "$PAYLOAD" \
-    && fm_supervision_needed "$STATE"; then
+    && { [ -s "$FM_WAKE_QUEUE" ] || fm_supervision_needed "$STATE"; }; then
     native_status=0
-    printf '%s' "$PAYLOAD" | "$SCRIPT_DIR/fm-codex-stop-autoarm.sh" --guard || native_status=$?
+    printf '%s' "$PAYLOAD" | "$SCRIPT_DIR/fm-codex-stop-autoarm.sh" --native-guard || native_status=$?
     case "$native_status" in
       0|2) exit "$native_status" ;;
       *) echo 'Codex native guard failed; keep this turn open and repair it while continuing foreground supervision.' >&2; exit 2 ;;
@@ -222,19 +306,7 @@ if [ "$CLAUDE_MODE" -eq 0 ] \
   fi
 fi
 
-STOP_HOOK_ACTIVE=$(printf '%s' "$PAYLOAD" | jq -r '
-  if type != "object" then error("payload")
-  elif has("stopHookActive") then
-    if ((.stopHookActive | type) == "boolean") then .stopHookActive else error("stopHookActive") end
-  elif has("stop_hook_active") then
-    if ((.stop_hook_active | type) == "boolean") then .stop_hook_active else error("stop_hook_active") end
-  else false
-  end
-' 2>/dev/null) || exit 0
-if [ "$CLAUDE_MODE" -eq 0 ] && [ "$STOP_HOOK_ACTIVE" = "true" ]; then
-  exit 0
-fi
-
+[ "$STOP_HOOK_ACTIVE" != invalid ] || exit 0
 declare -F fm_diag_stage_next >/dev/null && fm_diag_stage_next scope
 
 # --- scope precisely to a PRIMARY checkout ----------------------------------
@@ -249,14 +321,25 @@ declare -F fm_diag_stage_next >/dev/null && fm_diag_stage_next scope
 # and differs from the common (shared) git-dir, while a main, non-worktree
 # checkout has the two equal. Child worktrees never carry the gitignored marker,
 # so this exempts them while guarding every real secondmate home.
-fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
+[ "$primary_scope" = 1 ] || exit 0
 
 # --- the actual predicate ----------------------------------------------------
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
-if [ "$CLAUDE_MODE" -eq 1 ] && ! declare -F fm_session_lock_foreign_owner_live >/dev/null; then
+if ! declare -F fm_session_lock_foreign_owner_live >/dev/null; then
   # shellcheck source=bin/fm-session-lock-lib.sh
   . "$SCRIPT_DIR/fm-session-lock-lib.sh"
+fi
+if [ "$native_stop" = true ] &&
+  IFS= read -r PRIMARY_TURN_OWNER 2>/dev/null < "$STATE/.lock" &&
+  stop_identity=$(fm_pid_identity "$PRIMARY_TURN_OWNER") &&
+  fm_session_lock_owned_by_self "$STATE" "$PRIMARY_TURN_OWNER"; then
+  PRIMARY_TURN_IDENTITY=$stop_identity
+fi
+# A permitted follow-up Stop ends the same owned turn. Record its boundary
+# through guard_exit before returning from the one-block loop guard.
+if [ "$CLAUDE_MODE" -eq 0 ] && [ "$STOP_HOOK_ACTIVE" = "true" ]; then
+  exit 0
 fi
 
 BUDGET_FILE="$STATE/.turnend-claude-blocks"

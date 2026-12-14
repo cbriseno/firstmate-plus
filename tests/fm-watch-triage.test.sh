@@ -9,6 +9,9 @@ set -u
 
 # shellcheck source=tests/watch-triage-helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/watch-triage-helpers.sh"
+# These cases age worker records on purpose to reach pane triage. The active-work
+# deadline is tested in fm-watch-recovery-loop; here it would wake first.
+export FM_WORK_DEADLINE_SECONDS="${FM_WORK_DEADLINE_SECONDS:-999999999}"
 
 TMP_ROOT=$(fm_test_tmproot fm-watch-triage-tests)
 
@@ -716,6 +719,12 @@ test_provably_working_signal_absorbed() {
 # reports its final turn-end with no captain-relevant status and no running
 # pipeline, so the wake must surface instead of being absorbed.
 
+# These cases exercise delivery after the ordinary shared interval, not its timing.
+wait_for_due_delivery() {  # <state> <pid> <poll-limit>
+  printf '%s\n' "$(( $(date +%s) - 3600 ))" > "$1/.last-info-summary"
+  wait_for_exit "$2" "$3"
+}
+
 test_new_status_with_turnend_surfaces() {
   local dir state out pid verb verdict
   for verb in working needs-decision blocked 'done' failed paused; do
@@ -725,6 +734,7 @@ test_new_status_with_turnend_surfaces() {
     prime_status_seen "$state" "$state/task.status"
     printf '%s: new event\n' "$verb" >> "$state/task.status"
     : > "$state/task.turn-ended"
+    printf '%s\n' "$(( $(date +%s) - 3600 ))" > "$state/.last-info-summary"
     verdict='state: working · source: pane · harness busy'
     [ "$verb" != working ] || verdict='state: unknown'
     watch_bg "$state" "$dir/fakebin" "$out" env FM_FAKE_CREW_STATE="$verdict"
@@ -738,7 +748,7 @@ test_new_status_with_turnend_surfaces() {
     fi
     # The real coalesced working event took 28s on the loaded host; this tests
     # delivery, with headroom for startup and durable publication, not a deadline.
-    wait_for_exit "$pid" 600 || { reap "$pid"; fail "new $verb was swallowed"; }
+    wait_for_exit "$pid" 600 || { reap "$pid"; fail "new $verb was swallowed: output=$(cat "$out") triage=$(cat "$state/.watch-triage.log" 2>/dev/null) queue=$(cat "$state/.wake-queue" 2>/dev/null)"; }
     grep -F "$state/task.status" "$state/.wake-queue" >/dev/null || fail "new $verb not queued"
   done
   pass 'new decisions and results survive a coalesced turn-end; progress and pauses stay informational'
@@ -882,7 +892,8 @@ test_secondmate_turn_ended_churning_pane_absorbed() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_SECONDMATE_LIVENESS_SECS=99999999 \
     "$WATCH" > "$out" &
   pid=$!
-  wait_for_absorbed "$state" "$pid" 'absorbed benign signal:' \
+  # The turn-end scan takes the secondmate's marker before pane triage sees it.
+  wait_for_absorbed "$state" "$pid" "absorbed benign $state/mate.turn-ended (" \
     || { reap "$pid"; fail 'routine secondmate turn-end did not stay quiet'; }
   [ ! -s "$out" ] || { reap "$pid"; fail 'routine secondmate turn-end printed a wake'; }
   [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail 'routine secondmate turn-end queued a wake'; }
@@ -952,6 +963,7 @@ test_secondmate_status_note_surfaced_despite_busy_agent() {
   out="$dir/watch.out"; drain_out="$dir/drain.out"
   printf 'kind=secondmate\n' > "$state/mate.meta"
   printf 'note: routed reply landed in the parent stream\n' > "$state/mate.status"
+  printf '%s\n' "$(( $(date +%s) - 3600 ))" > "$state/.last-info-summary"
   # Busy evidence that absorbs routine progress must not absorb a secondmate's
   # parent-directed note: its status stream is the routed-reply channel.
   export FM_FAKE_CREW_STATE='state: working · source: run-step · running'
@@ -984,6 +996,7 @@ test_secondmate_routine_progress_absorbed_then_note_surfaced() {
   [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "routine secondmate progress enqueued a durable wake"; }
   [ -s "$state/.seen-mate_status" ] || { reap "$pid"; fail "absorbed secondmate progress did not advance its .seen-* suppressor"; }
   # ...while a note: from the SAME still-busy mate surfaces on the next append.
+  printf '%s\n' "$(( $(date +%s) - 3600 ))" > "$state/.last-info-summary"
   printf 'note: routed reply for the parent\n' >> "$state/mate.status"
   wait_for_exit "$pid" 600 || fail "watcher absorbed a busy secondmate's note after absorbing its routine progress"
   grep -F "signal: $state/mate.status" "$out" >/dev/null \
@@ -1014,6 +1027,26 @@ test_secondmate_buried_block_wakes_despite_busy_agent() {
   pass "a secondmate blocker wakes despite busy evidence and later unrelated appends"
 }
 
+test_remote_secondmate_note_stays_with_its_recipient() (
+  local dir note
+  dir=$(make_case secondmate-addressed-note)
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_CONFIG_OVERRIDE="$dir/config"
+  # shellcheck disable=SC1090 # Source the configured production watcher.
+  . "$WATCH"
+  printf 'kind=secondmate\n' > "$STATE/mate.meta"
+  note='note [corr=0123456789abcdef]: [to=recipient] estimate after the next shift'
+  printf '%s\n' "$note" > "$STATE/mate.status"
+  signal_files_actionable "$STATE/mate.status" || fail 'a local direct append was hidden'
+  printf 'remote_host=fixture-remote\n' >> "$STATE/mate.meta"
+  ! signal_files_actionable "$STATE/mate.status" || fail 'a remote note with its own inbox route woke the primary'
+  fm_wake_append check dependency-delivery:recipient 'check: could not deliver addressed status to recipient' ||
+    fail 'could not record the delivery failure'
+  main_has_eligible_queued_row || fail 'a true delivery failure lost its wake'
+  printf 'note: routed reply for the parent\n' >> "$STATE/mate.status"
+  signal_files_actionable "$STATE/mate.status" || fail 'a parent-facing note lost its wake'
+  pass 'the remote importer owns an explicitly routed note and its delivery failure still wakes'
+)
+
 test_self_announced_close_does_not_rewake_but_next_note_does() {
   local dir state fakebin out status_file pid rc
   dir=$(make_case self-close-quiet); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
@@ -1039,7 +1072,7 @@ test_self_announced_close_does_not_rewake_but_next_note_does() {
   # A later, different note on the SAME task still wakes: dedup is keyed on the
   # exact announced bytes, never on task identity.
   printf 'needs-decision [key=k2]: a genuinely new decision\n' >> "$status_file"
-  wait_for_exit "$pid" 600 || fail "a later different note after a self-announced close was swallowed"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "a later different note after a self-announced close was swallowed"
   grep -F "signal: $status_file" "$out" >/dev/null \
     || fail "the later note did not surface as a signal"
   pass "a self-announced close never wakes its own home, and the next real note still does"
@@ -1094,7 +1127,7 @@ test_folded_worker_decision_without_home_append_still_wakes() {
   export FM_FAKE_CREW_STATE='state: unknown · source: none · idle worker'
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 || fail "a folded worker decision with no home append was swallowed"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "a folded worker decision with no home append was swallowed"
   grep -F "signal: $status_file" "$out" >/dev/null \
     || fail "the folded worker decision did not surface as a signal: $(cat "$out")"
   pass "a folded worker decision with no home append still wakes"
@@ -1204,7 +1237,7 @@ test_self_announced_close_after_fold_still_surfaces_folded_secondmate_lines() {
     export FM_FAKE_CREW_STATE='state: working · source: pane · harness busy'
     watch_bg "$state" "$fakebin" "$out"
     pid=$!
-    wait_for_exit "$pid" 600 || fail "the supervisor's close swallowed folded secondmate lines: $lagging"
+    wait_for_due_delivery "$state" "$pid" 600 || fail "the supervisor's close swallowed folded secondmate lines: $lagging"
     grep -F "signal: $status_file" "$out" >/dev/null \
       || fail "folded secondmate lines did not surface as a signal: $(cat "$out")"
   done
@@ -1221,7 +1254,7 @@ test_actionable_signal_surfaced() {
   printf 'working: setup\nneeds-decision: pick A or B\n' > "$status_file"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 || fail "watcher did not exit for an actionable needs-decision signal"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "watcher did not exit for an actionable needs-decision signal"
   grep -F "signal: $status_file" "$out" >/dev/null || fail "watcher did not print the actionable signal reason"
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the actionable signal failed"
   grep "$(printf '\tsignal\t')" "$drain_out" | grep -F "$status_file" >/dev/null || fail "actionable signal was not queued"
@@ -1263,7 +1296,7 @@ test_needs_decision_signal_payload_marked_for_branch_exclusion() {
   printf 'working: setup\nneeds-decision: pick A or B\n' > "$status_file"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 || fail "watcher did not exit for an actionable needs-decision signal"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "watcher did not exit for an actionable needs-decision signal"
   grep -F "$(printf 'signal\ttask.status\tneeds-decision:')" "$state/.wake-queue" >/dev/null \
     || fail "a needs-decision signal row was not payload-marked for branch exclusion: $(cat "$state/.wake-queue")"
   pass "a needs-decision signal row's queued payload is marked needs-decision: for branch exclusion"
@@ -1283,30 +1316,29 @@ test_needs_decision_reconciliation_required_still_marked() {
     > "$status_file"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 || fail "watcher did not exit for a rejected-reserved-key needs-decision"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "watcher did not exit for a rejected-reserved-key needs-decision"
   grep -F "$(printf 'signal\ttask.status\tneeds-decision:')" "$state/.wake-queue" >/dev/null \
     || fail "a reconciliation-required needs-decision row was not payload-marked for branch exclusion: $(cat "$state/.wake-queue")"
   pass "a reconciliation-required needs-decision row's queued payload is still marked needs-decision:"
 }
 
-# A captain-held declaration is itself actionable. Positive evidence that the
-# crew is still working must not absorb the signal before its main-only marker
-# can be delivered.
+# A transferred decision retains its main-only routing when the worker is busy.
+# The decision row and its transfer must both exist for a real transfer.
 test_captain_held_signal_payload_marked_for_branch_exclusion() {
   local dir state fakebin out status_file pid
   dir=$(make_case captain-held-signal-payload); state="$dir/state"; fakebin="$dir/fakebin"
   out="$dir/watch.out"
   status_file="$state/task.status"
-  printf 'captain-held [key=route]: awaiting the captain\n' > "$status_file"
+  printf 'needs-decision [key=route]: choose a route\ncaptain-held [key=route]: awaiting the captain\n' > "$status_file"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · still wrapping up'
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 || fail "watcher absorbed a captain-held signal while the crew was still working"
+  wait_for_due_delivery "$state" "$pid" 600 || { reap "$pid"; fail "transferred decision was not delivered: $(cat "$out")"; }
   grep -F "signal: $status_file" "$out" >/dev/null \
-    || fail "a captain-held signal changed its wake reason: $(cat "$out")"
+    || fail "a transferred decision changed its wake reason: $(cat "$out")"
   grep -F "$(printf 'signal\ttask.status\tneeds-decision:')" "$state/.wake-queue" >/dev/null \
-    || fail "a captain-held signal was not payload-marked for branch exclusion: $(cat "$state/.wake-queue")"
-  pass "a captain-held signal stays actionable while the crew is still working"
+    || fail "a transferred decision lost main-only routing: $(cat "$state/.wake-queue")"
+  pass "a transferred decision retains main-only routing while the crew is still working"
 }
 
 test_pending_reply_escalation_signal_payload_marked_for_branch_exclusion() {
@@ -1352,7 +1384,7 @@ test_routine_signal_payload_not_marked_needs_decision() {
   printf 'working: setup\ndone: migration complete ; needs-decision: documented in follow-up\n' > "$status_file"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 || fail "watcher did not exit for an actionable done signal"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "watcher did not exit for an actionable done signal"
   grep -F "$(printf 'signal\ttask.status\tneeds-decision:')" "$state/.wake-queue" >/dev/null \
     && fail "a routine done signal was incorrectly payload-marked needs-decision: $(cat "$state/.wake-queue")"
   grep -F "$(printf 'signal\ttask.status\tsignal:')" "$state/.wake-queue" >/dev/null \
@@ -1382,7 +1414,7 @@ test_actionable_signal_survives_a_later_routine_append() {
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 \
+  wait_for_due_delivery "$state" "$pid" 600 \
     || { reap "$pid"; fail "watcher absorbed a needs-decision hidden behind a later working: line"; }
   grep -F "signal: $status_file" "$out" >/dev/null || fail "watcher did not print the actionable signal reason"
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the masked signal failed"
@@ -1426,8 +1458,240 @@ test_delivered_process_event_does_not_rewake_recovery() {
   pass 'recovery ignores delivered process events and immediately delivers a new message'
 }
 
+test_review_delivery_before_pause() (
+  local dir state status project worktree sha older action_dir key action note rc seq
+  dir=$(make_case review-delivery-before-pause)
+  state="$dir/state"
+  status="$state/delivery.status"
+  project="$dir/project"
+  worktree="$dir/copy"
+  action_dir="$state/primary-actions/delivery"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config"
+  export PATH="$dir/fakebin:$PATH" FM_DIAGNOSTICS=0
+
+  mkdir "$worktree" || fail 'could not create fixture directory'
+  git -C "$worktree" init -q || fail 'could not create delivery repo'
+  git_commit() {
+    git -C "$worktree" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
+      commit -q --allow-empty -m "$1"
+  }
+  git_commit base || fail 'could not commit base'
+  older=$(git -C "$worktree" rev-parse HEAD) || fail 'could not resolve base'
+  git -C "$worktree" branch fm/delivery "$older" || fail 'could not record the usual task branch'
+  git -C "$worktree" checkout -qb fm/prepared-review || fail 'could not select separate review branch'
+  git_commit review || fail 'could not commit review'
+  sha=$(git -C "$worktree" rev-parse HEAD) || fail 'could not resolve review head'
+  git clone -q --bare "$worktree" "$project" || fail 'could not create shared project refs'
+  printf 'kind=ship\nmode=local-only\nworktree=%s\nproject=%s\nbranch=fm/delivery\n' "$worktree" "$project" > "$state/delivery.meta"
+  printf 'kind=ship\n' > "$state/dependency.meta"
+  key="review-$sha"
+  action="Review $sha (owner=primary-pc, reviewer=reviewer-pc)"
+  note='Wait for review and the test dependency [wait-task=dependency]'
+
+  status_cli() { bash "$ROOT/bin/fm-task-status.sh" delivery "$@"; }
+  declare_review() {
+    status_cli paused "$note" --key review-wait --review-required "$1" "$2" reviewer-pc
+  }
+
+  status_cli working "Routine update with $sha" || fail 'routine update failed'
+  status_cli paused "Evidence only [review-action=$key] $sha" --key observation || fail 'routine pause failed'
+  [ ! -s "$state/.wake-queue" ] && [ ! -d "$action_dir" ] || fail 'free text produced a review'
+  cp "$status" "$dir/history" || fail 'could not save historical statuses'
+
+  mkdir "$dir/unavailable-queue" || fail 'could not block the queue append'
+  rc=0
+  FM_WAKE_QUEUE="$dir/unavailable-queue" declare_review "$sha" primary-pc > "$dir/error" 2>&1 || rc=$?
+  [ -f "$action_dir/$key" ] || fail "failed publication did not stage the review: $(cat "$dir/error")"
+  expect_code 1 "$rc" 'blocked check append'
+  assert_grep 'retry the same delivery' "$dir/error" 'missing retry instruction'
+  [ "$(cat "$action_dir/$key")" = "$action" ] || fail 'the staged action lost the SHA or assignees'
+  [ ! -s "$state/.wake-queue" ] || fail 'failed check changed the queue'
+  cmp -s "$dir/history" "$status" || fail 'failed check confirmed the pause'
+
+  rc=0
+  declare_review "$older" primary-pc > "$dir/error" 2>&1 || rc=$?
+  expect_code 2 "$rc" 'commit outside the head of the assigned copy'
+  git -C "$project" update-ref refs/heads/fm/prepared-review "$older" "$sha" || fail 'could not move shared branch'
+  rc=0
+  declare_review "$sha" primary-pc > "$dir/error" 2>&1 || rc=$?
+  expect_code 2 "$rc" 'commit outside the head of the shared branch'
+  assert_grep 'assigned copy and shared branch' "$dir/error" 'missing explanation for mismatched SHA'
+  assert_absent "$action_dir/review-$older" 'unverified SHA created a review'
+  [ ! -s "$state/.wake-queue" ] || fail 'unverified SHA published a review'
+  cmp -s "$dir/history" "$status" || fail 'unverified SHA recorded a pause'
+  git -C "$project" update-ref refs/heads/fm/prepared-review "$sha" "$older" || fail 'could not restore shared branch'
+
+  rc=0
+  declare_review "$sha" other-owner > "$dir/error" 2>&1 || rc=$?
+  expect_code 1 "$rc" 'conflicting retry'
+  assert_grep 'different description' "$dir/error" 'retry changed the assigned owner'
+
+  git -C "$worktree" checkout -q fm/delivery || fail 'could not return to the usual task branch'
+
+  # Fail the proof rename after the queue append, then acknowledge through a separate native consumer.
+  FM_REAL_MV=$(command -v mv)
+  export FM_REAL_MV
+  cat > "$dir/fakebin/mv" <<'SH'
+#!/usr/bin/env bash
+if [ "${FM_TEST_CHECK_RENAME_FAIL:-0}" = 1 ]; then
+  for arg; do
+    case "$arg" in */.check-published-*) exit 77 ;; esac
+  done
+fi
+exec "$FM_REAL_MV" "$@"
+SH
+  chmod +x "$dir/fakebin/mv"
+  rc=0
+  FM_TEST_CHECK_RENAME_FAIL=1 declare_review "$sha" primary-pc > "$dir/error" 2>&1 || rc=$?
+  expect_code 1 "$rc" 'interrupted check publication from the usual branch'
+  cmp -s "$dir/history" "$status" || fail 'interrupted publication confirmed the pause'
+  rc=0
+  status_cli paused 'A different declaration for the same SHA' --review-required "$sha" primary-pc reviewer-pc \
+    > "$dir/error" 2>&1 || rc=$?
+  expect_code 1 "$rc" 'retry with different delivery'
+  assert_grep 'different description or delivery' "$dir/error" 'retry changed the verified declaration'
+  [ "$(awk -F '\t' '$3 == "check" {print $4}' "$state/.wake-queue")" = "primary-action:delivery:$key" ] ||
+    fail 'interrupted publication did not leave exactly one native check'
+
+  bash "$DRAIN" > "$dir/drain.out" 2> "$dir/drain.err" || fail 'the native consumer could not read the check'
+  assert_grep "$action" "$dir/drain.out" 'the consumer lost the SHA or assignees'
+  ack_drain_output "$state" "$dir/drain.out" "$dir/drain.err" || fail 'the native consumer could not acknowledge the check'
+  seq=$(cat "$state/.wake-queue.seq")
+  bash "$ROOT/bin/fm-primary-action.sh" resolve delivery "$key" || fail 'could not close the review'
+
+  declare_review "$sha" primary-pc || fail 'native retry did not confirm the pause'
+  mkdir -p "$dir/data/delivery" || fail 'could not add a scope after the historical delivery'
+  printf '{}\n' > "$dir/data/delivery/review-focus.json"
+  declare_review "$sha" primary-pc || fail 'replaying the confirmed declaration failed'
+  assert_grep "[review-action=$key] [review-owner=primary-pc] [reviewer=reviewer-pc]" "$status" 'pause lost review link'
+  [ "$(status_wait_task_id "$(status_declared_wait_line "$status")")" = dependency ] || fail 'pause lost its wait dependency'
+  assert_absent "$action_dir/$key" 'retry reopened the closed review'
+  [ "$(cat "$action_dir/.check-published-$key")" = "$action" ] || fail 'publication receipt lost the SHA or assignees'
+  [ "$(cat "$state/.wake-queue.seq")" = "$seq" ] && [ ! -s "$state/.wake-queue" ] || fail 'retry duplicated the check'
+  [ "$(wc -l < "$status" | tr -d ' ')" = 3 ] || fail 'retry duplicated the pause'
+  sed -n '1,2p' "$status" > "$dir/history-after"
+  cmp -s "$dir/history" "$dir/history-after" || fail 'delivery rewrote historical statuses'
+  pass 'review delivery verifies the local SHA and confirms one check before pausing'
+)
+
+test_review_delivery_requires_focal_evidence() (
+  local dir state repo data review sha older copy artifact key rc task
+  dir=$(make_case review-evidence)
+  state="$dir/state"; repo="$dir/repo"; data="$dir/data"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$dir/config"
+  export PATH="$dir/fakebin:$PATH" FM_DIAGNOSTICS=0
+  mkdir -p "$repo" "$data/delivery" "$data/foreign" || fail 'cannot create review fixture'
+  git -C "$repo" init -q || fail 'cannot create candidate repo'
+  cat > "$repo/focus.sh" <<'SH'
+case "$1" in
+  deadline) printf 'ok deadline preserved\n' ;;
+  late) printf 'not ok close after deadline\n'; exit 1 ;;
+  hanging) printf 'not ok close after deadline\n'; sleep 30 ;;
+  effects) printf 'ok exact closure list\n' ;;
+  extra) printf 'not ok unexpected close\n'; exit 1 ;;
+  lax) printf 'ok exact closure list\n' ;;
+  other-failure) printf 'not ok fixture could not start\n'; exit 1 ;;
+esac
+SH
+  git -C "$repo" add focus.sh || fail 'cannot stage fixture'
+  for task in base candidate; do
+    git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
+      commit -q --allow-empty -m "$task" || fail 'cannot commit fixture'
+  done
+  sha=$(git -C "$repo" rev-parse HEAD) || fail 'cannot read candidate SHA'
+  older=$(git -C "$repo" rev-parse HEAD^) || fail 'cannot read previous SHA'
+  key="review-$sha"
+  git -C "$repo" branch -M fm/delivery || fail 'cannot name candidate branch'
+  git clone -q --bare "$repo" "$dir/project" || fail 'cannot make the shared copy'
+  for task in delivery foreign; do
+    printf 'kind=ship\nmode=local-only\nyolo=on\nworktree=%s\nproject=%s\n' "$repo" "$dir/project" > "$state/$task.meta"
+  done
+  export FM_TASK_ID=delivery
+  cat > "$data/delivery/review-focus.json" <<'JSON'
+{
+  "deadline": {
+    "timeout_seconds": 2,
+    "candidate": {"argv": ["bash", "focus.sh", "deadline"], "line": "ok deadline preserved"},
+    "control": {"argv": ["bash", "focus.sh", "late"], "exit": 1, "line": "not ok close after deadline"}
+  },
+  "closures": {
+    "timeout_seconds": 2,
+    "candidate": {"argv": ["bash", "focus.sh", "effects"], "line": "ok exact closure list"},
+    "control": {"argv": ["bash", "focus.sh", "extra"], "exit": 1, "line": "not ok unexpected close"}
+  }
+}
+JSON
+  copy="$data/delivery/review-focus.json"
+  cp "$copy" "$data/foreign/review-focus.json" || fail 'cannot copy fixture scope'
+  artifact="$data/delivery/review-evidence/$sha"
+  review="$state/primary-actions/delivery"
+
+  status_cli() { bash "$ROOT/bin/fm-task-status.sh" "$FM_TASK_ID" "$@"; }
+  deliver() { status_cli paused 'Wait for exact-SHA review' --review-required "$sha" primary reviewer; }
+  capture() {
+    local head=$1 focus=$2 role=$3 case_name=$4
+    status_cli review-evidence "$head" "$focus" "$role" -- bash focus.sh "$case_name"
+  }
+  refuse() {
+    local expected=$1
+    rc=0
+    deliver > "$dir/result" 2>&1 || rc=$?
+    expect_code 2 "$rc" "$expected"
+    assert_grep "$expected" "$dir/result" 'review rejection lacks the failed focus or reason'
+    assert_absent "$review/$key" 'rejected delivery staged a review'
+    assert_absent "$state/review-deliveries/delivery/$sha" 'rejected delivery staged an intent'
+    [ ! -s "$state/.wake-queue" ] || fail 'rejected delivery published a wake'
+    [ ! -e "$state/delivery.status" ] || fail 'rejected delivery paused the worker'
+  }
+
+  refuse 'deadline candidate: missing evidence'
+  git -C "$repo" checkout -q --detach "$older" || fail 'cannot switch to the previous candidate'
+  capture "$older" deadline candidate deadline || fail 'cannot capture older evidence'
+  git -C "$repo" checkout -q fm/delivery || fail 'cannot restore the candidate'
+  mkdir -p "$artifact" || fail 'cannot prepare evidence fixture'
+  cp "$data/delivery/review-evidence/$older/deadline.candidate.json" "$artifact/" || fail 'cannot stage stale evidence'
+  refuse 'deadline candidate: evidence belongs to another SHA'
+  FM_TASK_ID=foreign capture "$sha" deadline candidate deadline || fail 'cannot capture evidence for another task'
+  cp "$data/foreign/review-evidence/$sha/deadline.candidate.json" "$artifact/" || fail 'cannot stage foreign evidence'
+  refuse 'deadline candidate: evidence belongs to another task or project'
+  touch "$repo/uncommitted" || fail 'cannot dirty candidate'
+  capture "$sha" deadline candidate deadline > "$dir/result" 2>&1 && fail 'an uncommitted input supplied evidence'
+  assert_grep 'clean candidate copy' "$dir/result" 'capture did not explain the dirty tree'
+  rm -f -- "$repo/uncommitted"
+  capture "$sha" deadline candidate deadline || fail 'cannot capture deadline candidate'
+  refuse 'deadline control: missing evidence'
+  printf '{}\n' > "$artifact/deadline.control.json"
+  refuse 'deadline control: incomplete evidence'
+  cp "$copy" "$dir/approved-scope"
+  sed 's/"late"/"hanging"/' "$dir/approved-scope" > "$copy"
+  capture "$sha" deadline control hanging > "$dir/result" 2>&1 && fail 'a hung executor supplied a negative verdict'
+  assert_grep 'executor deadline expired' "$dir/result" 'hang did not hit the separate executor deadline'
+  cp "$dir/approved-scope" "$copy"
+  capture "$sha" deadline control late || fail 'the deadline control did not distinguish late closure'
+  capture "$sha" closures candidate effects || fail 'cannot capture closure candidate'
+  for task in lax other-failure; do
+    sed "s/\"extra\"/\"$task\"/" "$dir/approved-scope" > "$copy"
+    capture "$sha" closures control "$task" > "$dir/result" 2>&1 && fail 'a permissive or unrelated failure was accepted'
+    assert_grep 'expected executor verdict' "$dir/result" 'control rejection did not name the verdict'
+    refuse 'deadline candidate: evidence belongs to a different focus contract'
+  done
+  cp "$dir/approved-scope" "$copy"
+  refuse 'closures control: missing evidence'
+  capture "$sha" closures control extra || fail 'the closure control did not distinguish an extra close'
+  mv "$copy" "$dir/removed-scope" || fail 'cannot stage the missing scope'
+  refuse 'review-focus.json is missing'
+  mv "$dir/removed-scope" "$copy" || fail 'cannot restore scope'
+
+  deliver || fail 'verified candidate was rejected'
+  deliver || fail 'replay of verified delivery failed'
+  [ "$(awk -F '\t' '$3 == "check" {print $4}' "$state/.wake-queue")" = "primary-action:delivery:$key" ] || fail 'delivery did not publish exactly one native check'
+  [ "$(cat "$review/.check-published-$key")" = "Review $sha (owner=primary, reviewer=reviewer)" ] || fail 'missing exact-SHA review receipt'
+  [ "$(wc -l < "$state/delivery.status" | tr -d ' ')" = 1 ] || fail 'delivery did not record exactly one pause'
+  pass 'formal review requires current deadline and closure verdicts for the same task, scope and SHA'
+)
+
 test_queued_result_precedes_routine_status_scan() {
-  local dir state pid n started
+  local dir state pid n
   dir=$(make_case queued-result-priority); state="$dir/state"
   FM_HOME="$dir" FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-task-status.sh" result 'done' 'ready for review' || fail 'result publication failed'
   n=0
@@ -1435,17 +1699,17 @@ test_queued_result_precedes_routine_status_scan() {
     printf 'working: routine progress\n' > "$state/routine-$n.status"
     n=$((n + 1))
   done
-  started=$(date +%s)
-  watch_bg "$state" "$dir/fakebin" "$dir/out" env FM_HOME="$dir"
+  # A raw wait would publish a second row if the unrelated status scan ran
+  # first. The queue makes that ordering observable independently of host load.
+  printf 'blocked: waiting for access\n' > "$state/raw-wait.status"
+  watch_bg "$state" "$dir/fakebin" "$dir/out" env FM_HOME="$dir" FM_WATCH_HANDLING_SUCCESSOR=0
   pid=$!
-  while kill -0 "$pid" 2>/dev/null && [ "$(( $(date +%s) - started ))" -lt 60 ]; do sleep 0.2; done
-  if kill -0 "$pid" 2>/dev/null; then
-    reap "$pid"
-    fail 'queued result waited at least one minute behind routine statuses'
-  fi
-  wait "$pid" || fail 'watcher failed before delivering the queued result'
+  wait_for_exit "$pid" 1200 || fail "watcher did not finish delivering the queued result: $(cat "$dir/out")"
   grep -E '^(signal:|check:)' "$dir/out" >/dev/null || fail 'result produced no wake'
   grep "$(printf '\tsignal\tresult.status\t')" "$state/.wake-queue" >/dev/null || fail 'result disappeared from queue'
+  if grep -Fq "$(printf '\tsignal\traw-wait.status\t')" "$state/.wake-queue"; then
+    fail 'the unrelated status scan published a wait before delivering the queued result'
+  fi
   pass 'queued result wakes before unrelated routine statuses are scanned'
 }
 
@@ -1492,6 +1756,7 @@ test_raw_wait_keeps_urgency_until_delivery() {
       export FM_HOME="$dir" FM_STATE_OVERRIDE="$state"
       # shellcheck source=/dev/null # Production modules are linted separately.
       . "$WATCH"
+      home_summary_refresh_detached() { :; }
       worker_wait_signal_tick
     ) > "$dir/output" || fail "raw wait processing failed"
     offset=$(status_presentation_marker_offset "$state/.hb-surfaced-worker" "$state/worker.status")
@@ -1724,7 +1989,7 @@ test_declared_waits_share_the_fleet_budget() {
       FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
       FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_PAUSE_RESURFACE_SECS=240
     pid=$!
-    wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "$variant declared wait woke individually: $(cat "$dir/watch.out")"; }
+    wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "$variant declared wait woke individually: $(cat "$dir/watch.out")"; }
     reap "$pid"
     [ ! -s "$dir/watch.out" ] && [ ! -s "$state/.wake-queue" ] || fail "$variant declared wait queued a wake"
     [ -s "$state/.watch-info" ] || fail "$variant declared wait was not batched"
@@ -1804,6 +2069,331 @@ PY
     fi
   done
   pass 'completion waits for control and its pending relay result'
+)
+
+# A finished worker whose close is refused (here the fixture has no project
+# identity; live, a scout's follow-ups still unreviewed) waits on its owner,
+# not on its pane, so the pass parks it.
+test_refused_close_parks_the_finished_worker() (
+  local dir state out
+  dir=$(make_case refused-close-park); state="$dir/state"
+  mkdir -p "$dir/data/owned/work" "$dir/config"
+  printf 'kind=scout\nworktree=%s\nwindow=test:fm-owned\nharness=codex\nbackend=tmux\n' "$dir/data/owned/work" > "$state/owned.meta"
+  printf 'done: completed\n' > "$state/owned.status"
+  # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+    PATH="$dir/fakebin:$PATH" bash -c '
+      . "$1"
+      fm_busy_classify_meta() { printf "idle fixture"; }
+      worker_wait_park() { printf "parked %s\n" "$1" >> "$FM_HOME/parks"; }
+      wake() { printf "%s\n" "$1"; }
+      worker_completion_tick
+    ' _ "$WATCH") || fail "completion check failed: $out"
+  [ -s "$state/.worker-close-refused-owned" ] || fail "the fixture close was not refused: $out"
+  grep -qx 'parked owned' "$dir/parks" 2>/dev/null || fail "a refused close left the finished worker's pane open: $out"
+  pass 'a refused automatic close parks the finished worker while its owner clears the refusal'
+)
+
+# Real incident (10 Dec): a finished worker's close was refused while two of
+# its processes were still exiting. The park that follows a refusal runs under
+# the watcher that refused, which ended first, and every later pass saw the
+# standing refusal and moved on, leaving the pane open for the hour.
+test_standing_refusal_still_parks_the_worker() (
+  local dir state out now
+  dir=$(make_case standing-refusal-park); state="$dir/state"
+  mkdir -p "$dir/data/owned/work" "$dir/config"
+  printf 'kind=scout\nworktree=%s\nwindow=test:fm-owned\nharness=codex\nbackend=tmux\n' "$dir/data/owned/work" > "$state/owned.meta"
+  printf 'done: completed\n' > "$state/owned.status"
+  tick() {
+    # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+    out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      PATH="$dir/fakebin:$PATH" bash -c '
+        . "$1"
+        fm_busy_classify_meta() { printf "idle fixture"; }
+        worker_wait_park() { printf "parked %s\n" "$1" >> "$FM_HOME/parks"; }
+        wake() { :; }
+        worker_completion_tick
+      ' _ "$WATCH") || fail "completion check failed: $out"
+  }
+  tick
+  [ -s "$state/.worker-close-refused-owned" ] || fail "the fixture close was not refused: $out"
+  rm -f -- "$dir/parks"
+  now=$(date +%s)
+  set_mtime "$((now - 460))" "$state/owned.meta"; set_mtime "$((now - 460))" "$state/owned.status"
+  set_mtime "$((now - 460))" "$dir/data/owned"; set_mtime "$((now - 400))" "$state/.worker-close-owned"
+  tick
+  [ "$(cat "$state/.worker-close-owned")" = refused ] || fail 'the standing refusal was retried instead of kept'
+  grep -qx 'parked owned' "$dir/parks" 2>/dev/null || fail "a standing refusal left the finished worker's pane open: $out"
+  pass 'a standing close refusal keeps parking the finished worker'
+)
+
+# Real incident (8 Dec): eight finished scouts without a follow-up inventory
+# each ran a full teardown every check interval, refused for the same reason
+# for up to twelve days. A refusal now stands until a record it was decided on
+# changes, or until the hourly recheck for inputs outside those records.
+test_refused_close_waits_for_a_changed_input() (
+  local dir state out marker now
+  dir=$(make_case refused-close-input); state="$dir/state"; marker="$state/.worker-close-owned"
+  mkdir -p "$dir/data/owned/work" "$dir/config"
+  printf 'kind=scout\nworktree=%s\nwindow=test:fm-owned\nharness=codex\nbackend=tmux\n' "$dir/data/owned/work" > "$state/owned.meta"
+  printf 'done: completed\n' > "$state/owned.status"
+  tick() {
+    # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+    out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      PATH="$dir/fakebin:$PATH" bash -c '
+        . "$1"
+        fm_busy_classify_meta() { printf "idle fixture"; }
+        worker_wait_park() { :; }
+        wake() { :; }
+        worker_completion_tick
+      ' _ "$WATCH") || fail "completion check failed: $out"
+  }
+  # Ages every input past the check interval, the marker least of all.
+  age_inputs() {  # <marker-age-seconds>
+    now=$(date +%s)
+    set_mtime "$((now - $1 - 60))" "$state/owned.meta"; set_mtime "$((now - $1 - 60))" "$state/owned.status"
+    set_mtime "$((now - $1 - 60))" "$dir/data/owned"; set_mtime "$((now - $1))" "$marker"
+    rm -f -- "$state/.worker-close-refused-owned"
+  }
+  tick
+  [ -s "$state/.worker-close-refused-owned" ] || fail "the fixture close was not refused: $out"
+  [ "$(cat "$marker")" = refused ] || fail 'the refused attempt was not recorded on its marker'
+  age_inputs 400; tick
+  [ ! -e "$state/.worker-close-refused-owned" ] || fail 'an unchanged refusal ran teardown again'
+  touch "$state/owned.meta"; tick
+  [ -s "$state/.worker-close-refused-owned" ] || fail 'a changed task record did not retry the close'
+  age_inputs 3700; tick
+  [ -s "$state/.worker-close-refused-owned" ] || fail 'the hourly recheck did not retry the close'
+  pass 'a refused close is retried when its records change or at the hourly recheck, not every check'
+)
+
+# Real incident (8 Dec): nine finished, parked workers stood open, the oldest
+# since 20 Nov, each with a status addressed to it after it parked. The close
+# waited for the message and the message for a resume that never came. A
+# parked worker's stalemate now reaches the primary; a live one is left to its
+# inbox ladder.
+test_unread_message_of_a_parked_finished_worker_reaches_the_primary() (
+  local dir state out
+  dir=$(make_case parked-unread); state="$dir/state"
+  mkdir -p "$dir/data/owned/work" "$dir/config" "$state/owned.inbox"
+  printf 'kind=ship\nworktree=%s\nwindow=test:fm-owned\nharness=codex\nbackend=tmux\n' "$dir/data/owned/work" > "$state/owned.meta"
+  printf 'done: ready in branch fm/owned\n' > "$state/owned.status"
+  printf 'schema=fm-task-inbox.v1\n--\nTask reviewer sent you this status: accepted\n' > "$state/owned.inbox/001.msg"
+  tick() {
+    # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+    out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      PATH="$dir/fakebin:$PATH" bash -c '
+        . "$1"
+        fm_busy_classify_meta() { printf "idle fixture"; }
+        worker_wait_park() { :; }
+        watch_obligation_task_waiting() { return 1; }
+        wake() { :; }
+        worker_completion_tick
+      ' _ "$WATCH") || fail "completion check failed: $out"
+  }
+  tick
+  [ ! -e "$state/.obligation-close-owned" ] || fail 'a worker with a live pane was reported instead of rung'
+  printf 'park_phase=parked\n' > "$state/owned.parked"
+  tick
+  [ -f "$state/.obligation-close-owned" ] || fail "the parked stalemate did not reach the primary: $out"
+  grep -Fq 'its inbox message 001.msg is unread' "$state/.obligation-close-owned" ||
+    fail "the reminder does not name the unread message: $(cat "$state/.obligation-close-owned")"
+  [ ! -e "$state/.worker-close-refused-owned" ] || fail 'the close was attempted over an unread message'
+  pass 'a finished, parked worker held open by an unread message reaches the primary'
+)
+
+# Real incident (8 Dec): with the disk just under its floor, the hourly
+# low-disk run measured 1,800 directories to remove 780 KiB, every hour.
+test_low_disk_cleanup_repeats_only_after_free_space_falls() (
+  local dir state free now started
+  dir=$(make_case low-disk-settled); state="$dir/state"
+  mkdir -p "$dir/data" "$dir/config"; : > "$dir/data/backlog.md"
+  printf 'min-disk-gb 100000\n' > "$dir/config/lane-capacity"
+  printf '%s\n' '#!/bin/sh' 'printf "%s\n" "Filesystem 1024-blocks Used Available Capacity Mounted on" "fixture 40000000 30000000 10000000 75% /"' > "$dir/fakebin/df"
+  chmod +x "$dir/fakebin/df"
+  free=10000000; now=$(date +%s)
+  tick() {
+    if [ -f "$state/.cleanup-probed" ]; then
+      set_mtime "$((now - 120))" "$state/.cleanup-probed"
+    fi
+    printf '%s\n' "$((now - 7200))" > "$state/.cleanup-low-disk"
+    # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      PATH="$dir/fakebin:$PATH" FM_CLEANUP_AUTO=0 bash -c '. "$1"; watch_info_record() { :; }; cleanup_tick' _ "$WATCH" ||
+      fail 'cleanup probe failed'
+    started=0; [ "$(cat "$state/.cleanup-low-disk")" -ge "$now" ] && started=1
+  }
+  printf '%s %s\n' "$((now - 600))" "$free" > "$state/.cleanup-settled"; tick
+  [ "$started" = 0 ] || fail 'a low-disk run repeated with free space unchanged since the last one'
+  printf '%s %s\n' "$((now - 600))" "$((free + 2097152))" > "$state/.cleanup-settled"; tick
+  [ "$started" = 1 ] || fail 'free space that fell 2 GiB since the last run did not start a new one'
+  printf '%s %s\n' "$((now - 90000))" "$free" > "$state/.cleanup-settled"; tick
+  [ "$started" = 1 ] || fail 'the daily recheck did not start a low-disk run'
+  pass 'a low-disk cleanup repeats when free space falls further or daily, not hourly'
+)
+
+# Real incident (8 Dec): the refusal parked each scout, and the park then held
+# the close reminder addressed to the primary, so none was ever repeated.
+test_parked_refused_close_still_reminds_the_primary() (
+  local dir state rc
+  dir=$(make_case parked-close-reminder); state="$dir/state"
+  printf 'kind=scout\n' > "$state/owned.meta"
+  printf 'done: completed\n' > "$state/owned.status"
+  printf 'park_phase=parked\n' > "$state/owned.parked"
+  rc=0
+  # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" bash -c '
+    . "$1"
+    watch_obligation_task_waiting() { return 1; }
+    fm_wake_obligation_task_held close-owned owned && exit 3
+    fm_wake_obligation_task_held work-owned owned || exit 4
+  ' _ "$WATCH" || rc=$?
+  [ "$rc" != 3 ] || fail 'the park held the refused-close reminder addressed to the primary'
+  [ "$rc" != 4 ] || fail 'the park no longer holds the worker-owned reminder'
+  [ "$rc" = 0 ] || fail "hold check failed: $rc"
+  pass 'a parked worker still holds its own reminders, not the primary'"'"'s refused close'
+)
+
+# Real incident (10 Dec): a worker asked the primary for a fixture, then
+# declared waits on its own lint, and those waits held the blocker's reminder.
+test_worker_own_wait_does_not_hold_its_blocker() (
+  local dir state rc
+  dir=$(make_case own-wait-blocker); state="$dir/state"
+  printf 'kind=ship\n' > "$state/owned.meta"
+  printf '%s\n' 'blocked [key=fixture]: need the primary to supply a fixture' \
+    'paused [at=1]: [wait-job=lint] waiting for my own lint' > "$state/owned.status"
+  rc=0
+  # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" bash -c '
+    . "$1"
+    watch_obligation_task_waiting() { return 1; }
+    fm_wake_obligation_task_held status-owned owned && exit 3
+    fm_wake_obligation_task_held work-owned owned || exit 4
+    printf "%s\n" "paused [key=pausa-capitan]: the captain paused this task" >> "$STATE/owned.status"
+    fm_task_notice_paused_seen=" "
+    fm_wake_obligation_task_held status-owned owned || exit 5
+  ' _ "$WATCH" || rc=$?
+  [ "$rc" != 3 ] || fail 'the worker own wait held the blocker addressed to the primary'
+  [ "$rc" != 4 ] || fail 'the worker own wait no longer holds its own reminders'
+  [ "$rc" != 5 ] || fail 'a captain pause no longer holds the blocker reminder'
+  [ "$rc" = 0 ] || fail "hold check failed: $rc"
+  pass 'a worker own wait holds its own reminders, not its blocker addressed to the primary'
+)
+
+stub_park_scope() {  # <fakebin>
+  local fakebin=$1 python
+  python=$(type -P python3) || return 1
+  {
+    cat <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  */fm-worker-processes.py\ park-safe) exit "${FM_TEST_PARK_SAFE:-0}" ;;
+esac
+SH
+    printf 'exec %q "$@"\n' "$python"
+  } > "$fakebin/python3" && chmod +x "$fakebin/python3"
+}
+
+# Real incident (8 Dec): two finished workers kept their panes 21 and 31
+# minutes after their turns ended, with nothing recorded about why. Extra
+# processes in the scope defer the park; the reason is now kept, and a park
+# that succeeds later clears it.
+test_lingering_processes_name_why_the_worker_stays_open() (
+  local dir state out
+  dir=$(make_case lingering-processes); state="$dir/state"
+  stub_park_scope "$dir/fakebin" || fail 'could not install the park scope fixture'
+  mkdir -p "$dir/data/owned/work" "$dir/config"
+  printf 'kind=ship\nworktree=%s\nwindow=test:fm-owned\nharness=codex\nbackend=tmux\n' "$dir/data/owned/work" > "$state/owned.meta"
+  printf 'done: ready in branch fm/owned\n' > "$state/owned.status"
+  # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+  park() {
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      PATH="$dir/fakebin:$PATH" FM_TEST_PARK_SAFE=$1 bash -c '
+        . "$1"
+        bash() {
+          case "$1" in
+            */fm-control.sh) printf "%s %s\n" "$2" "$3" >> "$FM_HOME/parks" ;;
+            *) command bash "$@" ;;
+          esac
+        }
+        worker_wait_park owned "$(tail -n 1 "$STATE/owned.status")"
+      ' _ "$WATCH"
+  }
+  out=$(park 1 2>&1) || fail "deferred park failed: $out"
+  [ ! -e "$dir/parks" ] || fail 'a worker with extra processes was parked'
+  grep -qx 'processes beyond the agent are still running' "$state/.worker-kept-owned" 2>/dev/null ||
+    fail "a deferred park recorded no reason: $out"
+  out=$(park 0 2>&1) || fail "park failed: $out"
+  grep -qx 'owned park' "$dir/parks" 2>/dev/null || fail "an idle tree was not parked: $out"
+  [ ! -e "$state/.worker-kept-owned" ] || fail 'a parked worker kept its stale reason'
+  pass 'a worker whose park waits for its extra processes says so, and the reason clears once it parks'
+
+  rm -f -- "$dir/parks"
+  printf 'paused: [wait-pid=%s] waiting for local work until 2099-01-01T00:00Z\n' "$$" > "$state/owned.status"
+  out=$(park 0 2>&1) || fail "declared process check failed: $out"
+  [ ! -e "$dir/parks" ] || fail 'a dated wait released the pane that owns a declared process'
+  printf 'paused: recheck until 2099-01-01T00:00Z\n' > "$state/owned.status"
+  out=$(park 0 2>&1) || fail "dated pause check failed: $out"
+  grep -qx 'owned park' "$dir/parks" || fail 'a clock-only pause did not park'
+  pass 'a timed pause parks an idle worker and preserves one that declares a live PID'
+)
+
+# Real incident: a worker reported its result, then a last "working" line,
+# and ended its turn. Firstmate reviewed that idle turn; ten minutes later,
+# unchanged, the pass parks it under the reviewed-idle cause.
+test_reviewed_idle_working_worker_parks() (
+  local dir state out
+  dir=$(make_case reviewed-idle-working); state="$dir/state"
+  stub_park_scope "$dir/fakebin" || fail 'could not install the park scope fixture'
+  mkdir -p "$dir/data/owned/work" "$dir/config"
+  printf 'kind=host\nworktree=%s\nwindow=test:fm-owned\nharness=codex\nbackend=tmux\n' "$dir/data/owned/work" > "$state/owned.meta"
+  printf 'done: ready in branch\nworking: checkpoint unavailable; the ready state is recorded\n' > "$state/owned.status"
+  printf 'rev-1\n' > "$state/.idle-reviewed-owned"
+  touch -t 202001010000 "$state/.idle-reviewed-owned"
+  # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+    PATH="$dir/fakebin:$PATH" bash -c '
+      . "$1"
+      fm_busy_classify_meta() { printf "idle fixture"; }
+      python3() {
+        case "$1 ${2:-}" in
+          */fm-worker-message.py\ idle-revision) printf "rev-1\n" ;;
+          *) command python3 "$@" ;;
+        esac
+      }
+      bash() {
+        case "$1" in
+          */fm-control.sh) printf "%s %s reviewed=%s\n" "$2" "$3" "$FM_PARK_REVIEWED_IDLE" >> "$FM_HOME/parks" ;;
+          *) command bash "$@" ;;
+        esac
+      }
+      wake() { printf "%s\n" "$1"; }
+      worker_completion_tick
+    ' _ "$WATCH") || fail "completion check failed: $out"
+  grep -qx 'owned park reviewed=rev-1' "$dir/parks" 2>/dev/null || fail "a reviewed idle worker whose last line says working kept its pane: $out"
+  printf 'rev-2\n' > "$state/.idle-reviewed-owned"; touch -t 202001010000 "$state/.idle-reviewed-owned"; rm -f -- "$dir/parks"
+  # shellcheck disable=SC2016 # The child shell expands its positional arguments.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+    PATH="$dir/fakebin:$PATH" bash -c '
+      . "$1"
+      fm_busy_classify_meta() { printf "idle fixture"; }
+      python3() {
+        case "$1 ${2:-}" in
+          */fm-worker-message.py\ idle-revision) printf "rev-1\n" ;;
+          *) command python3 "$@" ;;
+        esac
+      }
+      bash() {
+        case "$1" in
+          */fm-control.sh) printf "%s %s\n" "$2" "$3" >> "$FM_HOME/parks" ;;
+          *) command bash "$@" ;;
+        esac
+      }
+      wake() { printf "%s\n" "$1"; }
+      worker_completion_tick
+    ' _ "$WATCH") || fail "completion check failed: $out"
+  [ ! -e "$dir/parks" ] || fail "a review of another turn parked the working worker"
+  pass 'a reviewed idle worker parks even when its last line says working'
 )
 
 # Real incident replay: a paused worker publishes routine relay progress and a
@@ -1975,7 +2565,7 @@ SH
   export FM_STATUS_SPAN_READER="$reader" FM_TEST_SPAN_READS="$reads"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 \
+  wait_for_due_delivery "$state" "$pid" 600 \
     || { reap "$pid"; fail "watcher did not surface a keyed decision appended to a long decision history"; }
   unset FM_STATUS_SPAN_READER FM_TEST_SPAN_READS
   grep -F "$(printf 'signal\ttask.status\tneeds-decision:')" "$state/.wake-queue" >/dev/null \
@@ -2000,7 +2590,7 @@ test_release_completion_survives_a_later_routine_append() {
   export FM_FAKE_CREW_STATE='state: working · source: pane · harness busy'
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 \
+  wait_for_due_delivery "$state" "$pid" 600 \
     || { reap "$pid"; fail "watcher absorbed a release/install completion hidden behind later cleanup chatter"; }
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the masked completion failed"
   grep "$(printf '\tsignal\t')" "$drain_out" | grep -F "$status_file" >/dev/null \
@@ -2131,7 +2721,7 @@ test_classified_terminal_stale_absorbed() {
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "an already-classified terminal status re-woke through pane staleness: $(cat "$out")"
   fi
   [ ! -s "$out" ] || { reap "$pid"; fail "classified terminal status printed a stale wake"; }
@@ -2166,7 +2756,7 @@ test_classified_terminal_status_with_active_run_stays_quiet() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "watcher exited for a stale terminal-looking status the run-step overrides (should absorb): $(cat "$out")"
   fi
   [ ! -s "$out" ] || fail "the overridden stale terminal status printed a wake reason during absorb"
@@ -2184,7 +2774,7 @@ test_classified_terminal_status_with_active_run_stays_quiet() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "an old wedge timer re-opened a classified terminal event: $(cat "$out")"
   fi
   [ ! -s "$out" ] || { reap "$pid"; fail "an old terminal pane printed a wedge wake"; }
@@ -2223,7 +2813,7 @@ test_nonterminal_stale_provably_working_absorbed_then_escalated() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "watcher exited for a fresh provably-working non-terminal stale (should absorb): $(cat "$out")"
   fi
   [ ! -s "$out" ] || fail "fresh provably-working stale printed a wake reason during absorb"
@@ -2236,10 +2826,12 @@ test_nonterminal_stale_provably_working_absorbed_then_escalated() {
   # Phase B: backdate the idle timer past the threshold; the next run escalates.
   # (The subsequent-sight timer path does not re-read the crew state.)
   echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
+  mkdir -p "$state/quiet.inbox/handled"
+  printf 'pending instruction\n' > "$state/quiet.inbox/001.msg"
   : > "$out"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
-    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+    FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || fail "watcher did not escalate a provably-working non-terminal stale past the threshold"
   grep -F "stale: $window" "$out" >/dev/null || fail "escalation did not print a stale wake"
@@ -2274,11 +2866,13 @@ test_nonterminal_stale_not_working_surfaced() {
   printf '1\n' > "$state/.count-$key"
   # No running pipeline; the pane is idle. NOT provably working.
   export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+  mkdir -p "$state/stopped.inbox/handled"
+  printf 'pending instruction\n' > "$state/stopped.inbox/001.msg"
 
   # Even with a high wedge threshold, a not-provably-working stale surfaces at once.
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
-    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+    FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || fail "watcher did not surface a not-provably-working non-terminal stale at once"
   grep -Fx "stale: $window" "$out" >/dev/null || fail "watcher did not print the immediate stale wake"
@@ -2363,27 +2957,32 @@ make_hold_home() {  # <name> <status-line> <hold|nohold>
   printf 'window=test:fm-held-merge\nkind=ship\nharness=claude\nbackend=tmux\n' \
     > "$state/held-merge.meta"
   printf '%s\n' "$line" > "$state/held-merge.status"
+  # An old status line is no progress evidence, so an unheld alarm is not bounded
+  # by the unknown-but-alive recency rule; only the captain call may bound it.
+  set_mtime "$(( $(date +%s) - 3600 ))" "$state/held-merge.status"
   printf '%s' "$(seen_sig "$state/held-merge.status")" > "$state/.seen-held-merge_status"
+  mkdir -p "$state/held-merge.inbox/handled"
+  printf 'pending instruction\n' > "$state/held-merge.inbox/001.msg"
   printf '%s\n' "$dir"
 }
 
 # Launch one watcher against a hold fixture, armed the way parked_watch_round
-# arms one, plus the home the backlog read resolves against. The crew reads
-# stopped: a delivered worker's agent has exited, and that is the population
-# whose alarm the call must bound. The pid lands in HOLD_WATCH_PID rather than on
+# arms one, plus the home the backlog read resolves against. A live agent and
+# pending instruction isolate the call's bound from the independent dead-agent
+# once-only alert. The pid lands in HOLD_WATCH_PID rather than on
 # stdout: a command substitution would background the watcher inside a subshell,
 # leaving the caller unable to wait on or reap its own watcher.
 HOLD_WATCH_PID=
 hold_watch_launch() {  # <dir> <out> <capture>
   local dir=$1 out=$2 capture=$3
   PATH="$dir/fakebin:$PATH" FM_FAKE_TMUX_WINDOW=test:fm-held-merge \
-    FM_FAKE_TMUX_CAPTURE="$capture" FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+    FM_FAKE_TMUX_CAPTURE="$capture" FM_FAKE_TMUX_CURRENT_COMMAND=claude \
     FM_FAKE_CREW_STATE='state: stopped · source: pane · bare shell' \
     FM_WATCH_HANDLING_SUCCESSOR=1 \
     FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
     FM_STATE_OVERRIDE="$dir/state" FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh" \
     FM_PAUSE_RESURFACE_SECS="${FM_HOLD_PAUSE_RESURFACE_SECS:-999}" FM_POLL=1 FM_SIGNAL_GRACE=1 \
-    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" >> "$out" 2>&1 &
+    FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" >> "$out" 2>&1 &
   HOLD_WATCH_PID=$!
 }
 
@@ -2392,7 +2991,7 @@ hold_watch_surface() {  # <dir> <out> <capture> <pane-text>
   local dir=$1 out=$2 capture=$3 text=$4
   printf '%s\n' "$text" > "$capture"
   hold_watch_launch "$dir" "$out" "$capture"
-  wait_for_exit "$HOLD_WATCH_PID" 100 || { reap "$HOLD_WATCH_PID"; return 1; }
+  wait_for_exit "$HOLD_WATCH_PID" "$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 10))" || { reap "$HOLD_WATCH_PID"; return 1; }
   return 0
 }
 
@@ -2423,16 +3022,14 @@ hold_stale_wakes() {  # <state>
     "$1/.wake-queue" 2>/dev/null || echo 0
 }
 
-# Both status lines a held task really carries: the delivery that routes through
-# the captain-relevant stale branch, and a worker line that routes through the
-# inconclusive one. The hold is invisible to the status line in both, so both
-# branches had the same blindness and both are covered.
+# Classified terminal states are quiet (covered above). Exercise the hold bound
+# on the non-terminal path where a stale observation can still be surfaced.
 test_open_captain_call_bounds_stale_churn() {
   local spec name line dir state out capture throttle wakes
   command -v tasks-axi >/dev/null 2>&1 \
     || { echo "skip: tasks-axi not found (captain-hold stale bound)"; return 0; }
+  # shellcheck disable=SC2041  # one fixture today; the loop keeps the table shape
   for spec in \
-    'held-delivery|done: PR https://example.invalid/pull/1 checks green' \
     'held-worker-line|working: still tidying the branch'
   do
     name=${spec%%|*}; line=${spec#*|}
@@ -2443,7 +3040,7 @@ test_open_captain_call_bounds_stale_churn() {
 
     # First sight still alarms: the call bounds repetition, never the first look.
     hold_watch_surface "$dir" "$out" "$capture" 'idle, elapsed 1s' \
-      || fail "[$name] first sight of held work did not surface"
+      || fail "[$name] first sight of held work did not surface: output=$(cat "$out") triage=$(cat "$state/.watch-triage.log" 2>/dev/null)"
     wakes=$(hold_stale_wakes "$state")
     [ "$wakes" -eq 1 ] || fail "[$name] first sight produced $wakes wakes instead of one"
     ack_stopped_cycle "$state" || fail "[$name] could not acknowledge the first surface"
@@ -2460,7 +3057,7 @@ test_open_captain_call_bounds_stale_churn() {
     [ -e "$throttle" ] || fail "[$name] the absorbed churn recorded no re-surface cadence to elapse"
     set_mtime "$(( $(date +%s) - 5000 ))" "$throttle"
     hold_watch_surface "$dir" "$out" "$capture" 'idle, elapsed 9s' \
-      || fail "[$name] held work did not re-surface once its re-surface window elapsed"
+      || fail "[$name] held work did not re-surface once its re-surface window elapsed: output=$(cat "$out") triage=$(cat "$state/.watch-triage.log" 2>/dev/null) queue=$(cat "$state/.wake-queue" 2>/dev/null)"
     wakes=$(hold_stale_wakes "$state")
     [ "$wakes" -eq 1 ] \
       || fail "[$name] elapsed re-surface window produced $wakes wakes instead of one"
@@ -2477,9 +3074,8 @@ test_stale_churn_without_a_captain_call_still_alarms() {
   local spec name line dir state out capture round wakes
   command -v tasks-axi >/dev/null 2>&1 \
     || { echo "skip: tasks-axi not found (unheld stale alarm)"; return 0; }
+  # shellcheck disable=SC2041  # one fixture today; the loop keeps the table shape
   for spec in \
-    'unheld-delivery|done: PR https://example.invalid/pull/1 checks green' \
-    'unheld-blocker|blocked: cannot reach the release host' \
     'unheld-worker-line|working: still tidying the branch'
   do
     name=${spec%%|*}; line=${spec#*|}
@@ -2510,7 +3106,7 @@ test_failed_wake_append_does_not_arm_the_captain_hold_throttle() {
   local dir state out capture wakes rc
   command -v tasks-axi >/dev/null 2>&1 \
     || { echo "skip: tasks-axi not found (failed wake append)"; return 0; }
-  dir=$(make_hold_home append-failure 'done: PR https://example.invalid/pull/1 checks green' hold) \
+  dir=$(make_hold_home append-failure 'working: still tidying the branch' hold) \
     || fail "could not build a captain-held backlog fixture"
   state="$dir/state"; out="$dir/watch.out"; capture="$dir/pane.txt"
 
@@ -2522,7 +3118,7 @@ test_failed_wake_append_does_not_arm_the_captain_hold_throttle() {
   mkdir -p "$state/.wake-queue"
   printf 'idle, elapsed 1s\n' > "$capture"
   hold_watch_launch "$dir" "$out" "$capture"
-  wait_for_exit "$HOLD_WATCH_PID" 100
+  wait_for_exit "$HOLD_WATCH_PID" "$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 10))"
   rc=$?
   rmdir "$state/.wake-queue"
   [ "$rc" -ne 124 ] || fail "the watcher did not exit when its durable queue could not be written"
@@ -2551,7 +3147,7 @@ test_reheld_captain_call_starts_its_own_resurface_window() {
   local dir state out capture wakes
   command -v tasks-axi >/dev/null 2>&1 \
     || { echo "skip: tasks-axi not found (re-held captain call)"; return 0; }
-  dir=$(make_hold_home reheld-call 'done: PR https://example.invalid/pull/1 checks green' hold) \
+  dir=$(make_hold_home reheld-call 'working: still tidying the branch' hold) \
     || fail "could not build a captain-held backlog fixture"
   state="$dir/state"; out="$dir/watch.out"; capture="$dir/pane.txt"
 
@@ -2605,7 +3201,7 @@ test_secondmate_nonpaused_stale_remains_suppressed() {
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "watcher surfaced an ordinary secondmate stale pane: $(cat "$out")"
   fi
   [ ! -s "$out" ] || { reap "$pid"; fail "ordinary secondmate stale pane printed a wake reason: $(cat "$out")"; }
@@ -2631,7 +3227,7 @@ test_secondmate_unpause_clears_pause_tracking() {
   : > "$state/.wedge-escalations-$key"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_poll_cycle "$state" "$pid" || fail "watcher exited while reconciling a resumed secondmate: $(cat "$out")"
+  wait_pane_observation "$state" "$pid" || fail "watcher exited while reconciling a resumed secondmate: $(cat "$out")"
   [ ! -e "$state/.paused-$key" ] || { reap "$pid"; fail "resumed secondmate retained the pause marker"; }
   [ ! -e "$state/.stale-$key" ] || { reap "$pid"; fail "resumed secondmate retained stale tracking"; }
   [ ! -e "$state/.wedge-escalations-$key" ] || { reap "$pid"; fail "resumed secondmate retained wedge tracking"; }
@@ -2656,12 +3252,12 @@ test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash() {
   export FM_FAKE_CREW_STATE='state: paused · source: status-log · awaiting the upstream release'
 
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
-    FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+    FM_FAKE_TMUX_CURRENT_COMMAND=claude \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   i=0
-  while [ "$i" -lt 100 ] && kill -0 "$pid" 2>/dev/null; do
+  while [ "$i" -lt 600 ] && kill -0 "$pid" 2>/dev/null; do
     [ -e "$state/.paused-$key" ] && [ ! -e "$state/.stale-since-$key" ] && break
     sleep 0.1
     i=$((i + 1))
@@ -2669,7 +3265,7 @@ test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash() {
   kill -0 "$pid" 2>/dev/null || { reap "$pid"; fail "a stale hash that entered pause was wedge-escalated: $(cat "$out")"; }
   [ -e "$state/.paused-$key" ] || { reap "$pid"; fail "unchanged stale hash did not enter paused mode"; }
   [ ! -e "$state/.stale-since-$key" ] || { reap "$pid"; fail "pause transition retained its wedge timer"; }
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a stale hash that entered pause was wedge-escalated: $(cat "$out")"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a stale hash that entered pause was wedge-escalated: $(cat "$out")"; }
   reap "$pid"
   ack_stopped_cycle "$state" || fail "could not acknowledge the intentional entered-pause watcher stop"
 
@@ -2682,7 +3278,7 @@ test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   i=0
-  while [ "$i" -lt 100 ] && kill -0 "$pid" 2>/dev/null; do
+  while [ "$i" -lt 600 ] && kill -0 "$pid" 2>/dev/null; do
     [ ! -e "$state/.paused-$key" ] && [ -s "$state/.stale-since-$key" ] && break
     sleep 0.1
     i=$((i + 1))
@@ -2690,7 +3286,7 @@ test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash() {
   kill -0 "$pid" 2>/dev/null || { reap "$pid"; fail "a stale hash that left pause did not resume wedge tracking: $(cat "$out")"; }
   [ ! -e "$state/.paused-$key" ] || { reap "$pid"; fail "unchanged stale hash retained paused mode after resume"; }
   [ -s "$state/.stale-since-$key" ] || { reap "$pid"; fail "unchanged stale hash did not restart wedge tracking after resume"; }
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a stale hash that left pause did not resume wedge tracking: $(cat "$out")"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a stale hash that left pause did not resume wedge tracking: $(cat "$out")"; }
   reap "$pid"
   unset FM_FAKE_CREW_STATE
   pass "unchanged stale hashes reclassify when a crew enters or leaves pause"
@@ -2716,7 +3312,7 @@ test_declared_pause_with_authoritative_work_stays_quiet() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a declared pause under active work unexpectedly woke: $(cat "$out")"
   fi
   [ -e "$state/.paused-$key" ] || { reap "$pid"; fail "an active run erased the declared pause"; }
@@ -2746,9 +3342,9 @@ test_paused_authoritative_working_retires_old_wedge_timer() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a declared pause woke under active work"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a declared pause woke under active work"; }
   [ ! -e "$state/.stale-since-$key" ] || { reap "$pid"; fail "a declared pause started wedge tracking"; }
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a repeated active-work pause woke"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a repeated active-work pause woke"; }
   reap "$pid"
   ack_stopped_cycle "$state" || fail "could not acknowledge the intentional authoritative-working stop"
 
@@ -2762,7 +3358,7 @@ test_paused_authoritative_working_retires_old_wedge_timer() {
     FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a still-declared wait wedge-escalated past the threshold under a working verdict: $(cat "$out")"
   fi
   [ ! -e "$state/.stale-since-$key" ] || { reap "$pid"; fail "a declared pause retained an old wedge timer"; }
@@ -2782,7 +3378,7 @@ test_paused_authoritative_working_retires_old_wedge_timer() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "lifting the pause did not start a fresh working interval"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "lifting the pause did not start a fresh working interval"; }
   [ -s "$state/.stale-since-$key" ] || { reap "$pid"; fail "lifting the pause did not start wedge tracking"; }
   echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
   wait_for_exit "$pid" 600 || fail "authoritative working state did not wedge-escalate past the threshold once the declaration was lifted"
@@ -2826,12 +3422,14 @@ test_wedge_escalation_marks_demand_deep_inspection_after_threshold() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "watcher exited on the priming round (should absorb): $(cat "$out")"
   fi
   reap "$pid"
   ack_stopped_cycle "$state" || fail "could not acknowledge the intentional wedge priming stop"
 
+  mkdir -p "$state/wedged.inbox/handled"
+  printf 'pending instruction\n' > "$state/wedged.inbox/001.msg"
   n=1
   while [ "$n" -le 3 ]; do
     # Backdate the wedge timer past the threshold before each round, mirroring
@@ -2841,7 +3439,7 @@ test_wedge_escalation_marks_demand_deep_inspection_after_threshold() {
     : > "$out"
     PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
       FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
-      FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+      FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
     pid=$!
     wait_for_exit "$pid" 600 || fail "watcher did not escalate on consecutive wedge round $n: $(cat "$out")"
     grep -F "escalation $n" "$out" >/dev/null || fail "round $n did not report escalation count $n: $(cat "$out")"
@@ -2882,7 +3480,7 @@ test_wedge_escalation_resets_when_pane_becomes_active() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "watcher exited on a fresh (changed) pane hash: $(cat "$out")"
   fi
   [ ! -e "$state/.wedge-escalations-$key" ] || fail "a changed pane hash did not reset the wedge-escalation counter"
@@ -3099,9 +3697,20 @@ test_cleanup_marker_lock_bound_is_decimal_with_zero_default() {
 # demand-deep-inspection marker - never an
 # automatic interrupt or restart.
 
+make_busy_observation_case() {
+  local dir
+  dir=$(make_case "$1") || return 1
+  mkdir -p "$dir/config" "$dir/data"
+  # These cases drive pane observation, without running periodic checks.
+  : > "$dir/state/.last-check"
+  printf '%s\n' "$dir"
+}
+
 test_busy_pane_below_turn_age_bound_is_absorbed() {
   local dir state fakebin out capture_file window key sig pid
-  dir=$(make_case busy-below-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-below-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-fresh"
   printf 'Working... (12.3s)' > "$capture_file"
   printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/busy-fresh.meta"
@@ -3116,7 +3725,7 @@ test_busy_pane_below_turn_age_bound_is_absorbed() {
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=999 FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a busy pane below the turn-age bound was escalated: $(cat "$out")"
   fi
   [ ! -s "$out" ] || fail "a busy pane below the turn-age bound printed a wake reason"
@@ -3127,7 +3736,9 @@ test_busy_pane_below_turn_age_bound_is_absorbed() {
 
 test_busy_pane_stable_hash_escalates_past_turn_age_bound() {
   local dir state fakebin out capture_file window key pane_hash sig pid
-  dir=$(make_case busy-stable-hash-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-stable-hash-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-stable"
   printf 'Working...' > "$capture_file"
   printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/busy-stable.meta"
@@ -3147,8 +3758,9 @@ test_busy_pane_stable_hash_escalates_past_turn_age_bound() {
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=1 FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
-    reap "$pid"; fail "a stable-hash busy pane past the turn-age bound escalated before the wedge threshold: $(cat "$out")"
+  if ! wait_pane_observation "$state" "$pid"; then
+    reap "$pid"
+    fail "stable-hash busy fixture exited before the wedge threshold: output=$(cat "$out"); queue=$(cat "$state/.wake-queue" 2>/dev/null); recovery=$(cat "$state/.watcher-down" 2>/dev/null); triage=$(tail -n 8 "$state/.watch-triage.log" 2>/dev/null)"
   fi
   [ -s "$state/.stale-since-$key" ] || fail "a stable-hash busy pane past the turn-age bound did not start a wedge timer"
   reap "$pid"
@@ -3156,12 +3768,14 @@ test_busy_pane_stable_hash_escalates_past_turn_age_bound() {
 
   # Phase B: backdate the wedge timer past the threshold; the next poll escalates.
   echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
+  mkdir -p "$state/busy-stable.inbox/handled"
+  printf 'pending instruction\n' > "$state/busy-stable.inbox/001.msg"
   : > "$out"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=1 FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
-    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+    FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_for_exit "$pid" 600 || fail "a stable-hash busy pane did not wedge-escalate past the turn-age bound"
+  wait_for_exit "$pid" 600 || fail "a stable-hash busy pane did not wedge-escalate past the turn-age bound: output=$(cat "$out") queue=$(cat "$state/.wake-queue" 2>/dev/null) triage=$(cat "$state/.watch-triage.log" 2>/dev/null)"
   grep -F "stale: $window" "$out" >/dev/null || fail "busy turn-age escalation did not print the stale wake"
   grep -F "possible wedge" "$out" >/dev/null || fail "busy turn-age escalation did not flag a possible wedge"
   pass "a busy worker with a stable pane hash still escalates once its completed-turn age reaches the bound"
@@ -3172,7 +3786,9 @@ test_busy_pane_stable_hash_escalates_past_turn_age_bound() {
 # watcher always takes the "new hash" branch, never the stable-hash one above.
 test_busy_pane_changing_hash_escalates_past_turn_age_bound() {
   local dir state fakebin out capture_file window key pid
-  dir=$(make_case busy-changing-hash-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-changing-hash-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-ticking"
   printf 'Working... (3600.1s)' > "$capture_file"
   printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/busy-ticking.meta"
@@ -3190,7 +3806,7 @@ test_busy_pane_changing_hash_escalates_past_turn_age_bound() {
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=1 FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a changing-hash busy pane past the turn-age bound escalated before the wedge threshold: $(cat "$out")"
   fi
   [ -s "$state/.stale-since-$key" ] || fail "a changing-hash busy pane past the turn-age bound did not start a wedge timer"
@@ -3201,10 +3817,12 @@ test_busy_pane_changing_hash_escalates_past_turn_age_bound() {
   # backdated wedge timer escalates exactly as the stable-hash case does.
   printf 'Working... (3601.2s)' > "$capture_file"
   echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
+  mkdir -p "$state/busy-ticking.inbox/handled"
+  printf 'pending instruction\n' > "$state/busy-ticking.inbox/001.msg"
   : > "$out"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=1 FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
-    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+    FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || fail "a changing-hash busy pane did not wedge-escalate past the turn-age bound"
   grep -F "stale: $window" "$out" >/dev/null || fail "busy turn-age escalation (changing hash) did not print the stale wake"
@@ -3214,7 +3832,9 @@ test_busy_pane_changing_hash_escalates_past_turn_age_bound() {
 
 test_busy_pane_turn_end_touch_resets_age() {
   local dir state fakebin out capture_file window key pane_hash sig pid
-  dir=$(make_case busy-turn-end-resets-age); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-turn-end-resets-age); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-reset"
   printf 'Working...' > "$capture_file"
   printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/busy-reset.meta"
@@ -3236,7 +3856,7 @@ test_busy_pane_turn_end_touch_resets_age() {
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=3600 FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a freshly completed turn on a busy pane was still escalated: $(cat "$out")"
   fi
   [ ! -s "$out" ] || fail "a freshly completed turn on a busy pane printed a wake reason"
@@ -3248,7 +3868,9 @@ test_busy_pane_turn_end_touch_resets_age() {
 
 test_busy_pane_native_progress_resets_age() {
   local dir state fakebin out capture_file window key pane_hash sig pid
-  dir=$(make_case busy-native-progress-resets-age); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-native-progress-resets-age); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-reset"
   printf 'Working...' > "$capture_file"
   printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/busy-reset.meta"
@@ -3272,7 +3894,7 @@ test_busy_pane_native_progress_resets_age() {
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=3600 FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a fresh native activity on a busy pane was still escalated: $(cat "$out")"
   fi
   [ ! -s "$out" ] || fail "a fresh native activity on a busy pane printed a wake reason"
@@ -3282,9 +3904,48 @@ test_busy_pane_native_progress_resets_age() {
   pass "native progress resets busy age without a completed turn or notification"
 }
 
+test_busy_pane_live_transcript_resets_age() {
+  local dir state fakebin out capture_file window key pane_hash sig pid
+  dir=$(make_case busy-transcript-resets-age); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-reset"
+  printf 'Working...' > "$capture_file"
+  printf '{"type":"session_meta"}\n' > "$dir/chat.jsonl"
+  printf '{"session": "%s", "status": "archived"}\n{"session": "%s", "status": "active"}\n' "$dir/old.jsonl" "$dir/chat.jsonl" > "$dir/sessions.jsonl"
+  printf 'window=%s\nkind=ship\nharness=claude\nsessions_file=%s\n' "$window" "$dir/sessions.jsonl" > "$state/busy-reset.meta"
+  record_claude_busy "$state" busy-reset
+  printf 'working: setup complete\n' > "$state/busy-reset.status"
+  sig=$(seen_sig "$state/busy-reset.status"); printf '%s' "$sig" > "$state/.seen-busy-reset_status"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  pane_hash=$(hash_text "Working...")
+  printf '%s' "$pane_hash" > "$state/.hash-$key"
+  printf '1\n' > "$state/.count-$key"
+  # A wedge is already mid-escalation, as if several over-age polls already ran.
+  echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
+  printf '1\n' > "$state/.wedge-escalations-$key"
+  # The model keeps writing its live transcript inside one long turn.
+  touch -t 200001010000 "$state/busy-reset.meta"
+  touch -t 200001010000 "$state/busy-reset.turn-ended"
+  prime_turnend_seen "$state/busy-reset.turn-ended"
+
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=3600 FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  if ! wait_pane_observation "$state" "$pid"; then
+    reap "$pid"; fail "a live transcript on a busy pane was still escalated: $(cat "$out")"
+  fi
+  [ ! -s "$out" ] || fail "a live transcript on a busy pane printed a wake reason"
+  [ ! -e "$state/.stale-since-$key" ] || fail "a live transcript did not clear the wedge timer"
+  [ ! -e "$state/.wedge-escalations-$key" ] || fail "a live transcript did not clear the escalation counter"
+  reap "$pid"
+  pass "a live session transcript resets busy age without a completed turn"
+}
+
 test_busy_pane_repeated_escalation_reaches_demand_deep_inspection() {
   local dir state fakebin out capture_file window key pane_hash sig pid n
-  dir=$(make_case busy-turn-age-demand-inspect); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-turn-age-demand-inspect); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-demand-inspect"
   printf 'Working...' > "$capture_file"
   printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/busy-demand.meta"
@@ -3304,19 +3965,21 @@ test_busy_pane_repeated_escalation_reaches_demand_deep_inspection() {
     FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=1 FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "priming round for busy turn-age escalation was not absorbed: $(cat "$out")"
   fi
   reap "$pid"
   ack_stopped_cycle "$state" || fail "could not acknowledge the intentional busy-wedge priming stop"
 
+  mkdir -p "$state/busy-demand.inbox/handled"
+  printf 'pending instruction\n' > "$state/busy-demand.inbox/001.msg"
   n=1
   while [ "$n" -le 3 ]; do
     echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
     : > "$out"
     PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
       FM_STATE_OVERRIDE="$state" FM_BUSY_TURN_MAX_SECS=1 FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
-      FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+      FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
     pid=$!
     wait_for_exit "$pid" 600 || fail "busy turn-age escalation round $n did not escalate: $(cat "$out")"
     grep -F "escalation $n" "$out" >/dev/null || fail "busy turn-age round $n did not report escalation count $n: $(cat "$out")"
@@ -3343,7 +4006,9 @@ test_busy_pane_repeated_escalation_reaches_demand_deep_inspection() {
 # blanket silencing of the escalator (C).
 test_busy_declared_pause_is_rechecked_not_wedge_escalated() {
   local dir state fakebin out capture_file window key sig pid statusf back
-  dir=$(make_case busy-declared-pause); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-declared-pause); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-review-scout"
   statusf="$state/review-scout.status"
   printf 'Working... (7200.4s) lavish-axi poll' > "$capture_file"
@@ -3367,7 +4032,7 @@ test_busy_declared_pause_is_rechecked_not_wedge_escalated() {
     FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a declared pause on a busy review pane was escalated: $(cat "$out")"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a declared pause on a busy review pane was escalated: $(cat "$out")"; }
   reap "$pid"
   [ ! -s "$out" ] || fail "a declared pause on a busy review pane printed a wake reason: $(cat "$out")"
   [ -e "$state/.paused-$key" ] || fail "the busy-turn bound did not apply the declared-pause cadence"
@@ -3393,7 +4058,7 @@ test_busy_declared_pause_is_rechecked_not_wedge_escalated() {
     FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a declared pause woke after its cadence"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a declared pause woke after its cadence"; }
   reap "$pid"
   grep -F 'declared wait:' "$state/.watch-triage.log" >/dev/null || fail "the periodic wait was not recorded"
   grep -F "possible wedge" "$out" >/dev/null && fail "a declared pause on a busy pane was mislabeled a possible wedge: $(cat "$out")"
@@ -3414,20 +4079,22 @@ test_busy_declared_pause_is_rechecked_not_wedge_escalated() {
     FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a lifted pause escalated before the wedge threshold: $(cat "$out")"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a lifted pause escalated before the wedge threshold: $(cat "$out")"; }
   reap "$pid"
   [ -s "$state/.stale-since-$key" ] || fail "a lifted pause did not restore the busy-turn wedge timer"
   [ ! -e "$state/.paused-$key" ] || fail "a lifted pause left stale declared-pause bookkeeping behind"
   ack_stopped_cycle "$state" || fail "could not acknowledge the intentional lifted-pause priming stop"
 
   echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
+  mkdir -p "$state/review-scout.inbox/handled"
+  printf 'pending instruction\n' > "$state/review-scout.inbox/001.msg"
   : > "$out"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
     FM_FAKE_CREW_STATE='state: working · source: pane · harness busy (claude-hook)' \
     FM_BUSY_TURN_MAX_SECS=1 FM_STALE_ESCALATE_SECS=240 FM_PAUSE_RESURFACE_SECS=999 \
     FM_POLL=1 FM_SIGNAL_GRACE=1 \
-    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+    FM_TASK_INBOX_GRACE_SECS=999999 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || { reap "$pid"; fail "a lifted pause on an over-age busy pane no longer wedge-escalates"; }
   grep -F "possible wedge" "$out" >/dev/null || fail "the restored busy-turn escalation did not flag a possible wedge: $(cat "$out")"
@@ -3472,7 +4139,9 @@ test_busy_declared_pause_is_rechecked_not_wedge_escalated() {
 # without waiting a literal hour.
 test_busy_pane_default_turn_age_bound_is_3600s() {
   local dir state fakebin out capture_file window key pane_hash sig pid
-  dir=$(make_case busy-default-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case busy-default-turn-age); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-busy-default"
   printf 'Working...' > "$capture_file"
   printf 'window=%s\nkind=ship\nharness=claude\n' "$window" > "$state/busy-default.meta"
@@ -3490,7 +4159,7 @@ test_busy_pane_default_turn_age_bound_is_3600s() {
     FM_STATE_OVERRIDE="$state" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a 5-minute-old completed turn tripped the default busy-turn-age bound: $(cat "$out")"
   fi
   [ ! -e "$state/.stale-since-$key" ] || fail "a 5-minute-old completed turn started a wedge timer under the default bound"
@@ -3504,7 +4173,7 @@ test_busy_pane_default_turn_age_bound_is_3600s() {
     FM_STATE_OVERRIDE="$state" FM_STALE_ESCALATE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a 66-minute-old completed turn escalated before the wedge threshold under the default bound: $(cat "$out")"
   fi
   [ -s "$state/.stale-since-$key" ] || fail "a 66-minute-old completed turn did not start a wedge timer under the default bound (default is not 3600s)"
@@ -3568,7 +4237,7 @@ test_nonterminal_stale_repairs_missing_or_corrupt_timer() {
 # loaded runner it outlives a fixed liveness budget, and a round reaped before it
 # finished reports a lost deferral instead of the deferral under test.
 test_wedge_escalation_deferred_while_worktree_is_written() {
-  local dir state fakebin out drain_out capture_file window key pane_hash sig pid wt back
+  local dir state fakebin out drain_out capture_file window key pane_hash sig pid wt back i
   dir=$(make_case wedge-worktree-writes); state="$dir/state"; fakebin="$dir/fakebin"
   out="$dir/watch.out"; drain_out="$dir/drain.out"; capture_file="$dir/pane.txt"
   window="test:fm-writing"; wt="$dir/wt"
@@ -3597,9 +4266,12 @@ test_wedge_escalation_deferred_while_worktree_is_written() {
     FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
-    reap "$pid"; fail "watcher wedge-escalated a quiet pane whose worktree was being written: $(cat "$out")"
-  fi
+  for ((i=0; i<600; i++)); do
+    if [ -e "$state/.writing-since-$key" ] &&
+      [ "$(cat "$state/.stale-since-$key" 2>/dev/null || echo 0)" -gt "$back" ]; then break; fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
   [ ! -s "$out" ] || { reap "$pid"; fail "a written-worktree deferral printed a wake reason: $(cat "$out")"; }
   [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "a written-worktree deferral enqueued a wake"; }
   [ -e "$state/.writing-since-$key" ] || { reap "$pid"; fail "the write-deferral chain marker was not recorded"; }
@@ -3627,7 +4299,8 @@ test_wedge_escalation_deferred_while_worktree_is_written() {
   [ ! -e "$state/.stale-since-$key" ] || fail "the idle timer was not cleared after a real escalation"
   [ ! -e "$state/.writing-since-$key" ] || fail "the write-deferral chain outlived a real escalation"
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the stalled-crew escalation failed"
-  grep "$(printf '\tstale\t')" "$drain_out" | grep -F "$window" >/dev/null || fail "the stalled-crew escalation was not queued"
+  awk -F '\t' -v key="$window" '$3 == "check" && $4 == key && $5 ~ /possible wedge, escalation/ { found=1 } END { exit !found }' "$drain_out" \
+    || fail "the stalled-crew escalation was not queued: $(cat "$drain_out")"
   pass "a quiet pane writing its own worktree is deferred, while one writing nothing still wedge-escalates on the unchanged schedule"
 }
 
@@ -3663,7 +4336,7 @@ test_write_deferral_resurfaces_on_the_bounded_cadence() {
     FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a worktree deferral woke individually"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a worktree deferral woke individually"; }
   reap "$pid"
   grep -F 'writing its worktree' "$state/.watch-triage.log" >/dev/null || fail "the write-deferral recheck was not recorded"
   grep -F "possible wedge" "$out" >/dev/null && fail "a write-deferral recheck was mislabeled a possible wedge"
@@ -3682,7 +4355,9 @@ test_write_deferral_resurfaces_on_the_bounded_cadence() {
 # probe must report no evidence and the unchanged schedule must still fire.
 test_secondmate_home_supervision_churn_is_not_write_evidence() {
   local dir state fakebin out drain_out capture_file window key sig pid home back
-  dir=$(make_case secondmate-home-churn); state="$dir/state"; fakebin="$dir/fakebin"
+  dir=$(make_busy_observation_case secondmate-home-churn); state="$dir/state"; fakebin="$dir/fakebin"
+  local FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"
+  export FM_HOME FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
   out="$dir/watch.out"; drain_out="$dir/drain.out"; capture_file="$dir/pane.txt"
   window="test:fm-mate"; home="$dir/mate-home"
   mkdir -p "$home/state"
@@ -3714,7 +4389,8 @@ test_secondmate_home_supervision_churn_is_not_write_evidence() {
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || fail "a mate home's own supervision churn deferred an escalation it must not defer"
-  grep -F "stale: $window" "$out" >/dev/null || fail "the mate-home escalation did not print a stale wake"
+  grep -F "stale: $window" "$out" >/dev/null \
+    || fail "the mate-home escalation did not print a stale wake: output=$(cat "$out"); queue=$(cat "$state/.wake-queue" 2>/dev/null); triage=$(tail -n 8 "$state/.watch-triage.log" 2>/dev/null)"
   grep -F "possible wedge" "$out" >/dev/null || fail "the mate-home escalation did not flag a possible wedge"
   [ ! -e "$state/.writing-since-$key" ] || fail "a mate's provisioned home was probed as if it were a code tree"
   [ "$(cat "$state/.wedge-escalations-$key" 2>/dev/null || true)" = 1 ] || fail "the mate escalation was not counted"
@@ -3760,11 +4436,13 @@ test_timer_repair_drops_a_finished_write_deferral_chain() {
     FM_STALE_ESCALATE_SECS=240 FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  # Watcher startup performs bounded recovery scans before its first stale poll;
-  # give this positive marker assertion the same loaded-runner budget as the
-  # suite's other startup-sensitive waits instead of failing after only 3s.
-  wait_numeric_file "$state/.stale-since-$key" 100 \
-    || { reap "$pid"; fail "the corrupt idle-window timer was not repaired"; }
+  # Check the timer after this watcher completes its pane observation. Startup
+  # and the foreground poll can still be running when a short marker wait ends.
+  wait_pane_observation "$state" "$pid" \
+    || { reap "$pid"; fail "the watcher did not complete its timer-repair observation: $(cat "$out")"; }
+  case $(cat "$state/.stale-since-$key" 2>/dev/null) in
+    ''|*[!0-9]*) reap "$pid"; fail "the corrupt idle-window timer was not repaired" ;;
+  esac
   [ ! -e "$state/.writing-since-$key" ] \
     || { reap "$pid"; fail "an idle-window timer repair kept a finished write-deferral chain"; }
   [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "the idle-window timer repair enqueued a wake"; }
@@ -3784,7 +4462,7 @@ test_timer_repair_drops_a_finished_write_deferral_chain() {
     FM_STALE_ESCALATE_SECS=240 FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"
     fail "the first deferral of a new quiet window re-surfaced at once, so it inherited a finished chain: $(cat "$out")"
   fi
@@ -3825,7 +4503,7 @@ test_terminal_first_sight_drops_a_finished_write_deferral_chain() {
     FM_STALE_ESCALATE_SECS=999 FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "the overridden terminal status was not absorbed on first sight: $(cat "$out")"
   fi
   [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$pane_hash" ] \
@@ -3848,7 +4526,7 @@ test_terminal_first_sight_drops_a_finished_write_deferral_chain() {
     FM_STALE_ESCALATE_SECS=999 FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a classified terminal result re-woke: $(cat "$out")"; }
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "a classified terminal result re-woke: $(cat "$out")"; }
   [ ! -s "$out" ] || { reap "$pid"; fail "a classified terminal result printed a stale wake"; }
   [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "a classified terminal result queued a stale wake"; }
   [ ! -e "$state/.writing-since-$key" ] \
@@ -3900,6 +4578,34 @@ SH
   [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "benign signal enqueued a wake while testing log capping"; }
   reap "$pid"
   pass "triage log capping handles wc byte counts with leading spaces"
+}
+
+# A trimmed log falls well under its byte cap, so the next line only appends.
+test_triage_log_trim_leaves_room_for_new_lines() {
+  local state i before after line
+  state="$TMP_ROOT/triage-trim-room"
+  mkdir -p "$state"
+  i=1
+  while [ "$i" -le 3000 ]; do
+    printf '[2026-01-01T00:00:00-0600] absorbed benign line %04d padded to the length of a real watcher record, which runs past one hundred and forty bytes\n' "$i" >> "$state/.watch-triage.log"
+    i=$((i + 1))
+  done
+  STATE="$state" FM_WATCH_TRIAGE_LOG_MAX_BYTES=262144 bash -c '
+    . "$1/bin/fm-push-transition-lib.sh"
+    triage_log "first new line"
+    ls -i "$STATE/.watch-triage.log" | cut -d" " -f1 > "$STATE/inode.before"
+    triage_log "second new line"
+    ls -i "$STATE/.watch-triage.log" | cut -d" " -f1 > "$STATE/inode.after"' _ "$ROOT" ||
+    fail "triage log trim harness failed"
+  [ "$(wc -c < "$state/.watch-triage.log")" -le $((131072 + 256)) ] ||
+    fail "triage log trim left $(wc -c < "$state/.watch-triage.log") bytes, over half its cap"
+  read -r before < "$state/inode.before"; read -r after < "$state/inode.after"
+  [ "$before" = "$after" ] || fail 'the next triage line rewrote the trimmed log'
+  for line in 'first new line' 'second new line'; do
+    grep -q "^\[.*\] $line\$" "$state/.watch-triage.log" || fail 'the trimmed triage log lost its newest lines'
+  done
+  head -n 1 "$state/.watch-triage.log" | grep -q '^\[2026-01-01' || fail 'the trimmed triage log starts with a partial line'
+  pass "triage log trim leaves room so later lines only append"
 }
 
 # --- process-event delivery -------------------------------------------------
@@ -3986,37 +4692,53 @@ test_procevent_captured_result_surfaces_proactively() {
   pass "a captured process-event result wakes a healthy watcher proactively, with no manual drain"
 }
 
+prepare_interrupted_procevent_retry() {  # <home> <delivery-marker>
+  local home=$1 marker=$2 state="$1/state"
+  FM_HOME="$home" FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1/bin/fm-wake-lib.sh"
+    fm_recovery_marker_handling_settled "$2/.watcher-down" interrupted
+  ' _ "$ROOT" "$state" || fail "the interrupted delivery did not reopen recovery"
+  [ -f "$marker" ] || fail "the first process-event wake did not record its delivery"
+  set_mtime "$(( $(date +%s) - 3600 ))" "$marker"
+}
+
 test_procevent_unacknowledged_result_redrains_until_handled() {
-  local dir state out replay_out replay_err pid before after sequence generation
+  local dir state out first_out first_err replay_out replay_err pid before after sequence generation marker
   dir=$(make_case procevent-redrain); state="$dir/state"
   out="$dir/watch.out"; replay_out="$dir/replay.out"; replay_err="$dir/replay.err"
+  first_out="$dir/first.out"; first_err="$dir/first.err"
   seed_captured_procevent_result "$dir" || fail "the fixture captured no process-event result"
 
   procevent_watch_bg "$dir" "$out"
   pid=$!
   wait_for_exit "$pid" 600 || fail "the first proactive wake never happened: $(cat "$out")"
-  FM_STATE_OVERRIDE="$state" "$DRAIN" >/dev/null 2>&1 || fail "drain after the first process-event wake failed"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" "$DRAIN" > "$first_out" 2> "$first_err" \
+    || fail "drain after the first process-event wake failed: $(cat "$first_err")"
+  sequence=$(fm_test_single_wake_sequence "$first_out") || fail "the first drain omitted the result sequence"
+  generation=$(fm_test_wake_generation "$first_err")
+  [ -n "$generation" ] || fail "the first drain omitted its recovery generation"
 
-  # An interrupted handler leaves the captured result durable. The successor
-  # must re-surface it through recovery, then its drain must print the same row.
+  # Recover an interrupted handling turn without acknowledging the result.
+  marker="$state/.seen-procevent-$(printf '%s' 'procevent:delivery-src:1' | LC_ALL=C od -An -tx1 | tr -d ' \n')"
+  prepare_interrupted_procevent_retry "$dir" "$marker"
   : > "$out"
   procevent_watch_bg "$dir" "$out"
   pid=$!
   wait_for_exit "$pid" 600 \
     || fail "an unacknowledged process-event result was not re-surfaced on re-arm: $(cat "$out")"
-  grep -F 'check: rearm-resurface' "$out" >/dev/null \
-    || fail "the successor did not report recovery for the unacknowledged result: $(cat "$out")"
-  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$replay_out" 2> "$replay_err" \
+  grep -F 'procevent:delivery-src:1' "$out" >/dev/null \
+    || fail "the successor did not report the unacknowledged result: $(cat "$out")"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" "$DRAIN" > "$replay_out" 2> "$replay_err" \
     || fail "the successor could not re-drain the unacknowledged process-event result"
   grep "$(printf '\tcheck\t')" "$replay_out" | grep -F 'procevent lavish delivery-src 1' >/dev/null \
     || fail "the successor drain did not re-print the durable process-event row"
 
   pe_case "$dir" handled delivery-src 1 >/dev/null || fail "could not acknowledge the captured result"
-  sequence=$(fm_test_single_wake_sequence "$replay_out")
+  [ "$(fm_test_single_wake_sequence "$replay_out")" = "$sequence" ] \
+    || fail "the replay did not preserve the unacknowledged row"
   generation=$(fm_test_wake_generation "$replay_err")
-  [ -n "$sequence" ] && [ -n "$generation" ] \
-    || fail "the replay drain omitted its post-handling acknowledgement boundary"
-  FM_STATE_OVERRIDE="$state" "$DRAIN" --ack "$sequence" --recovery-generation "$generation" \
+  [ -n "$generation" ] || fail "the replay drain omitted its recovery generation"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" "$DRAIN" --ack "$sequence" --recovery-generation "$generation" \
     || fail "completed process-event handling could not acknowledge the replay"
   [ ! -s "$state/.wake-queue" ] || fail "acknowledged process-event replay remained durable"
 
@@ -4031,6 +4753,30 @@ test_procevent_unacknowledged_result_redrains_until_handled() {
   after=$(awk 'END { print NR + 0 }' "$state/.wake-queue" 2>/dev/null || echo 0)
   [ "$after" = "$before" ] || fail "a handled result was announced again ($before -> $after queued records)"
   pass "an unacknowledged process-event result re-drains until handling is acknowledged"
+}
+
+test_procevent_handled_duplicates_stay_quiet() {
+  local dir state out pid n
+  dir=$(make_case procevent-handled-duplicates); state="$dir/state"; out="$dir/watch.out"
+  mkdir -p "$state/procevent-inbox"
+  printf 'session:\n  status: feedback\n' > "$state/procevent-inbox/fixture-src.392.result"
+  printf 'lavish\n' > "$state/procevent-inbox/fixture-src.392.adapter"
+  # Rows retained from before the enqueue guard, with no watcher seen marker.
+  for n in 1 2 3 4 5; do
+    printf '1\t%s\tcheck\tprocevent:fixture-src:392\tcheck: procevent lavish fixture-src 392\n' "$n"
+  done > "$state/.wake-queue"
+  pe_case "$dir" handled fixture-src 392 >/dev/null || fail "could not acknowledge the old result"
+  procevent_watch_bg "$dir" "$out"; pid=$!
+  if ! wait_poll_cycle "$state" "$pid"; then
+    reap "$pid"
+    fail "the handled generation woke the watcher: $(cat "$out")"
+  fi
+  append_wake "$state" check "procevent:fixture-src:393" "check: procevent lavish fixture-src 393" ||
+    { reap "$pid"; fail 'cannot queue the next generation'; }
+  wait_for_exit "$pid" 600 || fail "the watcher missed the next process-event generation"
+  assert_contains "$(cat "$out")" 'procevent:fixture-src:393' 'the next generation was not presented'
+  assert_not_contains "$(cat "$out")" 'procevent:fixture-src:392' 'a handled generation returned with the newer one'
+  pass 'five legacy rows for a handled generation stay quiet while its successor wakes the watcher'
 }
 
 test_procevent_marker_keys_are_injective() {
@@ -4079,6 +4825,23 @@ surface_once() {  # <dir> <out> [limit-ticks]: run one watcher to its wake, retu
   procevent_watch_bg "$dir" "$out"
   pid=$!
   wait_for_exit "$pid" "$limit"
+}
+
+test_procevent_remote_handled_row_stays_quiet() {
+  local dir state out
+  dir=$(make_case procevent-remote-receipt); state="$dir/state"; out="$dir/watch.out"
+  mkdir -p "$state/procevent-inbox"
+  : > "$state/procevent-inbox/remote-reply-fixture.1.result"
+  printf 'remote-reply\n' > "$state/procevent-inbox/remote-reply-fixture.1.adapter"
+  pe_case "$dir" handled remote-reply-fixture 1 >/dev/null \
+    || fail "could not acknowledge the earlier capture"
+  append_wake "$state" check procevent:remote-reply-fixture:1 "check: procevent remote-reply remote-reply-fixture 1"
+  append_wake "$state" check procevent:remote-reply-fixture:2 "check: procevent remote-reply remote-reply-fixture 2"
+  surface_once "$dir" "$out" 600 || fail "the pending remote result did not wake the watcher: $(cat "$out")"
+  assert_grep 'process-event result captured: procevent:remote-reply-fixture:2' "$out" \
+    "the watcher did not name the pending remote result"
+  assert_no_grep 'procevent:remote-reply-fixture:1' "$out" "the handled remote result woke the watcher"
+  pass "a queued remote reply with a handled receipt stays quiet"
 }
 
 test_procevent_headlines_classify_queue_keys() {
@@ -4252,7 +5015,11 @@ test_procevent_surface_crash_boundaries() {
   wait_for_exit "$pid" 600 || fail "a pre-marker crash was not replayable"
 
   dir=$(make_case procevent-after-marker); state="$dir/state"; out="$dir/watch.out"
+  mkdir -p "$state/procevent-inbox"
+  printf 'session:\n  status: feedback\n' > "$state/procevent-inbox/after-marker.1.result"
+  printf 'lavish\n' > "$state/procevent-inbox/after-marker.1.adapter"
   append_wake "$state" check "procevent:after-marker:1" "check: procevent fixture after-marker 1"
+  sequence=$(fm_test_single_wake_sequence "$state/.wake-queue") || fail "the fixture did not publish its result"
   install_marker_mv_fault "$dir"
   FM_MARKER_MV_MODE=kill-after procevent_watch_bg "$dir" "$out"; pid=$!
   wait_for_exit "$pid" 600
@@ -4261,21 +5028,21 @@ test_procevent_surface_crash_boundaries() {
   grep -F "procevent:after-marker:1" "$out" >/dev/null || fail "the post-marker crash lost actionable output"
   marker=$(find "$state" -maxdepth 1 -name '.seen-procevent-*' -type f | head -1)
   [ -n "$marker" ] || fail "the post-marker crash did not reach marker commit"
-  : > "$out.replay"
+  prepare_interrupted_procevent_retry "$dir" "$marker"
   procevent_watch_bg "$dir" "$out.replay"; pid=$!
   wait_for_exit "$pid" 600 \
     || fail "an unacknowledged delivered record was not re-surfaced on re-arm: $(cat "$out.replay")"
-  grep -F 'check: rearm-resurface' "$out.replay" >/dev/null \
-    || fail "the successor did not recover the delivered-but-unacknowledged record: $(cat "$out.replay")"
+  grep -F 'procevent:after-marker:1' "$out.replay" >/dev/null \
+    || fail "the successor did not announce the delivered-but-unacknowledged result: $(cat "$out.replay")"
   replay_err="$out.replay.err"
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out.replay.drain" 2> "$replay_err" \
     || fail "post-marker successor drain failed"
   grep "$(printf '\tcheck\t')" "$out.replay.drain" | grep -F 'procevent fixture after-marker 1' >/dev/null \
     || fail "post-marker successor did not re-drain the durable record"
-  sequence=$(fm_test_single_wake_sequence "$out.replay.drain")
+  [ "$(fm_test_single_wake_sequence "$out.replay.drain")" = "$sequence" ] \
+    || fail "post-marker replay changed the unacknowledged row"
   generation=$(fm_test_wake_generation "$replay_err")
-  [ -n "$sequence" ] && [ -n "$generation" ] \
-    || fail "post-marker replay omitted its post-handling acknowledgement boundary"
+  [ -n "$generation" ] || fail "post-marker replay omitted its acknowledgement boundary"
   FM_STATE_OVERRIDE="$state" "$DRAIN" --ack "$sequence" --recovery-generation "$generation" \
     || fail "post-marker replay acknowledgement failed"
   [ ! -s "$state/.wake-queue" ] || fail "post-marker acknowledgement left the durable record queued"
@@ -4351,7 +5118,7 @@ test_heartbeat_backstop_surfaces_a_masked_status() {
   PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=1 "$WATCH" > "$out" &
   pid=$!
-  wait_for_exit "$pid" 600 \
+  wait_for_due_delivery "$state" "$pid" 600 \
     || fail "heartbeat backstop missed a decision hidden behind a later working: line"
   grep -Fx "heartbeat" "$out" >/dev/null || fail "backstop did not exit with a heartbeat wake"
   [ "$(status_presentation_marker_offset "$state/.hb-surfaced-miss" "$state/miss.status")" = \
@@ -4373,7 +5140,7 @@ test_heartbeat_backstop_surfaces_unsurfaced_status() {
   PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=1 "$WATCH" > "$out" &
   pid=$!
-  wait_for_exit "$pid" 600 || fail "heartbeat backstop did not surface an unsurfaced captain-relevant status"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "heartbeat backstop did not surface an unsurfaced captain-relevant status"
   grep -Fx "heartbeat" "$out" >/dev/null || fail "backstop did not exit with a heartbeat wake"
   [ "$(status_presentation_marker_offset "$state/.hb-surfaced-miss" "$state/miss.status")" = \
     "$(size_of "$state/miss.status")" ] \
@@ -4427,7 +5194,7 @@ test_afk_signal_records_heartbeat_endpoint() {
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_for_exit "$pid" 600 || fail "afk watcher did not hand the actionable signal to the daemon"
+  wait_for_due_delivery "$state" "$pid" 600 || fail "afk watcher did not hand the actionable signal to the daemon"
   [ "$(status_presentation_marker_offset "$state/.hb-surfaced-task" "$status_file")" = \
     "$(size_of "$status_file")" ] \
     || fail "afk signal did not record the endpoint handed to the daemon"
@@ -4492,12 +5259,12 @@ test_captain_held_never_rechecked_while_away_record_exists() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid" || ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid" || ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "watcher rechecked a captain-held item while the away-posture record exists: $(cat "$out")"
   fi
   [ ! -s "$out" ] || fail "a captain-held recheck was printed while the away-posture record exists"
   [ ! -s "$state/.wake-queue" ] || fail "a captain-held recheck was queued while the away-posture record exists"
-  [ ! -e "$state/.paused-resurfaced-$key" ] || fail "the recheck throttle was armed for an item that must never be rechecked"
+  [ ! -e "$state/.paused-resurfaced-$key" ] || fail "the recheck throttle was armed for an item that must never be rechecked: triage=$(cat "$state/.watch-triage.log" 2>/dev/null)"
   grep -F 'never rechecked while the away-posture record exists' "$state/.watch-triage.log" >/dev/null \
     || fail "the silent absorb did not name the away-posture rule in the triage log"
   reap "$pid"
@@ -4505,12 +5272,15 @@ test_captain_held_never_rechecked_while_away_record_exists() {
   # Phase B: archiving the record (the return) restores the bounded recheck.
   archive_away_record "$state"
   : > "$out"
+  printf '%s\n' "$(( $(date +%s) - 3600 ))" > "$state/.last-info-summary"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || { reap "$pid"; fail "archiving the away-posture record did not restore the captain-held recheck"; }
-  grep -F "awaiting the captain" "$out" >/dev/null || fail "the restored recheck did not name the captain: $(cat "$out")"
+  grep -F 'check: informational summary:' "$out" >/dev/null || fail "the restored recheck was not summarized: $(cat "$out")"
+  grep -F 'captain-held [key=route]: tracked by task-decision-route' "$state/.watch-triage.log" >/dev/null \
+    || fail "the restored recheck did not identify the held decision in its detail"
   unset FM_FAKE_CREW_STATE
   pass "a captain-held item is never rechecked while the away-posture record exists, and the recheck returns once the record is archived"
 }
@@ -4546,7 +5316,7 @@ test_live_captain_held_first_sight_silenced_by_away_record() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid" || ! wait_poll_cycle "$state" "$pid" || ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid" || ! wait_pane_observation "$state" "$pid" || ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a live captain-held pane surfaced on first sight while the away-posture record exists: $(cat "$out")"
   fi
   [ ! -s "$state/.wake-queue" ] || fail "a live captain-held pane was queued while the away-posture record exists"
@@ -4587,21 +5357,158 @@ test_afk_one_shot_never_hands_off_captain_held_under_away_record() {
   date '+%s' > "$state/.afk"
   write_away_record "$state"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
-    FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+    FM_FAKE_TMUX_CURRENT_COMMAND=claude \
     FM_STATE_OVERRIDE="$state" FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid" || ! wait_poll_cycle "$state" "$pid" || ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid" || ! wait_pane_observation "$state" "$pid" || ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "the daemon-owned one-shot handed off a captain-held pane while the away-posture record exists: $(cat "$out")"
   fi
   [ ! -s "$state/.wake-queue" ] || fail "the daemon-owned one-shot queued a captain-held pane while the away-posture record exists"
-  [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$(hash_text 'idle awaiting the captain')" ] \
-    || fail "the silenced one-shot did not advance the stale suppressor to the pane hash"
+  [ ! -e "$state/.paused-resurfaced-$key" ] \
+    || fail "the silenced one-shot armed a captain-held recheck"
   reap "$pid"
   pass "the daemon-owned one-shot never hands off a captain-held pane while the away-posture record exists"
 }
 
 # --- declared waits are condition-aware: `until <UTC ISO 8601>` --------------
+test_slow_pause_resume_keeps_polling() (
+  local mode dir state script start elapsed watcher='' release result pattern
+  mode=${1:-send}
+  dir=$(bg_job_paused_case "slow-pause-$mode" 'paused [at=100]: until 2000-01-01T00:00Z')
+  state="$dir/state"
+  touch "$state/.last-check" "$state/.last-heartbeat"
+  mkdir -p "$dir/bin"
+  ln -s "$ROOT"/bin/* "$dir/bin/"
+  if [ -n "${FM_TEST_WATCH_OVERRIDE:-}" ]; then
+    ln -sfn "$FM_TEST_WATCH_OVERRIDE" "$dir/bin/fm-watch.sh"
+  fi
+  # Exercise pause routing with a stable admission verdict independent of host load.
+  rm -- "$dir/bin/fm-inactive-reconcile.sh" "$dir/bin/fm-tasks-axi.sh" "$dir/bin/fm-capacity.sh"
+  cat > "$dir/bin/fm-capacity.sh" <<'SH'
+#!/usr/bin/env bash
+[ "$1" = --admit ] && [ "$2" = --task-brief ]
+SH
+  cat > "$dir/bin/fm-inactive-reconcile.sh" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+  cat > "$dir/bin/fm-tasks-axi.sh" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  'list --state held --fields hold_kind --limit 1000000') printf 'tasks[0]{id,state,kind,repo,title,hold_kind}:\n' ;;
+  'work continuations --poll') printf '{"tasks":[],"primary_tasks":[]}\n' ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$dir/bin/fm-inactive-reconcile.sh" "$dir/bin/fm-tasks-axi.sh" "$dir/bin/fm-capacity.sh"
+  printf 'window=test:fm-parked\npark_phase=parked\n' > "$state/parked.parked"
+  script=fm-send.sh
+  case "$mode" in
+    retry)
+      script=fm-control.sh
+      printf 100 > "$state/.pause-notice-parked"
+      touch -t 202001010000 "$state/.pause-notice-parked"
+      ;;
+    general)
+      script=fm-control.sh
+      printf 'park_cause=general-pause\n' >> "$state/parked.parked"
+      printf 'working [at=100]: interrupted work\n' > "$state/parked.status"
+      printf '%s' "$(seen_sig "$state/parked.status")" > "$state/.seen-parked_status"
+      ;;
+  esac
+  rm -- "$dir/bin/$script"
+  cat > "$dir/bin/$script" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_HOME/attempts"
+for ((i=0; i<600; i++)); do
+  [ ! -e "$FM_HOME/release" ] || break
+  sleep 0.1
+done
+: > "$FM_HOME/operation-returned"
+if [ -e "$FM_HOME/permit" ]; then
+  rm -f -- "$FM_STATE_OVERRIDE/parked.parked"
+  exit 0
+fi
+printf 'specific launch refusal\n' >&2
+exit 1
+SH
+  chmod +x "$dir/bin/$script"
+  release="$dir/release"
+  trap 'touch "$release"; if [ -n "$watcher" ]; then reap "$watcher"; fi' EXIT
+  start_watch() {
+    PATH="$dir/fakebin:$PATH" FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data" \
+      FM_STATE_OVERRIDE="$state" FM_WATCH_HANDLING_SUCCESSOR=1 FM_TASK_INBOX_GRACE_SECS=60 \
+      FM_FAKE_TMUX_WINDOW=test:fm-parked FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+      FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh" \
+      FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+      "$dir/bin/fm-watch.sh" >> "$dir/watch.out" 2>&1 &
+    watcher=$!
+  }
+  clock_ms() { python3 -c 'import time; print(time.monotonic_ns() // 1000000)'; }
+  start_watch
+  for _ in {1..200}; do [ ! -s "$dir/attempts" ] || break; sleep 0.1; done
+  [ -s "$dir/attempts" ] || fail "$mode: no resume operation started: $(cat "$dir/watch.out")"
+  start=$(clock_ms)
+  if ! wait_poll_cycle "$state" "$watcher"; then
+    elapsed=$(($(clock_ms) - start))
+    [ ! -e "$dir/operation-returned" ] || fail "$mode: operation ended without a completed watcher poll"
+    fail "$mode: watcher poll still incomplete after $elapsed ms with the operation active: $(cat "$dir/watch.out")"
+  fi
+  elapsed=$(($(clock_ms) - start))
+  printf '%s: dispatch poll %s ms\n' "$mode" "$elapsed"
+  [ ! -e "$dir/operation-returned" ] || fail "$mode: the watcher waited for the slow operation"
+  reap "$watcher"; watcher=
+  start_watch
+  wait_poll_cycle "$state" "$watcher" || fail "$mode: replacement watcher did not finish its poll"
+  [ ! -e "$dir/operation-returned" ] || fail "$mode: original operation ended before the replacement poll"
+  [ "$(wc -l < "$dir/attempts")" -eq 1 ] || fail "$mode: replacement watcher duplicated the in-flight operation"
+  touch "$release"
+  case "$mode" in
+    send) result="$state/.pause-notice-parked"; pattern='^pending:100$' ;;
+    retry) result="$state/owned-waits/resume/parked"; pattern='specific launch refusal' ;;
+    general) result="$state/.pause-resume-failed-parked"; pattern='^$' ;;
+  esac
+  for _ in {1..100}; do
+    if [ "$mode" = general ]; then
+      [ ! -f "$result" ] || break
+    elif grep -Eq "$pattern" "$result" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$mode" = general ]; then
+    [ -f "$result" ] || fail 'general pause failure was lost across watcher restart'
+  else
+    grep -Eq "$pattern" "$result" || fail "$mode: failure was lost across watcher restart"
+  fi
+  start=$(clock_ms)
+  wait_poll_cycle "$state" "$watcher" || fail "$mode: watcher did not finish its observation poll"
+  elapsed=$(($(clock_ms) - start))
+  printf '%s: observation poll %s ms\n' "$mode" "$elapsed"
+  [ "$(wc -l < "$dir/attempts")" -eq 1 ] || fail "$mode: retry ignored its grace period"
+  [ "$mode" = general ] || [ -f "$state/owned-waits/resume/parked" ] || fail "$mode: wait evidence was lost"
+  touch "$dir/permit"
+  if [ "$mode" = general ]; then
+    touch -t 202001010000 "$result"
+  else
+    touch -t 202001010000 "$state/.pause-notice-parked"
+  fi
+  for _ in {1..300}; do
+    if [ ! -f "$state/parked.parked" ] && { [ "$mode" = send ] || [ ! -e "$result" ]; }; then break; fi
+    sleep 0.1
+  done
+  [ ! -f "$state/parked.parked" ] || fail "$mode: expired retry did not resume the worker"
+  [ "$mode" = send ] || [ ! -e "$result" ] || fail "$mode: success did not clear the failed retry receipt"
+  pass "$mode: slow pause resumption allowed the watcher and its replacement to finish polls"
+)
+
+test_slow_pause_resume_dispatch() {
+  test_slow_pause_resume_keeps_polling send || return 1
+  test_slow_pause_resume_keeps_polling retry || return 1
+  test_slow_pause_resume_keeps_polling general
+}
+
 # A paused: line naming when the wait clears is rechecked at that time when it
 # falls within the flat cadence, but a distant or mistyped time cannot extend
 # the cadence, and a time that has passed is rechecked at once.
@@ -4715,35 +5622,640 @@ SH
   pass 'an expired pause reaches a busy worker or one waiting on high load'
 }
 
-test_parked_resume_failure_wakes_after_two_retries() {
+test_parked_resume_capacity_denial_is_bounded() {
   local dir state
   dir=$(make_case resume-failures); state="$dir/state"
   mkdir -p "$dir/scripts" "$dir/config"
   cat > "$dir/scripts/fm-control.sh" <<'SH'
 #!/usr/bin/env bash
-printf 'specific launch refusal\n' >&2
-exit 1
+cat "$FM_STATE_OVERRIDE/capacity-reason"
+exit 75
 SH
   chmod +x "$dir/scripts/fm-control.sh"
+  printf 'kind=scout\n' > "$state/parked.meta"
+  printf 'paused [at=100]: until 2000-01-01T00:00Z\n' > "$state/parked.status"
   printf 'park_phase=parked\n' > "$state/parked.parked"
   printf '100' > "$state/.pause-notice-parked"
-  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
+  printf 'defer memory kept for the owner\n' > "$state/capacity-reason"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_OWNED_WAIT_SECS=0 \
     bash -c '
-      . "$1/bin/fm-watch.sh"
+      . "$1"
       SCRIPT_DIR="$2/scripts"
       pause_backlog_hold() { return 1; }
       fm_task_inbox_grace_secs() { printf 0; }
-      fm_obligation_observe() { :; }
-      watch_event_append() { printf "%s\n" "$3" >> "$STATE/wakes"; }
       wake() { :; }
-      for i in 1 2; do
+      for i in 1 2 3; do
         paused_until_resume test:fm-parked parked "paused [at=100]: until 2000-01-01T00:00Z" || exit 1
-        if [ "$i" = 1 ] && [ -e "$STATE/wakes" ]; then exit 2; fi
+        wait "$!" || exit 1
+        owned_wait_pages || exit 1
+        if [ "$i" = 2 ]; then
+          [ "$(wc -l < "$FM_WAKE_QUEUE")" -eq 1 ] || exit 2
+          printf "defer governor sample unavailable\n" > "$STATE/capacity-reason"
+        fi
       done
-    ' _ "$ROOT" "$dir" || fail 'resume retries did not complete'
-  [ "$(wc -l < "$state/wakes")" -eq 1 ] || fail 'second retry did not wake exactly once'
-  grep -Fq 'specific launch refusal' "$state/wakes" || fail 'wake omitted the concrete failure'
-  pass 'two failed resume retries wake the primary with the cause'
+    ' _ "$ROOT/bin/fm-watch.sh" "$dir" || fail 'resume retries did not complete'
+  [ "$(wc -l < "$state/.wake-queue")" -eq 2 ] || fail 'resume did not page exactly once per cause'
+  grep -F 'FIRSTMATE FAULT' "$state/.wake-queue" | grep -Fq 'defer memory kept for the owner' ||
+    fail 'the original capacity verdict was lost'
+  grep -F 'FIRSTMATE FAULT' "$state/.wake-queue" | grep -Fq 'defer governor sample unavailable' ||
+    fail 'the changed capacity verdict was lost'
+  [ ! -f "$state/.obligation-pause-parked" ] || fail 'the retry also left a recurring obligation'
+  pass 'capacity-blocked timed resumption pages once for each cause without a recurring obligation'
+}
+
+test_worker_idle_episode_survives_reminders() {
+  local dir state
+  dir=$(make_case idle-episode); state="$dir/state"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1"
+    marker="$STATE/.worker-idle-task"
+    meta="$STATE/task.meta"
+    printf "spawn_gen=g1\nwindow=test:task\n" > "$meta"
+    touch -t 200001010000 "$marker"
+    legacy=$(stat_mtime "$marker") || exit 1
+    worker_idle_record "$marker" "$meta" 1800000000 || exit 2
+    [ "$(stat_mtime "$marker")" = "$legacy" ] || exit 3
+    touch "$marker"
+    worker_idle_record "$marker" "$meta" 1800000001 || exit 4
+    grep -Fxq "$legacy"$'"'"'\t'"'"'g1$'"'"'\t'"'"'test:task "$marker" || exit 5
+    printf "spawn_gen=g2\nwindow=test:task\n" > "$meta"
+    worker_idle_record "$marker" "$meta" 1800000002 || exit 6
+    grep -Fxq 1800000002$'"'"'\t'"'"'g2$'"'"'\t'"'"'test:task "$marker"
+  ' _ "$WATCH" || fail 'an idle reminder or relaunch corrupted the idle episode'
+  pass 'idle episode survives reminders and resets for a new launch'
+}
+
+test_codex_provider_failure_wakes_without_an_idle_or_status_record() {
+  local dir state
+  dir=$(make_case codex-provider-failure)
+  state="$dir/state"
+  printf 'kind=scout\nbackend=tmux\nharness=codex\nwindow=test:fm-probe\nbusy_gen=g1\n' > "$state/probe.meta"
+  printf 'g1\n' > "$state/probe.busy-gen"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
+    bash -c '
+      . "$1"
+      fm_busy_classify_meta() {
+        printf "unknown codex-runtime"
+        if [ "${5:-}" = observe ]; then
+          printf "\tg1:thread:%s\tcyber_policy\tProvider rejected the request" "$turn"
+        fi
+      }
+      wake() { :; }
+      turn=t1
+      worker_completion_tick && worker_completion_tick || exit 1
+      [ ! -e "$STATE/.worker-idle-probe" ] && [ ! -e "$STATE/probe.status" ] || exit 2
+      [ "$(grep -c "cyber_policy.*Provider rejected the request" "$STATE/.wake-queue")" = 1 ] || exit 3
+      printf "paused: [wait-job=build] the current build is running\n" > "$STATE/probe.status"
+      turn=t2
+      worker_completion_tick || exit 4
+      [ "$(grep -c "cyber_policy.*Provider rejected the request" "$STATE/.wake-queue")" = 2 ] || exit 5
+      [ -f "$STATE/.obligation-park-probe" ] || exit 6
+      rm -f -- "$STATE/.obligation-park-probe"
+      worker_report_turn_failure() { return 1; }
+      turn=t3
+      worker_completion_tick || exit 7
+      [ -f "$STATE/.obligation-park-probe" ] && [ ! -e "$STATE/probe.parked" ]
+    ' _ "$WATCH" || fail 'Codex provider failure did not reach the queue independently of idle and wait review'
+  pass 'Codex provider errors wake once per turn without replacing declared waits or implying idle'
+}
+
+test_parked_resolution_needs_an_owner() (
+  local dir state
+  dir=$(make_case parked-resolution-owner)
+  state="$dir/state"
+  mkdir -p "$dir/data" "$dir/config" "$state/probe.inbox"
+  printf 'kind=scout\nbackend=tmux\nspawn_gen=launch1\n' >"$state/probe.meta"
+  printf 'resolved [at=1000]: one comparison finished\n' >"$state/probe.status"
+  printf 'park_phase=parked\nspawn_gen=launch1\npark_wait=resolved [at=1000]: one comparison finished\n' >"$state/probe.parked"
+  cat > "$dir/check.sh" <<'SH'
+. "$1"
+WORKER_COMPLETION_OWNER=$$
+WORKER_COMPLETION_OWNER_IDENTITY=
+worker_completion_owner_current() { :; }
+fm_backlog_meta_spawn_gen_optional() { FM_BACKLOG_META_SPAWN_GEN=launch1; }
+worker_review_herdr_pane() { :; }
+pause_backlog_hold() { return 1; }
+worker_completion_tick
+SH
+  observe_park() {
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data" \
+      bash "$dir/check.sh" "$WATCH" || fail 'parked-worker recovery pass failed'
+  }
+  printf '1000\nHold new work\n' >"$state/.pause-general"
+  printf 'park_cause=general-pause\npark_pause_epoch=1000\npark_jobs_stopped_epoch=1000\n' >>"$state/probe.parked"
+  observe_park
+  [ ! -e "$state/primary-actions/probe/review-park-launch1" ] || fail 'a deliberate pause requested recovery'
+  rm -f -- "$state/.pause-general"
+  printf 'park_cause=\n' >>"$state/probe.parked"
+  observe_park
+  [ -s "$state/primary-actions/probe/review-park-launch1" ] || fail 'the parked resolution has no next owner'
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" \
+    bash "$ROOT/bin/fm-primary-action.sh" resolve probe review-park-launch1 --evidence 'Duty recorded' || fail 'review could not settle'
+  touch "$state/probe.inbox/001.msg"
+  observe_park
+  [ ! -e "$state/primary-actions/probe/review-park-launch1" ] || fail 'a settled review was reopened'
+  [ "$(grep -c 'primary-action:probe:review-park-launch1' "$state/.wake-queue")" -eq 1 ] ||
+    fail 'the same parked launch asked for review twice'
+  [ -f "$state/probe.parked" ] && [ -f "$state/probe.meta" ] || fail 'review resumed the worker without authority'
+  printf 'spawn_gen=launch2\n' >>"$state/probe.meta"
+  printf 'spawn_gen=launch2\npark_cause=reviewed-idle\n' >>"$state/probe.parked"
+  sed 's/GEN=launch1/GEN=launch2/' "$dir/check.sh" >"$dir/next.sh"
+  mv "$dir/next.sh" "$dir/check.sh"
+  observe_park
+  [ ! -e "$state/primary-actions/probe/review-park-launch2" ] || fail 'a reviewed idle worker was reported as unowned'
+  pass 'a resolved step parked without a wait receives one primary action for its launch'
+)
+
+test_parked_action_reused_after_resolution() (
+  local dir state actions wait review
+  dir=$(make_case parked-old-action)
+  state="$dir/state"
+  actions="$state/primary-actions/probe"
+  mkdir -p "$dir/data" "$dir/config" "$actions" "$state/probe.inbox"
+  wait='paused [key=result] [at=2000]: waiting for the match [wait-action=match]'
+  review='review-stale-action-2000'
+  printf 'kind=ship\nbackend=tmux\nspawn_gen=launch1\n' > "$state/probe.meta"
+  printf '%s\n' "$wait" > "$state/probe.status"
+  printf 'park_phase=parked\nspawn_gen=launch1\npark_wait=%s\n' "$wait" > "$state/probe.parked"
+  cat > "$dir/check.sh" <<'SH'
+. "$1"
+pause_backlog_hold() { return 1; }
+pause_operation_start() { echo called >> "$FM_HOME/resumes"; }
+paused_until_resume w1 probe "$2"
+SH
+  scan_action() {
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data" \
+      bash "$dir/check.sh" "$WATCH" "$wait" || fail 'action wait scan failed'
+  }
+  printf '1800\tassigned-worker\tresult pending\n' > "$actions/.settled-match"
+  scan_action
+  printf '1900\tresolved\tverified evidence\n' > "$actions/.settled-match"
+  printf 'live action\n' > "$actions/match"
+  scan_action
+  rm -f -- "$actions/match"
+  printf '1000\nHold new work\n' > "$state/.pause-general"
+  scan_action
+  rm -f -- "$state/.pause-general"
+  printf 'spawn_gen=launch2\n' >> "$state/probe.meta"
+  scan_action
+  [ ! -e "$actions/$review" ] && [ ! -e "$dir/resumes" ] || fail 'a live, held or superseded wait triggered recovery'
+  printf 'spawn_gen=launch2\n' >> "$state/probe.parked"
+  scan_action
+  [ -s "$actions/$review" ] || fail 'a newer parked wait on an already closed action lost its owner'
+  assert_contains "$(cat "$actions/$review")" 'match' 'the primary cannot identify the earlier action'
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" \
+    bash "$ROOT/bin/fm-primary-action.sh" resolve probe "$review" --evidence 'Delivered the prior result' ||
+    fail 'cannot resolve the new review'
+  scan_action
+  [ ! -e "$actions/$review" ] && [ ! -e "$dir/resumes" ] || fail 'old evidence resumed a worker or reopened a settled review'
+  [ "$(grep -c "primary-action:probe:$review" "$state/.wake-queue")" -eq 1 ] || fail 'duplicate stale action notice'
+  printf '2001\tresolved\tnew evidence\n' > "$actions/.settled-match"
+  scan_action
+  [ -s "$dir/resumes" ] || fail 'a later resolution did not take the normal delivery path'
+  # A subsequent wait names a different prerequisite without ever opening
+  # it. The previous receipt is unrelated and cannot release this worker.
+  wait='paused [key=limit] [at=2010]: waiting for a decision [wait-action=platform]'
+  review='review-stale-action-2010'
+  printf '%s\n' "$wait" >> "$state/probe.status"
+  printf 'park_wait=%s\n' "$wait" >> "$state/probe.parked"
+  mkdir "$state/.primary-action-probe-platform.lock"
+  printf '%s\n' "$$" > "$state/.primary-action-probe-platform.lock/pid"
+  scan_action
+  [ ! -e "$actions/$review" ] || fail 'a writer publishing its action was treated as absent'
+  rm -f -- "$state/.primary-action-probe-platform.lock/pid"
+  rmdir "$state/.primary-action-probe-platform.lock"
+  scan_action
+  scan_action
+  [ -s "$actions/$review" ] || fail 'a parked action with no registered owner disappeared from supervision'
+  assert_contains "$(cat "$actions/$review")" 'platform' 'the missing action was not identified'
+  [ ! -e "$actions/platform" ] && [ ! -e "$actions/.settled-platform" ] || fail 'recovery invented an action or a result'
+  [ "$(wc -l < "$dir/resumes")" -eq 1 ] || fail 'an unregistered action caused an automatic resume'
+  [ "$(grep -c "primary-action:probe:$review" "$state/.wake-queue")" -eq 1 ] || fail 'an unregistered action caused repeat notices'
+  pass 'a parked wait without a current action gets one review without reusing or fabricating a receipt'
+)
+
+test_worker_completion_reuses_parked_visit() {
+  local dir state out
+  dir=$(make_case completion-parked-cache); state="$dir/state"
+  mkdir -p "$state/probe.inbox" "$state/probe.jobs"
+  printf 'kind=scout\nbackend=tmux\nspawn_gen=g1\n' > "$state/probe.meta"
+  printf 'park_phase=parked\nspawn_gen=g1\n' > "$state/probe.parked"
+  printf 'paused: until 2030-01-01T00:00Z\n' > "$state/probe.status"
+  printf '1893455900\n' > "$dir/now"
+  cat > "$dir/pass.sh" <<'SH'
+. "$1"
+WORKER_COMPLETION_OWNER=$$
+WORKER_COMPLETION_OWNER_IDENTITY=
+worker_completion_owner_current() { :; }
+fm_backlog_meta_spawn_gen_optional() { FM_BACKLOG_META_SPAWN_GEN=g1; }
+fm_epoch_seconds_to() { read -r "$1" < "$FM_HOME/now"; }
+worker_review_herdr_pane() {
+  printf 'visit\n' >> "$FM_HOME/visits"
+  if [ -f "$FM_HOME/sample-mode" ]; then
+    mkdir -p "$STATE/worker-inventory"
+    printf '%s\tg1\ttarget\t%s\tpaused\t-\n' "$(cat "$FM_HOME/now")" "$(cat "$FM_HOME/sample-mode")" > "$STATE/worker-inventory/$1"
+  fi
+}
+worker_wait_park() { printf 'stop\n' >> "$FM_HOME/stops"; }
+worker_completion_tick
+SH
+  run_pass() { FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" bash "$dir/pass.sh" "$WATCH"; }
+  run_pass || fail 'parked completion pass failed'
+  run_pass || fail 'parked completion pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 1 ] || fail 'unchanged parked worker was visited again'
+  printf 'message\n' > "$state/probe.inbox/001.msg"
+  run_pass || fail 'inbox pass failed'
+  printf '{"state":"done"}\n' > "$state/probe.jobs/job.json"
+  run_pass || fail 'job pass failed'
+  printf 'paused: until 2030-01-01T00:00Z changed\n' >> "$state/probe.status"
+  run_pass || fail 'status pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 4 ] || fail 'changed parked inputs were not visited'
+  printf '1893456000\n' > "$dir/now"
+  run_pass || fail 'deadline pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 5 ] || fail 'due parked deadline was skipped'
+  printf 'park_phase=stopping\nspawn_gen=g1\n' > "$state/probe.parked"
+  run_pass || fail 'stopping pass failed'
+  run_pass || fail 'stopping pass failed'
+  [ "$(wc -l < "$dir/stops")" -eq 2 ] || fail 'stopping park was not retried on the next pass'
+  printf 'kind=scout\nbackend=herdr\nspawn_gen=g1\nwindow=target\n' > "$state/probe.meta"
+  printf 'park_phase=parked\nspawn_gen=g1\n' > "$state/probe.parked"
+  printf 'paused: waiting\n' > "$state/probe.status"
+  printf 'unknown\n' > "$dir/sample-mode"
+  run_pass || fail 'unknown Herdr observation failed'
+  run_pass || fail 'unknown Herdr observation failed'
+  [ "$(wc -l < "$dir/visits")" -eq 9 ] || fail 'unknown Herdr observation was reused'
+  printf 'dead\n' > "$dir/sample-mode"
+  run_pass || fail 'confirmed Herdr observation failed'
+  run_pass || fail 'confirmed Herdr observation failed'
+  run_pass || fail 'confirmed Herdr observation failed'
+  [ "$(wc -l < "$dir/visits")" -eq 11 ] || fail 'confirmed Herdr observation was not reused'
+  printf 'paused: [wait-task=dependency] waiting\n' > "$state/probe.status"
+  printf 'working: fixture\n' > "$state/dependency.status"
+  mkdir -p "$dir/data"
+  : > "$dir/data/backlog.md"; : > "$dir/data/archive.md"
+  python3 "$ROOT/bin/fm-watch-inputs.py" backlog-config "$dir/data" > "$state/.watch-backlog-source"
+  printf '%s\n' "$dir/data/archive.md" >> "$state/.watch-backlog-source"
+  run_pass || fail 'dependency wait pass failed'
+  run_pass || fail 'dependency wait pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 12 ] || fail 'unchanged dependency was not reused'
+  printf 'done: fixture\n' >> "$state/dependency.status"
+  run_pass || fail 'changed dependency pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 13 ] || fail 'changed dependency was not visited'
+  printf 'paused: [wait-pid=123] waiting\n' > "$state/probe.status"
+  run_pass || fail 'process wait pass failed'
+  run_pass || fail 'process wait pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 15 ] || fail 'process wait without a stable identity was reused'
+  mkdir -p "$state/primary-actions/probe"
+  printf 'paused: [wait-action=review] waiting\n' > "$state/probe.status"
+  printf 'open\n' > "$state/primary-actions/probe/review"
+  run_pass || fail 'action wait pass failed'
+  run_pass || fail 'action wait pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 16 ] || fail 'unchanged action wait was not reused'
+  printf 'resolved\n' > "$state/primary-actions/probe/review"
+  run_pass || fail 'changed action pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 17 ] || fail 'changed action wait was not visited'
+  printf 'paused: [wait-pid=123] old wait\nresolved: finished\npaused: ordinary wait\n' > "$state/probe.status"
+  run_pass || fail 'historical process wait pass failed'
+  run_pass || fail 'historical process wait pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 18 ] || fail 'resolved process wait prevented reuse'
+  printf 'paused [key=live]: [wait-pid=123] waiting\nresolved [key=other]: unrelated\n' > "$state/probe.status"
+  run_pass || fail 'keyed process wait pass failed'
+  run_pass || fail 'keyed process wait pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 20 ] || fail 'unresolved keyed process wait was reused'
+  printf 'paused: load1 < 2 old wait\nresolved: finished\npaused: ordinary wait\n' > "$state/probe.status"
+  run_pass || fail 'historical load wait pass failed'
+  run_pass || fail 'historical load wait pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 21 ] || fail 'resolved load wait prevented reuse'
+  printf 'paused: load1 < 2 waiting\n' > "$state/probe.status"
+  run_pass || fail 'active load wait pass failed'
+  run_pass || fail 'active load wait pass failed'
+  [ "$(wc -l < "$dir/visits")" -eq 23 ] || fail 'active load wait was reused'
+  pass 'parked completion visits are reused across processes and invalidated by changed inputs and deadlines'
+}
+
+if [ "${FM_TEST_ONLY:-}" = codex-provider-failure ]; then
+  test_codex_provider_failure_wakes_without_an_idle_or_status_record
+  exit $?
+fi
+
+test_worker_completion_pass_rests_without_record_changes() {
+  local dir state out
+  dir=$(make_case completion-rest); state="$dir/state"
+  printf 'kind=ship\n' > "$state/w.meta"
+  printf 'working: fixture\n' > "$state/w.status"
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_WORKER_COMPLETION_REST_SECS=30 bash -c '
+    . "$1/bin/fm-watch.sh"
+    mark="$STATE/.watch-worker-completion.done"
+    old() { touch -t 202001010000 "$@"; }
+    expect() {  # <0|1> <case>
+      rc=0; worker_completion_rested || rc=1
+      [ "$rc" = "$1" ] || { printf "%s\n" "$2"; exit 1; }
+    }
+    expect 0 "a first pass waited for a previous one"
+    old "$STATE/w.meta" "$STATE/w.status"
+    now=$(date +%s)
+    printf "%s 5\n" "$now" > "$mark"
+    expect 1 "a pass ran again at once with no worker record changed"
+    printf "%s 5\n" "$((now - 31))" > "$mark"
+    expect 0 "a pass waited past its rest"
+    printf "%s 40\n" "$((now - 31))" > "$mark"
+    expect 1 "a slow pass rested less than it ran"
+    printf "%s 5\n" "$now" > "$mark"
+    old "$mark"
+    printf "done: fixture\n" > "$STATE/w.status"
+    expect 0 "a changed worker status waited for the rest"
+    mkdir -p "$STATE/w.inbox" "$STATE/w.jobs"
+    old "$STATE/w.meta" "$STATE/w.status" "$STATE/w.inbox" "$STATE/w.jobs"
+    printf "%s 5\n" "$now" > "$mark"; old "$mark"
+    printf "message\n" > "$STATE/w.inbox/001.msg"
+    expect 0 "a new inbox message waited for the rest"
+    old "$STATE/w.inbox" "$STATE/w.inbox/001.msg"
+    printf "%s 5\n" "$now" > "$mark"; old "$mark"
+    printf "{}\n" > "$STATE/w.jobs/job.json"
+    expect 0 "a changed job waited for the rest"
+    old "$STATE/w.jobs" "$STATE/w.jobs/job.json"
+    printf "%s 5\n" "$now" > "$mark"
+    printf "w\tsignature\t%s\t%s\t0\t0\t0\n" "$((now - 1))" "$((now - 1))" > "$STATE/.watch-scan-completion"
+    expect 0 "a due completion deadline waited for the rest"
+    printf "garbage\n" > "$mark"
+    expect 0 "an unreadable mark held the pass back"
+  ' _ "$ROOT" 2>&1) || fail "completion rest: $out"
+  pass 'the completion pass rests unless a worker record changed'
+}
+
+# Real incident (8 Dec): finished workers waited 21-31 minutes for their
+# panes to close while each pass took up to ten minutes in fixed order.
+test_worker_completion_visits_changed_workers_first() {
+  local dir state out
+  dir=$(make_case completion-order); state="$dir/state"
+  for w in a b c d; do printf 'kind=ship\n' > "$state/$w.meta"; printf 'working: fixture\n' > "$state/$w.status"; done
+  touch -t 202001010000 "$state"/*.meta "$state"/*.status
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1/bin/fm-watch.sh"
+    roster=("$STATE"/*.meta)
+    names() { local m r=""; for m in "${WORKER_COMPLETION_ORDER[@]}"; do m=${m##*/}; r="$r${m%.meta}"; done; printf "%s %s\n" "$r" "$WORKER_COMPLETION_CHANGED"; }
+    worker_completion_order 1; names
+    for w in a b c d; do worker_completion_visit_stamp "$w"; done
+    touch -t 202101010000 "$STATE"/worker-visited/*
+    worker_completion_order 1; names
+    printf "done: fixture\n" > "$STATE/d.status"
+    : > "$STATE/a.turn-ended"
+    worker_completion_order 1; names
+    # A pass cut short after visiting a still owes d its early visit.
+    worker_completion_visit_stamp a
+    worker_completion_order 1; names
+    rm -f "$STATE/c.meta"
+    worker_completion_order 1; [ ! -e "$STATE/worker-visited/c" ] || echo "stale visit stamp kept"
+  ' _ "$ROOT" 2>&1) || fail "completion order: $out"
+  [ "$out" = $'bcda 4\nbcda 0\ndabc 2\ndbca 1' ] || fail "changed workers were not visited first, each once: $out"
+  pass 'the completion pass visits first the workers changed since their own last visit, even after a cut pass, then resumes its rotation'
+}
+
+# Real incident (10 Dec): a finished worker kept its pane over an hour. Its
+# close was deferred because the watcher that started it ended its cycle
+# meanwhile, and each later pass reached the worker only after a whole
+# rotation, again late in a short cycle.
+test_deferred_close_is_retried_first() {
+  local dir state out
+  dir=$(make_case deferred-close-first); state="$dir/state"
+  mkdir -p "$dir/bin" "$state/worker-visited"
+  for w in a b; do
+    printf 'kind=scout\nspawn_gen=g1\n' > "$state/$w.meta"
+    printf 'done: fixture\n' > "$state/$w.status"
+    printf '1\n' > "$state/worker-visited/$w"
+  done
+  touch -t 202001010000 "$state"/*.meta "$state"/*.status
+  touch -t 202101010000 "$state"/worker-visited/*
+  cat > "$dir/bin/bash" <<'SH'
+#!/bin/bash
+case "$1" in
+  */fm-teardown.sh)
+    printf '%s ' "$2" >> "$FM_HOME/closes"
+    if [ "$2" = a ] && [ -e "$FM_HOME/cut-once" ]; then rm -f "$FM_HOME/owner-current" "$FM_HOME/cut-once"; fi
+    exit 75
+    ;;
+  */fm-lavish-watch.sh) exit 0 ;;
+esac
+exec "$FM_TEST_REAL_BASH" "$@"
+SH
+  chmod +x "$dir/bin/bash"
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_TEST_REAL_BASH="$(command -v bash)" bash -c '
+    . "$1/bin/fm-watch.sh"
+    export PATH="$FM_HOME/bin:$PATH"
+    WORKER_COMPLETION_OWNER=$$
+    WORKER_COMPLETION_OWNER_IDENTITY=
+    worker_completion_owner_current() { [ -e "$FM_HOME/owner-current" ]; }
+    fm_backlog_meta_spawn_gen_optional() { FM_BACKLOG_META_SPAWN_GEN=g1; }
+    fm_busy_classify_meta() { printf "idle fixture\n"; }
+    : > "$FM_HOME/owner-current"; : > "$FM_HOME/cut-once"
+    worker_completion_tick || exit 1
+    : > "$FM_HOME/owner-current"
+    worker_completion_tick || exit 1
+    cat "$FM_HOME/closes"
+  ' _ "$ROOT" 2>&1) || fail "deferred close: $out"
+  [ "$out" = 'a a b ' ] || fail "a close deferred by the end of its watcher was not retried first: $out"
+  pass 'a close deferred because its watcher ended is retried first by the next watcher'
+}
+
+test_worker_completion_does_not_wait_for_park() {
+  local dir state out
+  dir=$(make_case slow-worker-park); state="$dir/state"
+  mkdir -p "$dir/bin"
+  printf 'kind=ship\nspawn_gen=g1\n' > "$state/a.meta"
+  printf 'paused [at=100]: until 2099-01-01T00:00Z\n' > "$state/a.status"
+  printf 'spawn_gen=g1\npark_phase=stopping\n' > "$state/a.parked"
+  printf 'kind=other\nspawn_gen=g2\n' > "$state/b.meta"
+  cat > "$dir/bin/bash" <<'SH'
+#!/bin/bash
+case "$1:$2:$3:$4" in
+  */fm-control.sh:a:park:--when-idle)
+    printf 'started\n' >> "$FM_HOME/park-starts"
+    for ((i=0; i<600; i++)); do
+      [ ! -e "$FM_HOME/release-park" ] || break
+      /bin/sleep .1
+    done
+    [ -e "$FM_HOME/release-park" ] || exit 1
+    : > "$FM_HOME/park-finished"
+    printf "park_phase=parked\n" >> "$FM_STATE_OVERRIDE/a.parked"
+    exit 0
+    ;;
+esac
+exec "$FM_TEST_REAL_BASH" "$@"
+SH
+  cat > "$dir/bin/timeout" <<'SH'
+#!/bin/bash
+# Use the portable watchdog, shortening only the controller's old deadline.
+. "$FM_TEST_TIMEOUT_LIB"
+FM_TIMEOUT_GRACE=$2
+budget=$3
+if [ "${10:-}:${11:-}:${12:-}" = "$FM_TEST_CONTROL:a:park" ]; then budget=1; fi
+shift 3
+fm_run_bash_timeout "$budget" "$@"
+SH
+  chmod +x "$dir/bin/bash" "$dir/bin/timeout"
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_TEST_REAL_BASH="$(command -v bash)" bash -c '
+    . "$1/bin/fm-watch.sh"
+    export PATH="$FM_HOME/bin:$PATH"
+    WORKER_COMPLETION_OWNER=$$
+    WORKER_COMPLETION_OWNER_IDENTITY=
+    worker_completion_owner_current() { :; }
+    unset FM_TIMEOUT_ACTIVE_RESULT FM_TIMEOUT_MECHANISM_OVERRIDE
+    export FM_TIMEOUT_GRACE=1 FM_TEST_TIMEOUT_LIB="$1/bin/fm-timeout-lib.sh" FM_TEST_CONTROL="$1/bin/fm-control.sh"
+    worker_completion_tick || exit 1
+    for ((i=0; i<200; i++)); do
+      [ ! -s "$FM_HOME/park-starts" ] || break
+      /bin/sleep .1
+    done
+    if [ -s "$FM_HOME/park-starts" ] && [ ! -f "$FM_HOME/park-finished" ] &&
+       [ -f "$STATE/worker-visited/b" ]; then
+      worker_completion_tick || exit 1
+      result=0
+      if [ "$(wc -l < "$FM_HOME/park-starts")" -ne 1 ]; then
+        printf "%s\n" "one worker acquired multiple park owners"
+        result=1
+      fi
+    else
+      for marker in "$FM_HOME/park-starts" "$FM_HOME/park-finished" "$STATE/worker-visited/b"; do
+        if [ -e "$marker" ]; then printf "%s exists\n" "$marker"; else printf "%s missing\n" "$marker"; fi
+      done
+      if [ -f "$TRIAGE_LOG" ]; then cat "$TRIAGE_LOG"; fi
+      result=1
+    fi
+    /bin/sleep 3
+    : > "$FM_HOME/release-park"
+    wait
+    if [ ! -f "$FM_HOME/park-finished" ] || ! fm_task_parking_confirmed "$STATE/a.parked"; then
+      printf "%s\n" "the controller did not finish its saved park after the former deadline"
+      result=1
+    fi
+    # A later pass adopts an interrupted stop even if its declared job has
+    # finished and a response was saved in the meantime.
+    printf "spawn_gen=g1\npark_phase=stopping\n" > "$STATE/a.parked"
+    printf "paused [at=100] [wait-job=build]: waiting for build\n" > "$STATE/a.status"
+    mkdir -p "$STATE/a.jobs" "$STATE/a.inbox"
+    printf "{\"state\":\"done\"}\n" > "$STATE/a.jobs/build.json"
+    printf "pending response\n" > "$STATE/a.inbox/001.msg"
+    worker_completion_tick || exit 1
+    wait
+    if ! fm_task_parking_confirmed "$STATE/a.parked" || [ ! -f "$STATE/a.inbox/001.msg" ]; then
+      printf "%s\n" "the sweep did not recover a stopping worker after its wait changed"
+      result=1
+    fi
+    exit "$result"
+  ' _ "$ROOT" 2>&1) || fail "later worker did not get a fresh observation during the slow park: $out"
+  pass 'an ongoing automatic park leaves later workers observable and finishes past the former deadline'
+}
+
+# Real incident (8 Dec): with about 60 parked workers, the pass asked Herdr
+# about each one's long-gone pane every time, some 20 s per pass.
+test_parked_pane_absence_is_not_asked_again() {
+  local dir state out
+  dir=$(make_case parked-absence); state="$dir/state"
+  printf 'kind=ship\nbackend=tmux\nbackend=herdr\nremote_host=old\nremote_host=\nspawn_gen=g1\n' > "$state/w.meta"
+  printf 'spawn_gen=g1\npark_phase=parked\n' > "$state/w.parked"
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1/bin/fm-watch.sh"
+    worker_completion_owner_current() { :; }
+    fm_backlog_meta_spawn_gen_optional() { FM_BACKLOG_META_SPAWN_GEN=g1; }
+    fm_backend_source() { :; }
+    fm_backend_herdr_target_observable() { :; }
+    fm_backend_validate_task_endpoint() { printf x >> "$STATE/asked"; FM_BACKEND_VALIDATED_TARGET=default:w9:p2; FM_BACKEND_HERDR_SESSION=default; FM_BACKEND_HERDR_PANE=w9:p2; }
+    fm_backend_herdr_worker_pane_sample() { printf "%s\t%s\n" "$FM_TEST_PRESENCE" "${FM_TEST_TERMINAL:--}"; }
+    mkdir() {
+      if [ "${2:-}" = "$STATE/worker-inventory" ]; then printf x >> "$STATE/inventory-mkdir"; fi
+      command mkdir "$@"
+    }
+    receipt="$STATE/worker-inventory/w"
+    [ ! -e "${receipt%/*}" ] || exit 1
+    FM_TEST_PRESENCE=present FM_TEST_TERMINAL=tty-first worker_review_herdr_pane w "$STATE/w.meta" g1 paused || exit 1
+    IFS=$'"'"'\t'"'"' read -r stamp generation target presence current terminal < "$receipt" || exit 1
+    [ "$stamp" -gt 1 ] && [ "$generation:$target:$presence:$current:$terminal" = "g1:default:w9:p2:present:paused:tty-first" ] || {
+      echo "the first observation did not create a dated receipt for its terminal"
+      exit 1
+    }
+    printf "1\tg1\tdefault:w9:p2\tpresent\tpaused\ttty-first\n" > "$receipt"
+    FM_TEST_PRESENCE=dead worker_review_herdr_pane w "$STATE/w.meta" g1 paused || exit 1
+    FM_TEST_PRESENCE=present worker_review_herdr_pane w "$STATE/w.meta" g1 paused || exit 1
+    IFS=$'"'"'\t'"'"' read -r stamp generation target presence current terminal < "$receipt" || exit 1
+    [ "$stamp" -gt 1 ] && [ "$generation:$target:$presence:$current:$terminal" = "g1:default:w9:p2:dead:paused:tty-first" ] || {
+      echo "the cached absence did not refresh the existing receipt and preserve its terminal"
+      exit 1
+    }
+    printf "%s %s\n" "$(cat "$STATE/asked")" "$(cut -f2-4 "$receipt")"
+    rm -f "$STATE/w.parked"
+    FM_TEST_PRESENCE=present FM_TEST_TERMINAL=tty-next worker_review_herdr_pane w "$STATE/w.meta" g1 working || exit 1
+    printf "%s\n" "$(cat "$STATE/asked")"
+    IFS=$'"'"'\t'"'"' read -r stamp generation target presence current terminal < "$receipt" || exit 1
+    [ "$generation:$target:$presence:$current:$terminal" = "g1:default:w9:p2:reused:working:tty-first" ] || {
+      echo "a reused pane replaced the terminal bound to the original launch"
+      exit 1
+    }
+    fm_backend_validate_task_endpoint() { echo "an excluded endpoint was validated"; exit 1; }
+    for fields in "" "backend=tmux" "backend=unknown" "backend=herdr\nbackend=tmux" "backend=herdr\nremote_host=remote"; do
+      printf "%b\n" "$fields" > "$STATE/excluded.meta"
+      set -T
+      trap "if [ \"\$BASH_SUBSHELL\" -gt 0 ]; then printf x >> \"\$STATE/inventory-subshells\"; fi" DEBUG
+      worker_review_herdr_pane excluded "$STATE/excluded.meta" g1 paused || exit 1
+      trap - DEBUG
+      set +T
+      [ ! -e "$STATE/worker-inventory/excluded" ] || { echo "an excluded endpoint was inventoried"; exit 1; }
+    done
+    [ ! -s "$STATE/inventory-subshells" ] || { echo "excluded endpoints started inventory subshells"; exit 1; }
+    saved_receipt=$(cat "$receipt")
+    mv "${receipt%/*}" "$STATE/saved-inventory" && ln -s "$STATE/saved-inventory" "${receipt%/*}" || exit 1
+    fm_backend_validate_task_endpoint() { return 1; }
+    if FM_TEST_PRESENCE=present worker_review_herdr_pane w "$STATE/w.meta" g1 paused; then
+      echo "the observation accepted a symbolic inventory directory"
+      exit 1
+    fi
+    [ "$(cat "$STATE/saved-inventory/w")" = "$saved_receipt" ] || { echo "the symbolic directory receipt was changed"; exit 1; }
+    [ "$(cat "$STATE/inventory-mkdir")" = x ] || { echo "a receipt recreated the existing inventory directory"; exit 1; }
+  ' _ "$ROOT" 2>&1) || fail "parked absence: $out"
+  [ "$out" = $'xx g1\tdefault:w9:p2\tdead\nxxx' ] || fail "a gone pane of a parked launch was asked about again, or a live one was not: $out"
+  pass 'a parked launch whose pane was seen gone is not asked about again until it is no longer parked'
+  pass 'inventory skips legacy, non-Herdr and remote endpoints without subshells'
+  pass 'local Herdr observations reuse their inventory directory and refresh dated receipts for the original terminal'
+}
+
+test_superseded_park_receipt_is_retired() {
+  local dir state out
+  dir=$(make_case superseded-park); state="$dir/state"
+  mkdir -p "$dir/data"
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" bash -c '
+    . "$1/bin/fm-watch.sh"
+    receipt="$STATE/w.parked"
+    printf "spawn_gen=s-old\npark_phase=stopping\npark_phase=parked\n" > "$receipt"
+    ! worker_park_receipt_retire_superseded w s-old || { echo "the current launch lost its receipt"; exit 1; }
+    ! worker_park_receipt_retire_superseded w "" || { echo "an unknown launch retired a receipt"; exit 1; }
+    mkdir -p "$STATE/.control-w.lock" && printf "%s\n" "$$" > "$STATE/.control-w.lock/pid"
+    ! worker_park_receipt_retire_superseded w s-new || { echo "a running resume lost its receipt"; exit 1; }
+    rm -rf "$STATE/.control-w.lock"
+    worker_park_receipt_retire_superseded w s-new || { echo "an earlier launch kept its receipt"; exit 1; }
+    [ ! -e "$receipt" ] || { echo "the earlier receipt stayed in state"; exit 1; }
+    ls "$FM_DATA_OVERRIDE/w"/parked-superseded.* >/dev/null || { echo "the earlier receipt was not kept"; exit 1; }
+    printf "park_phase=parked\n" > "$receipt"
+    ! worker_park_receipt_retire_superseded w s-new || { echo "a receipt without a launch was retired"; exit 1; }
+  ' _ "$ROOT" 2>&1) || fail "superseded park receipt: $out"
+  pass "a park receipt from an earlier launch is retired unless a lifecycle step runs"
+}
+
+wait_for_completed_job_notice() {  # <state>
+  local state=$1 i=0
+  while [ "$i" -lt 600 ]; do
+    if grep -Fq 'Recheck the waiting condition and resume' "$state/parked.inbox/001.msg" 2>/dev/null; then
+      [ ! -e "$state/parked.inbox/002.msg" ]
+      return
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
 }
 
 test_completed_job_is_not_starved_by_a_later_wake() {
@@ -4758,7 +6270,7 @@ test_completed_job_is_not_starved_by_a_later_wake() {
   printf 'check: operational alarm\n' > "$state/budget-operational-progress.budget-alarm"
   parked_watch_round "$state" "$dir/fakebin" "$dir/watch.out" "$dir/pane.txt" test:fm-parked exit \
     || fail "the operational alarm was not surfaced"
-  [ -f "$state/parked.inbox/001.msg" ] || fail "later wake starved the completed job notice"
+  wait_for_completed_job_notice "$state" || fail "later wake starved the completed job notice"
   grep -Fq 'operational alarm' "$dir/watch.out" || fail "the operational alarm was lost"
   pass "a completed job is rechecked before a later actionable wake"
 }
@@ -4775,7 +6287,7 @@ test_completed_job_is_not_starved_by_an_early_signal() {
   printf 'needs-decision: urgent question\n' > "$state/urgent.status"
   parked_watch_round "$state" "$dir/fakebin" "$dir/watch.out" "$dir/pane.txt" test:fm-parked exit \
     || fail "the urgent signal was not surfaced"
-  [ -f "$state/parked.inbox/001.msg" ] || fail "early signal starved the completed job notice"
+  wait_for_completed_job_notice "$state" || fail "early signal starved the completed job notice"
   grep -Fq 'urgent.status' "$dir/watch.out" || fail "the urgent signal was lost"
   pass "a completed job is rechecked before an early actionable signal"
 }
@@ -4816,29 +6328,6 @@ test_paused_bg_job_until_timeout_resumes_after_the_job_ends() {
 }
 
 
-
-test_due_future_hold_wakes_once() {
-  local dir state pid out
-  command -v tasks-axi >/dev/null 2>&1 || { echo 'skip: tasks-axi unavailable'; return; }
-  dir=$(make_case future-hold-wake); state="$dir/state"; out="$dir/watch.out"
-  mkdir -p "$dir/data" "$dir/config"
-  printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
-  FM_HOME="$dir" bash "$ROOT/bin/fm-tasks-axi.sh" add future-1 'Dated work' >/dev/null || fail 'add failed'
-  FM_HOME="$dir" bash "$ROOT/bin/fm-tasks-axi.sh" hold future-1 --kind future --reason date --until 2020-01-01 >/dev/null || fail 'hold failed'
-  # The separate ready-work notice was already handled; exercise the due hold.
-  printf 'brief:future-1\n' > "$state/.ready-work-wake"
-  FM_HOME="$dir" watch_bg "$state" "$dir/fakebin" "$out" env FM_CHECK_INTERVAL=0
-  pid=$!
-  wait_for_exit "$pid" 200 || { reap "$pid"; fail 'due future hold did not wake'; }
-  grep -Fq 'future hold due: future-1' "$state/.wake-queue" || { cat "$out" >&2; cat "$state/.wake-queue" >&2; fail 'due hold missing from queue'; }
-  ack_stopped_cycle "$state" || fail 'wake acknowledgement failed'
-  FM_HOME="$dir" watch_bg "$state" "$dir/fakebin" "$out" env FM_CHECK_INTERVAL=0
-  pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail 'hold woke twice'; }
-  [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail 'hold queued twice'; }
-  reap "$pid"
-  pass 'a dated future hold wakes once when due'
-}
 
 write_exit_picker() {  # <file>
   printf '%s\n' \
@@ -4907,12 +6396,14 @@ test_exit_picker_wedge_keeps_climbing() {
   window="test:fm-picker-wedge"
   write_exit_picker "$capture_file"
   key=$(prime_picker_window "$state" picker "$window" ship "$capture_file" 'working: parked between turns')
+  mkdir -p "$state/picker.inbox/handled"
+  printf 'pending instruction\n' > "$state/picker.inbox/001.msg"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a working pane on the picker exited instead of keeping the wedge timer: $(cat "$out")"
   fi
   [ ! -s "$out" ] || fail "a working pane on the picker woke before the wedge timer: $(cat "$out")"
@@ -4923,7 +6414,7 @@ test_exit_picker_wedge_keeps_climbing() {
   : > "$out"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 \
-    FM_WEDGE_DEMAND_INSPECT_COUNT=3 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_WEDGE_DEMAND_INSPECT_COUNT=3 FM_TASK_INBOX_GRACE_SECS=999999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || fail "the first picker wedge did not escalate: $(cat "$out")"
@@ -4937,7 +6428,7 @@ test_exit_picker_wedge_keeps_climbing() {
   : > "$out"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 \
-    FM_WEDGE_DEMAND_INSPECT_COUNT=3 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_WEDGE_DEMAND_INSPECT_COUNT=3 FM_TASK_INBOX_GRACE_SECS=999999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
   wait_for_exit "$pid" 600 || fail "the third picker wedge did not escalate: $(cat "$out")"
@@ -4948,6 +6439,16 @@ test_exit_picker_wedge_keeps_climbing() {
   [ "$n" -eq 3 ] || fail "the escalation count was $n, not 3"
   unset FM_FAKE_CREW_STATE
   pass "a pane on the exit picker keeps the wedge ladder, and the name follows demand-deep-inspection"
+}
+
+expect_ordinary_picker_stale() {  # <state> <window> <output> <watcher-pid>
+  local state=$1 window=$2 out=$3 pid=$4 reason="stale: $2"
+  wait_for_exit "$pid" 600 || fail "the ordinary stale did not complete: $(cat "$out")"
+  [ "$(cat "$out")" = "$reason" ] || fail "expected only the ordinary stale for $window: $(cat "$out")"
+  awk -F '\t' -v window="$window" -v reason="$reason" '
+    $3 == "stale" && $4 == window && $5 == reason { ordinary++ }
+    END { exit !(NR == 1 && ordinary == 1) }
+  ' "$state/.wake-queue" || fail "the picker produced a dialog check or lost the ordinary stale row"
 }
 
 test_quoted_exit_picker_stays_ordinary_stale() {
@@ -4962,10 +6463,7 @@ test_quoted_exit_picker_stays_ordinary_stale() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a quoted picker woke without a question"; }
-  reap "$pid"
-  [ ! -s "$out" ] || fail "a quoted picker created a model wake"
-  grep -F 'blocked-on-prompt' "$out" >/dev/null && fail "a quoted picker was named as a dialog: $(cat "$out")"
+  expect_ordinary_picker_stale "$state" "$window" "$out" "$pid"
   unset FM_FAKE_CREW_STATE
   pass "picker text quoted above a composer stays an ordinary stale"
 }
@@ -4984,7 +6482,7 @@ test_secondmate_exit_picker_stays_quiet() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_pane_observation "$state" "$pid"; then
     reap "$pid"; fail "a second mate on the exit picker woke: $(cat "$out")"
   fi
   [ ! -s "$out" ] || { reap "$pid"; fail "a second mate on the exit picker printed a wake: $(cat "$out")"; }
@@ -5011,10 +6509,7 @@ test_closed_exit_picker_drops_saved_dialog_name() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=999 \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "a closed picker woke without a question"; }
-  reap "$pid"
-  [ ! -s "$out" ] || fail "a closed picker created a model wake"
-  grep -F 'blocked-on-prompt' "$out" >/dev/null && fail "a closed picker was still named as a dialog: $(cat "$out")"
+  expect_ordinary_picker_stale "$state" "$window" "$out" "$pid"
   [ ! -e "$state/.subsuper-dialog-closer" ] || fail "a closed picker left the saved dialog name"
   unset FM_FAKE_CREW_STATE
   pass "a closed picker drops the saved dialog name, and the stale stays ordinary"
@@ -5098,6 +6593,70 @@ PYLEGACY
   pass 'an idle worker message without a declared status wakes the primary once'
 }
 
+# A native completion signal can reach the watcher before the transcript is readable.
+test_undeclared_worker_message_late_transcript() {
+  local variant kind dir state pid turnover session count
+  for variant in scout ship paused resumed expired; do
+    kind=ship
+    [ "$variant" != scout ] || kind=scout
+    dir=$(make_case "undeclared-late-$variant"); state="$dir/state"
+    session="$dir/session.jsonl"
+    printf 'window=test:fm-task\nkind=%s\nharness=codex\nbackend=tmux\nsessions_file=%s\n' \
+      "$kind" "$dir/sessions.jsonl" > "$state/task.meta"
+    printf '{"status":"active","harness":"codex","session":"%s"}\n' "$session" > "$dir/sessions.jsonl"
+    printf 'working: reviewed 4 of 200\n' > "$state/task.status"
+    printf '%s\n' '{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}' \
+      '{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Reviewed 4 of 200; 196 remain."}]}}' > "$session"
+    printf '%s' '{"type":"event_msg","payload":' >> "$session"
+    : > "$state/task.turn-ended"
+    [ "$variant" != expired ] || set_mtime "$(($(date +%s) - 600))" "$state/task.turn-ended"
+    turnover=$(seen_sig "$state/task.turn-ended")
+    # The watcher already observed this idle pane. Keep the endpoint live
+    # without letting a first-sight pane-stale wake race the turn-end checks.
+    printf 'Reviewed 4 of 200; 196 remain.\n' > "$dir/pane.txt"
+    printf '%s' "$(hash_text 'Reviewed 4 of 200; 196 remain.')" > "$state/.stale-test_fm-task"
+    watch_bg "$state" "$dir/fakebin" "$dir/out" env \
+      FM_FAKE_CREW_STATE='state: idle · source: pane' FM_FAKE_TMUX_WINDOW=test:fm-task \
+      FM_FAKE_TMUX_CURRENT_COMMAND=codex FM_FAKE_TMUX_CAPTURE="$dir/pane.txt"
+    pid=$!
+    wait_poll_cycle "$state" "$pid" \
+      || { reap "$pid"; fail "$variant: watcher woke on incomplete evidence ($(cat "$dir/out"))"; }
+    [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "$variant: incomplete evidence queued a wake"; }
+    if [ "$variant" = expired ]; then
+      [ "$(cat "$state/.seen-task_turn-ended")" = "$turnover" ] \
+        || { reap "$pid"; fail "expired turn end was not retired"; }
+    else
+      [ "$(cat "$state/.seen-task_turn-ended" 2>/dev/null)" != "$turnover" ] \
+        || { reap "$pid"; fail "$variant: incomplete evidence consumed the only turn end"; }
+    fi
+    [ "$variant" != paused ] || printf 'paused: awaiting the input\n' >> "$state/task.status"
+    {
+      cat "$session"
+      printf '%s\n' '{"type":"task_complete","turn_id":"t1"}}'
+      if [ "$variant" = resumed ]; then
+        printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}\n' \
+          "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+      fi
+    } > "$dir/next-session"
+    mv "$dir/next-session" "$session"
+    [ "$(seen_sig "$state/task.turn-ended")" = "$turnover" ] || { reap "$pid"; fail "fixture sent another turn end"; }
+    case "$variant" in
+      scout|ship)
+        wait_for_exit "$pid" 350 || { reap "$pid"; fail "$variant: completed transcript did not wake the primary"; }
+        count=$(awk -F '\t' '$3 == "check" && $4 == "worker-message:task" { n++ } END { print n+0 }' "$state/.wake-queue")
+        [ "$count" = 1 ] || fail "$variant: expected one wake for the original marker, got $count ($(cat "$dir/out"))"
+        grep -F '196 remain' "$state/.wake-queue" >/dev/null || fail "$variant: missing final message"
+        [ "$(cat "$state/.seen-task_turn-ended")" = "$turnover" ] || fail "$variant: reported marker is still pending" ;;
+      *)
+        wait_poll_cycle "$state" "$pid" \
+          || { reap "$pid"; fail "$variant: worker woke after declaring or resuming ($(cat "$dir/out"))"; }
+        reap "$pid"
+        [ ! -s "$state/.wake-queue" ] || fail "$variant: worker was queued after declaring or resuming" ;;
+    esac
+  done
+  pass 'late transcript evidence wakes a scout or ship once; declared, resumed, and expired turns stay quiet'
+}
+
 # Declared waits, active workers, answered messages and incomplete records stay quiet.
 test_undeclared_worker_message_suppression() {
   local variant dir state pid text verdict gen activity
@@ -5163,6 +6722,206 @@ PYFIXTURE
   pass 'declared waits, busy workers, answered and incomplete messages stay quiet'
 }
 
+test_status_queued_during_check_wakes_before_the_next_check() (
+  local dir state out pid='' started rc=0 task
+  dir=$(make_case status-between-checks); state="$dir/state"; out="$dir/watch.out"
+  mkdir -p "$dir/config" "$dir/data"
+  printf 'tmux\n' > "$dir/config/backend"
+  fm_test_tasks_toml "$dir/.tasks.toml" || fail 'cannot configure task fixture'
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config"
+  cat > "$state/a-first.check.sh" <<'CHECK'
+#!/usr/bin/env bash
+printf '1\n' > "$FM_STATE_OVERRIDE/first-started"
+while [ ! -f "$FM_STATE_OVERRIDE/first-release" ]; do sleep 0.2; done
+: > "$FM_STATE_OVERRIDE/first-finished"
+CHECK
+  cat > "$state/z-next.check.sh" <<'CHECK'
+#!/usr/bin/env bash
+printf '1\n' > "$FM_STATE_OVERRIDE/second-started"
+CHECK
+  for task in a-first z-next; do
+    chmod 0700 "$state/$task.check.sh"
+    "$ROOT/bin/fm-check-register.sh" "$task" >/dev/null || fail 'could not register custom check'
+  done
+  trap ': > "$state/first-release"; [ -z "$pid" ] || reap "$pid"' EXIT
+  watch_bg "$state" "$dir/fakebin" "$out" env FM_CHECK_INTERVAL=1 FM_CHECK_TIMEOUT=120
+  pid=$!
+  wait_numeric_file "$state/first-started" 1200 || fail "first check did not start: $(cat "$out")"
+  wait_poll_cycle "$state" "$pid" 600 || fail 'a blocked check prevented completion of a watcher poll'
+  started=$(date +%s)
+  "$ROOT/bin/fm-task-status.sh" urgent needs-decision 'choose a lane now' --key probe-during-check >/dev/null ||
+    fail 'could not publish the urgent status'
+  wait_for_exit "$pid" 600 || rc=$?
+  [ "$rc" -ne 124 ] || fail 'timed out waiting for the urgent wake'
+  pid=''
+  [ "$rc" -eq 0 ] || fail "watcher exited during its check: $(cat "$out")"
+  [ ! -f "$state/first-finished" ] || fail 'the urgent wake arrived after the blocked check finished'
+  : > "$state/first-release"
+  for _ in {1..200}; do [ ! -f "$state/first-finished" ] || break; sleep 0.1; done
+  [ -f "$state/first-finished" ] || fail 'the first check did not finish after the watcher delivered'
+  [ ! -e "$state/second-started" ] || fail 'the second check ran before the urgent wake'
+  grep -Fq $'\tsignal\turgent.status\tneeds-decision:' "$state/.wake-queue" || fail 'the wake lost the urgent row'
+  [ "$(( $(date +%s) - started ))" -lt 60 ] || fail 'delivery missed the one-minute bound'
+  ack_stopped_cycle "$state" || fail 'could not acknowledge the decision delivery'
+
+  watch_bg "$state" "$dir/fakebin" "$dir/next.out" env FM_CHECK_INTERVAL=1 FM_CHECK_TIMEOUT=120
+  pid=$!
+  wait_numeric_file "$state/second-started" 1200 || fail "next check was lost: $(cat "$dir/next.out")"
+  wait_poll_cycle "$state" "$pid" 1200 || fail "next cycle did not finish: $(cat "$dir/next.out")"
+  pass 'a blocked scheduled check leaves polls and urgent wakes running and the next check runnable'
+)
+
+status_publication_under_lock() (
+  local dir state out pid='' held=0 lock
+  dir=$(make_case "busy-$1")
+  state="$dir/state"; out="$dir/watch.out"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state"
+  # shellcheck source=/dev/null # Use the public queue lock in this test process.
+  . "$ROOT/bin/fm-wake-lib.sh"
+  lock="$state/$1.lock"
+  trap 'if [ "$held" = 1 ]; then fm_lock_release "$lock"; fi; [ -z "$pid" ] || reap "$pid"' EXIT
+  watch_bg "$state" "$dir/fakebin" "$out"
+  pid=$!
+  wait_poll_cycle "$state" "$pid" || fail 'watcher did not complete its initial poll'
+  fm_lock_acquire_wait "$lock" || fail "could not hold $1"
+  held=1
+  printf 'blocked [at=%s]: direct status while queue is held\n' "$(date +%s)" > "$state/urgent.status"
+  wait_poll_cycle "$state" "$pid" || fail "$1 lock prevented the watcher from polling"
+  wait_poll_cycle "$state" "$pid" || fail 'a deferred status prevented the next watcher poll'
+  [ ! -s "$out" ] || fail 'watcher delivered a status before it could queue it'
+  fm_lock_release "$lock" || fail "could not release $1"
+  held=0
+  wait_for_exit "$pid" 600 || fail 'watcher did not deliver the deferred status'
+  pid=''
+  grep -Fq $'\tsignal\turgent.status\t' "$FM_WAKE_QUEUE" || fail 'the deferred status row was lost'
+)
+
+test_status_waits_for_queue_lock_without_stopping_poll() {
+  status_publication_under_lock .wake-queue || return 1
+  status_publication_under_lock .watcher-down || return 1
+  pass 'held queue and downtime locks defer status publication without stopping watcher polls'
+}
+
+test_capacity_query_preserves_admission_status() (
+  local dir mode fallback expected output rc
+  dir=$(make_case capacity-admission-status)
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_CONFIG_OVERRIDE="$dir/config"
+  mkdir -p "$dir/scripts" "$dir/config" || fail 'could not set up the capacity fixture'
+  # shellcheck source=/dev/null # Source the production watch without starting its poll.
+  . "$WATCH"
+  SCRIPT_DIR="$dir/scripts"
+  # shellcheck disable=SC2034 # Read by watcher_capacity_query in the sourced watch.
+  WATCHER_PID=$$
+  # The source-only fixture does not acquire the watcher's singleton lock.
+  # shellcheck disable=SC2329 # Called by the sourced watch.
+  watcher_require_owner() { :; }
+  cat > "$SCRIPT_DIR/fm-capacity.sh" <<'SH'
+[ "$1" = --admit ] || exit 2
+case "$FM_TEST_CAPACITY" in
+  admit) printf 'admitted\n' ;;
+  deny) exit 75 ;;
+  terminate) kill -TERM "$$" ;;
+esac
+SH
+
+  export FM_TEST_CAPACITY
+  for fallback in 0 1; do
+    if [ "$fallback" = 0 ] && ! command -v timeout >/dev/null && ! command -v gtimeout >/dev/null; then
+      continue
+    fi
+    for mode in admit deny terminate; do
+      output=''
+      case "$mode" in
+        admit) expected=0; output=admitted ;;
+        deny) expected=75 ;;
+        terminate) expected=143 ;;
+      esac
+      rc=0
+      FM_TEST_CAPACITY=$mode
+      FM_CHECK_FORCE_FALLBACK=$fallback watcher_capacity_query --admit || rc=$?
+      [ "$rc" -eq "$expected" ] && [ "$FM_CHECK_RESULT" = "$output" ] ||
+        fail "capacity $mode with Perl fallback=$fallback returned $rc, expected $expected"
+    done
+    pass "capacity preserves admission, denial and signal status with Perl fallback=$fallback"
+  done
+)
+
+test_incremental_status_scans() (
+  local dir file marker snapshot scanned expected offset ident
+  dir=$(make_case incremental-status-scans)
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config"
+  mkdir -p "$dir/data"
+  # shellcheck source=/dev/null # Source the production watch without starting its poll.
+  . "$WATCH"
+  : > "$dir/data/backlog.md"
+  : > "$dir/data/archive.md"
+  python3 "$SCRIPT_DIR/fm-watch-inputs.py" backlog-config "$dir/data" > "$STATE/.watch-backlog-source"
+  printf '%s\n' "$dir/data/archive.md" >> "$STATE/.watch-backlog-source"
+  watcher_backlog_probe
+  [ -n "$WATCH_BACKLOG_SIG" ] || fail 'fixture has no verified backlog signature'
+  printf '%s\n%s\n' "$WATCH_BACKLOG_SIG" 'archived=6' 'finished=0' 'landing=0' > "$STATE/.backlog-wait-state"
+  printf 'kind=ship\n' > "$STATE/landing.meta"
+  printf 'needs-decision [key=old]: archived question\n' > "$STATE/archived.status"
+  printf 'needs-decision [key=old]: finished question\n' > "$STATE/finished.status"
+  printf 'working: existing history\n' > "$STATE/live.status"
+  file="$STATE/live.status"
+  fm_wake_status_mark_current "$STATE" "$file" || fail 'cannot mark existing signal history'
+  offset=$(_fm_status_file_size "$file")
+  ident=$(_fm_open_decisions_file_ident "$file")
+  mark_surfaced "$file" "$offset" "$ident" || fail 'cannot mark existing heartbeat history'
+  marker=$(status_heartbeat_seen_marker_path "$STATE" live)
+  snapshot=$(< "$marker")
+  touch -t 200101010000 "$marker"
+
+  printf 'needs-decision [key=land]: review this result\nworking: continued\n' > "$STATE/landing.status"
+  for scope in waits signals; do
+    scanned=$(scan_signals "$scope")
+    expected=$'\t'"$STATE/landing.status"
+    case "$scanned" in *"$expected") ;; *) fail 'queued/in-flight landing result did not remain eligible' ;; esac
+    case "$scanned" in *archived.status*|*finished.status*|*$'\n'*) fail 'closed status entered the signal scan' ;; esac
+  done
+  heartbeat_scan_finds_actionable || fail 'heartbeat missed a question followed by ordinary progress'
+  case "$FM_HEARTBEAT_SURFACE_ENDPOINTS" in
+    "$STATE/landing.status"$'\t'*) ;;
+    *) fail 'heartbeat included settled or closed statuses' ;;
+  esac
+  printf 'failed: arrived after the captured endpoint\n' >> "$STATE/landing.status"
+  mark_all_captain_relevant_surfaced || fail 'cannot mark heartbeat snapshot'
+  heartbeat_scan_finds_actionable || fail 'heartbeat lost a write made after capture'
+  mark_all_captain_relevant_surfaced || fail 'cannot mark the appended result'
+  heartbeat_scan_finds_actionable && fail 'already surfaced heartbeat woke again'
+  [ -z "$FM_HEARTBEAT_SURFACE_ENDPOINTS" ] &&
+    [ "$snapshot" = "$(< "$marker")" ] && [ "$file" -nt "$marker" ] ||
+    fail 'settled history was committed again'
+
+  printf 'reopened\n' >> "$dir/data/backlog.md"
+  watcher_backlog_probe
+  printf '%s\n%s\n' "$WATCH_BACKLOG_SIG" 'archived=1' 'finished=0' 'landing=0' > "$STATE/.backlog-wait-state"
+  scanned=$(scan_signals)
+  case "$scanned" in *"$STATE/archived.status"*$'\n'*"$STATE/landing.status") ;; *) fail "reopened status did not rejoin signals in order: $scanned" ;; esac
+  scanned=$(scan_signals waits)
+  case "$scanned" in
+    *$'\n'*) fail "the terminal failure remained an urgent question: $scanned" ;;
+    *"$STATE/archived.status") ;;
+    *) fail "the reopened question missed the urgent scan: $scanned" ;;
+  esac
+  heartbeat_scan_finds_actionable || fail 'heartbeat missed the reopened status'
+  case "$FM_HEARTBEAT_SURFACE_ENDPOINTS" in
+    "$STATE/archived.status"$'\t'*) ;;
+    *) fail 'reopened status did not rejoin the heartbeat' ;;
+  esac
+
+  printf 'needs-decision [key=old]: superseded\nresolved [key=old]: answered\nworking: resumed\n' > "$STATE/queue.status"
+  fm_wake_append signal queue.status "needs-decision: $STATE/queue.status" || fail 'cannot queue a decision'
+  for scanned in 1 2 3; do
+    main_has_eligible_queued_row status && fail 'resolved decision reappeared in the queue'
+  done
+  printf 'needs-decision [key=new]: published after the quiet passes\n' >> "$STATE/queue.status"
+  main_has_eligible_queued_row status || fail 'new decision did not invalidate prior queue classification'
+  pass 'incremental status scans preserve offsets and order across close, append and reopen'
+)
+
 # CI's stock macOS Bash lane sets FM_TEST_ONLY to run just the bash-3.2
 # churn-deferral regression. The rest of this file is not a 3.2 snapshot suite.
 if [ -n "${FM_TEST_ONLY:-}" ]; then
@@ -5170,143 +6929,182 @@ if [ -n "${FM_TEST_ONLY:-}" ]; then
   exit $?
 fi
 
-test_due_future_hold_wakes_once
-case "${FM_WATCH_TRIAGE_CASE:-}" in
-  procevent-reminder) test_procevent_pending_result_reminds_after_interval; exit 0 ;;
-  unknown-alive) test_context_relay_progress_and_turnends_are_informational; exit 0 ;;
-  '') ;;
-  *) fail 'unknown focused watch-triage case' ;;
+if [ -n "${FM_WATCH_TRIAGE_CASE:-}" ]; then
+  case "${FM_WATCH_TRIAGE_CASE:-}" in
+    procevent-reminder) test_procevent_pending_result_reminds_after_interval; exit 0 ;;
+    unknown-alive) test_context_relay_progress_and_turnends_are_informational; exit 0 ;;
+    '') ;;
+    *) fail 'unknown focused watch-triage case' ;;
+  esac
+fi
+
+case "${FM_TEST_SUITE_PART:-0}" in
+  0)
+    test_undeclared_worker_message_wakes
+    test_undeclared_worker_message_late_transcript
+    test_undeclared_worker_message_suppression
+    test_status_span_actionable_classifier
+    test_status_span_survives_a_later_routine_append
+    test_status_span_respects_decision_closure
+    test_status_span_closure_from_an_offset
+    test_malformed_seen_signature_reads_the_whole_log
+    test_stale_is_terminal_classifier
+    test_classifier_primitives
+    test_unrecognized_status_prefix_is_visible
+    test_crew_is_provably_working_classifier
+    test_status_is_paused_classifier
+    test_crew_absorb_class_classifier
+    test_crew_worktree_written_since_classifier
+    test_empty_write_prune_widens_the_probe
+    test_empty_write_prune_from_the_environment_widens_the_probe
+    test_worktree_write_probe_is_wall_clock_bounded
+    test_signal_crew_provably_working_classifier
+    test_secondmate_status_routine_absorbed_routed_surfaced_classifier
+    test_remote_secondmate_note_stays_with_its_recipient
+    test_provably_working_signal_absorbed
+    test_endpoint_loss_without_capture_wakes_once
+    test_new_status_with_turnend_surfaces
+    test_secondmate_turn_ended_churning_pane_absorbed
+    test_working_note_without_turnend_absorbed
+    test_secondmate_status_note_surfaced_despite_busy_agent
+    test_secondmate_routine_progress_absorbed_then_note_surfaced
+    test_secondmate_buried_block_wakes_despite_busy_agent
+    test_self_announced_close_does_not_rewake_but_next_note_does
+    test_self_announced_close_after_open_decisions_fold_does_not_rewake
+    test_folded_worker_decision_without_home_append_still_wakes
+    test_separate_self_announced_answers_after_fold_stay_quiet
+    test_self_announced_close_after_fold_still_surfaces_folded_worker_failure
+    test_self_announced_close_after_fold_still_surfaces_folded_secondmate_lines
+    test_actionable_signal_surfaced
+    test_needs_decision_signal_payload_marked_for_branch_exclusion
+    test_needs_decision_reconciliation_required_still_marked
+    test_captain_held_signal_payload_marked_for_branch_exclusion
+    test_pending_reply_escalation_signal_payload_marked_for_branch_exclusion
+    test_ordinary_blocked_signal_payload_remains_branch_eligible
+    test_codex_question_reported_as_blocked
+    test_routine_signal_payload_not_marked_needs_decision
+    test_actionable_signal_survives_a_later_routine_append
+    test_incremental_status_scans
+    test_new_pause_signal_wakes
+    test_endpoint_checks_share_observation_policy
+    test_queued_decision_rechecks_current_state
+    test_queued_result_precedes_routine_status_scan
+    test_review_delivery_before_pause
+    test_review_delivery_requires_focal_evidence
+    test_cli_delivery_does_not_reappear_as_heartbeat
+    test_raw_wait_keeps_urgency_until_delivery
+    test_queued_delivery_marks_only_successful_snapshot
+    test_endpoint_snapshots_commit_only_after_delivery
+    test_queued_delivery_preserves_branch_owned_status
+    test_endpoint_loss_stays_urgent_during_declared_wait
+    test_delivered_process_event_does_not_rewake_recovery
+    test_declared_waits_share_the_fleet_budget
+    test_context_relay_progress_and_turnends_are_informational
+    ;;
+  1)
+    test_owned_lifecycle_gap_is_not_endpoint_failure
+    test_completed_worker_waits_for_relay_result
+    test_reviewed_idle_working_worker_parks
+    test_refused_close_parks_the_finished_worker
+    test_refused_close_waits_for_a_changed_input
+    test_standing_refusal_still_parks_the_worker
+    test_parked_refused_close_still_reminds_the_primary
+    test_worker_own_wait_does_not_hold_its_blocker
+    test_unread_message_of_a_parked_finished_worker_reaches_the_primary
+    test_low_disk_cleanup_repeats_only_after_free_space_falls
+    test_lingering_processes_name_why_the_worker_stays_open
+    test_actionable_wake_budget
+    test_upkeep_only_summary_does_not_wake
+    test_keyed_decision_signal_reads_only_the_new_span
+    test_release_completion_survives_a_later_routine_append
+    test_routine_appends_after_a_classified_event_stay_absorbed
+    test_unreadable_status_reports_once_per_file_state
+    test_permission_recovery_surfaces_preserved_status
+    test_classified_terminal_stale_absorbed
+    test_classified_terminal_status_with_active_run_stays_quiet
+    test_nonterminal_stale_provably_working_absorbed_then_escalated
+    test_wedge_escalation_marks_demand_deep_inspection_after_threshold
+    test_wedge_escalation_resets_when_pane_becomes_active
+    test_term_stops_a_watcher_blocked_inside_a_poll
+    test_term_stops_a_watcher_whose_cleanup_marker_lock_is_held
+    test_cleanup_marker_lock_bound_is_decimal_with_zero_default
+    test_busy_pane_below_turn_age_bound_is_absorbed
+    test_busy_pane_stable_hash_escalates_past_turn_age_bound
+    test_busy_pane_changing_hash_escalates_past_turn_age_bound
+    test_busy_pane_turn_end_touch_resets_age
+    test_busy_pane_native_progress_resets_age
+    test_busy_pane_live_transcript_resets_age
+    test_busy_pane_repeated_escalation_reaches_demand_deep_inspection
+    test_busy_pane_default_turn_age_bound_is_3600s
+    test_busy_declared_pause_is_rechecked_not_wedge_escalated
+    test_nonterminal_stale_not_working_surfaced
+    test_open_captain_call_bounds_stale_churn
+    test_stale_churn_without_a_captain_call_still_alarms
+    test_failed_wake_append_does_not_arm_the_captain_hold_throttle
+    test_reheld_captain_call_starts_its_own_resurface_window
+    test_secondmate_nonpaused_stale_remains_suppressed
+    test_secondmate_unpause_clears_pause_tracking
+    test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash
+    test_declared_pause_with_authoritative_work_stays_quiet
+    test_paused_authoritative_working_retires_old_wedge_timer
+    test_nonterminal_stale_repairs_missing_or_corrupt_timer
+    ;;
+  2)
+    test_wedge_escalation_deferred_while_worktree_is_written
+    test_write_deferral_resurfaces_on_the_bounded_cadence
+    test_secondmate_home_supervision_churn_is_not_write_evidence
+    test_timer_repair_drops_a_finished_write_deferral_chain
+    test_terminal_first_sight_drops_a_finished_write_deferral_chain
+    test_triage_log_size_cap_accepts_spaced_wc_counts
+    test_triage_log_trim_leaves_room_for_new_lines
+    test_procevent_captured_result_surfaces_proactively
+    test_procevent_unacknowledged_result_redrains_until_handled
+    test_procevent_handled_duplicates_stay_quiet
+    test_procevent_marker_keys_are_injective
+    test_procevent_pending_result_reminds_after_interval
+    test_procevent_remote_handled_row_stays_quiet
+    test_procevent_headlines_classify_queue_keys
+    test_procevent_launch_failed_episodes_are_each_delivered
+    test_procevent_surface_serializes_with_drain
+    test_procevent_surface_crash_boundaries
+    test_procevent_marker_failure_exits_and_replays
+    test_heartbeat_no_change_absorbed
+    test_heartbeat_backstop_surfaces_unsurfaced_status
+    test_heartbeat_backstop_surfaces_a_masked_status
+    test_beacon_stays_fresh_while_absorbing
+    test_afk_signal_records_heartbeat_endpoint
+    test_afk_routine_progress_stays_quiet
+    test_captain_held_never_rechecked_while_away_record_exists
+    test_live_captain_held_first_sight_silenced_by_away_record
+    test_backlog_hold_never_rechecked_while_away_record_exists
+    test_afk_one_shot_never_hands_off_captain_held_under_away_record
+    test_paused_until_near_future_is_quiet_before_the_cadence
+    test_paused_bg_job_without_reference_is_rechecked_once
+    test_paused_bg_job_until_timeout_resumes_after_the_job_ends
+    test_completed_job_is_not_starved_by_a_later_wake
+    test_completed_job_is_not_starved_by_an_early_signal
+    test_status_queued_during_check_wakes_before_the_next_check
+    test_status_waits_for_queue_lock_without_stopping_poll
+    test_capacity_query_preserves_admission_status
+    test_expired_pause_reaches_busy_worker
+    test_parked_resume_capacity_denial_is_bounded
+    test_worker_idle_episode_survives_reminders
+    test_slow_pause_resume_dispatch || fail 'slow-pause dispatch regression'
+    test_codex_provider_failure_wakes_without_an_idle_or_status_record
+    test_worker_completion_reuses_parked_visit
+    test_parked_resolution_needs_an_owner
+    test_parked_action_reused_after_resolution
+    test_worker_completion_pass_rests_without_record_changes
+    test_worker_completion_visits_changed_workers_first
+    test_deferred_close_is_retried_first
+    test_worker_completion_does_not_wait_for_park
+    test_parked_pane_absence_is_not_asked_again
+    test_superseded_park_receipt_is_retired
+    test_exit_picker_stale_names_the_dialog
+    test_exit_picker_wedge_keeps_climbing
+    test_quoted_exit_picker_stays_ordinary_stale
+    test_secondmate_exit_picker_stays_quiet
+    test_closed_exit_picker_drops_saved_dialog_name
+    ;;
+  *) fail "invalid suite part: $FM_TEST_SUITE_PART" ;;
 esac
-
-test_undeclared_worker_message_wakes
-test_undeclared_worker_message_suppression
-test_status_span_actionable_classifier
-test_status_span_survives_a_later_routine_append
-test_status_span_respects_decision_closure
-test_status_span_closure_from_an_offset
-test_malformed_seen_signature_reads_the_whole_log
-test_stale_is_terminal_classifier
-test_classifier_primitives
-test_unrecognized_status_prefix_is_visible
-test_crew_is_provably_working_classifier
-test_status_is_paused_classifier
-test_crew_absorb_class_classifier
-test_crew_worktree_written_since_classifier
-test_empty_write_prune_widens_the_probe
-test_empty_write_prune_from_the_environment_widens_the_probe
-test_worktree_write_probe_is_wall_clock_bounded
-test_signal_crew_provably_working_classifier
-test_secondmate_status_routine_absorbed_routed_surfaced_classifier
-test_provably_working_signal_absorbed
-test_endpoint_loss_without_capture_wakes_once
-test_new_status_with_turnend_surfaces
-test_secondmate_turn_ended_churning_pane_absorbed
-test_working_note_without_turnend_absorbed
-test_secondmate_status_note_surfaced_despite_busy_agent
-test_secondmate_routine_progress_absorbed_then_note_surfaced
-test_secondmate_buried_block_wakes_despite_busy_agent
-test_self_announced_close_does_not_rewake_but_next_note_does
-test_self_announced_close_after_open_decisions_fold_does_not_rewake
-test_folded_worker_decision_without_home_append_still_wakes
-test_separate_self_announced_answers_after_fold_stay_quiet
-test_self_announced_close_after_fold_still_surfaces_folded_worker_failure
-test_self_announced_close_after_fold_still_surfaces_folded_secondmate_lines
-test_actionable_signal_surfaced
-test_needs_decision_signal_payload_marked_for_branch_exclusion
-test_needs_decision_reconciliation_required_still_marked
-test_captain_held_signal_payload_marked_for_branch_exclusion
-test_pending_reply_escalation_signal_payload_marked_for_branch_exclusion
-test_ordinary_blocked_signal_payload_remains_branch_eligible
-test_codex_question_reported_as_blocked
-test_routine_signal_payload_not_marked_needs_decision
-test_actionable_signal_survives_a_later_routine_append
-test_new_pause_signal_wakes
-test_endpoint_checks_share_observation_policy
-test_queued_decision_rechecks_current_state
-test_queued_result_precedes_routine_status_scan
-test_cli_delivery_does_not_reappear_as_heartbeat
-test_raw_wait_keeps_urgency_until_delivery
-test_queued_delivery_marks_only_successful_snapshot
-test_endpoint_snapshots_commit_only_after_delivery
-test_queued_delivery_preserves_branch_owned_status
-test_endpoint_loss_stays_urgent_during_declared_wait
-test_delivered_process_event_does_not_rewake_recovery
-test_declared_waits_share_the_fleet_budget
-test_context_relay_progress_and_turnends_are_informational
-test_owned_lifecycle_gap_is_not_endpoint_failure
-test_completed_worker_waits_for_relay_result
-test_actionable_wake_budget
-test_upkeep_only_summary_does_not_wake
-test_keyed_decision_signal_reads_only_the_new_span
-test_release_completion_survives_a_later_routine_append
-test_routine_appends_after_a_classified_event_stay_absorbed
-test_unreadable_status_reports_once_per_file_state
-test_permission_recovery_surfaces_preserved_status
-test_classified_terminal_stale_absorbed
-test_classified_terminal_status_with_active_run_stays_quiet
-test_nonterminal_stale_provably_working_absorbed_then_escalated
-test_wedge_escalation_marks_demand_deep_inspection_after_threshold
-test_wedge_escalation_resets_when_pane_becomes_active
-test_term_stops_a_watcher_blocked_inside_a_poll
-test_term_stops_a_watcher_whose_cleanup_marker_lock_is_held
-test_cleanup_marker_lock_bound_is_decimal_with_zero_default
-test_busy_pane_below_turn_age_bound_is_absorbed
-test_busy_pane_stable_hash_escalates_past_turn_age_bound
-test_busy_pane_changing_hash_escalates_past_turn_age_bound
-test_busy_pane_turn_end_touch_resets_age
-test_busy_pane_native_progress_resets_age
-test_busy_pane_repeated_escalation_reaches_demand_deep_inspection
-test_busy_pane_default_turn_age_bound_is_3600s
-test_busy_declared_pause_is_rechecked_not_wedge_escalated
-test_nonterminal_stale_not_working_surfaced
-test_open_captain_call_bounds_stale_churn
-test_stale_churn_without_a_captain_call_still_alarms
-test_failed_wake_append_does_not_arm_the_captain_hold_throttle
-test_reheld_captain_call_starts_its_own_resurface_window
-test_secondmate_nonpaused_stale_remains_suppressed
-test_secondmate_unpause_clears_pause_tracking
-test_nonterminal_stale_pause_transitions_reclassify_unchanged_hash
-test_declared_pause_with_authoritative_work_stays_quiet
-test_paused_authoritative_working_retires_old_wedge_timer
-test_nonterminal_stale_repairs_missing_or_corrupt_timer
-test_wedge_escalation_deferred_while_worktree_is_written
-test_write_deferral_resurfaces_on_the_bounded_cadence
-test_secondmate_home_supervision_churn_is_not_write_evidence
-test_timer_repair_drops_a_finished_write_deferral_chain
-test_terminal_first_sight_drops_a_finished_write_deferral_chain
-test_triage_log_size_cap_accepts_spaced_wc_counts
-test_procevent_captured_result_surfaces_proactively
-test_procevent_unacknowledged_result_redrains_until_handled
-test_procevent_marker_keys_are_injective
-test_procevent_pending_result_reminds_after_interval
-test_procevent_headlines_classify_queue_keys
-test_procevent_launch_failed_episodes_are_each_delivered
-test_procevent_surface_serializes_with_drain
-test_procevent_surface_crash_boundaries
-test_procevent_marker_failure_exits_and_replays
-test_heartbeat_no_change_absorbed
-test_heartbeat_backstop_surfaces_unsurfaced_status
-test_heartbeat_backstop_surfaces_a_masked_status
-test_beacon_stays_fresh_while_absorbing
-test_afk_signal_records_heartbeat_endpoint
-test_afk_routine_progress_stays_quiet
-test_captain_held_never_rechecked_while_away_record_exists
-test_live_captain_held_first_sight_silenced_by_away_record
-test_backlog_hold_never_rechecked_while_away_record_exists
-test_afk_one_shot_never_hands_off_captain_held_under_away_record
-test_paused_until_near_future_is_quiet_before_the_cadence
-test_paused_bg_job_without_reference_is_rechecked_once
-test_paused_bg_job_until_timeout_resumes_after_the_job_ends
-test_completed_job_is_not_starved_by_a_later_wake
-test_completed_job_is_not_starved_by_an_early_signal
-test_expired_pause_reaches_busy_worker
-test_parked_resume_failure_wakes_after_two_retries
-
-# The recorded Claude background-task exit picker. The footer is the last
-# non-blank row, which is what fm_composer_blocking_dialog requires.
-
-test_exit_picker_stale_names_the_dialog
-test_exit_picker_wedge_keeps_climbing
-test_quoted_exit_picker_stays_ordinary_stale
-test_secondmate_exit_picker_stays_quiet
-test_closed_exit_picker_drops_saved_dialog_name

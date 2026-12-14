@@ -804,10 +804,8 @@ pass "public start never claims an inherited caller process group"
 fi
 if [ "$FM_TEST_SUITE_PART" = 2 ]; then
 # --- an unhandled result remains eligible for re-announcement on restart ----
-# A result is durable but nothing has ever acknowledged handling it. Every
-# reconcile call - not just the first restart after a crash - must keep
-# re-announcing it, because the only thing that stops re-announcement is an
-# explicit handled acknowledgement, never a prior publication.
+# Reconcile restores a missing announcement until handling is acknowledged,
+# using the existing row while the same generation is still queued.
 H2="$TMP_ROOT/h2"; new_home "$H2"
 future_status=0
 future_out=$(pe "$H2" handled src-cut 7 2>&1) || future_status=$?
@@ -822,9 +820,13 @@ out=$(pe "$H2" reconcile)
 assert_contains "$out" "published=1" "a durably captured but unhandled result is announced after restart"
 assert_contains "$(wake_payloads "$H2")" "procevent lavish src-cut 7" "durable adapter identity survives without a registration"
 assert_absent "$H2/state/procevent-inbox/src-cut.7.handled" "recovery alone never marks the recovered result handled"
+cp "$H2/state/.wake-queue" "$H2/state/.wake-queue.before"
+out=$(pe "$H2" reconcile)
+cmp -s "$H2/state/.wake-queue.before" "$H2/state/.wake-queue" || fail "reconcile duplicated the still-queued generation"
+assert_contains "$out" "published=0" "an already queued generation requires no publication"
 mv "$H2/state/.wake-queue" "$H2/state/.wake-queue.drained-1"
 out=$(pe "$H2" reconcile)
-assert_contains "$out" "published=1" "an unhandled result is re-announced on every reconcile, not only the first"
+assert_contains "$out" "published=1" "reconcile restores the next missing announcement for an unhandled result"
 assert_contains "$(wake_payloads "$H2")" "procevent lavish src-cut 7" "the repeat wake preserves its deduplication identity"
 [ "$(count_results "$H2" src-cut)" = 1 ] || fail "repeat re-announcement created a second durable copy"
 mv "$H2/state/.wake-queue" "$H2/state/.wake-queue.drained-2"
@@ -836,6 +838,11 @@ before=$(wake_payloads "$H2" | wc -l | tr -d ' ')
 out=$(pe "$H2" reconcile)
 assert_contains "$out" "published=0" "reconcile stops re-announcing once a result is durably handled"
 [ "$(wake_payloads "$H2" | wc -l | tr -d ' ')" = "$before" ] || fail "a handled result was announced again"
+cp "$H2/state/procevent-inbox/src-cut.7.result" "$H2/state/procevent-inbox/src-cut.8.result"
+cp "$H2/state/procevent-inbox/src-cut.7.adapter" "$H2/state/procevent-inbox/src-cut.8.adapter"
+out=$(pe "$H2" reconcile)
+assert_contains "$out" "published=1" "the same source can publish a new generation after handling the previous one"
+assert_contains "$(wake_payloads "$H2")" "procevent lavish src-cut 8" "the new generation has its own queue identity"
 
 repeat_out=$(pe "$H2" handled src-cut 7)
 assert_contains "$repeat_out" "already-handled: src-cut 7" "repeated acknowledgement is safe and reports the repeat distinctly"
@@ -950,6 +957,22 @@ pe_adapter() {  # <home> <command>...: run the runner against the fixture adapte
     FM_HOME="$home" "$ROOT/bin/fm-procevent.sh" "$@"
 }
 
+HQUEUED="$TMP_ROOT/hqueued"; new_home "$HQUEUED"
+fm_test_track_procevent_home "$HQUEUED"
+pe_adapter "$HQUEUED" register applying queued-src -- /bin/echo "apply with existing wake" >/dev/null
+# At publication time a concurrent publisher may already have queued this capture.
+FM_HOME="$HQUEUED" FM_STATE_OVERRIDE="$HQUEUED/state" bash -c '
+  . "$1"
+  fm_wake_append check procevent:queued-src:1 "check: procevent applying queued-src 1"
+' _ "$ROOT/bin/fm-wake-lib.sh" || fail "could not queue the competing announcement"
+out=$(pe_adapter "$HQUEUED" start queued-src 2>&1)
+printf '%s\n' "$out" | grep -Fxq "autohandled: queued-src" ||
+  fail "an already queued announcement blocked automatic application: $out"
+assert_present "$HQUEUED/state/procevent-inbox/queued-src.1.handled" "the applied capture was not acknowledged"
+[ "$(wake_payloads "$HQUEUED" | grep -Fxc 'check: procevent applying queued-src 1')" -eq 1 ] ||
+  fail "automatic application produced a duplicate queue row"
+pass "an existing announcement is enough to authorize automatic application"
+
 HPUBLISH="$TMP_ROOT/hpublish"; new_home "$HPUBLISH"
 fm_test_track_procevent_home "$HPUBLISH"
 pe_adapter "$HPUBLISH" register applying publish-src -- /bin/echo "apply after publish" >/dev/null
@@ -1025,6 +1048,8 @@ assert_contains "$(wake_payloads "$HTERM")" "procevent endnow ends-src 1" "the t
 [ "$(count_results "$HTERM" ends-src)" = 1 ] || fail "terminal retirement lost or duplicated the captured result"
 TERMINAL_RESULT=$(first_result "$HTERM" ends-src || true)
 assert_grep 'terminal payload' "$TERMINAL_RESULT" "automatic retirement retains the captured output verbatim"
+# Recovery can announce a terminal capture again after its queue row is consumed.
+mv "$HTERM/state/.wake-queue" "$HTERM/state/.wake-queue.terminal-delivered"
 out=$(pe_adapter "$HTERM" reconcile)
 assert_contains "$out" "started=0" "a retired terminal source is never restarted"
 assert_contains "$out" "published=1" "an unhandled terminal result is still re-announced until acknowledged"
@@ -1541,6 +1566,74 @@ pass "a worker-owned board is only armed for an owner its feedback can reach"
 
 fi
 if [ "$FM_TEST_SUITE_PART" = 25 ]; then
+# A retired legacy capture can lose its body only when its exact feedback
+# survives as a complete inbox archive and its own acknowledgement remains.
+HCOMPACT="$TMP_ROOT/hcompact"; new_home "$HCOMPACT"
+compact_inbox="$HCOMPACT/state/procevent-inbox"
+mkdir -m 700 "$compact_inbox" "$HCOMPACT/state/procevent"
+compact_fixture() {  # <id> <sequence> <ack|pending> <archive|none|partial|reservation>
+  local base="$compact_inbox/$1.$2" body
+  printf 'lavish\n' > "$base.adapter"
+  {
+    printf 'session:\n  status: feedback\n  session_ended: true\nprompts[1]{tag,prompt}:\n  message,'
+    awk 'BEGIN { for (i = 0; i < 4096; i++) printf "x"; print "" }'
+  } > "$base.result"
+  if [ "$3" = ack ]; then
+    # Legacy marker written by the old producer before this checkout ran.
+    (umask 077; : > "$base.handled")
+  fi
+  case "$4" in
+    archive|partial|reservation)
+      body=$("$ROOT/bin/fm-procevent-lavish.sh" read "$base.result")
+      [ "$4" != partial ] || body=${body%$'\n'*}
+      {
+        printf 'Lavish feedback from unavailable task author. Recover the author for report iterations; route new work or decisions through firstmate. After handling, run bin/fm-procevent.sh handled %s %s.\n\n' "$1" "$2"
+        printf '%s\n' "$body"
+      } | FM_HOME="$HCOMPACT" "$ROOT/bin/fm-inbox.sh" note --request-id "lavish:$1:$2" - >/dev/null
+      if [ "$4" = reservation ]; then
+        local note
+        IFS= read -r note < "$HCOMPACT/state/inbox/.requests/lavish:$1:$2"
+        rm -f -- "$HCOMPACT/state/inbox/$note.note"
+      fi
+      ;;
+  esac
+}
+compact_fixture review.old 1 ack archive
+compact_fixture review.old 2 pending archive
+compact_fixture no-effect 1 ack none
+compact_fixture partial-effect 1 ack partial
+compact_fixture reservation-only 1 ack reservation
+compact_fixture live-source 1 ack archive
+# An unreadable registration still means retirement cannot be established.
+ln -s "$HCOMPACT/missing" "$HCOMPACT/state/procevent/live-source.source"
+compact_bytes_before=$(wc -c < "$compact_inbox/review.old.1.result" | tr -d ' ')
+pe "$HCOMPACT" reconcile >/dev/null
+[ ! -e "$compact_inbox/review.old.1.result" ] || fail "retired legacy body with complete archive was kept"
+[ -f "$compact_inbox/review.old.1.handled" ] && [ -f "$compact_inbox/review.old.1.adapter" ] \
+  || fail "body retirement lost the acknowledgement or adapter identity"
+for retained in review.old.2 no-effect.1 partial-effect.1 reservation-only.1 live-source.1; do
+  [ -s "$compact_inbox/$retained.result" ] || fail "body retirement lost $retained without all evidence"
+done
+assert_equals "already-handled: review.old 1" "$(pe "$HCOMPACT" handled review.old 1)" \
+  "acknowledging the retired legacy body returns the original repeat verdict"
+printf 'Lavish fixture bytes: %s -> 0 (one result body)\n' "$compact_bytes_before"
+pass "Lavish legacy compaction requires acknowledgement, a complete archive and source retirement"
+compact_trigger="$TMP_ROOT/compact-trigger"
+compact_started="$TMP_ROOT/compact-started"
+pe_register "$HCOMPACT" lavish review.old -- "$STARTED_BLOCKER" "$compact_started" \
+  "$BLOCKER" "$compact_trigger" 'session:' '  status: feedback' >/dev/null
+pe "$HCOMPACT" start review.old > "$TMP_ROOT/compact-poll.log" 2>&1 &
+compact_runner=$!
+wait_for "$compact_started" || fail "the next Lavish capture did not enter its poll"
+competing=$(pe "$HCOMPACT" start review.old)
+assert_contains "$competing" "already owned: review.old" "another runner cannot allocate a sequence while the source is owned"
+touch "$compact_trigger"
+wait "$compact_runner" || fail "the next Lavish capture did not complete"
+[ -f "$compact_inbox/review.old.3.result" ] && [ ! -e "$compact_inbox/review.old.1.result" ] \
+  || fail "the producer reused a retired or pending sequence"
+pass "a concurrent start cannot reuse the retired sequence or replace pending feedback"
+[ "${FM_PROCEVENT_CASE:-}" != lavish-retention ] || exit 0
+
 # --- end-user-aligned regression: acknowledging a delivered note stops the ring
 # The move into handled/ is the worker's own acknowledgement (the inbox
 # contract), so a later reconcile that finds the same captured round must
@@ -4319,6 +4412,15 @@ assert_absent "$TMP_ROOT/unguarded-launches" \
   "a source command ran without a successfully initialized owner guard"
 pass "a runner fails closed when its owner guard cannot initialize"
 
+# Each guard check forks about thirty processes, so the default cadence is
+# what an idle home pays per source. A 15 s default cost 3-5 per second.
+# shellcheck disable=SC2016 # Expanded by the inner shell.
+default_check=$(env -u FM_PROCEVENT_OWNER_CHECK_SECONDS bash -c \
+  '. "$1/bin/fm-procevent-lib.sh" && fm_procevent_owner_check_seconds' _ "$ROOT")
+[ "$default_check" -ge 60 ] \
+  || fail "the default owner guard check is ${default_check}s; an idle guard should not fork every few seconds"
+pass "the default owner guard cadence keeps an idle source cheap"
+
 fi
 if [ "$FM_TEST_SUITE_PART" = 16 ]; then
 HATTACHED="$TMP_ROOT/attached-owner"; new_home "$HATTACHED"
@@ -5558,6 +5660,20 @@ touch "$DRAIN/release2"
 wait_for "$DRAIN/home/state/procevent-inbox/$drain_id.2.result" \
   || fail "the new generation never captured its round"
 pass "re-arm launches the new generation once a draining earlier claim is released"
+drain_capture="$DRAIN/home/state/procevent-inbox/$drain_id"
+PATH="$DRAIN/bin:$PATH" pe "$DRAIN/home" reconcile >/dev/null
+assert_present "$drain_capture.1.result" "the reply receipt alone cannot retire a live source's body"
+pe "$DRAIN/home" handled "$drain_id" 2 >/dev/null
+pe "$DRAIN/home" retire "$drain_id" >/dev/null
+pe "$DRAIN/home" reconcile >/dev/null
+assert_absent "$drain_capture.1.result" "retirement discards the round with a proven synchronous reply"
+assert_present "$drain_capture.2.result" "retirement preserves the acknowledged round with no proven reply"
+assert_present "$drain_capture.1.handled" "the retired round's acknowledgement remains durable"
+assert_equals "already-handled: $drain_id 1" "$(pe "$DRAIN/home" handled "$drain_id" 1)" \
+  "replaying a compacted reply round does not authorize the reply again"
+[ "$(grep -c 'second drain reply' "$DRAIN/replies" 2>/dev/null || true)" = 1 ] \
+  || fail "body retirement or replay posted the previous reply again"
+pass "the applied reply allows compaction only after the source is retired"
 
 fi
 if [ "$FM_TEST_SUITE_PART" = 17 ]; then

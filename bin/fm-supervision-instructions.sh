@@ -197,8 +197,10 @@ ordinary_wake_line() {
     codex)
       if [ "$codex_native" -eq 1 ]; then
         printf '%s\n' '- Ordinary wake: drain, handle and ACK; the native Stop hook owns the next watcher cycle.'
-      else
+      elif [ -n "$HOST_SNIPPET" ]; then
         printf '%s\n' '- Ordinary wake: take the next foreground bin/fm-watch-checkpoint.sh checkpoint as directed below.'
+      else
+        printf '%s\n' '- Ordinary wake: drain, handle and ACK, then check idle delivery as directed below.'
       fi
       ;;
     *)
@@ -238,10 +240,13 @@ else
 fi
 if [ -n "$HOST_SNIPPET" ]; then
   printf '%s\n' '- Supervision host: on; it takes away-posture wakes and, where the dialog mirror is verified, eligible attended wakes itself, and hands the rest to you (protocol at the end of this block).'
+  if [ "$HARNESS" = codex ]; then
+    printf '%s\n' '- Use the foreground checkpoint while the supervision host owns the watcher.'
+  fi
 fi
 if [ -e "$FM_HOME/data/work-structure.json" ] && [ "$READ_ONLY" -eq 0 ]; then
-  printf '%s\n' '- Work controls: use bin/fm-tasks-axi.sh work snapshot and its ordered sigue before choosing new work; preserve group pauses and the active-only freeze.'
-  printf '%s\n' '- When there is no room and the snapshot carries yields, pause.request its pause task with reason cede su lugar a <for_request label> and queue its resume.request; never pause for load alone.'
+  printf '%s\n' '- For dispatch review, use bin/fm-tasks-axi.sh work continuations for eligible order and plan waits. Check the selected task with work dispatch-check --task ID --order-revision REV using dispatch_revision, then use guarded dispatch. For an authorized in-flight replacement, use the --relaunch check. Preserve group pauses and the active-only freeze.'
+  printf '%s\n' '- For capacity, named cards or a yield decision, add --details [--tasks ID ...] to continuations. If review.yields names the eligible task you selected and room is false, use review.rev for pause.request of its pause task with reason cede su lugar a <yield_label>, then re-read the revision and queue its resume.request. Never pause for load alone.'
   printf '%s\n' '- Deck control notes arrive through the existing primary inbox. For safe_tasks, send each worker the exact safe-point key through fm-send; preserve work and never interrupt or tear down. Confirm with work request-status. Resume only eligible descendants after clear_pause, leaving individual holds and unrelated freezes intact.'
 fi
 ordinary_wake_line

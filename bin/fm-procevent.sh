@@ -76,7 +76,7 @@
 #            when it says so, so a source that has ended stops being restarted.
 #            A task-owned source instead keeps its terminal round open and
 #            registered until its owner concludes it with `handled`.
-# reconcile  Idempotent liveness entry the watcher calls on its ordinary cycle:
+# reconcile  Idempotent liveness entry the watcher calls on its coverage scan:
 #            republish every durably captured result with no handled
 #            acknowledgement yet - regardless of any earlier publication - and
 #            start a runner for any registered source that has no live owner and
@@ -97,7 +97,7 @@
 #            `check` wake, once per failure episode - keyed by the registration
 #            identity it ran under and ended by a later launch of that source
 #            confirming - because the supervision cycle discards the `failed=`
-#            count. The launch itself is retried every cycle exactly as before.
+#            count. The launch itself is retried every scan exactly as before.
 #            A source whose claim nothing may automatically displace is not
 #            relaunched at all; it is counted `uncertain` and announced once per
 #            stranded claim generation as a durable `check` wake, because the
@@ -209,6 +209,21 @@
 # command is unchanged. A missing command, an error, or any other exit releases
 # the claim after that one result, exactly as before. The runner still does not
 # refresh the owner lease, so a home that has gone still ends the poll.
+#
+# Transport availability is adapter-owned through the same kind of seam. When a
+# built-in child fails with no output, the runner asks
+# `bin/fm-procevent-<adapter>.sh unavailable <exit-status>`; exit 0 means the
+# read failed because the source's transport is unavailable. The runner then
+# counts that source's consecutive unavailable reads, and its next launch waits
+# FM_PROCEVENT_UNAVAILABLE_BACKOFF_SECONDS doubled per further failure, capped
+# at FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_SECONDS (bin/fm-procevent-lib.sh owns
+# the defaults), measured from the previous launch. The runner owns the claim
+# while it waits, so reconcile launches nothing meanwhile. Any other outcome -
+# a captured result, a clean empty wait, or a failure the adapter does not call
+# unavailable - clears the count and restores the launch floor. A missing
+# command, an error, or any other exit counts nothing, so an adapter with no
+# notion of transport keeps today's cadence. The failed read still ends the
+# runner exactly as before.
 #
 # Keyed captain answers from built-in adapters use one more seam of the same kind,
 # and this runner still decides nothing about them. Some sources carry the
@@ -471,6 +486,46 @@ runner_file()  { printf '%s/%s.runner\n' "$REG" "$1"; }
 staging_file() { printf '%s/.%s.%s.output\n' "$REG" "$1" "$2"; }
 stranded_file() { printf '%s/.%s.stranded\n' "$REG" "$1"; }
 launch_failed_file() { printf '%s/.%s.launch-failed\n' "$REG" "$1"; }
+unavailable_file() { printf '%s/.%s.unavailable\n' "$REG" "$1"; }
+
+# Consecutive transport-unavailable reads of one source, kept per source id so
+# the count outlives each runner and watcher cycle (see the `unavailable` seam
+# in the header). Sets UNAVAILABLE_DELAY to the launch spacing that count asks
+# for, or 0. It and note_read_outcome run on every poll, so they build the
+# unavailable_file path inline rather than forking a command substitution.
+unavailable_delay() {  # <source-id> <base> <cap>
+  local file="$REG/.$1.unavailable" count='' delay=$2
+  UNAVAILABLE_DELAY=0
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  IFS= read -r count < "$file" 2>/dev/null || return 0
+  case "$count" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$count" -ge 1 ] || return 0
+  while [ "$count" -gt 1 ] && [ "$delay" -lt "$3" ]; do
+    delay=$((delay * 2))
+    count=$((count - 1))
+  done
+  [ "$delay" -le "$3" ] || delay=$3
+  UNAVAILABLE_DELAY=$delay
+}
+
+# Ask the built-in adapter whether this failed read means its transport is
+# unavailable; exit 0 is the only yes. Then count it, or clear the count.
+note_read_outcome() {  # <source-id> <exit-status>
+  local file="$REG/.$1.unavailable" count='' script=
+  [ "$2" -eq 0 ] || [ "$2" -eq 75 ] || script=$(adapter_script "$adapter")
+  if [ -n "$script" ] && [ -f "$script" ] && [ ! -L "$script" ] \
+    && "$script" unavailable "$2" >/dev/null 2>&1; then
+    [ ! -L "$file" ] || return 0
+    [ ! -f "$file" ] || IFS= read -r count < "$file" 2>/dev/null || count=
+    case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    [ "$count" -ge 32 ] || count=$((count + 1))
+    (umask 077; printf '%s\n' "$count" > "$file") 2>/dev/null || true
+    return 0
+  fi
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    rm -f -- "$file"
+  fi
+}
 
 # Let the source's own adapter apply and acknowledge one captured result. See
 # the header for why this exists and what each exit means. An already
@@ -526,12 +581,12 @@ feed_reconcile_requests() {  # <adapter> <source-id> <result-file>
 # A capture may have an adapter-owned effect bound to the version reviewed when
 # its listener opened. Run it only after durable capture and before publication;
 # failures leave the captured result visible to its ordinary handler.
-adapter_capture_review() {  # <adapter> <source-id> <result-file>
+adapter_capture_review() {  # <adapter> <source-id> <result-file> [<review-task> <review-occurrence>]
   local adapter=$1 id=$2 result=$3 script
   script=$(adapter_script "$adapter")
   [ -f "$script" ] && [ ! -L "$script" ] || return 2
   "$script" capture-review-supported >/dev/null 2>&1 || return 2
-  "$script" capture-review "$id" "$result"
+  "$script" capture-review "$id" "$result" "${@:4}"
 }
 
 read_adapter() {  # <source-id>
@@ -658,7 +713,7 @@ cmd_recover_lavish() {
 
 cmd_register_task() {
   local adapter=${1-} id=${2-} task=${3-} sep review_occurrence='' result pending pending_adapter
-  local reply_source='' reply_dest='' stale arg i adopting=0 pending_owner prior_record=''
+  local reply_source='' reply_dest='' stale arg i adopting=0 pending_owner prior_record='' reply_applied=0
   local pending_rounds=0 delivered
   local -a argv=() kept=()
   shift 3 2>/dev/null || usage
@@ -764,6 +819,7 @@ cmd_register_task() {
     delivered=0
     FM_PROCEVENT_REPLY_TASK="$task" "$(adapter_script "$adapter")" deliver-reply "${argv[@]:1}" || delivered=$?
     if [ "$delivered" -eq 0 ]; then
+      reply_applied=1
       rm -f -- "$reply_dest"
       reply_dest=''
       kept=()
@@ -803,6 +859,9 @@ cmd_register_task() {
       fm_procevent_source_lock_release "$id"
       die "cannot acknowledge captured round: $result"
     }
+    if [ "$reply_applied" -eq 1 ] && [ "$adapter" = lavish ]; then
+      fm_procevent_lavish_record_effect "$result" "reply" || true
+    fi
     break
   done < <(source_pending "$id")
   [ -z "$prior_record" ] || rm -f -- "$prior_record"
@@ -836,13 +895,6 @@ extension_source_request_id() {  # <adapter> <source-id> <next-sequence> <regist
   fi
   [ "${#digest}" -eq 64 ] || return 1
   printf 'sha256:%s\n' "$digest"
-}
-
-next_result_sequence() {  # <source-id>
-  local id=$1 inbox seq=1
-  inbox=$(fm_procevent_inbox_dir "$STATE")
-  while [ -e "$inbox/$id.$seq.result" ]; do seq=$((seq + 1)); done
-  printf '%s\n' "$seq"
 }
 
 register_extension_locks_release() {  # <source-id>
@@ -921,10 +973,9 @@ cmd_register_extension() {
 
 # Publish every durably captured result with no handled acknowledgement yet.
 # Capture already happened, so this only turns durable state into durable
-# events - and it republishes on every call regardless of any earlier
-# publication, so a result stays eligible for re-announcement across restarts
-# and drains until `fm_procevent_mark_handled` records it.
-publish_result() {  # <result-file>
+# events. A result with no queued row stays eligible across restarts and
+# drains until `fm_procevent_mark_handled` records it.
+publish_result() {  # <result-file> [new-only: report whether a wake was appended]
   local result=$1 id seq adapter line status=1 owner_task='' closed_candidate='' message='' record=''
   local ring_backend ring_target ring_meta inbox_dir handled_dir pre_existing existing new_record
   id=$(fm_procevent_result_source_id "$result")
@@ -984,7 +1035,7 @@ publish_result() {  # <result-file>
       # listening; cmd_deliver_parked owns the fallback.
       if [ -f "$STATE/$owner_task.parked" ]; then
         fm_procevent_source_lock_release "$id"
-        env -u FM_WORKER_PROCESS_SCOPE python3 "$SCRIPT_DIR/fm-task-job.py" "$STATE" "$owner_task" \
+        env -u FM_WORKER_PROCESS_SCOPE python3 "$SCRIPT_DIR/fm-task-job.py" --lifecycle "$STATE" "$owner_task" \
           "lavish-resume-$id-$seq" env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
           bash "$SCRIPT_DIR/fm-procevent.sh" _deliver-parked "$owner_task" "$id" "$seq" "$result" "$message" \
           >/dev/null 2>&1 || true
@@ -1044,7 +1095,10 @@ EOF
       esac
     fi
     unset FM_PROCEVENT_CAPTURE_SOURCE_LOCK_HELD
-    if fm_wake_append check "procevent:$id:$seq" "check: $line"; then
+    # Applying the capture needs a durable announcement, which may already
+    # be queued. Reconciliation counts only genuinely new wake rows.
+    if fm_wake_append check "procevent:$id:$seq" "check: $line" &&
+      { [ "${2:-}" != new-only ] || [ "$FM_WAKE_APPENDED" -eq 1 ]; }; then
       status=0
     fi
   fi
@@ -1067,7 +1121,7 @@ publish_pending() {  # [result-file-to-skip]
   while IFS= read -r result; do
     [ -n "$result" ] || continue
     [ "$result" = "$skip" ] && continue
-    if publish_result "$result"; then
+    if publish_result "$result" new-only; then
       published=$((published + 1))
     fi
   done < <(fm_procevent_pending "$STATE")
@@ -1079,8 +1133,11 @@ publish_pending() {  # [result-file-to-skip]
 # absent owner, still unacknowledged.
 cmd_deliver_parked() {  # <owner-task> <source-id> <sequence> <result-file> <message>
   [ "$#" -eq 5 ] || usage
+  fm_procevent_source_id_valid "$2" || return 1
+  case "$3" in ''|*[!0-9]*) return 1 ;; esac
+  fm_procevent_is_handled "$STATE" "$2" "$3" && return 0
   # An empty message skips the resume: its job could not be queued.
-  if [ -n "$5" ] && FM_SEND_IDEMPOTENT=1 FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+  if [ -n "$5" ] && FM_SEND_IDEMPOTENT=1 FM_SEND_NO_GUARD=1 FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
     "$SCRIPT_DIR/fm-send.sh" "$1" "$5"; then
     return 0
   fi
@@ -1182,6 +1239,7 @@ cmd_start_public() {
 cmd_start() {
   local id=${1-} adapter out rc claimed bound_rc published_capture=0 handled_capture=0 self_announcing=0 task_owner=''
   local extension_owner=0 extension_load_state extension_sequence='' extension_request_id='' capture_review_rc
+  local capture_review_task capture_review_occurrence
   fm_procevent_source_id_valid "$id" || die "source id must be path-safe: $id"
   require_runner_group
   fm_procevent_source_lock_acquire "$id" || die "cannot lock source: $id"
@@ -1218,7 +1276,7 @@ cmd_start() {
         fm_procevent_source_lock_release "$id"
         die "the tracked extension host is unavailable"
       }
-      extension_sequence=$(next_result_sequence "$id") \
+      extension_sequence=$(fm_procevent_next_sequence "$(fm_procevent_inbox_dir "$STATE")" "$id") \
         || { fm_procevent_source_lock_release "$id"; die "cannot derive extension request sequence: $id"; }
       extension_request_id=$(extension_source_request_id "$adapter" "$id" "$extension_sequence" \
         "$FM_PROCEVENT_EXTENSION_REGISTRATION_TOKEN" "$FM_PROCEVENT_EXTENSION_PACKAGE_DIGEST") \
@@ -1341,9 +1399,13 @@ cmd_start() {
   # it is outside this confused-agent-grade boundary.
   export FM_PROCEVENT_IN_RUNNER=1
   start_owner_guard "$id" || die "cannot start the runner's owner guard: $id"
-  local launch_floor runner inbox reservation_dir staging launch_ready launch_reply launch_pid receipt_pid
+  local launch_floor launch_wait unavailable_base unavailable_cap runner inbox reservation_dir staging launch_ready launch_reply launch_pid receipt_pid
   launch_floor=$(fm_procevent_launch_floor_seconds) \
     || die "FM_PROCEVENT_LAUNCH_FLOOR_SECONDS must be whole seconds from $FM_PROCEVENT_LAUNCH_FLOOR_MIN_SECONDS to $FM_PROCEVENT_LAUNCH_FLOOR_MAX_SECONDS"
+  unavailable_base=$(fm_procevent_unavailable_backoff_seconds) \
+    || die "FM_PROCEVENT_UNAVAILABLE_BACKOFF_SECONDS must be whole seconds from $FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MIN to $FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MAX"
+  unavailable_cap=$(fm_procevent_unavailable_backoff_seconds cap) \
+    || die "FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_SECONDS must be whole seconds from $FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MIN to $FM_PROCEVENT_UNAVAILABLE_BACKOFF_RANGE_MAX"
   if [ "$extension_owner" -eq 1 ]; then
     staging=$(fm_procevent_extension_staging_prepare "$STATE") \
       || die "cannot safely prepare the external registry staging boundary"
@@ -1394,7 +1456,14 @@ cmd_start() {
     printf '%s\n' "$$" > "$runner" 2>/dev/null || true
     chmod 0600 "$runner" 2>/dev/null || true
   fi
-  fm_procevent_launch_floor_wait "$STATE" "$id" "$CLAIM_REG_IDENTITY" "$launch_floor"
+  # A source whose transport was unavailable waits out its backoff here, still
+  # owning the claim, so reconcile sees it owned and launches nothing meanwhile.
+  launch_wait=$launch_floor
+  if [ "$extension_owner" -eq 0 ]; then
+    unavailable_delay "$id" "$unavailable_base" "$unavailable_cap"
+    [ "$UNAVAILABLE_DELAY" -le "$launch_wait" ] || launch_wait=$UNAVAILABLE_DELAY
+  fi
+  fm_procevent_launch_floor_wait "$STATE" "$id" "$CLAIM_REG_IDENTITY" "$launch_wait"
   case "$?" in
     0) ;;
     # A superseded generation leaves nothing behind. The runner marker is
@@ -1405,6 +1474,12 @@ cmd_start() {
     *) die "cannot enforce the source launch floor: $id" ;;
   esac
   exec 7<&-
+  capture_review_task=
+  capture_review_occurrence=
+  if [ "$extension_owner" -eq 0 ] && [ "$adapter" = lavish ]; then
+    capture_review_task=$(source_field "$id" review_task)
+    capture_review_occurrence=$(source_field "$id" review_occurrence)
+  fi
   if [ "$extension_owner" -eq 1 ]; then
     launch_ready=".$id.$CLAIM_TOKEN.launch-ready"
     launch_reply="$REG/.$id.$CLAIM_TOKEN.launch-reply"
@@ -1519,6 +1594,7 @@ EOF
     if [ "$extension_owner" -eq 0 ]; then
       rm -f -- "$out"
       STAGED_OUTPUT=
+      note_read_outcome "$id" "$rc"
     fi
     if { [ "$capture_state" = no-result ] || [ "$rc" -eq 75 ]; } && adopt_relisten; then
       continue
@@ -1545,7 +1621,7 @@ EOF
         || { rm -f -- "$out"; die "cannot durably capture the result"; }
     fi
   fi
-  [ "$extension_owner" -eq 1 ] || rm -f -- "$out"
+  [ "$extension_owner" -eq 1 ] || { rm -f -- "$out"; note_read_outcome "$id" 0; }
   STAGED_OUTPUT=
   [ "$truncated" -eq 1 ] && printf 'truncated: %s at %s bytes\n' "$id" "$MAX_OUTPUT_BYTES" >&2
 
@@ -1571,7 +1647,12 @@ EOF
 
   if [ "$extension_owner" -eq 0 ]; then
     capture_review_rc=0
-    adapter_capture_review "$adapter" "$id" "$durable" || capture_review_rc=$?
+    if [ "$adapter" = lavish ]; then
+      adapter_capture_review "$adapter" "$id" "$durable" \
+        "$capture_review_task" "$capture_review_occurrence" || capture_review_rc=$?
+    else
+      adapter_capture_review "$adapter" "$id" "$durable" || capture_review_rc=$?
+    fi
     if [ "$capture_review_rc" -ne 0 ] && [ "$capture_review_rc" -ne 2 ]; then
       printf 'review-mark-not-applied: %s (captured result remains available to its handler)\n' "$id" >&2
     fi
@@ -1635,6 +1716,11 @@ EOF
   fi
   if [ -n "$task_owner" ] && adopt_relisten "$durable"; then
     continue
+  fi
+  if [ "$adapter" = lavish ] && [ "$extension_owner" -eq 0 ] \
+    && fm_procevent_source_lock_try_acquire "$id"; then
+    compact_lavish_body_locked "$id" "$(fm_procevent_result_sequence "$durable")"
+    fm_procevent_source_lock_release "$id"
   fi
   break
   done
@@ -1891,6 +1977,60 @@ stranded_leaderless_detail() {  # <source-id>
   printf '%s' "its runner died and its polling child may still be attached to the source's session, so reconcile preserves that claim and starts no replacement, and nothing automatic will touch that group. Verify whether anything is still polling $1; once that process group is empty, the next reconcile reclaims the source on its own."
 }
 
+# The acknowledgement remains the sequence tombstone. Only remove a built-in
+# Lavish body after the registration and claim are absent and an effect owner
+# can prove application or a complete fallback copy survives in the inbox.
+compact_lavish_body_locked() {  # <source-id> <sequence>
+  local id=$1 seq=$2 inbox base claim applied archived rendered
+  inbox=$(fm_procevent_inbox_dir "$STATE")
+  base="$inbox/$id.$seq"
+  [ ! -L "$inbox" ] && [ ! -L "$REG" ] || return 0
+  [ ! -e "$REG" ] || [ -d "$REG" ] || return 0
+  [ -f "$base.result" ] && [ ! -L "$base.result" ] || return 0
+  fm_procevent_is_handled "$STATE" "$id" "$seq" || return 0
+  [ ! -e "$REG/$id.source" ] && [ ! -L "$REG/$id.source" ] || return 0
+  claim=$(fm_procevent_claim_path "$id")
+  [ ! -e "$claim" ] && [ ! -L "$claim" ] || return 0
+  [ ! -e "$base.extension" ] && [ ! -L "$base.extension" ] || return 0
+  [ "$(fm_procevent_result_adapter "$base.result" 2>/dev/null)" = lavish ] || return 0
+  applied=
+  if [ -f "$base.lavish-applied" ] && [ ! -L "$base.lavish-applied" ]; then
+    applied=$(cat -- "$base.lavish-applied") || return 0
+  fi
+  case "$applied" in
+    reply|review:*:*) ;;
+    *)
+      [ -f "$STATE/inbox/.requests/lavish:$id:$seq" ] || return 0
+      archived=$("$SCRIPT_DIR/fm-inbox.sh" _request-body "lavish:$id:$seq") || return 0
+      rendered=$(fm_procevent_lavish_retirement_view "$base.result") || return 0
+      case "$archived" in *$'\n\n'"$rendered") ;; *) return 0 ;; esac
+      ;;
+  esac
+  rm -f -- "$base.result" || true
+}
+
+# Find both current application receipts and legacy inbox archives. Unrelated
+# or unproved captures need no adapter call on the reconciliation hot path.
+compact_retired_lavish_bodies() {
+  local inbox record base id seq
+  inbox=$(fm_procevent_inbox_dir "$STATE")
+  for record in "$inbox"/*.lavish-applied "$STATE/inbox/.requests"/lavish:*:*; do
+    [ -f "$record" ] && [ ! -L "$record" ] || continue
+    base=${record##*/}
+    case "$base" in
+      *.lavish-applied) base=${base%.lavish-applied}; id=${base%.*}; seq=${base##*.} ;;
+      lavish:*:*) base=${base#lavish:}; id=${base%:*}; seq=${base##*:} ;;
+    esac
+    fm_procevent_source_id_valid "$id" || continue
+    case "$seq" in ''|*[!0-9]*) continue ;; esac
+    [ -f "$inbox/$id.$seq.result" ] && [ -f "$inbox/$id.$seq.handled" ] || continue
+    [ ! -e "$REG/$id.source" ] && [ ! -L "$REG/$id.source" ] || continue
+    fm_procevent_source_lock_try_acquire "$id" || continue
+    compact_lavish_body_locked "$id" "$seq"
+    fm_procevent_source_lock_release "$id"
+  done
+}
+
 # Bound the existing reconciliation, including lock waits and adapter calls.
 # The child owns the singleton lock, so an interrupted caller cannot release
 # it while reconciliation is still running. Detached listeners keep their own
@@ -2068,6 +2208,7 @@ cmd_reconcile() {
       fi
     done
   fi
+  compact_retired_lavish_bodies
   printf 'reconciled: published=%s started=%s stopped=%s uncertain=%s failed=%s\n' \
     "$published" "$started" "$stopped" "$uncertain" "$failed"
   [ "$failed" -eq 0 ]
@@ -2358,6 +2499,9 @@ cmd_handled() {
       conclude=0
     fi
   fi
+  case "$status" in
+    0|1) compact_lavish_body_locked "$id" "$seq" ;;
+  esac
   fm_procevent_source_lock_release "$id"
   case "$status" in
     0) printf 'handled: %s %s\n' "$id" "$seq" ;;
@@ -2476,6 +2620,7 @@ cmd_retire() {
   rm -f -- "$(runner_file "$id")"
   rm -f -- "$(stranded_file "$id")"
   rm -f -- "$(launch_failed_file "$id")"
+  rm -f -- "$(unavailable_file "$id")"
   rm -f -- "$REG/.$id.reply."*
   fm_procevent_source_lock_release "$id"
   # A retired source produces no further answer, so drop any decision binding it

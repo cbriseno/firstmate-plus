@@ -1,186 +1,216 @@
 #!/usr/bin/env python3
-"""Supply bounded filesystem and host observations to fm-overseer-watch.sh."""
-import hashlib
+"""Report current-home workers whose pane state has no fresh observation.
+
+Usage: fm-overseer-observations.py worker-review STATE MAX-AGE-SECONDS [--defer-to-pass]
+Prints one "task<TAB>reason" line per gap; fm-turnend-guard.sh reads them.
+--defer-to-pass leaves a launch or relaunch younger than three ages, which the
+running worker pass has not sampled yet, to that pass.
+The overseer role this file was named for is retired; the name stays for its
+caller.
+"""
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import stat
-import subprocess
 import sys
+import subprocess
 import time
 
-from fm_test_slots import sample as test_slots
-
 SLUG = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]*')
-QUESTION = re.compile(r'acción requerida|dime si|me confirma|¿lo\b|please confirm|can you confirm|'
-                      r'would you like|do you want me to|your decision', re.IGNORECASE)
-BIN = Path(__file__).resolve().parent
 
 
-def active_tasks(home):
-    from fm_delivery import canonical_read
+def held_workers(home, state):
+    """Return in-flight worker task ids mapped to their hold kind."""
+    from fm_delivery import BIN, backlog_worker_holds, canonical_read, read_text
+    from fm_work_poll import ContinuationPoll
+    data = os.environ.get('FM_DATA_OVERRIDE')
+    if state == home / 'state' and (not data or Path(data) == home / 'data'):
+        # This reuses only the canonical backlog dispositions. Pane samples,
+        # generations, park notes, and process scopes are always read live.
+        try:
+            poll = ContinuationPoll(home.resolve(strict=True), BIN)
+            saved = poll.load(read_text, poll.environment(), SLUG.fullmatch)
+            if saved is not None and poll.hit_is_current(saved):
+                return saved['worker_holds']
+        except (OSError, ValueError):
+            pass
+
     config_path = home / '.tasks.toml'
     config = canonical_read({'config': config_path.read_text()}) if config_path.is_file() else {}
     path = (config.get('markdown') or {}).get('path') or 'data/backlog.md'
-    data = os.environ.get('FM_DATA_OVERRIDE')
     backlog = Path(data) / 'backlog.md' if data and path == 'data/backlog.md' else home / path
-    return {row['id']: (row.get('hold') or {}).get('kind', '')
-            for row in canonical_read({'text': backlog.read_text()}) if row['state'] == 'in_flight'}
+    rows = canonical_read({'text': backlog.read_text()}) if backlog.is_file() else []
+    return backlog_worker_holds(rows)
 
 
-def status_rows(state, overseer, active):
-    baseline = overseer / 'status-baseline'
-    initialized = baseline.is_file()
-    now = int(time.time())
+def scope_checker(state):
+    """Return a test for a worker whose own process scope has no live process.
 
-    def observed(path):
-        try:
-            return path.read_text(encoding='ascii')
-        except FileNotFoundError:
+    The live scopes are read once, on first use, so a census without such a
+    question takes no process snapshot.
+    """
+    live = []
+
+    def gone(task, fields):
+        scope = fields.get('process_scope', '')
+        if not fields.get('spawn_gen') or scope != f"{state.resolve()}/{task}:{fields['spawn_gen']}":
+            return False
+        if not live:
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    'fm_worker_processes', Path(__file__).resolve().with_name('fm-worker-processes.py'))
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                live.append(module.live_scopes())
+            except (OSError, RuntimeError, ValueError, ImportError):
+                live.append(None)
+        return live[0] is not None and scope not in live[0]
+    return gone
+
+
+def pane_checker():
+    """Read at most one current pane list per session, only when needed."""
+    sessions = {}
+
+    def presence(target):
+        session, separator, pane = target.partition(':')
+        if not separator or not SLUG.fullmatch(session) or not re.fullmatch(r'[a-zA-Z0-9_.:-]+', pane):
             return None
-
-    for path in sorted(state.glob('*.status')):
-        task = path.stem
-        if not SLUG.fullmatch(task) or task not in active:
-            continue
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            continue
-        version = f'{info.st_ino}:{info.st_size}:{info.st_mtime_ns}'
-        marker = overseer / 'status' / task
-        if not initialized:
-            marker.write_text(version, encoding='ascii')
-        elif observed(marker) != version:
-            print('change', task, version, 0)
-        elif (active[task] not in ('parked', 'captain')
-              and now - int(info.st_mtime) >= 5400
-              and any((state / f'{task}.{suffix}').is_file() for suffix in ('meta', 'parked'))
-              and observed(overseer / 'stalled' / task) != version):
-            print('stalled', task, version, (now - int(info.st_mtime)) // 60)
-    if not initialized:
-        baseline.touch()
+        if session not in sessions:
+            try:
+                adapter = Path(__file__).resolve().with_name('backends') / 'herdr.sh'
+                command = '. "$1"; fm_backend_herdr_cli "$2" pane list'
+                result = subprocess.run(['bash', '-c', command, '_', str(adapter), session],
+                                        capture_output=True, text=True, timeout=5, check=True)
+                panes = json.loads(result.stdout)['result']['panes']
+                if not isinstance(panes, list) or any(not isinstance(p, dict) or
+                        not isinstance(p.get('pane_id'), str) for p in panes):
+                    raise ValueError('invalid pane list')
+                sessions[session] = {p['pane_id'] for p in panes}
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                sessions[session] = None
+        return None if sessions[session] is None else pane in sessions[session]
+    return presence
 
 
-def operations(home):
+def worker_review_gaps(state, max_age, defer_to_pass=False):
+    """Return current-home Herdr workers without a fresh, matching observation."""
     now = int(time.time())
+    gaps = []
+    # The watcher's worker pass rewrites its cursor at each worker it visits.
+    # While that pass advances, a sample a loaded host has not reached yet is
+    # still being renewed; only a pass that stalled, or a worker it keeps
+    # skipping, leaves the observation expired.
     try:
-        selector = subprocess.check_output(
-            ['git', '-C', str(home), 'reflog', '-1', '--format=%gD', '--date=unix', 'main'],
-            text=True, stderr=subprocess.DEVNULL, timeout=5)
-        stamp = re.search(r'@\{([0-9]+)\}', selector)
-        if stamp and now - int(stamp[1]) >= 7200:
-            print(f'integration\tno integration: {(now - int(stamp[1])) // 60} minutes since main advanced')
-    except (OSError, subprocess.SubprocessError):
-        pass
-    slots = test_slots()
-    if slots and slots['runs'] > slots['slots']:
-        print(f'test-slots\ttest slots saturated: {slots["runs"]} runs for {slots["slots"]} slots')
-
-
-def context_pressure(config):
-    session = os.environ.get('CLAUDE_CODE_SESSION_ID', '')
-    if not SLUG.fullmatch(session):
-        return
-    threshold = 400_000
-    settings = config / 'overseer'
-    if settings.is_file():
-        for line in settings.read_text(encoding='utf-8').splitlines():
-            if line.startswith('relay_tokens='):
-                threshold = int(line.partition('=')[2])
-    claude = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
-    project = re.sub(r'[^a-zA-Z0-9-]', '-', str(Path.cwd()))
-    path = claude / 'projects' / project / (session + '.jsonl')
-    with path.open('rb') as stream:
-        size = stream.seek(0, os.SEEK_END)
-        stream.seek(max(0, size - 1_048_576))
-        for line in reversed(stream.read().splitlines()):
-            try:
-                message = json.loads(line).get('message', {})
-                usage = message.get('usage')
-                if not isinstance(usage, dict):
-                    continue
-                tokens = sum(int(usage.get(key, 0)) for key in
-                             ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
-                if tokens >= threshold > 0:
-                    print('context-' + session, tokens)
-                return
-            except (AttributeError, ValueError, TypeError):
-                continue
-
-
-def captain_calls(data, observed):
-    deadline = time.monotonic() + 8
-    for path in sorted(data.glob('*/captain-call.json')):
-        task = path.parent.name
-        if not SLUG.fullmatch(task) or path.is_symlink() or path.parent.is_symlink():
+        renewing = 0 <= now - int((state / '.watch-worker-completion.cursor').stat().st_mtime) <= max_age
+    except OSError:
+        renewing = False
+    home = Path(os.environ.get('FM_HOME') or state.parent)
+    data = Path(os.environ.get('FM_DATA_OVERRIDE') or home / 'data')
+    held = held_workers(home, state)
+    scope_gone = scope_checker(state)
+    pane_present = pane_checker()
+    for task, disposition in held.items():
+        record = state / (task + '.meta')
+        if disposition == 'parked' and (record.is_symlink() or not record.is_file()):
+            gaps.append((task, 'parked worker lacks verified metadata'))
+    for record in sorted(state.glob('*.meta')):
+        task = record.stem
+        if record.is_symlink() or not SLUG.fullmatch(task):
             continue
         try:
-            record = json.loads(path.read_text(encoding='utf-8'))
-            call = record.get('call')
-            if (record.get('schema') != 'fm-captain-call.v1' or record.get('id') != task
-                    or not isinstance(call, dict) or not call.get('question')):
-                continue
-            version = hashlib.sha256(record['hold_set'].encode()).hexdigest()
-            marker = observed / task
-            if marker.is_file() and marker.read_text(encoding='ascii') == version:
-                continue
-            closed = observed / ('.closed.' + task)
-            if closed.is_file() and closed.read_text(encoding='ascii') == version:
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            result = subprocess.run(['bash', str(BIN / 'fm-captain-hold.sh'), 'open', task],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=remaining)
-            if result.returncode == 0:
-                print(task, version)
-                return
-            if result.returncode == 1:
-                closed.write_text(version, encoding='ascii')
-        except (OSError, TypeError, AttributeError, ValueError, KeyError, subprocess.SubprocessError):
-            continue
-
-
-def mirrored_question(path, generation):
-    """Use only the latest turn stored by the verified primary mirror writer."""
-    if path.is_symlink():
-        return
-    with path.open('rb') as stream:
-        size = stream.seek(0, os.SEEK_END)
-        stream.seek(max(0, size - 65_536))
-        for line in reversed(stream.read().splitlines()):
-            try:
-                row = json.loads(line)
-                if row.get('key') != generation:
+            fields = {}
+            for line in record.read_text().splitlines():
+                key, separator, value = line.partition('=')
+                if not separator:
                     continue
-                if row.get('tag') == 'main' and QUESTION.search(row['text']):
-                    print(hashlib.sha256(line).hexdigest())
-                return
-            except (AttributeError, KeyError, ValueError, TypeError):
-                continue
+                if key in fields and key in ('backend', 'kind', 'window', 'spawn_gen', 'endpoint_task_id', 'remote_host'):
+                    raise ValueError('ambiguous worker metadata')
+                fields[key] = value
+        except (OSError, ValueError, UnicodeError):
+            gaps.append((task, 'unreadable or ambiguous worker metadata'))
+            continue
+        if (fields.get('backend') != 'herdr' or fields.get('kind') not in ('ship', 'scout', 'host')
+                or fields.get('remote_host')):
+            continue
+        if fields.get('endpoint_task_id', task) != task:
+            gaps.append((task, 'endpoint belongs to a different task'))
+            continue
+        expected_generation = fields.get('spawn_gen', '')
+        if not expected_generation:
+            gaps.append((task, 'missing launch generation'))
+            continue
+        sample = state / 'worker-inventory' / task
+        reason = 'missing observation'
+        try:
+            if sample.parent.is_symlink() or sample.is_symlink():
+                raise ValueError('invalid observation path')
+            fields_sample = sample.read_text().rstrip('\n').split('\t')
+            timestamp, generation, target, presence, _, *identity = fields_sample
+            terminal = identity[0] if len(identity) == 1 else ''
+            parked = state / (task + '.parked')
+            saved = {}
+            if parked.is_file() and not parked.is_symlink():
+                saved = dict(line.split('=', 1) for line in parked.read_text().splitlines() if '=' in line)
+            confirmed_park = (saved.get('park_phase') == 'parked'
+                              and saved.get('spawn_gen', '') == expected_generation
+                              and saved.get('window') == target)
+            if generation != expected_generation or not target or target != fields.get('window'):
+                reason = 'endpoint or launch changed'
+            elif not 0 <= now - int(timestamp) <= (3 * max_age if renewing else max_age):
+                reason = 'observation expired'
+            elif presence == 'reused':
+                reason = 'pane terminal changed within the same launch'
+            elif presence == 'present':
+                if held.get(task) == 'parked' or confirmed_park:
+                    live = pane_present(target)
+                    if live is None:
+                        reason = 'current pane state unavailable'
+                    elif live:
+                        reason = 'parked worker still has a pane'
+                    else:
+                        presence = 'dead'
+                elif not terminal or terminal == '-':
+                    reason = 'missing verified terminal identity'
+                else:
+                    continue
+            elif presence != 'dead':
+                reason = 'backend did not confirm pane state'
+            if presence == 'dead' and reason not in ('endpoint or launch changed', 'observation expired'):
+                if confirmed_park:
+                    note = data / task / 'park-note.md'
+                    # A terminal identity bound before parking proves the absent pane was the
+                    # worker's. A park that never got one is proven instead by its own
+                    # process scope: no process of that launch is left anywhere.
+                    if ((terminal == '-' or not re.fullmatch(r'[a-zA-Z0-9_.:-]+', terminal))
+                            and not scope_gone(task, fields)):
+                        reason = 'no verified terminal before parking'
+                    elif note.parent.is_symlink() or note.is_symlink() or not note.is_file() or note.stat().st_size == 0:
+                        reason = 'parked worker lacks preservation evidence'
+                    else:
+                        continue
+                else:
+                    reason = 'registered worker pane is absent'
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, UnicodeError):
+            reason = 'unreadable observation'
+        # The running pass samples a new launch itself. Holding the primary's
+        # turn for it made the primary repeat the pass by hand: 15 forced
+        # reconciliations in one 85-minute session on 9 Dec.
+        if defer_to_pass and renewing and reason in ('missing observation', 'endpoint or launch changed'):
+            try:
+                if 0 <= now - int(record.stat().st_mtime) <= 3 * max_age:
+                    continue
+            except OSError:
+                pass
+        gaps.append((task, reason))
+    return gaps
 
 
 if __name__ == '__main__':
-    mode, path, *args = sys.argv[1:]
-    if mode == 'status':
-        status_rows(Path(path), Path(args[0]), dict(line.split('\t', 1) for line in os.environ.get('FM_OVERSEER_ACTIVE_TASKS', '').splitlines()))
-    elif mode == 'active':
-        print('\n'.join(f'{task}\t{hold}' for task, hold in sorted(active_tasks(Path(path)).items())))
-    elif mode == 'operations':
-        operations(Path(path))
-    elif mode == 'captain-calls':
-        captain_calls(Path(path), Path(args[0]))
-    elif mode == 'context':
-        try:
-            context_pressure(Path(path))
-        except (OSError, ValueError):
-            sys.exit(1)
-    elif mode == 'mirror':
-        try:
-            mirrored_question(Path(path), args[0])
-        except OSError:
-            sys.exit(1)
+    if len(sys.argv) not in (4, 5) or sys.argv[1] != 'worker-review' or sys.argv[4:] not in ([], ['--defer-to-pass']):
+        sys.exit('usage: fm-overseer-observations.py worker-review STATE MAX-AGE-SECONDS [--defer-to-pass]')
+    for task, reason in worker_review_gaps(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:] == ['--defer-to-pass']):
+        print(task + '\t' + reason)

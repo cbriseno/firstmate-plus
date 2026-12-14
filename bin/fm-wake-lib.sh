@@ -9,16 +9,152 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-${STATE:-$FM_HOME/state}}"
 FM_WAKE_QUEUE="${FM_WAKE_QUEUE:-$STATE/.wake-queue}"
 FM_WAKE_QUEUE_LOCK="${FM_WAKE_QUEUE_LOCK:-$STATE/.wake-queue.lock}"
+FM_WAKE_PRESENTED_FILE="$STATE/.wake-presented"
 FM_LOCK_STALE_AFTER="${FM_LOCK_STALE_AFTER:-2}"
-# Missing-brief notices in older queues carry no dispatch authorization.
-FM_WAKE_RETIRED_CHECK_PATTERN='^(ready-work:primary:brief:|obligation:ready-brief-)'
+# Ready-work selection owns dispatch and due dated holds.
+FM_WAKE_RETIRED_CHECK_PATTERN='^(ready-work:primary:brief:|obligation:ready-brief-|future-hold-|obligation:future-)'
 # shellcheck source=bin/fm-path-lib.sh
 . "$FM_WAKE_LIB_DIR/fm-path-lib.sh"
 # Resolved once at source time: fm_pid_identity and fm_path_mtime run inside 0.2s
 # confirm and 0.5s attach polls, and forking uname per call is a measurable cost on
 # the platform (Git Bash/MSYS) that already pays the highest fork price.
-_FM_UNAME=$(uname 2>/dev/null || echo unknown)
-mkdir -p "$STATE"
+# Bash already names the two common kernels, so only another platform forks.
+case "${OSTYPE:-}" in
+  linux*) _FM_UNAME=Linux ;;
+  darwin*) _FM_UNAME=Darwin ;;
+  *) _FM_UNAME=$(uname 2>/dev/null || echo unknown) ;;
+esac
+[ -d "$STATE" ] || mkdir -p "$STATE"
+
+# Delivery and drain both discard results whose integration owner has changed,
+# primary actions already resolved, and obligations already cleared: no actor
+# can consume them, and kept rows were re-evaluated on every poll forever.
+# A test attempt whose probe failed returns 2: keep it for revalidation.
+fm_wake_result_retired() { # <check-key> [<payload> [ack]]
+  local task rest meta marker identity current verb head='' rc=0
+  if [[ "$1" =~ $FM_WAKE_RETIRED_CHECK_PATTERN ]]; then
+    [ "${3:-}" != ack ]
+    return
+  fi
+  case "$1" in
+    test-run-stall:*)
+      [ "${3:-}" != ack ] || return 1
+      python3 -B "$FM_WAKE_LIB_DIR/fm_test_progress.py" "$STATE" "${FM_TEST_LOCK_DIR:-/tmp}" eligible "$1" || rc=$?
+      case "$rc" in 0) return 1 ;; 1) return 0 ;; *) return 2 ;; esac ;;
+    procevent:remote-reply-*)
+      # Leave a deferred or explicitly acknowledged row to its drain owner.
+      [ "${3:-}" != ack ] || return 1
+      fm_wake_pause_held check "$1" '' && return 1
+      fm_wake_remote_reply_handled "$1"; return ;;
+    primary-action:*)
+      # Resolving an action can remove its source before the reader
+      # returns its receipt. Leave an explicitly named sequence for the
+      # normal claim check instead of retiring it ahead of that check.
+      [ "${3:-}" != ack ] || return 1
+      rest=${1#*:}; task=${rest%%:*}; rest=${rest#*:}
+      case "$task:$rest" in *[!A-Za-z0-9._:-]*|:*|*:) return 1 ;; esac
+      meta="$STATE/primary-actions/$task/$rest"
+      [ -f "$meta" ] && [ ! -f "${meta%/*}/.orphan-$rest" ] || return 0
+      # Older producers can carry opaque payloads. The canonical notice must
+      # describe the current action; a replacement gets its own queue row.
+      case "${2:-}" in
+        "check: action for the primary: $task ($rest): "*)
+          fm_primary_action_description "$meta" current || return 1
+          [ "$2" != "check: action for the primary: $task ($rest): $current" ]; return ;;
+      esac
+      return 1 ;;
+    primary-action-orphan:*)
+      rest=${1#*:}; task=${rest%%:*}; rest=${rest#*:}
+      case "$task:$rest" in *[!A-Za-z0-9._:-]*|:*|*:) return 1 ;; esac
+      [ ! -e "$STATE/primary-actions/$task/$rest" ]; return ;;
+    primary-work:continue:*)
+      task=${1#primary-work:continue:}
+      [ -f "$STATE/.primary-backlog-next" ] && [ ! -L "$STATE/.primary-backlog-next" ] || return 0
+      [ "$(cat "$STATE/.primary-backlog-next")" != "$task" ]; return ;;
+    ready-work:primary:result:*|obligation:ready-result-*)
+      # Both rows are one obligation, .obligation-ready-result-<task>, whose
+      # third line is the current result identity. The watcher clears it when
+      # the task leaves flight and replaces it for a new head, so a row whose
+      # identity is gone was already handled (rows 29598, 12 Dec, 17 min).
+      if [[ $1 == obligation:* ]]; then
+        task=${1#obligation:ready-result-}
+      else
+        rest=${1#ready-work:primary:result:}; task=${rest%%:*}
+      fi
+      [[ "$task" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || return 1
+      marker="$STATE/.obligation-ready-result-$task"
+      [ -e "$marker" ] || [ -L "$marker" ] || return 0
+      [ -f "$marker" ] && [ ! -L "$marker" ] &&
+        { IFS= read -r; IFS= read -r; IFS= read -r identity; } < "$marker" || return 1
+      [[ $1 == obligation:* ]] || [ "${1#ready-work:primary:}" = "$identity" ] || return 0
+      rest=${identity#result:"$task":}; head=${rest%%:*} ;;
+    obligation:wait-*|obligation:work-*)
+      rest=${1#obligation:}; task=${rest#*-}; marker="$STATE/.obligation-$rest"
+      case "$task" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+      [ -f "$marker" ] && [ -f "$STATE/$task.meta" ] || return 0
+      { IFS= read -r; IFS= read -r; IFS= read -r identity; } < "$marker" || return 1
+      _fm_wake_require_classify
+      case "$rest" in
+        wait-*)
+          status_declared_wait_line "$STATE/$task.status" current
+          status_is_paused "$current" || return 0 ;;
+        work-*)
+          current=$(status_last_phase_line "$STATE/$task.status")
+          status_line_verb "$current" verb
+          case "$verb" in working|resolved) ;; '') current=launch ;; *) return 0 ;; esac ;;
+      esac
+      [ "$identity" = "$current" ] || return 0
+      identity=${identity//$'\t'/ }
+      identity=${identity//$'\r'/ }
+      [ "$#" -gt 1 ] && [[ $2 != *": $identity" ]]
+      return ;;
+    obligation:*)
+      rest=${1#obligation:}
+      case "$rest" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+      [ ! -f "$STATE/.obligation-$rest" ] || fm_wake_obligation_deferred "$rest"; return ;;
+    *) return 1 ;;
+  esac
+  [[ "$task" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || return 1
+  if [[ "$head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] && [ -d "$STATE/local-reviews" ]; then
+    # shellcheck source=bin/fm-local-review-lib.sh
+    declare -F fm_local_review_landing_check >/dev/null || . "$FM_WAKE_LIB_DIR/fm-local-review-lib.sh"
+    fm_local_review_landing_check "$FM_WAKE_LIB_DIR" "$STATE" "$task" "$head" >/dev/null 2>&1 || return 0
+  fi
+  [ -f "$FM_HOME/.fm-secondmate-home" ] || return 1
+  meta="$STATE/$task.meta"
+  [ -f "$meta" ] || return 0
+  # shellcheck source=/dev/null # Canonical lint roots.
+  declare -F fm_meta_get >/dev/null || . "$FM_WAKE_LIB_DIR/fm-backend.sh"
+  # shellcheck source=bin/fm-secondmate-parent-lib.sh
+  . "$FM_WAKE_LIB_DIR/fm-secondmate-parent-lib.sh"
+  fm_secondmate_parent_returns_project "$FM_HOME" "$(fm_meta_get "$meta" project)"
+}
+
+# Both the process-event runner and the wake queue use the capture receipt.
+fm_procevent_inbox_dir() { printf '%s\n' "$1/procevent-inbox"; }
+
+fm_procevent_handled_marker() { # <state> <source-id> <sequence>
+  if [ "${FM_PROCEVENT_CAPTURE_PINNED_INBOX:-}" = 1 ]; then
+    printf './%s.%s.handled\n' "$2" "$3"
+    return
+  fi
+  printf '%s/%s.%s.handled\n' "$(fm_procevent_inbox_dir "$1")" "$2" "$3"
+}
+
+fm_procevent_is_handled() { # <state> <source-id> <sequence>
+  local marker; marker=$(fm_procevent_handled_marker "$1" "$2" "$3")
+  [ -f "$marker" ] && [ ! -L "$marker" ]
+}
+
+fm_wake_remote_reply_handled() { # <check-key>
+  local key=$1 id seq
+  case "$key" in procevent:remote-reply-*) ;; *) return 1 ;; esac
+  key=${key#procevent:}
+  id=${key%:*}; seq=${key##*:}
+  case "$id" in *[!A-Za-z0-9._-]*|remote-reply-) return 1 ;; esac
+  case "$seq" in ''|*[!0-9]*) return 1 ;; esac
+  fm_procevent_is_handled "$STATE" "$id" "$seq"
+}
 
 # Most wake-library consumers need only queue and lock primitives, including
 # deliberately minimal recovery fixtures and remote installations.
@@ -27,6 +163,261 @@ _fm_wake_require_classify() {
   command -v status_observed_signature >/dev/null 2>&1 && return 0
   # shellcheck source=bin/fm-classify-lib.sh
   . "$FM_WAKE_LIB_DIR/fm-classify-lib.sh"
+}
+
+# A captain's individual pause and a general pause both hold task notices.
+# A caller that declares fm_task_notice_paused_seen (a dynamically scoped
+# local, initially one space) asks once per task for that pass: the watcher's
+# primary-action pass asks for every action, and one task can own dozens.
+fm_task_notice_paused() { # <task> [reminder: include a worker-declared pause]
+  local rc=0 cache_key="$1:${2:-}"
+  if [ -n "${fm_task_notice_paused_seen+x}" ]; then
+    case "$fm_task_notice_paused_seen" in
+      *" $cache_key=0 "*) return 0 ;;
+      *" $cache_key=1 "*) return 1 ;;
+    esac
+    _fm_task_notice_paused_read "$@" || rc=$?
+    fm_task_notice_paused_seen+="$cache_key=$rc "
+    return "$rc"
+  fi
+  _fm_task_notice_paused_read "$@"
+}
+
+_fm_task_notice_paused_read() { # <task>
+  local task=$1 line verb key
+  # Asked for every queued row of every poll: load once and read without
+  # subshells until the line is a pause.
+  # shellcheck source=bin/fm-autodispatch-pause-lib.sh
+  declare -F fm_general_pause_applies >/dev/null || . "$FM_WAKE_LIB_DIR/fm-autodispatch-pause-lib.sh"
+  fm_general_pause_applies "$STATE" "$task" && return 0
+  [ -f "$STATE/$task.status" ] || return 1
+  _fm_wake_require_classify
+  status_declared_wait_line "$STATE/$task.status" line
+  status_line_verb "$line" verb
+  [ "$verb" = paused ] || return 1
+  [ "${2:-}" != reminder ] || return 0
+  key=$(_fm_decision_key "$line") || return 1
+  [ "$key" = pausa-capitan ]
+}
+
+fm_wake_obligation_deferred() { # <obligation-id>
+  local marker="$STATE/.obligation-$1" last
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+  { IFS= read -r _ && IFS= read -r last; } < "$marker" || return 1
+  [ "$last" = 0 ]
+}
+
+fm_wake_obligation_task_held() { # <obligation-id> <task> [backlog: producer only]
+  local key=$1 task=$2
+  # Checks of a wait itself or an incomplete park remain eligible during a
+  # worker's declared wait. An explicit captain or fleet pause still holds them.
+  case "$key" in future-*|pause-*|wait-*|park-*|parked-pane-*|ready-plan-*) fm_task_notice_paused "$task"; return ;; esac
+  case "$key" in
+    action-*) fm_primary_action_held "$task"; return ;;
+  esac
+  # A blocker the worker addressed to the primary stays the primary's while
+  # the worker waits on something of its own; a wait for the blocker itself
+  # supersedes the blocker line and settles this obligation. On 10 Dec a
+  # worker's own lint waits held such a blocker unanswered for 151 minutes.
+  case "$key" in
+    status-*) fm_task_notice_paused "$task" && return 0 ;;
+    *) fm_task_notice_paused "$task" reminder && return 0 ;;
+  esac
+  # Parking the worker endpoint stops its work without settling its decisions.
+  # A refused close is the primary's to settle, and the watcher parks the
+  # worker because of that refusal, so the park cannot hold its reminder:
+  # on 8 Dec eight scouts' follow-up inventories had waited up to 12 days.
+  if [[ $key != status-* && $key != close-* ]] && [ -f "$STATE/$task.parked" ]; then
+    # shellcheck source=/dev/null # Canonical lint roots.
+    declare -F fm_task_parking_confirmed >/dev/null || . "$FM_WAKE_LIB_DIR/fm-backend.sh"
+    fm_task_parking_confirmed "$STATE/$task.parked" && return 0
+  fi
+  [ "${3:-}" = backlog ] && declare -F watch_obligation_task_waiting >/dev/null &&
+    watch_obligation_task_waiting "$task" "$key"
+}
+
+# Old action descriptions could end on a partial UTF-8 character. The key
+# stays actionable even when read cannot decode its description.
+fm_primary_action_description() { # <path> <out-var>
+  local action_text='' repair=0
+  { IFS= read -r action_text < "$1"; } 2>/dev/null || repair=1
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}" in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
+    *)
+      local LC_ALL=C
+      if [[ "$action_text" == *[$'\200'-$'\377']* ]]; then repair=1; fi ;;
+  esac
+  if [ "$repair" = 1 ]; then
+    action_text=$(python3 -c '
+import sys
+with open(sys.argv[1], "rb") as stream:
+    line = stream.readline().rstrip(b"\n")
+sys.stdout.buffer.write(line.decode("utf-8", "replace").encode("utf-8"))
+' "$1" 2>/dev/null) || return 1
+  fi
+  printf -v "$2" '%s' "$action_text"
+}
+
+# An open primary action remains due while a worker waits on its own work.
+# A pause ordered by the captain explicitly covers the task's primary notices.
+fm_primary_action_held() { # <task>
+  fm_task_notice_paused "$1"
+}
+
+# Keep task notices in the queue during a general pause so they can be
+# presented after resume, and remote replies while local operation defers
+# fleet traffic (config/local-operation), so they are presented when it ends.
+# Other notices remain eligible for the actor.
+fm_wake_pause_held() { # <kind> <key> <payload>
+  local kind=$1 key=$2 payload=$3 task='' rest length config
+  [ "$kind" = check ] || return 1
+  case "$key" in
+    procevent:remote-reply-*)
+      config=${FM_CONFIG_OVERRIDE:-${FM_HOME:-${STATE%/*}}/config}
+      [ -e "$config/local-operation" ] || [ -L "$config/local-operation" ]
+      return ;;
+    obligation:action-*)
+      rest=${key#obligation:action-}; length=${rest%%-*}; rest=${rest#*-}
+      case "$length" in ''|*[!0-9]*) return 1 ;; esac
+      task=${rest:0:length} ;;
+    obligation:ready-result-*) task=${key#obligation:ready-result-} ;;
+    obligation:ready-failed-*) task=${key#obligation:ready-failed-} ;;
+    obligation:ready-plan-*) task=${key#obligation:ready-plan-} ;;
+    obligation:status-*|obligation:progress-*|obligation:relay-*|obligation:stale-*|obligation:pause-*|obligation:close-*|obligation:wait-*|obligation:work-*)
+      rest=${key#obligation:}; task=${rest#*-} ;;
+    primary-action:*|primary-action-orphan:*|test-run-stall:*) rest=${key#*:}; task=${rest%%:*} ;;
+    worker-close:*|worker-idle:*|idle-review:*) task=${key#*:} ;;
+    ready-work:primary:result:*) rest=${key#ready-work:primary:result:}; task=${rest%%:*} ;;
+    budget:operational-progress)
+      case "$payload" in *'next task '*'; owner primary:'*)
+        rest=${payload#*next task }; task=${rest%%;*} ;; *) return 1 ;; esac ;;
+    *) return 1 ;;
+  esac
+  case "$task" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+  case "$key" in obligation:*) fm_wake_obligation_task_held "${key#obligation:}" "$task"; return ;; esac
+  case "$key" in primary-action:*) fm_primary_action_held "$task"; return ;; esac
+  fm_task_notice_paused "$task"
+}
+
+# One eligibility decision for queue consumers. A batch member can be
+# presented with due work without requesting a turn of its own.
+fm_wake_row_decide() { # <kind> <key> <payload> [ack]; sets FM_WAKE_ROW_STATE
+  local kind=$1 key=$2 payload=$3 mode=${4:-} retired=0
+  FM_WAKE_ROW_STATE=due
+  if fm_wake_pause_held "$kind" "$key" "$payload"; then
+    FM_WAKE_ROW_STATE=held
+  elif [ "$kind" = check ]; then
+    fm_wake_result_retired "$key" "$payload" "$mode" || retired=$?
+    if [ "$retired" -eq 0 ]; then
+      FM_WAKE_ROW_STATE=retired
+    else
+      case "$retired:$key" in
+        2:test-run-stall:*) FM_WAKE_ROW_STATE=held ;;
+        *:informational-summary) FM_WAKE_ROW_STATE=summary ;;
+        *:obligation:progress-*) FM_WAKE_ROW_STATE=companion ;;
+      esac
+    fi
+  fi
+}
+
+fm_wake_notice_presentable() { # <kind> <key> <payload> [ack]
+  fm_wake_row_decide "$@"
+  case "$FM_WAKE_ROW_STATE" in due|summary|companion) return 0 ;; *) return 1 ;; esac
+}
+
+fm_wake_print_presentable_notices() { # <queue-file> [<clock-observations>]
+  local line epoch seq kind key payload observations=${2:-/dev/null}
+  while IFS= read -r line || [ -n "$line" ]; do
+    IFS=$'\t' read -r epoch seq kind key payload <<< "$line"
+    if fm_wake_notice_presentable "$kind" "$key" "$payload"; then
+      printf '%s\n' "$line" || return 1
+    fi
+    [ "$observations" = /dev/null ] ||
+      printf '%s-%s %s\n' "$epoch" "$seq" "$FM_WAKE_ROW_STATE" 2>/dev/null >> "$observations" || true
+  done < "$1"
+}
+
+# The queue lock serializes this view with producers and receivers. The first
+# two fields in .wake-presented retain their original identity and meaning.
+# The optional third field is the verified start of eligibility, zero for a
+# row awaiting its first verified due observation, or "-" for companions.
+# A legacy two-field row cannot establish when it first became eligible.
+fm_wake_clock_locked() { # <eligibility-observations> <presented-rows> [<presentation-epoch>]
+  [ "${FM_DIAGNOSTICS:-1}" != 0 ] && [ -s "$FM_WAKE_QUEUE" ] || return 0
+  local clock_tmp now old=/dev/null
+  if [ -e "$FM_WAKE_PRESENTED_FILE" ] || [ -L "$FM_WAKE_PRESENTED_FILE" ]; then
+    [ -f "$FM_WAKE_PRESENTED_FILE" ] && [ -r "$FM_WAKE_PRESENTED_FILE" ] &&
+      [ ! -L "$FM_WAKE_PRESENTED_FILE" ] || return 1
+    old=$FM_WAKE_PRESENTED_FILE
+  fi
+  now=$(date +%s) || return 1
+  clock_tmp=$(mktemp "$STATE/.wake-queue.actor-view.XXXXXX") || return 1
+  if LC_ALL=C awk -F '\t' -v old="$old" -v observations="$1" \
+    -v out="$clock_tmp" -v now="$now" -v shown="${3:-0}" '
+    BEGIN {
+      while ((read_rc = (getline line < old)) > 0) {
+        split(line, fields, " "); id = fields[1]
+        first[id] = fields[2]; eligible[id] = fields[3]
+      }
+      if (read_rc < 0) exit 1
+      while ((read_rc = (getline line < observations)) > 0) {
+        split(line, fields, " "); state[fields[1]] = fields[2]
+      }
+      if (read_rc < 0) exit 1
+    }
+    FILENAME == ARGV[1] {
+      if (NF < 5 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/) next
+      id = $1 "-" $2
+      queued[id] = $0
+      if (first[id] > 0 || eligible[id] == "" || eligible[id] == "-") next
+      if (state[id] == "held") eligible[id] = 0
+      if (state[id] == "due" && eligible[id] == 0) eligible[id] = now
+      next
+    }
+    $1 ~ /^[0-9]+$/ && shown >= $1 && shown <= now {
+      id = $1 "-" $2
+      if (!(id in queued) || queued[id] != $0 || (first[id] > 0 && first[id] <= shown)) next
+      first[id] = shown
+      if (eligible[id] == "") eligible[id] = "-"
+      print id, $3, shown - $1, (eligible[id] > 0 && eligible[id] != "-" && eligible[id] <= shown ? shown - eligible[id] : "-")
+    }
+    END {
+      for (id in queued) if (id in first) print id, first[id] (eligible[id] == "" ? "" : " " eligible[id]) > out
+    }
+  ' "$FM_WAKE_QUEUE" "$2" && _fm_atomic_replace "$clock_tmp" "$FM_WAKE_PRESENTED_FILE"; then
+    return 0
+  fi
+  rm -f -- "$clock_tmp"
+  return 1
+}
+
+# The watcher records a transition it actually observed without holding up an
+# offer for a busy queue writer. The receiver revalidates under the queue lock.
+fm_wake_clock_observe() (
+  [ "${FM_DIAGNOSTICS:-1}" != 0 ] && [ -n "$1" ] || exit 0
+  fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || exit 0
+  trap 'fm_lock_release "$FM_WAKE_QUEUE_LOCK"' EXIT
+  fm_wake_clock_locked <(printf '%s\n' "$1") /dev/null
+)
+
+fm_wake_diag_home() {
+  [ "${FM_DIAGNOSTICS:-1}" != 0 ] || return 1
+  # shellcheck source=/dev/null # Separate lint root.
+  . "$FM_WAKE_LIB_DIR/fm-diag.sh"
+  local path
+  path=$(cd -- "$FM_HOME" && pwd -P) || return 1
+  fm_diag_id "home:$path"
+}
+
+fm_wake_emit_presentations() { # <actor> <first-presentation-rows> <epoch> <proof>
+  local home row kind age eligible_age
+  [ -n "$2" ] && home=$(fm_wake_diag_home) || return 0
+  # shellcheck source=/dev/null # The home lookup runs in a subshell.
+  . "$FM_WAKE_LIB_DIR/fm-diag.sh"
+  while read -r row kind age eligible_age; do
+    fm_diag_emit wake.present home="$home" actor="$1" row="$row" kind="$kind" age_s="$age" \
+      presented_at="$3" eligible_age_s="${eligible_age#-}" proof="$4"
+  done <<< "$2"
 }
 
 # Load the bounded-execution owner only for callers that use the presentation
@@ -42,7 +433,7 @@ _fm_wake_require_timeout() {
 # would pull harness identity machinery into every wake-library consumer.
 _fm_wake_require_session_lock() {
   command -v fm_session_lock_recorded_session_id >/dev/null 2>&1 && return 0
-  # shellcheck source=bin/fm-session-lock-lib.sh
+  # shellcheck source=/dev/null # Separate lint root; it sources this library in a subshell.
   . "$FM_WAKE_LIB_DIR/fm-session-lock-lib.sh"
 }
 
@@ -87,8 +478,8 @@ fm_pid_alive() {
   return 0
 }
 
-fm_pid_identity() {
-  local pid=$1 out proc_root stat_line starttime cmdline_hex identity_key
+fm_pid_identity() {  # <pid> [<output-variable>]
+  local pid=$1 out proc_root stat_line starttime cmdline_hex identity_key _fmpi_result
   local -a stat_fields
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
@@ -101,7 +492,7 @@ fm_pid_identity() {
   # Git Bash/MSYS exposes these compatible files but its Cygwin ps rejects the
   # portable fallback's -o fields, so capability detection must not key on uname.
   if [ -r "$proc_root/$pid/stat" ] && [ -r "$proc_root/$pid/cmdline" ]; then
-    stat_line=$(cat "$proc_root/$pid/stat" 2>/dev/null) || return 1
+    IFS= read -r stat_line < "$proc_root/$pid/stat" 2>/dev/null || return 1
     # After the final comm delimiter, array index 19 is proc stat field 22.
     read -r -a stat_fields <<< "${stat_line##*)}"
     [ "${#stat_fields[@]}" -ge 20 ] || return 1
@@ -109,11 +500,18 @@ fm_pid_identity() {
     case "$starttime" in
       ''|*[!0-9]*) return 1 ;;
     esac
-    cmdline_hex=$(od -An -v -tx1 "$proc_root/$pid/cmdline" 2>/dev/null | tr -d '[:space:]') || return 1
+    cmdline_hex=$(exec perl -e '
+      open my $input, "<:raw", $ARGV[0] or exit 1;
+      local $/;
+      my $bytes = <$input>;
+      exit 1 unless defined $bytes;
+      print unpack("H*", $bytes);
+    ' -- "$proc_root/$pid/cmdline" 2>/dev/null) || return 1
     [ -n "$cmdline_hex" ] || return 1
     identity_key=proc-starttime
     [ "$_FM_UNAME" != Linux ] || identity_key=linux-starttime
-    printf '%s=%s cmdline-hex=%s\n' "$identity_key" "$starttime" "$cmdline_hex"
+    _fmpi_result="$identity_key=$starttime cmdline-hex=$cmdline_hex"
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_fmpi_result"; else printf '%s\n' "$_fmpi_result"; fi
     return 0
   fi
   # Pin LC_ALL=C so lstart's date format is locale-invariant: the identity is
@@ -126,7 +524,12 @@ fm_pid_identity() {
   # same width for the same reason.
   out=$(COLUMNS=10000 LC_ALL=C ps -p "$pid" -o lstart= -o command= 2>/dev/null) || return 1
   [ -n "$out" ] || return 1
-  printf '%s\n' "$out" | sed 's/^[[:space:]]*//'
+  if [ -n "${2:-}" ]; then
+    _fmpi_result=$(printf '%s\n' "$out" | sed 's/^[[:space:]]*//') || return 1
+    printf -v "$2" '%s' "$_fmpi_result"
+  else
+    printf '%s\n' "$out" | sed 's/^[[:space:]]*//'
+  fi
 }
 
 fm_path_mtime() {
@@ -255,15 +658,29 @@ fm_watcher_healthy() {
 # the harness). Otherwise bin/fm-harness.sh is the single detection owner, so this
 # stays consistent with the harness-specific repair line the guards already emit.
 fm_supervision_model() {
+  fm_supervision_model_set
+  printf '%s\n' "$FM_SUPERVISION_MODEL_VALUE"
+}
+
+# The same answer in FM_SUPERVISION_MODEL_VALUE, without a subshell. A process
+# keeps its harness for life, so the detection runs once per process: guards
+# and watcher-health polls ask on every check, and each detection walks the
+# process ancestry.
+FM_SUPERVISION_MODEL_VALUE=
+FM_SUPERVISION_MODEL_DETECTED=
+fm_supervision_model_set() {
   local harness
   case "${FM_SUPERVISION_MODEL:-}" in
-    autoarm|persistent) printf '%s\n' "$FM_SUPERVISION_MODEL"; return 0 ;;
+    autoarm|persistent) FM_SUPERVISION_MODEL_VALUE=$FM_SUPERVISION_MODEL; return 0 ;;
   esac
-  harness=$("$FM_WAKE_LIB_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
-  case "$harness" in
-    claude) printf 'autoarm\n' ;;
-    *) printf 'persistent\n' ;;
-  esac
+  if [ -z "$FM_SUPERVISION_MODEL_DETECTED" ]; then
+    harness=$("$FM_WAKE_LIB_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
+    case "$harness" in
+      claude) FM_SUPERVISION_MODEL_DETECTED=autoarm ;;
+      *) FM_SUPERVISION_MODEL_DETECTED=persistent ;;
+    esac
+  fi
+  FM_SUPERVISION_MODEL_VALUE=$FM_SUPERVISION_MODEL_DETECTED
 }
 
 # Away-mode supervision evidence. While state/.afk exists the away-mode daemon
@@ -360,7 +777,8 @@ fm_watcher_supervision_verdict() {
     ''|*[!0-9]*) ;;
     *) [ "$age" -lt "$grace" ] && fresh=true ;;
   esac
-  model=$(fm_supervision_model)
+  fm_supervision_model_set
+  model=$FM_SUPERVISION_MODEL_VALUE
   if [ "$model" = autoarm ]; then
     if [ "$fresh" = true ] || fm_autoarm_midturn_healthy "$state" "$grace"; then
       FM_WATCHER_VERDICT_OK=true
@@ -384,16 +802,24 @@ fm_watcher_supervision_verdict() {
   return 0
 }
 
-fm_lock_clean_known_files() {
+# Unlink the recorded files and any selected stray links, then try to remove
+# the empty directory in the same process.
+fm_lock_remove_known_dir() {  # <lockdir> [<stray-link> ...]
   local lockdir=$1
-  rm -f \
+  shift
+  perl -e '
+    my $directory = shift;
+    unlink @ARGV;
+    exit(rmdir($directory) ? 0 : 1);
+  ' -- "$lockdir" \
     "$lockdir/pid" \
+    "$lockdir/pid.next" \
     "$lockdir/fm-home" \
     "$lockdir/pid-identity" \
     "$lockdir/session-identity" \
     "$lockdir/role" \
     "$lockdir/watcher-path" \
-    2>/dev/null || true
+    "$@" 2>/dev/null
 }
 
 fm_lock_set_role() {
@@ -414,18 +840,35 @@ fm_lock_role() {
   cat "$1/role" 2>/dev/null
 }
 
+# The lock and owner-link helpers below come in pairs: a *_to form assigns its
+# result to <output-variable>, so the acquire and release paths that every
+# watcher cycle runs pay no command-substitution subshell around it, and the
+# plain form prints the same value for callers that want it on stdout.
+fm_lock_abs_path_to() {  # <output-variable> <path>
+  local fm_lock_abs_dir fm_lock_abs_base
+  fm_dirname_to fm_lock_abs_dir "$2"
+  fm_basename_to fm_lock_abs_base "$2"
+  fm_lock_abs_dir=$(cd "$fm_lock_abs_dir" 2>/dev/null && pwd -P) || return 1
+  printf -v "$1" '%s/%s' "$fm_lock_abs_dir" "$fm_lock_abs_base"
+}
+
 fm_lock_abs_path() {
-  local path=$1 dir base
-  fm_dirname_to dir "$path"
-  fm_basename_to base "$path"
-  dir=$(cd "$dir" 2>/dev/null && pwd -P) || return 1
-  printf '%s/%s\n' "$dir" "$base"
+  local path
+  fm_lock_abs_path_to path "$1" || return 1
+  printf '%s\n' "$path"
+}
+
+fm_lock_owner_dir_to() {  # <output-variable> <lockdir>
+  local fm_lock_owner_abs fm_lock_owner_made
+  fm_lock_abs_path_to fm_lock_owner_abs "$2" || return 1
+  fm_lock_owner_made=$(mktemp -d "${fm_lock_owner_abs}.owner.XXXXXX" 2>/dev/null) || return 1
+  printf -v "$1" '%s' "$fm_lock_owner_made"
 }
 
 fm_lock_owner_dir() {
-  local lockdir=$1 lock_abs
-  lock_abs=$(fm_lock_abs_path "$lockdir") || return 1
-  mktemp -d "${lock_abs}.owner.XXXXXX" 2>/dev/null
+  local ownerdir
+  fm_lock_owner_dir_to ownerdir "$1" || return 1
+  printf '%s\n' "$ownerdir"
 }
 
 # Read a lock value without letting a disappearing file terminate an errexit shell.
@@ -447,27 +890,52 @@ fm_lock_prepare_owner() {
   [ "$back" = "$mypid" ]
 }
 
-fm_lock_link_owner() {
-  local lockdir=$1 owner
-  owner=$(readlink "$lockdir" 2>/dev/null) || return 1
-  [ -n "$owner" ] || return 1
-  case "$owner" in
-    /*) printf '%s\n' "$owner" ;;
-    *) printf '%s/%s\n' "$(dirname "$lockdir")" "$owner" ;;
+fm_lock_link_owner_to() {  # <output-variable> <lockdir>
+  local fm_lock_link_target fm_lock_link_dir
+  fm_lock_link_target=$(readlink "$2" 2>/dev/null) || return 1
+  [ -n "$fm_lock_link_target" ] || return 1
+  case "$fm_lock_link_target" in
+    /*) ;;
+    *)
+      fm_dirname_to fm_lock_link_dir "$2"
+      fm_lock_link_target="$fm_lock_link_dir/$fm_lock_link_target"
+      ;;
   esac
+  printf -v "$1" '%s' "$fm_lock_link_target"
 }
 
+fm_lock_link_owner() {
+  local owner
+  fm_lock_link_owner_to owner "$1" || return 1
+  printf '%s\n' "$owner"
+}
+
+# True when the link <lockdir> names <ownerdir>. A link that resolves to the
+# very directory <ownerdir> names answers yes without forking readlink, which
+# the acquire and release paths ask several times a cycle; only a link that
+# does not resolve there, such as one whose owner a reaper renamed to its
+# tombstone, falls back to comparing the recorded target text.
 fm_lock_points_to_owner() {
   local lockdir=$1 ownerdir=$2 actual
+  [ -L "$lockdir" ] || return 1
+  if [ -n "$ownerdir" ] && [ -d "$ownerdir" ] && [ ! -L "$ownerdir" ] \
+    && [ "$lockdir" -ef "$ownerdir" ]; then
+    return 0
+  fi
   actual=$(readlink "$lockdir" 2>/dev/null) || return 1
   [ "$actual" = "$ownerdir" ]
 }
 
 fm_lock_discard_owner() {
-  local ownerdir=$1
+  local ownerdir=$1 stray
   [ -n "$ownerdir" ] || return 0
-  fm_lock_clean_known_files "$ownerdir"
-  rmdir "$ownerdir" 2>/dev/null || true
+  # A losing acquirer's ln -s once followed the lock link and left its own link
+  # in here. rmdir then failed, and every later acquisition walked the leftover
+  # again with several forks, so clear such links before removing the directory.
+  for stray in "$ownerdir"/.*.owner.* "$ownerdir"/*.owner.*; do
+    [ -L "$stray" ] && set -- "$@" "$stray"
+  done
+  fm_lock_remove_known_dir "$@" || true
 }
 
 fm_lock_remove_stray_owner_link() {
@@ -559,12 +1027,14 @@ fm_lock_try_create() {
   if [ -e "$lockdir" ] || [ -L "$lockdir" ]; then
     return 1
   fi
-  ownerdir=$(fm_lock_owner_dir "$lockdir") || return 1
+  fm_lock_owner_dir_to ownerdir "$lockdir" || return 1
   if ! fm_lock_prepare_owner "$ownerdir"; then
     fm_lock_discard_owner "$ownerdir"
     return 1
   fi
-  if ln -s "$ownerdir" "$lockdir" 2>/dev/null && fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
+  # -n: when another acquirer linked the lock after the check above, fail
+  # instead of following its link and creating ours inside its owner directory.
+  if ln -sn "$ownerdir" "$lockdir" 2>/dev/null && fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
     if fm_lock_claim "$lockdir" "$ownerdir" "$allowed_steal_owner"; then
       FM_LOCK_OWNER_DIR=$ownerdir
       fm_lock_reap_abandoned_owners "$lockdir" "$ownerdir"
@@ -583,13 +1053,12 @@ fm_lock_try_create() {
 fm_lock_remove_path() {
   local lockdir=$1 ownerdir
   if [ -L "$lockdir" ]; then
-    ownerdir=$(fm_lock_link_owner "$lockdir" 2>/dev/null || true)
+    fm_lock_link_owner_to ownerdir "$lockdir" 2>/dev/null || ownerdir=
     rm -f "$lockdir" 2>/dev/null || return 1
     [ -n "$ownerdir" ] && fm_lock_discard_owner "$ownerdir"
     return 0
   fi
-  fm_lock_clean_known_files "$lockdir"
-  rmdir "$lockdir" 2>/dev/null
+  fm_lock_remove_known_dir "$lockdir"
 }
 
 fm_lock_mid_acquire_is_fresh() {
@@ -625,6 +1094,7 @@ fm_lock_recheck_stale_owner() {
 
 FM_RECOVERY_MARKER_TOKEN=
 FM_RECOVERY_MARKER_ACTION='none'
+FM_RECOVERY_MARKER_UNREADABLE=0
 FM_RECOVERY_MARKER_WRITTEN_TOKEN=
 FM_WAKE_APPEND_RECOVERY_PREVIOUS_TOKEN=
 FM_WAKE_APPEND_RECOVERY_PUBLISHED_TOKEN=
@@ -663,10 +1133,9 @@ _fm_recovery_marker_write_locked() {
   FM_RECOVERY_MARKER_WRITTEN_TOKEN=
   case "$kind" in handling|downtime) ;; *) return 1 ;; esac
   case "$status" in pending|announced|acked) ;; *) return 1 ;; esac
-  tmp=$(mktemp "${marker}.tmp.XXXXXX") || return 1
+  fm_current_pid pid || return 1
+  tmp=$(mktemp "${marker}.tmp.${pid}.XXXXXX") || return 1
   if [ -z "$generation" ]; then
-    # Prefer fm_current_pid's output-var form so the pid is not itself a $().
-    fm_current_pid pid
     epoch=$(date +%s)
     generation="${pid}.${epoch}.${tmp##*.}"
   fi
@@ -694,11 +1163,11 @@ _fm_recovery_marker_publish() {
     FM_WAKE_APPEND_RECOVERY_PUBLISHED_TOKEN=
   fi
   lock="${marker}.lock"
-  if [ -n "$bound" ]; then
-    fm_lock_acquire_wait_max "$lock" "$bound" || return 1
-  else
-    fm_lock_acquire_wait "$lock" || return 1
-  fi
+  case "$bound" in
+    try) fm_lock_try_acquire "$lock" || return 75 ;;
+    '') fm_lock_acquire_wait "$lock" || return 1 ;;
+    *) fm_lock_acquire_wait_max "$lock" "$bound" || return 1 ;;
+  esac
   if [ -d "$marker" ] && [ ! -L "$marker" ]; then
     fm_lock_release "$lock"
     return 1
@@ -757,7 +1226,11 @@ _fm_wake_append_recovery_restore_locked() {
   local marker="$STATE/.watcher-down" lock previous=$FM_WAKE_APPEND_RECOVERY_PREVIOUS_TOKEN
   [ -n "$previous" ] || return 0
   lock="${marker}.lock"
-  fm_lock_acquire_wait "$lock" || return 1
+  if [ "${1:-}" = try ]; then
+    fm_lock_try_acquire "$lock" || return 75
+  else
+    fm_lock_acquire_wait "$lock" || return 1
+  fi
   if ! fm_recovery_marker_read "$marker" \
     || [ "$FM_RECOVERY_MARKER_TOKEN" != "$FM_WAKE_APPEND_RECOVERY_PUBLISHED_TOKEN" ]; then
     fm_lock_release "$lock"
@@ -892,13 +1365,18 @@ _fm_recovery_marker_ack() {
 }
 
 _fm_recovery_marker_arm_check() {
-  local marker=$1 lock line quarantine
+  local marker=$1 lock line quarantine acquire=fm_lock_acquire_wait busy=1
+  if [ "${2:-}" = try ]; then
+    acquire=fm_lock_try_acquire
+    busy=75
+  fi
   FM_RECOVERY_MARKER_ACTION='none'
+  FM_RECOVERY_MARKER_UNREADABLE=0
   lock="${marker}.lock"
-  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || return 1
-  if ! fm_lock_acquire_wait "$lock"; then
+  "$acquire" "$FM_WAKE_QUEUE_LOCK" || return "$busy"
+  if ! "$acquire" "$lock"; then
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
-    return 1
+    return "$busy"
   fi
   if [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
     if [ -s "$FM_WAKE_QUEUE" ]; then
@@ -928,6 +1406,10 @@ _fm_recovery_marker_arm_check() {
       return 1
     fi
     FM_RECOVERY_MARKER_ACTION='recover'
+    # Publication refuses while the marker is unreadable, so the queue cannot
+    # show what the downtime lost: the caller wakes the primary to reconcile.
+    # shellcheck disable=SC2034 # Output read by callers after this function returns.
+    FM_RECOVERY_MARKER_UNREADABLE=1
     fm_lock_release "$lock"
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     return 0
@@ -1062,7 +1544,7 @@ fm_recovery_transition() {
       _fm_recovery_marker_ack "$marker" "$target"
       ;;
     arm-check)
-      _fm_recovery_marker_arm_check "$marker"
+      _fm_recovery_marker_arm_check "$marker" "$target"
       ;;
     reopen-announced)
       _fm_recovery_marker_reopen_announced "$marker"
@@ -1123,7 +1605,7 @@ fm_recovery_marker_begin_handling() {
 }
 
 fm_recovery_marker_arm_check() {
-  fm_recovery_transition "$1" arm-check
+  fm_recovery_transition "$1" arm-check "${2:-}"
 }
 
 fm_recovery_marker_reopen_announced() {
@@ -1144,7 +1626,7 @@ fm_recovery_marker_handover_restore() {  # <marker> <snapshot-token> <snapshot-s
 fm_lock_reap_dead_link() {
   local lockdir=$1 owner pid token tomb current
   [ -L "$lockdir" ] || return 1
-  owner=$(fm_lock_link_owner "$lockdir" 2>/dev/null) || return 1
+  fm_lock_link_owner_to owner "$lockdir" 2>/dev/null || return 1
   fm_current_pid current || return 1
   if [ -d "$owner" ]; then
     fm_lock_read_value pid "$owner/pid"
@@ -1257,7 +1739,7 @@ fm_lock_try_acquire() {
 
   primary_owner=
   if [ -L "$lockdir" ]; then
-    primary_owner=$(fm_lock_link_owner "$lockdir" 2>/dev/null || true)
+    fm_lock_link_owner_to primary_owner "$lockdir" 2>/dev/null || primary_owner=
   fi
   fm_lock_read_value cur "$lockdir/pid"
   if ! fm_lock_recheck_stale_owner "$lockdir" "$primary_owner" "$cur"; then
@@ -1311,11 +1793,25 @@ fm_lock_parent_gone() {  # <lockdir>
 # watcher and its writers. The wait is unbounded only while the lock can still
 # be taken: it returns 1 within 0.2s of its parent directory's removal
 # (fm_lock_parent_gone) instead of polling for a lock that can never exist.
+# Next poll pause of the lock waits below, kept in the caller's local
+# fm_lock_pause. Each poll forks a sleep from a process that loaded the
+# libraries, so a queue of waiters behind a long hold cost about ten forks a
+# second each. Back off to half a second; a brief hold is still taken within
+# 0.1 s.
+_fm_lock_wait_backoff() {
+  case "$fm_lock_pause" in
+    0.1) fm_lock_pause=0.2 ;;
+    0.2) fm_lock_pause=0.4 ;;
+    *) fm_lock_pause=0.5 ;;
+  esac
+}
+
 fm_lock_acquire_wait() {
-  local lockdir=$1
+  local lockdir=$1 fm_lock_pause=0.1
   while ! fm_lock_try_acquire "$lockdir"; do
     ! fm_lock_parent_gone "$lockdir" || return 1
-    sleep 0.1
+    sleep "$fm_lock_pause"
+    _fm_lock_wait_backoff
   done
 }
 
@@ -1324,37 +1820,40 @@ fm_lock_acquire_wait() {
 # its trap, so the wait gives up after <seconds> and leaves the ordinary
 # stale-owner evidence for the next acquirer to reclaim.
 fm_lock_acquire_wait_max() {  # <lockdir> <max-seconds>
-  local lockdir=$1 seconds=$2 deadline
+  local lockdir=$1 seconds=$2 deadline fm_lock_pause=0.1
   deadline=$((SECONDS + seconds))
   while ! fm_lock_try_acquire "$lockdir"; do
     [ "$SECONDS" -lt "$deadline" ] || return 1
-    sleep 0.1
+    sleep "$fm_lock_pause"
+    _fm_lock_wait_backoff
   done
 }
 
-# Acquire in the timed helper process, then transfer the lock record to the
-# waiting caller before exiting. The lock's ordinary stale-owner recovery makes
-# every interruption safe: before transfer the helper is the owner; after
-# transfer the still-live caller is the owner.
-_fm_lock_acquire_wait_handoff() {  # <lockdir> <caller-pid>
-  local lockdir=$1 caller_pid=$2 ownerdir current back
-  case "$caller_pid" in ''|*[!0-9]*) return 1 ;; esac
-  fm_pid_alive "$caller_pid" || return 1
-  trap 'fm_lock_release "$lockdir"; exit 143' TERM INT
-  fm_lock_acquire_wait "$lockdir" || return 1
+# Transfer a held lock between cooperating live processes without releasing it.
+# Callers must serialize the handoff with both processes' release paths.
+fm_lock_handoff() {  # <lockdir> <owner-pid> <successor-pid>
+  local lockdir=$1 owner_pid=$2 successor_pid=$3 ownerdir observed
+  fm_pid_alive "$owner_pid" && fm_pid_alive "$successor_pid" || return 1
   if [ -L "$lockdir" ]; then
-    ownerdir=$(fm_lock_link_owner "$lockdir" 2>/dev/null) || {
-      fm_lock_release "$lockdir"
-      return 1
-    }
+    fm_lock_link_owner_to ownerdir "$lockdir" 2>/dev/null || return 1
+    fm_lock_points_to_owner "$lockdir" "$ownerdir" || return 1
   else
     ownerdir=$lockdir
   fi
-  fm_current_pid current || { fm_lock_release "$lockdir"; return 1; }
-  fm_lock_read_value back "$ownerdir/pid"
-  if [ "$back" != "$current" ] \
-    || ! printf '%s\n' "$caller_pid" > "$ownerdir/pid" 2>/dev/null \
-    || [ "$(cat "$ownerdir/pid" 2>/dev/null || true)" != "$caller_pid" ]; then
+  fm_lock_read_value observed "$ownerdir/pid"
+  [ "$observed" = "$owner_pid" ] || return 1
+  # Keep a complete live owner record visible throughout the transfer.
+  printf '%s\n' "$successor_pid" > "$ownerdir/pid.next" 2>/dev/null &&
+    mv -f -- "$ownerdir/pid.next" "$ownerdir/pid" 2>/dev/null
+}
+
+# Acquire in the timed helper and hand the lock to its waiting caller.
+_fm_lock_acquire_wait_handoff() {  # <lockdir> <caller-pid>
+  local lockdir=$1 caller_pid=$2 current
+  fm_pid_alive "$caller_pid" || return 1
+  trap 'fm_lock_release "$lockdir"; exit 143' TERM INT
+  fm_lock_acquire_wait "$lockdir" || return 1
+  if ! fm_current_pid current || ! fm_lock_handoff "$lockdir" "$current" "$caller_pid"; then
     fm_lock_release "$lockdir"
     return 1
   fi
@@ -1425,7 +1924,12 @@ fm_lock_release() {
   local lockdir=$1 pid current ownerdir
   fm_current_pid current || return 1
   if [ -L "$lockdir" ]; then
-    ownerdir=$(fm_lock_link_owner "$lockdir" 2>/dev/null || true)
+    # The owner this process linked at acquisition, when the link still
+    # resolves to it, saves reading the link back.
+    ownerdir=${FM_LOCK_OWNER_DIR:-}
+    if [ -z "$ownerdir" ] || ! fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
+      fm_lock_link_owner_to ownerdir "$lockdir" 2>/dev/null || ownerdir=
+    fi
     [ -n "$ownerdir" ] || return 0
     fm_lock_read_value pid "$ownerdir/pid"
     [ "$pid" = "$current" ] || return 0
@@ -1436,8 +1940,7 @@ fm_lock_release() {
   fi
   fm_lock_read_value pid "$lockdir/pid"
   [ "$pid" = "$current" ] || return 0
-  fm_lock_clean_known_files "$lockdir"
-  rmdir "$lockdir" 2>/dev/null || true
+  fm_lock_remove_known_dir "$lockdir" || true
 }
 
 fm_meta_lock_path() {
@@ -2269,21 +2772,33 @@ fm_wake_clean_field() {
 
 fm_wake_append() {
   local status=0
-  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
+  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || return 1
   fm_wake_append_locked "$@" || status=$?
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   return "$status"
 }
 
-# fm_wake_append_locked <kind> <key> <payload>
+# Polling readers must retain their input and retry if another process owns
+# the queue. Keep the contention result distinct from a publication failure.
+fm_wake_append_try() {
+  local status=0
+  fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || return 75
+  fm_wake_append_locked "$1" "$2" "$3" try || status=$?
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK" || return 1
+  return "$status"
+}
+
+# fm_wake_append_locked <kind> <key> <payload> [try]
 # Locked core of fm_wake_append: appends the wake row under an already-held
 # FM_WAKE_QUEUE_LOCK. Callers that must commit another durable record atomically
 # with the append (holding this lock excludes the drain's acknowledgement, which
 # deletes consumed rows under the same lock) acquire the lock once, run this and
-# their own write, then release.
+# their own write, then release. FM_WAKE_APPENDED distinguishes an idempotent
+# success from one that created a new row.
 fm_wake_append_locked() {
-  local kind=$1 key=$2 payload=$3 clean_key clean_payload status_text='' status_offset epoch seq seq_file status
-  local recovery_marker
+  local kind=$1 key=$2 payload=$3 bound=${4:-} clean_key clean_payload status_text='' status_offset epoch seq seq_file status
+  local recovery_marker destination replacement=''
+  FM_WAKE_APPENDED=0
   case "$kind" in
     signal|stale|check|heartbeat) ;;
     *) printf 'fm_wake_append: invalid wake kind: %s\n' "$kind" >&2; return 2 ;;
@@ -2291,6 +2806,10 @@ fm_wake_append_locked() {
 
   clean_key=$(printf '%s' "$key" | fm_wake_clean_field)
   clean_payload=$(printf '%s' "$payload" | fm_wake_clean_field)
+  if [ "$kind" = check ] && [[ "$clean_key" = procevent:* ]] &&
+    fm_wake_queued_carries_locked check "$clean_key"; then
+    return 0
+  fi
   if [ "$kind" = signal ] && fm_wake_status_key_map "$clean_key"; then
     status_offset=$(fm_wake_signal_seen_size "$STATE" "$STATE/$FM_WAKE_STATUS_KEY")
     if fm_wake_unread_events "$STATE/$FM_WAKE_STATUS_KEY" 0 "$status_offset" \
@@ -2303,7 +2822,8 @@ fm_wake_append_locked() {
   recovery_marker="$STATE/.watcher-down"
   status=0
 
-  _fm_recovery_marker_publish "$recovery_marker" downtime "" append || status=$?
+  _fm_recovery_marker_publish "$recovery_marker" downtime "$bound" append || status=$?
+  [ "$status" -ne 75 ] || return 75
   if [ "$status" -eq 0 ]; then
     seq=$(cat "$seq_file" 2>/dev/null || echo 0)
     case "$seq" in
@@ -2325,19 +2845,52 @@ fm_wake_append_locked() {
     printf '%s\n' "$seq" > "$seq_file" || status=$?
   fi
   if [ "$status" -eq 0 ]; then
+    destination=$FM_WAKE_QUEUE
+    if [ "$kind" = check ] && [[ "$clean_key" = obligation:* ]] &&
+      fm_wake_queued_carries_locked check "$clean_key"; then
+      replacement=$(mktemp "$STATE/.wake-queue.reminder.XXXXXX") || status=$?
+      if [ "$status" -eq 0 ]; then
+        destination=$replacement
+        _fm_wake_omit_check "$clean_key" > "$replacement" || status=$?
+      fi
+    fi
+  fi
+  if [ "$status" -eq 0 ]; then
     if [ -n "$status_text" ]; then
-      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$epoch" "$seq" "$kind" "$clean_key" "$clean_payload" "$status_text" >> "$FM_WAKE_QUEUE" || status=$?
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$epoch" "$seq" "$kind" "$clean_key" "$clean_payload" "$status_text" >> "$destination" || status=$?
     else
-      printf '%s\t%s\t%s\t%s\t%s\n' "$epoch" "$seq" "$kind" "$clean_key" "$clean_payload" >> "$FM_WAKE_QUEUE" || status=$?
+      printf '%s\t%s\t%s\t%s\t%s\n' "$epoch" "$seq" "$kind" "$clean_key" "$clean_payload" >> "$destination" || status=$?
+    fi
+    if [ "$status" -eq 0 ] && [ -n "$replacement" ]; then
+      _fm_atomic_replace "$replacement" "$FM_WAKE_QUEUE" || status=$?
     fi
   fi
   if [ "$status" -ne 0 ]; then
-    _fm_wake_append_recovery_restore_locked || true
+    [ -z "$replacement" ] || rm -f -- "$replacement"
+    _fm_wake_append_recovery_restore_locked "$bound" || true
   else
+    # shellcheck disable=SC2034 # publish_result in fm-procevent.sh counts new rows.
+    FM_WAKE_APPENDED=1
+    if [ "${FM_DIAGNOSTICS:-1}" != 0 ]; then
+      local eligible_since=-
+      fm_wake_row_decide "$kind" "$clean_key" "$clean_payload"
+      case "$FM_WAKE_ROW_STATE" in
+        due) eligible_since=$epoch ;;
+        held|retired) eligible_since=0 ;;
+      esac
+      if [ ! -L "$FM_WAKE_PRESENTED_FILE" ] && { [ ! -e "$FM_WAKE_PRESENTED_FILE" ] || [ -f "$FM_WAKE_PRESENTED_FILE" ]; }; then
+        printf '%s-%s 0 %s\n' "$epoch" "$seq" "$eligible_since" 2>/dev/null >> "$FM_WAKE_PRESENTED_FILE" || true
+      fi
+    fi
     FM_WAKE_APPEND_RECOVERY_PREVIOUS_TOKEN=
     FM_WAKE_APPEND_RECOVERY_PUBLISHED_TOKEN=
   fi
   return "$status"
+}
+
+_fm_wake_omit_check() {  # <exact check key>
+  FM_WAKE_EXCLUDED_KEY=$1 awk -F '\t' \
+    'NF < 5 || $3 != "check" || $4 != ENVIRON["FM_WAKE_EXCLUDED_KEY"]' "$FM_WAKE_QUEUE"
 }
 
 # fm_wake_queued_keys <kind>
@@ -2369,12 +2922,13 @@ fm_wake_queued_keys_locked() {
 # given shape at most once: the durable queue stays the authority, so a row
 # matches only while the supervisor has not consumed it, and no separate
 # duplicate ledger can drift from what was actually published.
-# <kind> <key> <needle>
+# Without a needle, match any payload for that exact key.
+# <kind> <key> [needle]
 fm_wake_queued_carries_locked() {
-  local kind=$1 key=$2 needle=$3
-  [ -n "$needle" ] || return 1
-  awk -F '\t' -v kind="$kind" -v key="$key" -v needle="$needle" \
-    'NF >= 5 && $3 == kind && $4 == key && index($5, needle) { found = 1; exit }
+  local kind=$1 key=$2 needle=${3:-}
+  [ "$#" -eq 2 ] || [ -n "$needle" ] || return 1
+  FM_WAKE_MATCH_KEY=$key awk -F '\t' -v kind="$kind" -v needle="$needle" \
+    'NF >= 5 && $3 == kind && $4 == ENVIRON["FM_WAKE_MATCH_KEY"] && (needle == "" || index($5, needle)) { found = 1; exit }
      END { exit !found }' "$FM_WAKE_QUEUE" 2>/dev/null
 }
 
@@ -2455,9 +3009,62 @@ fm_wake_secondmate_stall_receipt_write() { # <task> <row-key>
   fi
 }
 
-fm_wake_commit_secondmate_stall_receipt() { # <cutoff> [<rows-file>]
-  local cutoff=$1 rows=${2:-} key seq rest epoch task row_key
-  while IFS= read -r key; do
+fm_wake_commit_primary_action_check_locked() { # <wake-key> <payload>
+  local rest=${1#primary-action:} task key folder pending published description
+  case "$rest" in *:*) ;; *) return 0 ;; esac
+  task=${rest%%:*}; key=${rest#*:}
+  case "$task:$key" in *[!A-Za-z0-9._:-]*|:*|*:|.*:*|*:.*|*:*:*) return 0 ;; esac
+  folder="$STATE/primary-actions/$task"
+  pending="$folder/.check-pending-$key"
+  published="$folder/.check-published-$key"
+  [ -f "$pending" ] && [ -f "$folder/$key" ] || return 0
+  description=$(cat "$pending") || return 1
+  [ "$2" = "check: action for the primary: $task ($key): $description" ] || return 0
+  [ "$(cat "$folder/$key")" = "$description" ] || return 1
+  [ ! -e "$published" ] && [ ! -L "$published" ] || return 1
+  _fm_atomic_replace "$pending" "$published"
+}
+
+fm_wake_commit_action_digest_locked() { # <payload>
+  local pending="$STATE/.obligation-primary-actions.pending" message
+  [ -f "$pending" ] || return 0
+  IFS= read -r message < "$pending" || return 1
+  [ "$message" = "$1" ] || return 0
+  _fm_atomic_replace "$pending" "$STATE/.obligation-primary-actions.received"
+}
+
+fm_wake_commit_worker_deadline_locked() { # <check-key> <payload>
+  local key=${1#obligation:} file pending message identity current
+  [[ $key =~ ^(wait|work)-[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 0
+  file="$STATE/.obligation-$key"
+  pending="$STATE/.deadline-pending-$key"
+  [ -f "$pending" ] || return 0
+  { IFS= read -r; IFS= read -r; IFS= read -r identity; IFS= read -r; IFS= read -r message; } < "$pending" || return 1
+  [ "$message" = "$2" ] || return 0
+  if [ -f "$file" ] && { IFS= read -r; IFS= read -r; IFS= read -r current; } < "$file" &&
+    [ "$identity" = "$current" ]; then
+    _fm_atomic_replace "$pending" "$file"
+  else
+    rm -f -- "$pending"
+  fi
+}
+
+# The producer normally records publication under this same lock. If it
+# stopped after the append, preserve the proof before consuming its check.
+fm_wake_commit_ack_receipts() { # <comma-separated sequences or empty> [<rows-file>]
+  local cutoff=$1 rows=${2:-} key payload seq rest epoch task row_key
+  while IFS=$'\t' read -r key payload; do
+    case "$key" in
+      obligation:wait-*|obligation:work-*)
+        fm_wake_commit_worker_deadline_locked "$key" "$payload" || return 1
+        continue ;;
+      obligation:primary-actions)
+        fm_wake_commit_action_digest_locked "$payload" || return 1
+        continue ;;
+      primary-action:*)
+        fm_wake_commit_primary_action_check_locked "$key" "$payload" || return 1
+        continue ;;
+    esac
     seq=${key##*-}
     rest=${key%-*}
     epoch=${rest##*-}
@@ -2470,9 +3077,11 @@ fm_wake_commit_secondmate_stall_receipt() { # <cutoff> [<rows-file>]
     fm_wake_secondmate_stall_receipt_write "$task" "$row_key" || return 1
   done < <(awk -F '\t' -v cutoff="$cutoff" -v rows="$rows" '
     BEGIN { if (rows != "") while ((getline line < rows) > 0) owned[line]=1 }
-    NF >= 5 && $2 ~ /^[0-9]+$/ && ("x" $2) == ("x" cutoff) \
+    NF >= 5 && $2 ~ /^[0-9]+$/ && (index("," cutoff ",", "," $2 ",") || (cutoff == "" && rows != "")) \
       && (rows == "" || ($2 in owned)) && $3 == "check" \
-      && $4 ~ /^secondmate-wake-loop-[A-Za-z0-9._-]+-[0-9]+-[0-9]+$/ { print $4 }
+      && ($4 ~ /^secondmate-wake-loop-[A-Za-z0-9._-]+-[0-9]+-[0-9]+$/ || $4 ~ /^primary-action:/ || $4 ~ /^obligation:(primary-actions$|wait-|work-)/) {
+      print $4 "\t" $5
+    }
   ' "$FM_WAKE_QUEUE" 2>/dev/null)
 }
 
@@ -2512,6 +3121,35 @@ fm_wake_queue_prune_task() {  # <state> <task-id> [target]
     return 1
   fi
   fm_lock_release "$lock"
+}
+
+# fm_wake_queue_prune_checks <state> <key-prefix>
+# Remove queued check wakes whose key starts with <key-prefix>, for a producer
+# whose newer row supersedes them.
+fm_wake_queue_prune_checks() {  # <state> <key-prefix> [exact]
+  local lock="$1/.wake-queue.lock" rc=0
+  [ -n "$2" ] && [ -s "$1/.wake-queue" ] || return 0
+  fm_lock_acquire_wait "$lock" || return 1
+  fm_wake_queue_prune_checks_locked "$@" || rc=$?
+  fm_lock_release "$lock"
+  return "$rc"
+}
+
+fm_wake_queue_prune_checks_locked() {  # <state> <key-prefix> [exact]
+  local state=$1 prefix=$2 exact=${3:-}
+  local queue="$state/.wake-queue" tmp
+  [ -n "$prefix" ] && [ -s "$queue" ] || return 0
+  tmp=$(mktemp "$state/.wake-queue.prune.XXXXXX") || return 1
+  chmod 0600 "$tmp" 2>/dev/null || true
+  awk -F '\t' -v prefix="$prefix" -v exact="$exact" '
+    NF >= 5 && $3 == "check" && (exact == "exact" ? $4 == prefix : index($4, prefix) == 1) { next }
+    { print }
+  ' \
+    "$queue" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+  if ! _fm_atomic_replace "$tmp" "$queue"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 fm_wake_print_deduped() {
@@ -2579,42 +3217,471 @@ fm_wake_branch_grant_live() {  # <rows-file> <owner-file>
   fm_wake_grant_rows_valid "$1" && fm_wake_branch_owner_matches "$2"
 }
 
+# A Claude primary selects this receiver through the installed Stop command.
+# An unreadable declaration leaves the receiver selection unknown.
+_fm_wake_claude_receiver_selected() {
+  local settings="$FM_HOME/.claude/settings.json" rc=0
+  [ -e "$settings" ] || [ -L "$settings" ] || return 1
+  [ -f "$settings" ] || return 2
+  jq -e '
+    if type != "object" or (.hooks != null and (.hooks | type) != "object") then
+      error("invalid Claude hook declaration")
+    else
+      any(.hooks.Stop[]?.hooks[]?;
+        .type == "command" and (.command | strings | contains("fm-claude-stop-autoarm.sh")))
+    end
+  ' "$settings" >/dev/null 2>&1 || rc=$?
+  case "$rc" in 0|1) return "$rc" ;; *) return 2 ;; esac
+}
+
+# Return 0 for a selected native receiver, 1 for manual fallback, 2 when
+# identity or selection is unproved. Selection survives transport failures.
+# Inspect the lock holder, since installations ship declarations for both
+# harnesses and the drain may run outside the owner process tree.
+fm_wake_drain_uses_hook() {  # <actor>
+  [ "$1" = main ] || return 1
+  local config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config} daemon codex_selection owner_pid
+  if fm_afk_daemon_owns_supervision "$STATE" &&
+    fm_lock_read_value daemon "$STATE/.supervise-daemon.lock/pid" && [ "$PPID" = "$daemon" ]; then
+    return 1
+  fi
+  codex_selection="$config/codex-native-supervision.json"
+  [ ! -L "$STATE/.lock" ] || return 2
+  _fm_wake_require_session_lock || return 2
+  fm_session_lock_inspect "$STATE"
+  case "$FM_LOCK_INSPECT_STATE:$FM_HARNESS_NAME" in
+    held:claude) _fm_wake_claude_receiver_selected ;;
+    held:codex)
+      (
+        owner_pid=$FM_LOCK_INSPECT_PID
+        # shellcheck source=bin/fm-codex-native-lib.sh
+        . "$FM_WAKE_LIB_DIR/fm-codex-native-lib.sh"
+        fm_codex_drain_selection "$config" "$STATE" "$owner_pid"
+      )
+      ;;
+    held:coordinator) return 1 ;;
+    free:*|stale:*)
+      [ ! -e "$codex_selection" ] && [ ! -L "$codex_selection" ] && return 1
+      return 2
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+fm_wake_filter_rows_locked() {  # <queue view> <sequence file> <include|exclude> [ack]
+  awk -F '\t' -v seqs="$2" -v select="$3" -v obsolete="$FM_WAKE_RETIRED_CHECK_PATTERN" -v mode="${4:-}" '
+    BEGIN { while ((getline line < seqs) > 0) keep["s" line]=1 }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && (("s" $2 in keep) == (select == "include")) &&
+      !(mode != "ack" && $3 == "check" && $4 ~ obsolete)
+  ' "$1"
+}
+
+_fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>]
+  local actor=$1 rows="$STATE/.branch-eligible-rows" owner="$STATE/.branch-eligible-owner"
+  local mode=${2:-} observations=${3:-/dev/null} grant row epoch sequence kind key payload
+  case "$actor" in
+    main|branch) ;;
+    *) return 2 ;;
+  esac
+  [ -e "$FM_WAKE_QUEUE" ] || return 0
+  [ -f "$FM_WAKE_QUEUE" ] && [ ! -L "$FM_WAKE_QUEUE" ] || return 1
+  if fm_wake_branch_owner_matches "$owner"; then
+    fm_wake_grant_rows_valid "$rows" || return 1
+  else
+    [ "$actor" != branch ] || return 1
+    rows=''
+  fi
+  grant=$rows
+  (
+    set -o pipefail
+    _fm_wake_filter_pending_rows "$actor" "$grant" '' < "$FM_WAKE_QUEUE" |
+      while IFS= read -r row; do
+        [ "$row" != '!' ] || continue
+        # A receipt settles exactly the rows the actor was shown. A hold or a
+        # settled result that began after the offer only governs presentation:
+        # excluding the row here left it queued, and it was shown again when
+        # its task paused again (row 28270, 10 Dec).
+        if [ "$mode" != ack ]; then
+          IFS=$'\t' read -r epoch sequence kind key payload <<< "$row"
+          fm_wake_row_decide "$kind" "$key" "$payload"
+          [ "$observations" = /dev/null ] ||
+            printf '%s-%s %s\n' "$epoch" "$sequence" "$FM_WAKE_ROW_STATE" 2>/dev/null >> "$observations" || true
+          case "$FM_WAKE_ROW_STATE" in held|retired) continue ;; esac
+        fi
+        printf '%s\n' "$row" || return 1
+      done
+  )
+}
+
+_fm_wake_delivery_context() {  # <eligible rows>
+  local row kind key context decisions path
+  while IFS= read -r row; do
+    printf '%s\n' "$row" || return 1
+    IFS=$'\t' read -r _ _ kind key _ <<< "$row"
+    context=''
+    if [ "$kind" = signal ] && fm_wake_status_key_map "$key"; then
+      path="$STATE/$FM_WAKE_STATUS_KEY"
+      if [[ "$row" != *$'\t'*$'\t'*$'\t'*$'\t'*$'\t'* ]]; then
+        if fm_wake_unread_events "$path" 0 0; then
+          context="Legacy status available at delivery (original event not attested): $(printf '%s' "$FM_WAKE_UNREAD_LINES" | fm_wake_clean_field)"
+        else
+          context='Legacy status unavailable at delivery (no status captured at enqueue).'
+        fi
+      fi
+      _fm_wake_require_classify
+      decisions=$(status_open_decisions "$path") || return 1
+      if [ -n "$decisions" ]; then
+        decisions=$(printf '%s\n' "$decisions" | LC_ALL=C awk -F '\t' '
+          { key=$1; verb=$2; sub(/^[^\t]*\t[^\t]*\t/, ""); printf "%s[key=%s] %s: %s", (NR > 1 ? " | " : ""), key, verb, $0 }
+        ') || return 1
+        context="${context:+$context }Open decisions for ${FM_WAKE_STATUS_KEY%.status}: $decisions. Answer each by its key."
+      fi
+    fi
+    printf '%s\n' "$context" || return 1
+  done < "$1"
+}
+
+# Main's native receivers never run the drain, which held the only purge of
+# rows no actor can consume: they stayed queued with a clock still reading
+# "due since enqueue" (14 phantom rows in the 12 Dec budget alarm). A row an
+# explicit selection showed stays until its acknowledgement, as in the drain.
+# During a relay transfer the receipt owns removals, because the former owner
+# is released by acknowledgement of the rows it owed; the next view purges.
+_fm_wake_purge_retired_locked() {  # <clock-observations>
+  local kept scoped=/dev/null
+  grep -q ' retired$' "$1" 2>/dev/null || return 0
+  if compgen -G "$STATE/.lock-retired.*" >/dev/null; then
+    # shellcheck source=/dev/null # Separate lint root shared with the drain.
+    . "$FM_WAKE_LIB_DIR/fm-lock-transfer-ack-lib.sh"
+    fm_transfer_ack_all_complete "$STATE" || return 0
+  fi
+  [ -f "$FM_WAKE_QUEUE" ] && [ ! -L "$FM_WAKE_QUEUE" ] || return 0
+  [ ! -f "$STATE/.wake-scoped-presentations" ] || scoped="$STATE/.wake-scoped-presentations"
+  kept=$(mktemp "$STATE/.wake-queue.retire.XXXXXX") || return 1
+  if chmod 0600 "$kept" && LC_ALL=C awk -F '\t' -v observations="$1" -v scoped="$scoped" '
+    BEGIN {
+      while ((getline line < observations) > 0) { split(line, f, " "); if (f[2] == "retired") gone[f[1]] = 1 }
+      while ((getline line < scoped) > 0) { split(line, f, " "); shown[f[1]] = 1 }
+    }
+    NF >= 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && (($1 "-" $2) in gone) && !($2 in shown) { next }
+    { print }
+  ' "$FM_WAKE_QUEUE" > "$kept"; then
+    # An unchanged queue is not rewritten: watchers treat a write as activity.
+    if cmp -s "$kept" "$FM_WAKE_QUEUE"; then rm -f -- "$kept"; return 0; fi
+    _fm_atomic_replace "$kept" "$FM_WAKE_QUEUE" && return 0
+  fi
+  rm -f -- "$kept"
+  return 1
+}
+
+# Native adapter API. Manifest records contain sequence, row_sha256,
+# and body. Transport the UTF-8 body verbatim and retain the attempted entries
+# in the adapter's own session/generation record. Selection grants no receipt.
+fm_wake_delivery_snapshot() (  # <actor> > manifest.jsonl
+  local scratch locked=0
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/fm-wake-delivery-view.XXXXXX") || exit 1
+  trap 'rm -rf -- "$scratch"; if [ "$locked" = 1 ]; then fm_lock_release "$FM_WAKE_QUEUE_LOCK"; fi' EXIT
+  fm_lock_acquire_wait_bounded "$FM_WAKE_QUEUE_LOCK" "${FM_STATUS_PRESENTATION_LOCK_TIMEOUT:-10}" || exit "$?"
+  locked=1
+  : > "$scratch/states" || true
+  _fm_wake_delivery_rows_locked "$1" view "$scratch/states" > "$scratch/eligible" || exit 1
+  [ "$1" != main ] || _fm_wake_purge_retired_locked "$scratch/states" || true
+  fm_wake_clock_locked "$scratch/states" /dev/null || true
+  [ ! -e "$FM_WAKE_QUEUE" ] || cat "$FM_WAKE_QUEUE" > "$scratch/queue" || exit 1
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+  locked=0
+  set -o pipefail
+  _fm_wake_delivery_context "$scratch/eligible" |
+    python3 "$FM_WAKE_LIB_DIR/fm-wake-scope.py" delivery-snapshot "$FM_WAKE_QUEUE" "$1" "$scratch/queue"
+)
+
+# Only the native adapter calls this after authenticating complete receipt.
+# Its verifier is a shell function run with the same actor and manifest paths
+# under the queue lock. The caller must hold its generation stable and certify
+# the recipient, origin and whole received bodies. A digest alone is no receipt.
+# The adapter supplies the time and proof of complete presentation. Receipt
+# verification and queue retirement have their own time. Codex can prove the
+# presentation while the turn is still running, using the same locked identity
+# check in observe mode.
+fm_wake_delivery_retire() (  # <actor> <attempt> <confirmed> <verifier> [<presented-at> <proof> [observe]]
+  local actor=$1 attempt=$2 confirmed=$3 verifier=$4 presented_epoch=${5:-} proof=${6:-} mode=${7:-}
+  local scratch locked=0 checked=0 presentations acknowledged acks
+  local marker="$STATE/.watcher-down" marker_token='' marker_rc=0
+  declare -F "$verifier" >/dev/null || exit 2
+  scratch=$(mktemp -d "$STATE/.wake-delivery-commit.XXXXXX") || exit 1
+  trap 'rm -rf -- "$scratch"; if [ "$locked" = 1 ]; then fm_lock_release "$FM_WAKE_QUEUE_LOCK"; fi' EXIT
+  while :; do
+    fm_lock_acquire_wait_bounded "$FM_WAKE_QUEUE_LOCK" "${FM_STATUS_PRESENTATION_LOCK_TIMEOUT:-10}" || exit "$?"
+    locked=1
+    "$verifier" "$actor" "$attempt" "$confirmed" || exit 1
+    [ "$mode" = observe ] || _fm_wake_delivery_bind_relay "$actor" || exit 1
+    _fm_wake_delivery_rows_locked "$actor" ack > "$scratch/eligible" || exit 1
+    python3 "$FM_WAKE_LIB_DIR/fm-wake-scope.py" delivery-retire "$FM_WAKE_QUEUE" "$actor" "$scratch/eligible" \
+      "$attempt" "$confirmed" "$scratch/remaining" "$scratch/retired" "$scratch/offered" || exit 1
+    [ -s "$scratch/retired" ] || exit 0
+    if [ -n "$presented_epoch" ] && [ -n "$proof" ]; then
+      presentations=$(fm_wake_clock_locked /dev/null "$scratch/retired" "$presented_epoch") || presentations=''
+      fm_wake_emit_presentations "$actor" "$presentations" "$presented_epoch" "$proof"
+    fi
+    [ "$mode" != observe ] || exit 0
+    [ "$checked" = 0 ] || break
+    awk -F '\t' '$3 == "check" && $4 ~ /^inactive-(outcome|reconcile):/ { print $4 }' \
+      "$scratch/retired" > "$scratch/inactive" || exit 1
+    [ -s "$scratch/inactive" ] || break
+    # The inactive-outcome owner can append a new wake under the queue lock.
+    fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+    locked=0
+    local key
+    while IFS= read -r key; do
+      case "$key" in
+        inactive-outcome:*) "$FM_WAKE_LIB_DIR/fm-inactive-reconcile.sh" acknowledge "${key#*:}" || exit 1 ;;
+        inactive-reconcile:*) "$FM_WAKE_LIB_DIR/fm-inactive-reconcile.sh" acknowledge-notice "${key#*:}" || exit 1 ;;
+      esac
+    done < "$scratch/inactive"
+    checked=1
+  done
+  cut -f2 "$scratch/retired" > "$scratch/sequences" || exit 1
+  fm_wake_commit_ack_receipts '' "$scratch/sequences" || exit 1
+  chmod 0600 "$scratch/remaining" || exit 1
+  if [ -n "$FM_TRANSFER_ACK_FILE" ]; then
+    local removed
+    fm_transfer_ack_drain "$scratch/offered" || exit 1
+    removed=$(awk -F '\t' '{print $1 "-" $2}' "$scratch/retired") || exit 1
+    fm_transfer_ack_stage "$removed" "$FM_WAKE_QUEUE" "$scratch/remaining" || exit 1
+  fi
+  if [ ! -s "$scratch/remaining" ] && fm_recovery_marker_read "$marker"; then
+    marker_token=$FM_RECOVERY_MARKER_TOKEN
+  fi
+  _fm_atomic_replace "$scratch/remaining" "$FM_WAKE_QUEUE" || exit 1
+  acknowledged=$(date +%s) || acknowledged=''
+  acks=$(fm_wake_ack_diagnostics_locked "$acknowledged" < "$scratch/retired") || acks=''
+  [ -s "$FM_WAKE_QUEUE" ] || rm -f -- "$FM_WAKE_PRESENTED_FILE" 2>/dev/null || true
+  [ -z "$FM_TRANSFER_ACK_FILE" ] || fm_transfer_ack_recover "$FM_WAKE_QUEUE" || exit 1
+  if [ -n "$marker_token" ]; then
+    fm_recovery_marker_ack "$marker" "${marker_token##*:}" || marker_rc=$?
+    [ "$marker_rc" -eq 0 ] || [ "$marker_rc" -eq 3 ] || exit 1
+  fi
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+  locked=0
+  fm_wake_emit_acknowledgements "$actor" "$acks" "$acknowledged"
+)
+
+fm_wake_ack_diagnostics_locked() { # <epoch> < removed-queue-rows
+  [ "${FM_DIAGNOSTICS:-1}" != 0 ] && [ -n "$1" ] || return 0
+  [ ! -L "$FM_WAKE_PRESENTED_FILE" ] || return 1
+  awk -F '\t' -v old="$FM_WAKE_PRESENTED_FILE" -v now="$1" '
+    BEGIN { while ((getline line < old) > 0) { split(line, a, " "); first[a[1]]=a[2] } }
+    $1 ~ /^[0-9]+$/ && $1 <= now {
+      id=$1 "-" $2
+      print id, $3, now - $1, (first[id] > 0 && first[id] <= now ? now - first[id] : "")
+    }
+  '
+}
+
+fm_wake_emit_acknowledgements() { # <actor> <diagnostic rows> <epoch>
+  local home row kind age after_present
+  [ -n "$2" ] && home=$(fm_wake_diag_home) || return 0
+  # shellcheck source=/dev/null # The home lookup runs in a subshell.
+  . "$FM_WAKE_LIB_DIR/fm-diag.sh"
+  while read -r row kind age after_present; do
+    fm_diag_emit wake.ack home="$home" actor="$1" row="$row" kind="$kind" age_s="$age" \
+      after_present_s="$after_present" acknowledged_at="$3"
+  done <<< "$2"
+}
+
+_fm_wake_delivery_bind_relay() {  # <actor>, under the queue lock
+  local actor=$1 owner
+  FM_TRANSFER_ACK_FILE=''
+  [ "$actor" = main ] && compgen -G "$STATE/.lock-retired.*" >/dev/null || return 0
+  _fm_wake_require_session_lock
+  IFS= read -r owner < "$STATE/.lock" || return 1
+  # shellcheck source=/dev/null # Separate lint root shared with the manual drain.
+  . "$FM_WAKE_LIB_DIR/fm-lock-transfer-ack-lib.sh"
+  if ! fm_transfer_ack_record "$STATE" "$owner"; then
+    FM_TRANSFER_ACK_FILE=''
+    return 0
+  fi
+  fm_transfer_ack_recover "$FM_WAKE_QUEUE" && fm_transfer_ack_settle "$FM_WAKE_QUEUE"
+}
+
 # How many queued rows <actor> can act on right now - exactly the rows a drain
 # by that actor would present or retire, and therefore the only rows worth
 # telling that actor to drain. Main owns every structurally valid row a live
 # branch grant does not reserve, plus every structurally invalid row. The branch
 # owns exactly the rows its live grant names. Read without the queue lock: a
 # torn read can only mis-count one poll, and the drain re-derives the set under
-# the lock before it presents or mutates anything.
-fm_wake_actor_pending_count() {  # <actor> [<rows-file> <owner-file>]
-  local actor=${1:-main} rows=${2:-$STATE/.branch-eligible-rows}
-  local owner=${3:-$STATE/.branch-eligible-owner} grant='' count=''
-  [ -f "$FM_WAKE_QUEUE" ] || { printf '0\n'; return 0; }
+# the lock before it presents or mutates anything. A handled remote reply is
+# retired at the next drain without requesting a drain of its own.
+fm_wake_actor_pending_count() {  # <actor> [<rows-file> <owner-file> [<already-claimed-file>]]
+  _fm_wake_actor_pending count "$@"
+}
+
+# Boolean view for the guard. The drain still counts and revalidates under its lock.
+fm_wake_actor_pending_presence() {  # Same arguments as count; prints 0 or 1.
+  _fm_wake_actor_pending presence "$@"
+}
+
+# A native Stop delivers main's due rows itself instead of first waiting on a
+# watcher close. An announced downtime episode is not offered again until a
+# new append (docs/watcher-continuity.md "Announcement"), so a lost
+# announcement left due rows waiting for an unrelated append (12 Dec: 17 min).
+# The open episode is the same precondition a Stop rewake commit requires.
+fm_wake_stop_delivery_due() {
+  [ "$(fm_wake_actor_pending_presence main)" = 1 ] &&
+    fm_recovery_marker_snapshot "$STATE/.watcher-down" || return 1
+  case "$FM_RECOVERY_MARKER_TOKEN" in pending:downtime:*|announced:downtime:*) return 0 ;; esac
+  return 1
+}
+
+fm_wake_main_pending_reminder() {  # <already-claimed-file>; prints 0 or 1.
+  _fm_wake_actor_pending reminder main '' '' "$1"
+}
+
+# The same answer into <out-var>, in the caller's shell, so a caller tracing
+# the read (_FM_WAKE_TRACE=1) keeps the FM_WAKE_TRACE_* values it sets.
+fm_wake_main_pending_reminder_to() {  # <out-var> <already-claimed-file>
+  local _fm_wake_pending_out=$1
+  _fm_wake_actor_pending reminder main '' '' "$2"
+}
+
+_fm_wake_pending_answer() {  # <count>: print it, or store it for the _to form
+  if [ -n "${_fm_wake_pending_out:-}" ]; then
+    printf -v "$_fm_wake_pending_out" '%s' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# Optional tracing of the wake reminder classification.
+# It records counts, microsecond times and a code-defined row class, never a
+# key, payload or task name. Unknown kinds and private key prefixes map to
+# fixed fallback categories.
+# shellcheck disable=SC2034 # Wake trace fields are read by the tracing caller.
+_fm_wake_trace_reset() {
+  FM_WAKE_TRACE_SNAPSHOT='' FM_WAKE_TRACE_QBYTES='' FM_WAKE_TRACE_GRANT=0
+  FM_WAKE_TRACE_FILTER_US='' FM_WAKE_TRACE_CLASS_US='' FM_WAKE_TRACE_REVAL_US=''
+  FM_WAKE_TRACE_VISITED=0 FM_WAKE_TRACE_HELD=0 FM_WAKE_TRACE_SLOW_US=0 FM_WAKE_TRACE_SLOW_KIND=''
+  _fm_wake_trace_at=${EPOCHREALTIME//[.,]/}
+}
+
+_fm_wake_trace_lap() {  # <out-var>: microseconds since the last lap
+  local now=${EPOCHREALTIME//[.,]/}
+  printf -v "$1" '%s' "$((now - _fm_wake_trace_at))"
+  _fm_wake_trace_at=$now
+}
+
+# shellcheck disable=SC2034 # Wake trace fields are read by the tracing caller.
+_fm_wake_trace_row() {  # <kind> <key> <held 0|1> <start-us>
+  local now=${EPOCHREALTIME//[.,]/}
+  FM_WAKE_TRACE_VISITED=$((FM_WAKE_TRACE_VISITED + 1))
+  FM_WAKE_TRACE_HELD=$((FM_WAKE_TRACE_HELD + $3))
+  [ "$((now - $4))" -gt "$FM_WAKE_TRACE_SLOW_US" ] || return 0
+  FM_WAKE_TRACE_SLOW_US=$((now - $4))
+  case "$1" in
+    check)
+      case "$2" in
+        obligation:*) FM_WAKE_TRACE_SLOW_KIND=obligation ;;
+        procevent:remote-reply-*) FM_WAKE_TRACE_SLOW_KIND=procevent-remote-reply ;;
+        future-hold-*) FM_WAKE_TRACE_SLOW_KIND=future-hold ;;
+        *) FM_WAKE_TRACE_SLOW_KIND=check ;;
+      esac ;;
+    signal) FM_WAKE_TRACE_SLOW_KIND=signal ;;
+    stale) FM_WAKE_TRACE_SLOW_KIND=stale ;;
+    heartbeat) FM_WAKE_TRACE_SLOW_KIND=heartbeat ;;
+    *) FM_WAKE_TRACE_SLOW_KIND=other ;;
+  esac
+}
+
+# Read a bounded text snapshot with builtins. EOF is the successful read.
+# A NUL, the size bound, or a failed open leaves the general checksum path in use.
+_fm_wake_queue_text_snapshot() {  # <out-var>
+  local LC_ALL=C queue_text='' rc=0
+  { IFS= read -r -d '' -n 65537 queue_text || rc=$?; } 2>/dev/null < "$FM_WAKE_QUEUE" || return 1
+  [ "$rc" -eq 1 ] || return 1
+  printf -v "$1" '%s' "$queue_text"
+}
+
+_fm_wake_filter_pending_rows() {  # <actor> <live-grant-file> <claimed-file>, queue on stdin
+  # Filter reservations in one pass. A marker keeps each malformed row in
+  # main's count, including blank rows the shell would otherwise discard.
+  FM_GRANT_ROWS=$2 FM_CLAIMED_ROWS=$3 awk -F '\t' -v actor="$1" '
+    BEGIN {
+      grant = ENVIRON["FM_GRANT_ROWS"]; claimed = ENVIRON["FM_CLAIMED_ROWS"]
+      if (grant != "") while ((getline seq < grant) > 0) reserved[seq] = 1
+      if (claimed != "") while ((getline seq < claimed) > 0) seen[seq] = 1
+    }
+    NF < 5 || $2 !~ /^[0-9]+$/ { if (actor != "branch") print "!"; next }
+    !($2 in seen) && (($2 in reserved) == (actor == "branch")) { print }
+  '
+}
+
+_fm_wake_actor_pending() {
+  local mode=$1
+  shift
+  local actor=${1:-main} rows=${2:-$STATE/.branch-eligible-rows} claimed=${4:-}
+  local owner=${3:-$STATE/.branch-eligible-owner} grant='' initial_queue current_queue candidates snapshot=0
+  local epoch seq kind key payload count=0 fm_task_notice_paused_seen=' '
+  local trace=${_FM_WAKE_TRACE:-} row_start=''
+  [ -z "$trace" ] || _fm_wake_trace_reset
+  [ -f "$FM_WAKE_QUEUE" ] || { _fm_wake_pending_answer 0; return 0; }
   if fm_wake_branch_grant_live "$rows" "$owner"; then
     grant=$rows
+    # shellcheck disable=SC2034 # Wake trace fields are read by the tracing caller.
+    [ -z "$trace" ] || FM_WAKE_TRACE_GRANT=1
+  elif [ "$actor" = branch ]; then
+    _fm_wake_pending_answer 0
+    return 0
   fi
-  if [ "$actor" = branch ]; then
-    [ -n "$grant" ] || { printf '0\n'; return 0; }
-    count=$(awk -F '\t' -v seqs="$grant" '
-      BEGIN { while ((getline line < seqs) > 0) keep[line] = 1 }
-      NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in keep) { n++ }
-      END { print n + 0 }
-    ' "$FM_WAKE_QUEUE") || count=''
+  if [ "$mode" = reminder ] && _fm_wake_queue_text_snapshot initial_queue; then
+    snapshot=1
   else
-    count=$(awk -F '\t' -v seqs="$grant" '
-      BEGIN { if (seqs != "") while ((getline line < seqs) > 0) reserved[line] = 1 }
-      NF < 5 || $2 !~ /^[0-9]+$/ { n++; next }
-      !($2 in reserved) { n++ }
-      END { print n + 0 }
-    ' "$FM_WAKE_QUEUE") || count=''
+    initial_queue=$(cksum 2>/dev/null < "$FM_WAKE_QUEUE") || initial_queue=''
   fi
-  # A queue that exists but cannot be counted (unreadable file, unreadable
-  # state/) is not evidence of an empty queue: report a pending row so callers
-  # still raise the alarm on a queue nobody can prove is drained. A failed count
-  # is decided by awk's exit status, not by what it printed, because an awk that
-  # reaches END after failing to open the queue would otherwise report 0 rows.
-  case "$count" in ''|*[!0-9]*) count=1 ;; esac
-  printf '%s\n' "$count"
+  # shellcheck disable=SC2034 # Wake trace fields are read by the tracing caller.
+  if [ -n "$trace" ]; then
+    FM_WAKE_TRACE_SNAPSHOT=$snapshot
+    [ "$snapshot" -eq 0 ] || FM_WAKE_TRACE_QBYTES=${#initial_queue}
+  fi
+  if ! candidates=$(
+    if [ "$snapshot" -eq 1 ]; then
+      [ -n "$initial_queue" ] || exit 0
+      _fm_wake_filter_pending_rows "$actor" "$grant" "$claimed" <<< "${initial_queue%$'\n'}"
+    else
+      _fm_wake_filter_pending_rows "$actor" "$grant" "$claimed" < "$FM_WAKE_QUEUE"
+    fi
+  ); then
+    # An unreadable queue is still an outstanding duty.
+    _fm_wake_pending_answer 1
+    return 0
+  fi
+  [ -z "$trace" ] || _fm_wake_trace_lap FM_WAKE_TRACE_FILTER_US
+  while IFS=$'\t' read -r epoch seq kind key payload; do
+    [ -n "$epoch" ] || continue
+    if [ -n "$seq" ]; then
+      [ -z "$trace" ] || row_start=${EPOCHREALTIME//[.,]/}
+      if ! fm_wake_notice_presentable "$kind" "$key" "$payload" ||
+        { [ "$mode" != count ] && [ "$FM_WAKE_ROW_STATE" = companion ]; }; then
+        [ -z "$trace" ] || _fm_wake_trace_row "$kind" "$key" 1 "$row_start"
+        continue
+      fi
+      [ -z "$trace" ] || _fm_wake_trace_row "$kind" "$key" 0 "$row_start"
+    fi
+    count=$((count + 1))
+    [ "$mode" = count ] || break
+  done <<< "$candidates"
+  [ -z "$trace" ] || _fm_wake_trace_lap FM_WAKE_TRACE_CLASS_US
+  # A concurrent rewrite may have removed the eligible witness. The next
+  # poll re-reads it, while the drain always revalidates under the lock.
+  if [ "$count" -ne 0 ] && [ -n "$initial_queue" ] && [ -r "$FM_WAKE_QUEUE" ]; then
+    if [ "$snapshot" -eq 1 ]; then
+      _fm_wake_queue_text_snapshot current_queue || current_queue=''
+    else
+      current_queue=$(cksum 2>/dev/null < "$FM_WAKE_QUEUE") || current_queue=''
+    fi
+    [ "$current_queue" = "$initial_queue" ] || count=0
+  fi
+  [ -z "$trace" ] || _fm_wake_trace_lap FM_WAKE_TRACE_REVAL_US
+  _fm_wake_pending_answer "$count"
 }
 
 # Print which of the given sequence numbers are still queued, one per line.
@@ -2639,20 +3706,32 @@ fm_wake_rows_queued() {  # <seq>...
 # These helpers own wake-facing marker routing, the turn-ended signature,
 # drain-time staleness checks, and guarded bookkeeping writes.
 
-fm_wake_signal_sig() {  # <file> -> reported-state signature
+fm_wake_signal_sig() {  # <file> [out-var] -> reported-state signature
   case "$1" in
     *.status)
       _fm_wake_require_classify || return 1
-      status_observed_signature "$1"
+      status_observed_signature "$1" '' '' "${2:-}"
       ;;
     *.turn-ended)
       # Reclassify existing turn ends once after introducing message inspection.
-      local signature
-      if [ "$_FM_UNAME" = Darwin ]; then signature=$(/usr/bin/stat -f '%z:%Fm' "$1" 2>/dev/null); else signature=$(stat -c '%s:%Y' "$1" 2>/dev/null); fi || return 1
-      printf '%s:message-v1\n' "$signature"
+      local _fm_turn_signature
+      if [ "$_FM_UNAME" = Darwin ]; then _fm_turn_signature=$(/usr/bin/stat -f '%z:%Fm' "$1" 2>/dev/null); else _fm_turn_signature=$(stat -c '%s:%Y' "$1" 2>/dev/null); fi || return 1
+      if [ -n "${2:-}" ]; then
+        printf -v "$2" '%s:message-v1' "$_fm_turn_signature"
+      else
+        printf '%s:message-v1\n' "$_fm_turn_signature"
+      fi
       ;;
     *)
-      if [ "$_FM_UNAME" = Darwin ]; then /usr/bin/stat -f '%z:%Fm' "$1" 2>/dev/null; else stat -c '%s:%Y' "$1" 2>/dev/null; fi
+      if [ -n "${2:-}" ]; then
+        local _fm_file_signature
+        _fm_file_signature=$(fm_wake_signal_sig "$1") || return 1
+        printf -v "$2" '%s' "$_fm_file_signature"
+      elif [ "$_FM_UNAME" = Darwin ]; then
+        /usr/bin/stat -f '%z:%Fm' "$1" 2>/dev/null
+      else
+        stat -c '%s:%Y' "$1" 2>/dev/null
+      fi
       ;;
   esac
 }
@@ -2663,21 +3742,27 @@ fm_wake_signal_seen_path() {  # <state> <file>
   printf '%s/.seen-%s' "$1" "${task//./_}"
 }
 
+fm_wake_signal_seen_path_to() {  # <out-var> <state> <file>: the same path, no subshell
+  local fm_seen_task
+  fm_basename_to fm_seen_task "$3"
+  printf -v "$1" '%s/.seen-%s' "$2" "${fm_seen_task//./_}"
+}
+
 # The byte size recorded in <file>'s seen marker, or 0 when no marker exists, it
 # cannot be read, or it does not hold the supported presentation-marker format.
 # That size is the position the watcher has already classified, independently of
 # the file signature it has already reported. A 0 means "classify the whole
 # file", which surfaces events rather than losing them.
 fm_wake_signal_seen_size() {  # <state> <file>
-  local marker sig size
-  marker=$(fm_wake_signal_seen_path "$1" "$2")
+  local seen_marker sig size
+  fm_wake_signal_seen_path_to seen_marker "$1" "$2"
   case "$2" in
     *.status)
       _fm_wake_require_classify || { printf '0'; return 0; }
-      status_presentation_marker_offset "$marker" "$2"
+      status_presentation_marker_offset "$seen_marker" "$2"
       ;;
     *)
-      sig=$(cat "$marker" 2>/dev/null) || { printf '0'; return 0; }
+      sig=$(cat "$seen_marker" 2>/dev/null) || { printf '0'; return 0; }
       case "$sig" in *:*) size=${sig%%:*} ;; *) size=0 ;; esac
       case "$size" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$size" ;; esac
       ;;
@@ -2693,17 +3778,17 @@ fm_wake_signal_seen_size() {  # <state> <file>
 # This predicate never consults the owned-append ledger, which is what makes it
 # the safe gate for a captain-facing surface: a line must never be withheld from
 # presentation merely because this home is the writer that appended it.
-fm_wake_signal_reported_current() {  # <state> <file>
-  local sig marker
-  sig=$(fm_wake_signal_sig "$2") || return 1
+fm_wake_signal_reported_current() {  # <state> <file> [<its signature, already read>]
+  local sig=${3:-} seen_marker
+  [ -n "$sig" ] || fm_wake_signal_sig "$2" sig || return 1
   [ -n "$sig" ] || return 1
-  marker=$(fm_wake_signal_seen_path "$1" "$2")
+  fm_wake_signal_seen_path_to seen_marker "$1" "$2"
   case "$2" in
     *.status)
       _fm_wake_require_classify || return 1
-      status_presentation_marker_reported_matches "$marker" "$sig"
+      status_presentation_marker_reported_matches "$seen_marker" "$sig"
       ;;
-    *) [ "$(cat "$marker" 2>/dev/null)" = "$sig" ] ;;
+    *) [ "$(cat "$seen_marker" 2>/dev/null)" = "$sig" ] ;;
   esac
 }
 
@@ -2716,9 +3801,9 @@ fm_wake_signal_reported_current() {  # <state> <file>
 # This is the wake-scan predicate and answers only "should this wake the home?".
 # Presentation asks the different question and uses
 # fm_wake_signal_reported_current.
-fm_wake_signal_seen_current() {  # <state> <file>
+fm_wake_signal_seen_current() {  # <state> <file> [<its signature, already read>]
   local classified size
-  fm_wake_signal_reported_current "$1" "$2" && return 0
+  fm_wake_signal_reported_current "$1" "$2" "${3:-}" && return 0
   case "$2" in *.status) ;; *) return 1 ;; esac
   _fm_wake_require_classify || return 1
   classified=$(fm_wake_signal_seen_size "$1" "$2")
@@ -2868,7 +3953,7 @@ fm_wake_status_key_map() {  # <queue-key>
 
 fm_wake_annotation_manifest() {  # <deduped-raw-rows>
   local rows=$1 epoch seq kind key payload
-  while IFS=$(printf '\t') read -r epoch seq kind key payload; do
+  while IFS=$'\t' read -r epoch seq kind key payload; do
     [ "$kind" = signal ] || continue
     fm_wake_status_key_map "$key" || continue
     if [ "$FM_WAKE_STATUS_HISTORICAL" = true ]; then
@@ -2975,7 +4060,7 @@ fm_wake_print_annotations() {  # <deduped-raw-rows> [<presentation-snapshot>]
     *) sleep "$FM_WAKE_ENRICH_TEST_DELAY" ;;
   esac
 
-  while IFS=$(printf '\t') read -r status_key mode; do
+  while IFS=$'\t' read -r status_key mode; do
     [ -n "$status_key" ] || continue
     path="$STATE/$status_key"
     # A turn-ended-only (historical) row's annotation would show unread status
@@ -2995,7 +4080,7 @@ fm_wake_print_annotations() {  # <deduped-raw-rows> [<presentation-snapshot>]
     endpoint=
     if [ -n "$snapshot" ]; then
       task=${status_key%.status}
-      while IFS=$(printf '\t') read -r snapshot_task snapshot_endpoint _snapshot_ident; do
+      while IFS=$'\t' read -r snapshot_task snapshot_endpoint _snapshot_ident; do
         if [ "$snapshot_task" = "$task" ]; then endpoint=$snapshot_endpoint; break; fi
       done <<EOF
 $snapshot

@@ -348,23 +348,16 @@ fm_composer_strip_ghost() {
 # bin/fm-busy-lib.sh, which forbids classifying a harness from rendered text.
 # Matching a footer to confirm a keystroke landed is a different question from
 # asking what a worker is doing, and the two must not be conflated.
-# Delivery-only rendered busy footers per harness. claude/codex: "esc to
-# interrupt"; opencode: "esc interrupt"; pi: "Working..."; grok: "Ctrl+c:cancel";
+# The verified Claude and Codex busy footers both use "esc to interrupt".
 # Claude's current spinner has a rotating glyph and word, but every active-turn
 # line has an ellipsis followed by a parenthesized elapsed duration. Keep this
 # signature separate from the shared default because that shape is not generic
 # enough to classify arbitrary harness output safely.
-# The harness-less default is the UNION of the per-harness tokens below, used
-# when a caller has no recorded harness for the pane (the submit cores read the
-# baseline and the post-Enter transition this way). cursor's `ctrl+c to stop` is
-# part of that union for the same reason the others are: without it a cursor
-# submit could never be acknowledged, because cursor parks its terminal cursor
-# outside its composer and the composer verdict is therefore always `unknown`.
+# Keep legacy busy tokens in the default for callers with no recorded harness.
+# Submitters use this default to compare the baseline and post-Enter state.
 FM_DELIVERY_BUSY_REGEX_DEFAULT='esc (to )?interrupt|Working(\.\.\.|…)|Ctrl\+c:cancel'
 FM_DELIVERY_CLAUDE_BUSY_REGEX_DEFAULT='esc to interrupt|…[[:space:]]+\([0-9]+[smh]'
 FM_DELIVERY_CODEX_BUSY_REGEX_DEFAULT='esc to interrupt'
-FM_DELIVERY_OPENCODE_BUSY_REGEX_DEFAULT='esc interrupt'
-FM_DELIVERY_PI_BUSY_REGEX_DEFAULT='Working\.\.\.'
 fm_busy_lines_match() {  # [harness]
   local harness=${1:-} lines regex
   IFS= read -r -d '' lines || true
@@ -1170,13 +1163,30 @@ _fm_composer_classify_rows() {  # <screen> <styled> <ambiguous> <first-row> <las
 # the styled=0 degradation: without styling, trailing text after the glyph may
 # be the harness's own idle suggestion (claude's rotating dim hint, codex's
 # `Use /skills ...`), so it must read `unknown` rather than a false `pending`.
-_fm_composer_classify_bare_row() {  # <screen> <styled> <row>
+_fm_composer_classify_bare_row() {  # <screen> <styled> <row> [has-identity] [identity]
   local screen=$1 styled=$2 row=$3 raw content plain state
   raw=$(_fm_composer_screen_row "$row" "$screen")
   content=$(_fm_composer_row_content "$raw" "$styled")
   plain=$(_fm_composer_row_content "$raw" 0)
   _fm_composer_bare_row_strip_furniture_var content
   _fm_composer_bare_row_strip_furniture_var plain
+  # Codex 0.177.3 on Herdr can dim the glyph itself as well as its
+  # placeholder. Accept only the observed dim runs on the agent's idle
+  # screen. A dark foreground, unstyled label or bright draft is insufficient.
+  if [ "$styled" = 1 ] && [ "${4:-0}" = 1 ] && [ -z "$content" ] &&
+     [ "$plain" = '› Ask Codex to do anything' ]; then
+    local sgr=$'\033''\[' background hint
+    background="${sgr}48;2;[0-9]+;[0-9]+;[0-9]+m"
+    hint="^${sgr}0m${sgr}1m${sgr}2m${background}›${sgr}0m${sgr}2m${background} Ask Codex to do anything *${sgr}0m$"
+    if [[ "${raw%$'\r'}" =~ $hint ]]; then
+      case "${5:-}" in
+        '') printf 'need-identity' ;;
+        $'codex\tidle') printf 'empty' ;;
+        *) printf 'unknown' ;;
+      esac
+      return 0
+    fi
+  fi
   state=$(fm_composer_classify_content 0 "$content" \
     "${FM_COMPOSER_IDLE_RE:-$FM_COMPOSER_IDLE_RE_DEFAULT}" insensitive "$plain" 0 "$styled")
   if [ "$styled" != 1 ] && [ "$state" = pending ]; then
@@ -1818,28 +1828,39 @@ EOF
 }
 
 # fm_composer_blocking_dialog: name a screen whose next Enter would answer it.
-# Prints the name and returns 0 only for the recorded structure of one dialog:
-# the heading on its own line, then its selected row alone on a row, with the
-# recorded footer as the last non-blank row. A heading buried in a sentence,
-# or a last line that only starts with the same words, is not that dialog.
-# The strings alone are not enough, because a diff, a note, or a test fixture
-# on the pane can quote all of them above a normal composer. A miss returns 1
-# and prints nothing.
-# Recorded 2026-10-05 on Claude Code 2.1.289: /exit while a background shell
-# is still running opens this picker, and its selected row is Exit and stop tasks.
+# Require a heading and either a selected choice or the complete ordered
+# choices above the viewport's dialog footer. A clipped footer requires
+# both the selection and the ordered choices at the viewport bottom.
+# Keep the check anchored to the viewport bottom: a diff, note or test fixture
+# can quote a picker above the live composer. A miss returns 1 without output.
 fm_composer_blocking_dialog() {  # <screen> -> dialog name
   local screen=${1-}
   [ -n "$screen" ] || return 1
-  if printf '%s\n' "$screen" | fm_composer_strip_ansi | LC_ALL=C awk '
-    /^[ \t]*Background work is running[ \t\r]*$/ { heading = 1 }
-    heading && /^[ \t]*❯ 1\. Exit and stop tasks[ \t\r]*$/ { selected = 1 }
-    /[^ \t\r]/ { last = $0 }
-    END { exit !(selected && last ~ /^[ \t]*Enter to confirm · Esc to cancel[ \t\r]*$/) }
-  '; then
-    printf '%s' 'Claude background-task exit picker'
-    return 0
-  fi
-  return 1
+  # The task details and the focused task chip also take Enter away from
+  # the composer. Their navigation hints belong to the live viewport footer.
+  printf '%s\n' "$screen" | fm_composer_strip_ansi | LC_ALL=C awk '
+    /^[ \t]*Background work is running[ \t\r]*$/ { heading = 1; selected = choices = 0 }
+    heading && /^[ \t]*(❯ )?1\. Exit and stop tasks[ \t\r]*$/ { choices = 1 }
+    choices == 1 && /^[ \t]*(❯ )?2\. Move to background and exit[ \t\r]*$/ { choices = 2 }
+    choices == 2 && /^[ \t]*(❯ )?3\. Stay[ \t\r]*$/ { choices = 3; choices_end = NR }
+    heading && /^[ \t]*❯ (1\. Exit and stop tasks|2\. Move to background and exit|3\. Stay)[ \t\r]*$/ { selected = 1 }
+    /^[ \t]*Status:[ \t]+[^ \t]/ { status_row = NR }
+    /^[ \t]*Command:[ \t]+[^ \t]/ { command_row = NR }
+    /[^ \t\r]/ { last = tolower($0); last_row = NR }
+    END {
+      footer = last ~ /^[ \t]*enter to confirm · esc to cancel[ \t\r]*$/
+      if ((footer && (selected || choices == 3)) ||
+          (selected && choices == 3 && last_row == choices_end))
+        printf "Claude background-task exit picker"
+      else if (status_row && command_row > status_row && last_row > command_row &&
+          last ~ /to go back · .*enter\/space to close · esc to close[ \t\r]*$/)
+        printf "Claude background-task details"
+      else if (last ~ /· [[:digit:]]+ (shells?|tasks?|agents?) · enter to view tasks[ \t\r]*$/)
+        printf "Claude background-task focus"
+      else
+        exit 1
+    }
+  '
 }
 
 # A command substitution drops a shell variable, and every composer read runs
@@ -1985,7 +2006,8 @@ EOF
         _fm_composer_classify_bare_pi_overlap "$screen" "$styled" "$has_identity" "$identity" \
           "$FM_COMPOSER_SELECTED_FIRST"
       else
-        _fm_composer_classify_bare_row "$screen" "$styled" "$FM_COMPOSER_SELECTED_FIRST"
+        _fm_composer_classify_bare_row "$screen" "$styled" "$FM_COMPOSER_SELECTED_FIRST" \
+          "$has_identity" "$identity"
       fi
       ;;
     leftbar)

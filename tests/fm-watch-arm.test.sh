@@ -206,6 +206,110 @@ test_attached_arm_reports_the_delivered_wake() {
   pass "watch-arm: an attached arm reports the wake its cycle delivered instead of a false failure"
 }
 
+# A fixture primary and continuity owner: two live processes, with the owner's
+# record bound to the primary's identity the way --maintain writes it.
+KEEPER_FIXTURE_PIDS=()
+start_fixture_keeper() {  # <state>
+  local state=$1 owner keeper
+  sleep 600 & owner=$!
+  sleep 600 & keeper=$!
+  KEEPER_FIXTURE_PIDS+=("$owner" "$keeper")
+  printf '%s\n' "$owner" > "$state/.lock"
+  mkdir -p "$state/.watch-continuity.lock"
+  printf '%s\n' "$keeper" > "$state/.watch-continuity.lock/pid"
+  bash -c '. "$1" && fm_pid_identity "$2"' _ "$ROOT/bin/fm-wake-lib.sh" "$owner" \
+    > "$state/.watch-continuity.lock/session-identity" || fail 'fixture keeper identity'
+}
+
+stop_fixture_keepers() {
+  [ "${#KEEPER_FIXTURE_PIDS[@]}" -eq 0 ] || kill "${KEEPER_FIXTURE_PIDS[@]}" 2>/dev/null
+  KEEPER_FIXTURE_PIDS=()
+}
+
+test_hook_arm_attaches_to_the_continuity_owner_watcher() {
+  local dir state fakebin out armout status i
+  dir=$(make_case keeper-starts-watcher)
+  state="$dir/state"
+  fakebin="$dir/fakebin"
+  out="$dir/watch.out"
+  armout="$dir/arm.out"
+  start_fixture_keeper "$state"
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_ARM_ATTACH_POLL=0.1 \
+    FM_ARM_CONFIRM_TIMEOUT=30 "$WATCH_ARM" > "$armout" &
+  ARM_PID=$!
+  sleep 1
+  [ ! -e "$state/.watch.lock/pid" ] \
+    || fail "an arm started a watcher while the live continuity owner owns that start: $(cat "$armout")"
+  # The owner's watcher appears; the waiting arm attaches to it.
+  start_seed_watcher "$state" "$fakebin" "$out"
+  i=0
+  while [ "$i" -lt 100 ] && ! grep -qF "watcher: attached pid=$SEED_PID" "$armout" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -qF "watcher: attached pid=$SEED_PID" "$armout" \
+    || fail "the arm did not attach to the continuity owner's watcher: $(cat "$armout")"
+  printf 'done: fixture finished\n' > "$state/demo.status"
+  wait_for_exit "$SEED_PID" 120
+  wait_for_exit "$ARM_PID" 120
+  status=$?
+  expect_code 0 "$status" "the attached arm must close with the delivered wake"
+  grep -q '^signal:' "$armout" || fail "the attached arm did not report the wake: $(cat "$armout")"
+  ! grep -q "arm_pid=$ARM_PID"$'\t'".*origin=started" "$state/.watch-cycle-exits.log" \
+    || fail 'the arm recorded a watcher of its own'
+  stop_fixture_keepers
+  pass "watch-arm: with a live continuity owner, another arm attaches to the owner's watcher instead of starting one"
+}
+
+test_arm_starts_a_watcher_when_the_owner_does_not() {
+  local dir state fakebin armout i
+  dir=$(make_case keeper-silent)
+  state="$dir/state"
+  fakebin="$dir/fakebin"
+  armout="$dir/arm.out"
+  start_fixture_keeper "$state"
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=5 FM_CHECK_INTERVAL=999999 \
+    FM_HEARTBEAT=999999 FM_ARM_ATTACH_POLL=0.1 FM_ARM_CONFIRM_TIMEOUT=1 "$WATCH_ARM" > "$armout" &
+  ARM_PID=$!
+  i=0
+  while [ "$i" -lt 300 ] && ! grep -q '^watcher: started ' "$armout" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -q '^watcher: started ' "$armout" \
+    || fail "the arm did not start a watcher after the owner started none: $(cat "$armout")"
+  kill -TERM "$ARM_PID" 2>/dev/null
+  wait_for_exit "$ARM_PID" 120
+  stop_fixture_keepers
+  pass "watch-arm: an arm still starts a watcher when the continuity owner starts none within the confirmation window"
+}
+
+test_continuity_owner_arm_starts_its_watcher_at_once() {
+  local dir state fakebin armout i
+  dir=$(make_case keeper-own-arm)
+  state="$dir/state"
+  fakebin="$dir/fakebin"
+  armout="$dir/arm.out"
+  start_fixture_keeper "$state"
+  # The owner's own arm runs as its child: record the parent as the owner.
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=5 FM_CHECK_INTERVAL=999999 \
+    FM_HEARTBEAT=999999 FM_ARM_ATTACH_POLL=0.1 FM_ARM_CONFIRM_TIMEOUT=30 \
+    bash -c 'printf "%s\n" "$$" > "$1/.watch-continuity.lock/pid"; "$2" > "$3"' \
+    _ "$state" "$WATCH_ARM" "$armout" &
+  ARM_PID=$!
+  i=0
+  while [ "$i" -lt 80 ] && ! grep -q '^watcher: started ' "$armout" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -q '^watcher: started ' "$armout" \
+    || fail "the continuity owner's own arm waited instead of starting its watcher: $(cat "$armout" 2>/dev/null)"
+  kill -TERM "$(cat "$state/.watch.lock/pid" 2>/dev/null)" 2>/dev/null
+  wait_for_exit "$ARM_PID" 120
+  stop_fixture_keepers
+  pass "watch-arm: the continuity owner's own arm starts its watcher without waiting"
+}
+
 test_attached_arm_reports_the_delivered_wake_after_drain() {
   local dir state fakebin out armout status
   dir=$(make_case attached-drained-wake)
@@ -569,8 +673,8 @@ SH
 }
 
 test_marker_publish_failure_retains_recovery_evidence() {
-  local dir home state fakebin first_arm watcher_pid armout
-  dir=$(make_case downtime-marker-publish-failure)
+  local scenario=$1 dir home state fakebin first_arm watcher_pid armout recovered_pid generation
+  dir=$(make_case "downtime-marker-publish-failure-$scenario")
   home="$dir/home"
   state="$dir/state"
   fakebin="$dir/fakebin"
@@ -590,12 +694,42 @@ test_marker_publish_failure_retains_recovery_evidence() {
     || fail "marker-failure fixture watcher remained live"
 
   rmdir "$state/.watcher-down"
+  if [ "$scenario" = queued ]; then
+    append_wake "$state" check startup-network 'check: startup-network during downtime' \
+      || fail "could not queue a wake during downtime"
+    cp "$state/.wake-queue" "$dir/expected-queue" || fail "could not copy the queued wake"
+    # Leave the durable row with the marker still missing after the failed close.
+    mv "$state/.watcher-down" "$dir/append-marker" || fail "could not restore missing-marker fixture"
+  fi
   armout="$dir/recovery-arm.out"
   start_rearm_arm "$home" "$state" "$fakebin" "$armout"
-  wait_for_exit "$ARM_PID" "$REARM_EXIT_POLLS" || fail "stale-lock recovery did not surface downtime"
-  grep -F 'check: rearm-resurface' "$armout" >/dev/null \
-    || fail "stale-lock recovery did not emit the recovery wake: $(cat "$armout")"
-  pass "watch-arm: marker publication failure retains stale-lock recovery evidence"
+  if [ "$scenario" = empty ]; then
+    wait_for_file_text "$state/.watch-triage.log" 'watcher rearmed; no immediate queued event delivered' \
+      || fail "the restart did not complete quiet recovery"
+    grep -q '^announced:downtime:' "$state/.watcher-down" || fail "quiet restart did not restore the marker"
+    recovered_pid=$(cat "$state/.watch.lock/pid" 2>/dev/null || true)
+    [ "$recovered_pid" != "$watcher_pid" ] || fail "quiet restart kept the old watcher lock"
+    is_live_non_zombie "$recovered_pid" || fail "the recovered watcher is not live"
+    grep -Fxq "watcher: started pid=$recovered_pid (beacon fresh)" "$armout" \
+      || fail "quiet restart did not establish a healthy new watcher"
+    kill -TERM "$ARM_PID" 2>/dev/null || true
+    wait "$ARM_PID" 2>/dev/null || true
+  else
+    wait_for_exit "$ARM_PID" "$REARM_EXIT_POLLS" || fail "stale-lock recovery did not surface downtime"
+    grep -Fxq 'check: rearm-resurface' "$armout" || fail "recovery wake missing: $(cat "$armout")"
+    grep -q '^announced:downtime:' "$state/.watcher-down" || fail "queued restart did not restore the marker"
+    generation=$(recovery_marker_generation "$state/.watcher-down")
+    cmp -s "$dir/expected-queue" "$state/.wake-queue" || fail "recovery changed the queued wake"
+    FM_HOME="$home" FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/drain.out" 2> "$dir/drain.err" \
+      || fail "recovery drain failed"
+    grep -Fq 'check: startup-network during downtime' "$dir/drain.out" || fail "queued wake was not presented"
+    FM_HOME="$home" ack_drain_output "$state" "$dir/drain.out" "$dir/drain.err" \
+      || fail "recovery acknowledgement failed"
+    [ ! -s "$state/.wake-queue" ] || fail "acknowledgement left the presented wake queued"
+    grep -Fxq "acked:handling:$generation" "$state/.watcher-down" \
+      || fail "acknowledgement did not retire its recovery generation"
+  fi
+  pass "watch-arm: marker publication failure retains recovery evidence ($scenario queue)"
 }
 
 test_delivery_gap_wake_is_recovered_once() {
@@ -801,11 +935,16 @@ test_restart_preserves_recovery_across_reused_pid_lock() {
   printf '%s\n' "$WATCH" > "$owner/watcher-path"
   printf '%s\n' 'reused-pid-does-not-match' > "$owner/pid-identity"
   ln -s "$owner" "$state/.watch.lock"
+  # A reused PID alone is not an actionable wake. Keep a legacy durable
+  # row from the stopped watcher so restart must publish its recovery.
+  printf '1\t1\tcheck\treused-pid-pending\tcheck: pending before restart\n' > "$state/.wake-queue"
 
   start_rearm_arm "$home" "$state" "$fakebin" "$armout"
-  wait_for_exit "$ARM_PID" "$REARM_EXIT_POLLS" || fail "restart did not surface recovery after clearing a reused-pid lock"
+  wait_for_exit "$ARM_PID" "$REARM_EXIT_POLLS" \
+    || fail "restart did not surface recovery after clearing a reused-pid lock: $(cat "$armout")"
   grep -F 'check: rearm-resurface' "$armout" >/dev/null \
     || fail "restart cleared reused-pid lock evidence without a recovery wake: $(cat "$armout")"
+  grep -F 'reused-pid-pending' "$state/.wake-queue" >/dev/null || fail "restart lost the pending wake"
   is_live_non_zombie "$unrelated" || fail "restart signaled the unrelated process whose pid was reused"
   kill "$unrelated" 2>/dev/null || true
   wait "$unrelated" 2>/dev/null || true
@@ -839,14 +978,13 @@ test_markerless_legacy_queue_is_recovered_on_arm() {
 }
 
 test_idle_lavish_source_stays_quiet_until_result() {
-  local dir home state fakebin source trigger first_out idle_out i
+  local dir home state fakebin source trigger idle_out
   dir=$(make_case idle-lavish-source)
   home="$dir/home"
   state="$dir/state"
   fakebin="$dir/fakebin"
   source="$dir/lavish-source.sh"
   trigger="$dir/result-ready"
-  first_out="$dir/first-arm.out"
   idle_out="$dir/idle-arm.out"
   mkdir -p "$home/data"
   cat > "$source" <<'SH'
@@ -877,26 +1015,14 @@ SH
     || fail "could not start the Lavish fixture source"
   printf 'pending:downtime:idle-lavish.1.fixture\n' > "$state/.watcher-down"
 
-  FM_ROOT_OVERRIDE="$ROOT" start_rearm_arm "$home" "$state" "$fakebin" "$first_out"
-  wait_for_exit "$ARM_PID" 80 || fail "the first recovery arm did not surface"
-  grep -F 'check: rearm-resurface' "$first_out" >/dev/null \
-    || fail "the pending recovery generation did not get its first announcement"
+  FM_ROOT_OVERRIDE="$ROOT" start_rearm_arm "$home" "$state" "$fakebin" "$idle_out"
+  wait_for_file_text "$state/.watch-triage.log" 'watcher rearmed; no immediate queued event delivered' \
+    || fail "the idle Lavish source did not finish quiet recovery: $(cat "$idle_out")"
   [ ! -s "$state/.wake-queue" ] \
     || fail "the idle Lavish source produced a wake before any result"
-
-  FM_ROOT_OVERRIDE="$ROOT" start_rearm_arm "$home" "$state" "$fakebin" "$idle_out"
-  i=0
-  while [ "$i" -lt 30 ] && is_live_non_zombie "$ARM_PID"; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-  if ! is_live_non_zombie "$ARM_PID"; then
-    : > "$trigger"
-    wait "$ARM_PID" 2>/dev/null || true
-    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" FM_STATE_OVERRIDE="$state" \
-      "$ROOT/bin/fm-procevent.sh" retire idle-lavish >/dev/null 2>&1 || true
-    fail "an idle live Lavish source re-fired recovery with an empty queue: $(cat "$idle_out")"
-  fi
+  grep -Fxq 'announced:downtime:idle-lavish.1.fixture' "$state/.watcher-down" \
+    || fail "quiet recovery did not retain the announced Lavish generation"
+  is_live_non_zombie "$ARM_PID" || fail "the arm did not keep supervising the idle source"
   ! grep -F 'check: rearm-resurface' "$idle_out" >/dev/null \
     || fail "the idle live Lavish source emitted a repeated recovery wake"
 
@@ -911,24 +1037,24 @@ SH
 }
 
 test_append_wakes_live_announced_watcher() {
-  local dir home state fakebin first_out idle_out
+  local dir home state fakebin idle_out
   dir=$(make_case append-after-empty-recovery)
   home="$dir/home"
   state="$dir/state"
   fakebin="$dir/fakebin"
-  first_out="$dir/first-arm.out"
   idle_out="$dir/idle-arm.out"
   mkdir -p "$home/data"
   printf 'pending:downtime:append-after-empty.fixture\n' > "$state/.watcher-down"
 
-  start_rearm_arm "$home" "$state" "$fakebin" "$first_out"
-  wait_for_exit "$ARM_PID" 80 || fail "the initial empty recovery did not surface"
-  grep -F 'check: rearm-resurface' "$first_out" >/dev/null \
-    || fail "the initial empty recovery was not announced"
+  start_rearm_arm "$home" "$state" "$fakebin" "$idle_out"
+  wait_for_file_text "$state/.watch-triage.log" 'watcher rearmed; no immediate queued event delivered' \
+    || fail "the initial empty recovery did not settle quietly: $(cat "$idle_out")"
+  grep -Fxq 'announced:downtime:append-after-empty.fixture' "$state/.watcher-down" \
+    || fail "quiet recovery did not retain the announced generation"
   [ ! -s "$state/.wake-queue" ] \
     || fail "the empty recovery unexpectedly queued durable work"
-
-  start_rearm_arm "$home" "$state" "$fakebin" "$idle_out"
+  ! grep -F 'check: rearm-resurface' "$idle_out" >/dev/null \
+    || fail "the empty recovery unexpectedly woke the primary"
   is_live_non_zombie "$ARM_PID" \
     || fail "the announced empty recovery did not leave a live watcher"
   append_wake "$state" check inbox:fixture 'check: captain inbox note fixture' \
@@ -1273,7 +1399,7 @@ test_take_over_owns_a_fresh_cycle_and_keeps_queued_work_surfacing() {
 # watcher's secondmate tick write so it exits through cleanup before TERM lands.
 # The ledger and recovery wake are public output contracts, not source probes.
 test_take_over_preserves_downtime_from_watcher_self_exit() {
-  local dir home state fakebin owner watcher armout acknowledged real_rm real_touch status i
+  local dir home state fakebin owner watcher armout acknowledged pending real_rm real_touch status i
   dir=$(make_case take-over-self-exit)
   home="$dir/home"
   mkdir -p "$home"
@@ -1319,7 +1445,12 @@ test_take_over_preserves_downtime_from_watcher_self_exit() {
   [ ! -s "$state/.wake-queue" ] || fail "self-exit unexpectedly queued a wake"
   ! grep -q "^$watcher	" "$state/.watch-deliveries.log" 2>/dev/null \
     || fail "self-exit unexpectedly delivered a wake"
-  case "$(cat "$state/.watcher-down")" in pending:downtime:*) ;; *) fail "self-exit did not publish downtime" ;; esac
+  pending=$(cat "$state/.watcher-down")
+  case "$pending" in pending:downtime:*) ;; *) fail "self-exit did not publish downtime" ;; esac
+  append_wake "$state" check take-over-gap 'check: work arrived during takeover' \
+    || fail "work could not be queued during the takeover"
+  [ "$(cat "$state/.watcher-down")" = "$pending" ] \
+    || fail "the append replaced the self-exit's pending generation"
   rm -f "$dir/fail-tick"
   touch "$dir/release"
   i=0
@@ -1334,6 +1465,10 @@ test_take_over_preserves_downtime_from_watcher_self_exit() {
   status=$?
   expect_code 0 "$status" "fresh takeover must surface recovery cleanly"
   assert_contains "$(cat "$armout")" 'check: rearm-resurface' "self-exit downtime must surface as recovery"
+  grep -Fxq "announced:downtime:${pending##*:}" "$state/.watcher-down" \
+    || fail "the takeover did not announce the self-exit's generation"
+  grep -Fq "$(printf '\tcheck\ttake-over-gap\t')" "$state/.wake-queue" \
+    || fail "the recovery wake lost the durable work"
   pass "watch-arm: takeover preserves self-exit downtime and surfaces a recovery wake"
 }
 
@@ -1479,6 +1614,28 @@ wait_for_pid_gone() {  # <pid> <polls>
 # as an orphan (upstream #4760). Allow for a slow CI runner finishing the cycle
 # already in progress before its next FM_POLL=1 tick. A busy poll may spend
 # longer than ten seconds in subprocesses on a contended CI runner.
+# A step that fails because the state directory went after the last check,
+# such as the singleton read racing the removal, still says why it exited.
+test_a_step_failed_by_state_removal_reports_why() {
+  local dir out expected
+  dir=$(make_case exit-report)
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" bash -c '
+    . "$1"
+    mkdir -p "$WATCH_LOCK" && : > "$WATCH_LOCK/pid"
+    watcher_exit_report 1
+    echo intact
+    rm -rf "$STATE"
+    watcher_exit_report 0
+    echo clean
+    watcher_exit_report 1
+    WATCHER_GONE_REPORTED=1 watcher_exit_report 1
+  ' _ "$WATCH" 2>&1) || fail "exit report fixture failed: $out"
+  expected="intact"$'\n'"clean"$'\n'"watcher: exiting - state directory no longer exists: $dir/state"
+  [ "$out" = "$expected" ] || fail "a failed step after state removal gave no single reason: $out"
+  pass 'a step failed by state removal reports why the watcher exited'
+}
+
 test_watcher_exits_when_its_state_directory_is_removed() {
   local dir home state fakebin armout real_ln
   dir=$(make_case "state-dir-removed-${1:-poll}")
@@ -1738,6 +1895,436 @@ SH
   printf '%s\n' "$dir"
 }
 
+# The fixture's local state stays in this subshell. Only its launcher runs in
+# the background, and the parent reads that launcher's PID for cleanup.
+# shellcheck disable=SC2030,SC2031
+test_continuity_delivers_one_pending_batch() (
+  local home state keeper='' socket dir i owner batch observed identity result
+  local mode=${1:-}
+  dir=$(fm_test_tmproot fm-primary-wake)
+  home="$dir/home"
+  state="$home/state"
+  "$ROOT/bin/fm-lab-home.sh" create "$home" >/dev/null || fail 'create private wake lab'
+  socket=$("$ROOT/bin/fm-lab-home.sh" tmux-dir "$home") || fail 'create private tmux directory'
+  unset TMUX TMUX_PANE FM_ROOT_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE
+  export TMUX_TMPDIR="$socket" FM_HOME="$home"
+  export FM_BACKEND=tmux FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999
+  export WAKE_TEST_CODE="$ROOT"
+  FM_TEST_REAL_TMUX=$(command -v tmux) || fail 'tmux is required for the idle wake fixture'
+  export FM_TEST_REAL_TMUX
+  trap 'if [ -n "$keeper" ]; then kill -TERM "$keeper" 2>/dev/null; wait "$keeper" 2>/dev/null; fi
+    "$WATCH_ARM" --stop >/dev/null 2>&1 || true
+    tmux kill-server 2>/dev/null || true
+    "$ROOT/bin/fm-lab-home.sh" teardown "$home"' EXIT
+  printf 'lab-mate\n' > "$home/.fm-secondmate-home"
+  mkdir "$home/bin"
+  cp "$ROOT/tests/fixtures/tmux-draft-at-submit.sh" "$home/bin/tmux"
+  chmod +x "$home/bin/tmux"
+  touch "$home/AGENTS.md"
+  date +%s > "$state/.cleanup-low-disk"
+  ln -s "$BASH" "$dir/codex"
+  cat > "$dir/harness" <<'HARNESS'
+printf '%s\n' "$$" > "$FM_HOME/state/.lock"
+"$WAKE_TEST_CODE/bin/fm-question-turn-reset.sh" </dev/null
+while printf '› ' && IFS= read -r line; do
+  case "$line" in
+    Ready)
+      "$WAKE_TEST_CODE/bin/fm-watch-arm.sh" --idle-ready
+      ;;
+    Stop)
+      printf '%s\n' '{"hook_event_name":"Stop","session_id":"fixture"}' |
+        "$WAKE_TEST_CODE/bin/fm-turnend-guard.sh"
+      printf 'Stopped\n'
+      ;;
+    Begin)
+      "$WAKE_TEST_CODE/bin/fm-question-turn-reset.sh" </dev/null
+      ;;
+    BlockStop|RecoverStop)
+      active=false; [ "$line" != RecoverStop ] || active=true
+      hook_rc=0
+      printf '{"hook_event_name":"Stop","session_id":"fixture","stop_hook_active":%s}\n' "$active" |
+        "$WAKE_TEST_CODE/bin/fm-turnend-guard.sh" || hook_rc=$?
+      printf '%s\n' "$hook_rc" > "$FM_HOME/$line"
+      ;;
+    *) printf '%s\n' "$line" >> "$FM_HOME/received" ;;
+  esac
+done
+HARNESS
+  tmux -f /dev/null new-session -d -s primary -x 120 -y 24 "$dir/codex $dir/harness" || fail 'launch private composer'
+  for ((i=0; i<150; i++)); do [ -s "$state/.lock" ] && break; sleep 0.1; done
+  [ -s "$state/.lock" ] || fail 'private harness did not own the lab'
+  append_wake "$state" check retained-before-upgrade 'first pending notice'
+  if [ "$mode" != recovered-stop ]; then
+    printf 'needs-decision [key=choose-format]: Which format?\n' > "$state/fixture.status"
+    append_wake "$state" signal fixture.status 'needs-decision: choose format'
+  fi
+  start_fixture_continuity() {
+    (
+      # shellcheck source=bin/fm-wake-lib.sh
+      . "$ROOT/bin/fm-wake-lib.sh"
+      read -r owner < "$state/.lock"
+      exec env PATH="$home/bin:$PATH" FM_ARM_CONFIRM_TIMEOUT="$REARM_CONFIRM_SECONDS" \
+        "$WATCH_ARM" --maintain "$owner" "$(fm_pid_identity "$owner")"
+    ) >> "$dir/continuity.out" 2>&1 &
+    keeper=$!
+  }
+  start_fixture_continuity
+  for ((i=0; i<REARM_REPORT_POLLS; i++)); do
+    [ -s "$state/.watch-deliveries.log" ] && break
+    is_live_non_zombie "$keeper" || break
+    sleep 0.1
+  done
+  [ -s "$state/.watch-deliveries.log" ] || fail "continuity did not see the actionable batch: arm=$(cat "$dir/continuity.out"); recovery=$(cat "$state/.watcher-down" 2>/dev/null); queue=$(cat "$state/.wake-queue" 2>/dev/null)"
+  [ ! -e "$home/received" ] || fail 'continuity wrote into an active turn'
+  tmux send-keys -t primary Ready Enter
+  for ((i=0; i<100; i++)); do
+    tmux capture-pane -p -t primary | grep -q 'watcher: idle delivery ready' && break
+    sleep 0.1
+  done
+  [ "$i" -lt 100 ] || fail "the live terminal and continuity owner did not qualify for idle delivery: $(tmux capture-pane -p -t primary | tail -n 12); $(tail -n 4 "$dir/continuity.out")"
+  if [ "$mode" = recovered-stop ]; then
+    local old_attempt phase new_row remote_key remote_marker draft_gate=0
+    tmux send-keys -t primary Stop Enter
+    for ((i=0; i<600; i++)); do [ -s "$home/received" ] && break; sleep 0.1; done
+    grep -Fxq ': Firstmate wake.' "$home/received" ||
+      fail 'the receiver did not get the earlier notice'
+    IFS=$'\t' read -r old_attempt _ result < "$state/.primary-wake-attempt" || fail 'no first attempt'
+    [ "$result" = attempted ] || fail 'the earlier notice did not use the terminal attempt path'
+    ack_wakes "$state" || fail 'native drain and acknowledgement failed for the earlier notice'
+    [ ! -s "$state/.wake-queue" ] || fail 'the earlier notice still has a queued row'
+
+    local stopped_watcher queue_owner_pid=''
+    stopped_watcher=$(cat "$state/.watch.lock/pid" 2>/dev/null || true)
+    kill -TERM "$keeper" || fail 'could not suspend the fixture continuity'
+    wait "$keeper" || true
+    keeper=''
+
+    # A producer from the preceding wake can still be releasing the lab
+    # queue lock. Verify its owner and let that producer finish before
+    # starting the separate stop operation under the lab's preflight.
+    local queue_lock="$state/.wake-queue.lock" queue_owner=''
+    for ((i=0; i<REARM_EXIT_POLLS; i++)); do
+      [ -L "$queue_lock" ] || break
+      queue_owner=$(readlink "$queue_lock") || continue
+      case "$queue_owner" in
+        "$state"/.wake-queue.lock.owner.*)
+          if [ "${queue_owner%/*}" != "$state" ] || [ -L "$queue_owner" ]; then
+            fail "queue lock owner left the lab state: $queue_owner"
+          fi
+          ;;
+        *) fail "unexpected lab queue lock owner: $queue_owner" ;;
+      esac
+      sleep 0.1
+    done
+    if [ -L "$queue_lock" ]; then
+      [ -z "$queue_owner" ] || { IFS= read -r queue_owner_pid < "$queue_owner/pid"; } 2>/dev/null || true
+      if [[ "$queue_owner_pid" =~ ^[1-9][0-9]*$ ]]; then
+        ps -p "$queue_owner_pid" -o pid= -o ppid= -o stat= -o comm= >&2 || true
+      fi
+      fail "the verified lab queue owner did not release its lock: $queue_owner (owner: $queue_owner_pid; watcher before stop: $stopped_watcher)"
+    fi
+    "$WATCH_ARM" --stop >/dev/null || fail 'could not stop the fixture watcher'
+    printf 'kind=ship\n' > "$state/need-supervision.meta"
+    tmux send-keys -t primary Begin Enter
+    tmux send-keys -t primary BlockStop Enter
+    for ((i=0; i<300; i++)); do [ -s "$home/BlockStop" ] && break; sleep 0.1; done
+    [ "$(cat "$home/BlockStop" 2>/dev/null)" = 2 ] || fail 'the original Stop did not block on missing coverage'
+    IFS=$'\t' read -r phase _ < "$state/.primary-turn" || fail 'no active turn record after the blocked Stop'
+    [ "$phase" = active ] || fail 'the blocked Stop incorrectly recorded idle'
+    rm -f -- "$state/need-supervision.meta"
+
+    # Match the prior surfacing of a deferred process event. Its row is still
+    # unread, and neither its bytes nor the prior claim may change.
+    remote_key=procevent:remote-reply-fixture:launch-failed:deferred
+    remote_marker=$(printf '%s' "$remote_key" | LC_ALL=C od -An -tx1 | tr -d ' \n')
+    : > "$state/.seen-procevent-$remote_marker"
+    printf '18721\n' > "$state/.wake-queue.seq"
+    append_wake "$state" check "$remote_key" 'Deferred fixture reply'
+    awk -F '\t' '$2 == 18722' "$state/.wake-queue" > "$dir/remote-before"
+    [ -s "$dir/remote-before" ] || fail 'fixture did not create deferred row 18722'
+    printf '18722\n' > "$state/.main-eligible-rows"
+    cp "$state/.main-eligible-rows" "$dir/claim-before"
+    printf '123\nGeneral pause\nwakeup-lane\n' > "$state/.pause-general"
+    cp "$state/.pause-general" "$dir/pause-before"
+    start_fixture_continuity
+    tmux send-keys -t primary RecoverStop Enter
+    for ((i=0; i<300; i++)); do [ -s "$home/RecoverStop" ] && break; sleep 0.1; done
+    [ "$(cat "$home/RecoverStop" 2>/dev/null)" = 0 ] || fail 'the second Stop did not allow the turn to end'
+    tmux send-keys -t primary -l 'operator draft'
+    "$ROOT/bin/fm-primary-action.sh" open wakeup-lane review-new 'Review the fresh local result' ||
+      fail 'could not open the local action'
+    "$ROOT/bin/fm-primary-action.sh" open paused-lane review-held 'Keep the later action paused' ||
+      fail 'could not open the action subject to the pause'
+    new_row=$(awk -F '\t' '$4 == "primary-action:wakeup-lane:review-new" {print $1 "-" $2}' "$state/.wake-queue")
+    [ -n "$new_row" ] && [ "$new_row" != "$old_attempt" ] || fail 'missing distinct new action'
+    for ((i=0; i<500; i++)); do
+      IFS=$'\t' read -r observed _ result _ < "$state/.primary-wake-attempt" || continue
+      if [ "$observed:$result" = "$new_row:blocked-draft" ]; then draft_gate=1; break; fi
+      sleep 0.1
+    done
+    read -r batch _ < "$state/.primary-wake-batch" || fail 'the watcher never captured a fresh batch'
+    [ "$batch" = "$new_row" ] || fail 'the watcher did not select the eligible local action'
+    tmux capture-pane -p -t primary | grep -Fq '› operator draft' || fail 'idle continuity changed the draft'
+    [ "$(wc -l < "$home/received")" -eq 1 ] || fail 'continuity submitted while the operator draft was present'
+    tmux send-keys -t primary C-u
+    for ((i=0; i<450; i++)); do [ "$(wc -l < "$home/received")" -ge 2 ] && break; sleep 0.1; done
+    IFS=$'\t' read -r phase _ < "$state/.primary-turn" || fail 'turn record disappeared'
+    [ "$(wc -l < "$home/received")" -eq 2 ] ||
+      fail "receiver never got the new local action after the permitted Stop (phase=$phase)"
+    [ "$draft_gate" -eq 1 ] || fail 'the native composer guard did not refuse the operator draft'
+    IFS=$'\t' read -r observed _ result < "$state/.primary-wake-attempt" || fail 'no new attempt'
+    [ "$observed:$result" = "$new_row:attempted" ] || fail 'the draft clearance did not deliver the selected local action'
+    awk -F '\t' '$2 == 18722' "$state/.wake-queue" | cmp -s "$dir/remote-before" - ||
+      fail 'the deferred row changed'
+    cmp -s "$dir/claim-before" "$state/.main-eligible-rows" || fail 'the watcher changed an existing claim'
+    cmp -s "$dir/pause-before" "$state/.pause-general" || fail 'the watcher changed the pause'
+    ! grep -Fq 'retained-before-upgrade' "$state/.wake-queue" || fail 'the handled notice was requeued'
+    pass 'idle Codex receives the new local action after an allowed recovery Stop and preserves other work'
+    exit 0
+  fi
+  : > "$home/inject-draft"
+  : > "$home/hold-claim"
+  tmux send-keys -t primary Stop Enter
+  for ((i=0; i<160; i++)); do
+    tmux capture-pane -p -t primary | grep -q '^Stopped$' && break
+    sleep 0.1
+  done
+  tmux capture-pane -p -t primary | grep -q '^Stopped$' || fail 'the stop hook did not finish'
+  for ((i=0; i<250; i++)); do
+    [ -e "$home/draft-seen" ] && break
+    sleep 0.1
+  done
+  [ -e "$home/draft-seen" ] || fail 'the backend composer check did not observe the boundary draft'
+  tmux capture-pane -p -t primary | grep -Fq '› operator draft' || fail 'idle continuity changed the draft'
+  read -r batch _ < "$state/.primary-wake-batch" || fail 'no durable batch for the draft test'
+  IFS=$'\t' read -r observed identity result < "$state/.primary-wake-attempt" || fail 'no guarded attempt'
+  [ "$observed:$result" = "$batch:attempted" ] || fail 'draft injected outside the guarded submit'
+  (
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "$ROOT/bin/fm-wake-lib.sh"
+    fm_lock_acquire_wait "$state/.claude-autoarm.lock" || exit 1
+    trap 'fm_lock_release "$state/.claude-autoarm.lock"' EXIT
+    : > "$home/resume-submit"
+    sleep 3
+    if [ "${1:-}" = native ]; then
+      # shellcheck source=bin/fm-primary-wake-lib.sh
+      . "$ROOT/bin/fm-primary-wake-lib.sh"
+      fm_primary_wake_record "$state/.primary-wake-attempt" "$batch" "$identity" native
+    fi
+  ) || fail 'could not exercise the lock around the known refusal'
+  for ((i=0; i<100; i++)); do
+    IFS=$'\t' read -r observed _ result _ < "$state/.primary-wake-attempt" || continue
+    [ "$result" = "${1:-blocked-draft}" ] && break
+    sleep 0.1
+  done
+  [ "$observed:$result" = "$batch:${1:-blocked-draft}" ] || fail "batch $batch kept state $result after releasing the submission lock"
+  if [ "${1:-}" = native ]; then
+    tmux send-keys -t primary C-u
+    sleep 2
+    [ ! -s "$home/received" ] || fail 'the native claim was typed again'
+    pass "idle continuity preserves the later native claim for batch $batch"
+    exit 0
+  fi
+  tmux send-keys -t primary C-u
+  for ((i=0; i<300; i++)); do [ -s "$home/received" ] && break; sleep 0.1; done
+  grep -Fxq ': Firstmate wake.' "$home/received" ||
+    fail "batch $batch was not retried after clearing the draft: $(cat "$state/.primary-wake-attempt")"
+  read -r observed _ < "$state/.primary-wake-attempt" || fail 'no durable attempt for the retried batch'
+  [ "$observed" = "$batch" ] || fail 'the retry did not preserve the original batch ID'
+  [ "$(wc -l < "$home/received")" -eq 1 ] || fail 'the pending batch submitted more than once'
+  "$DRAIN" > "$dir/drain.out" 2>&1 || fail 'drain after continuity wake'
+  grep -Fq 'retained-before-upgrade' "$dir/drain.out" || fail 'retained notice did not reach the drain'
+  grep -Fq 'fixture [key=choose-format] needs-decision:' "$dir/drain.out" || fail 'decision did not reach the drain'
+  ack_wakes "$state" || fail 'continuity wake could not be acknowledged'
+  pass "idle continuity retries and acknowledges batch $batch without submitting the operator draft"
+)
+
+
+# This fixture keeps its environment, child PIDs and state in its own subshell.
+# Modes: none pauses the outgoing Stop before its ownership recheck; checked
+# pauses it after the recheck, inside its turn-record write; claim-held keeps
+# the session-lock claim held, as the Claude Stop delivery does, for the whole
+# outgoing Stop.
+# shellcheck disable=SC2030,SC2031
+test_outgoing_stop_preserves_successor_turn() (
+  local mode=${1:-} dir home state file outgoing='' successor='' holder='' writer='' i phase owner rc
+  dir=$(fm_test_tmproot fm-stop-handoff)
+  home="$dir/home"
+  state="$home/state"
+  export FM_HOME="$home" FM_ROOT_OVERRIDE="$home" FM_STATE_OVERRIDE="$state"
+  export FM_CONFIG_OVERRIDE="$home/config" FM_DATA_OVERRIDE="$home/data"
+  export FM_STOP_FIXTURE="$dir" FM_STOP_FIXTURE_CODE="$ROOT"
+  mkdir -p "$home/bin" "$home/config" "$home/data" "$state"
+  printf 'lab-mate\n' > "$home/.fm-secondmate-home"
+  touch "$home/AGENTS.md"
+  trap 'touch "$dir/proceed" "$dir/release"
+    for pid in "$outgoing" "$successor" "$holder" "$writer"; do
+      if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi
+    done' EXIT
+  for file in "$ROOT"/bin/*; do
+    [ "${file##*/}" != fm-primary-wake-lib.sh ] || continue
+    ln -s "$file" "$home/bin/${file##*/}" || fail 'could not link fixture code'
+  done
+  case "$mode" in
+    '') cat > "$home/bin/fm-primary-wake-lib.sh" <<'SH'
+# Pause the old hook at its EXIT writer, before the writer's ownership recheck.
+. "$FM_STOP_FIXTURE_CODE/bin/fm-primary-wake-lib.sh"
+: > "$FM_STOP_FIXTURE/checked"
+for ((handoff_poll=0; handoff_poll<300; handoff_poll++)); do
+  [ ! -f "$FM_STOP_FIXTURE/proceed" ] || break
+  sleep 0.1
+done
+[ -f "$FM_STOP_FIXTURE/proceed" ] || exit 1
+SH
+      ;;
+    checked) cat > "$home/bin/fm-primary-wake-lib.sh" <<'SH'
+# Pause the old hook inside its record write, after the ownership recheck.
+. "$FM_STOP_FIXTURE_CODE/bin/fm-primary-wake-lib.sh"
+eval "fixture_turn_write() $(declare -f fm_primary_turn_write | sed 1d)"
+fm_primary_turn_write() {
+  local handoff_poll
+  : > "$FM_STOP_FIXTURE/checked"
+  for ((handoff_poll=0; handoff_poll<300; handoff_poll++)); do
+    [ ! -f "$FM_STOP_FIXTURE/proceed" ] || break
+    sleep 0.1
+  done
+  [ -f "$FM_STOP_FIXTURE/proceed" ] || return 1
+  fixture_turn_write "$@"
+}
+SH
+      ;;
+    claim-held) ln -s "$ROOT/bin/fm-primary-wake-lib.sh" "$home/bin/fm-primary-wake-lib.sh" ;;
+    *) fail "unknown outgoing Stop mode: $mode" ;;
+  esac
+  ln -s "$BASH" "$dir/codex"
+  cat > "$dir/outgoing" <<'SH'
+printf '%s\n' "$$" > "$FM_STATE_OVERRIDE/.lock"
+printf '%s\n' '{"hook_event_name":"Stop","stop_hook_active":true}' |
+  bash "$FM_HOME/bin/fm-turnend-guard.sh"
+SH
+  cat > "$dir/successor" <<'SH'
+printf '%s\n' "$$" > "$FM_STOP_FIXTURE/successor-ready"
+while :; do sleep 1; done
+SH
+  if [ "$mode" = claim-held ]; then
+    cat > "$dir/holder" <<'SH'
+. "$FM_STOP_FIXTURE_CODE/bin/fm-wake-lib.sh"
+fm_lock_try_acquire "$FM_STATE_OVERRIDE/.lock.acquire" || exit 1
+: > "$FM_STOP_FIXTURE/held"
+for ((poll=0; poll<1200; poll++)); do [ ! -f "$FM_STOP_FIXTURE/release" ] || break; sleep 0.1; done
+fm_lock_release "$FM_STATE_OVERRIDE/.lock.acquire"
+SH
+    bash "$dir/holder" >"$dir/holder.log" 2>&1 &
+    holder=$!
+    for ((i=0; i<100; i++)); do [ -f "$dir/held" ] && break; sleep 0.1; done
+    [ -f "$dir/held" ] || fail 'the fixture could not hold the session-lock claim'
+    "$dir/codex" "$dir/outgoing" >"$dir/outgoing.log" 2>&1 &
+    outgoing=$!
+    rc=0
+    wait "$outgoing" || rc=$?
+    outgoing=''
+    [ "$rc" -eq 0 ] || fail "the outgoing Stop did not allow the turn end (rc=$rc)"
+    kill -0 "$holder" 2>/dev/null && [ ! -f "$dir/release" ] ||
+      fail 'the claim holder stopped before the outgoing Stop ended'
+    [ "$(cat "$state/.lock.acquire/pid" 2>/dev/null)" = "$holder" ] ||
+      fail 'the session-lock claim was not held for the whole outgoing Stop'
+    IFS=$'\t' read -r phase _ owner _ < "$state/.primary-turn" 2>/dev/null ||
+      fail 'the outgoing Stop recorded no turn end while the session-lock claim was held'
+    [ "$phase" = idle ] && [ "$owner" = "$(cat "$state/.lock")" ] ||
+      fail "the outgoing Stop recorded $phase for $owner instead of its own idle turn"
+    : > "$dir/release"
+    wait "$holder" || fail 'the claim holder did not release cleanly'
+    holder=''
+    pass 'the Stop records its idle turn without waiting on a held session-lock claim'
+    return 0
+  fi
+  "$dir/codex" "$dir/outgoing" >"$dir/outgoing.log" 2>&1 &
+  outgoing=$!
+  for ((i=0; i<300; i++)); do [ -f "$dir/checked" ] && break; sleep 0.1; done
+  [ -f "$dir/checked" ] || fail 'the outgoing Stop did not reach its EXIT writer'
+  "$dir/codex" "$dir/successor" >/dev/null 2>&1 &
+  successor=$!
+  for ((i=0; i<100; i++)); do [ -s "$dir/successor-ready" ] && break; sleep 0.1; done
+  [ "$(cat "$dir/successor-ready" 2>/dev/null)" = "$successor" ] || fail 'successor did not start'
+  if [ "$mode" = checked ]; then
+    # The session lock moves while the outgoing writer is past its recheck. The
+    # successor's own record must then wait for that writer and land last.
+    (
+      # shellcheck source=bin/fm-wake-lib.sh
+      . "$ROOT/bin/fm-wake-lib.sh"
+      # shellcheck source=/dev/null
+      . "$ROOT/bin/fm-primary-wake-lib.sh"
+      fm_lock_acquire_wait_max "$state/.lock.acquire" 5 || exit 1
+      trap 'fm_lock_release "$state/.lock.acquire"' EXIT
+      fm_primary_wake_record "$state/.lock" "$successor"
+    ) || fail 'the session-lock claim was not free while the outgoing Stop wrote its record'
+    (
+      # shellcheck source=bin/fm-wake-lib.sh
+      . "$ROOT/bin/fm-wake-lib.sh"
+      # shellcheck source=/dev/null
+      . "$ROOT/bin/fm-primary-wake-lib.sh"
+      fm_primary_turn_record active
+    ) &
+    writer=$!
+    sleep 1
+    kill -0 "$writer" 2>/dev/null ||
+      fail 'the successor turn record did not wait for the outgoing writer'
+    [ ! -e "$state/.primary-turn" ] || fail 'a turn record landed while the outgoing writer held its lock'
+    : > "$dir/proceed"
+    wait "$outgoing" || fail 'the outgoing Stop did not keep its original success'
+    outgoing=''
+    wait "$writer" || fail 'the successor could not record its active turn'
+    writer=''
+    IFS=$'\t' read -r phase _ owner _ < "$state/.primary-turn" || fail 'no turn record after the handoff'
+    [ "$phase:$owner" = "active:$successor" ] ||
+      fail "the outgoing Stop replaced the successor active record ($phase for $owner)"
+    pass 'a successor turn record written after the lock moves lands after the outgoing Stop'
+    return 0
+  fi
+  (
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "$ROOT/bin/fm-wake-lib.sh"
+    # shellcheck source=/dev/null
+    . "$ROOT/bin/fm-primary-wake-lib.sh"
+    fm_lock_acquire_wait_max "$state/.lock.acquire" 5 || exit 1
+    trap 'fm_lock_release "$state/.lock.acquire"' EXIT
+    fm_primary_wake_record "$state/.lock" "$successor" &&
+      fm_primary_turn_record active &&
+      cp "$state/.primary-turn" "$dir/successor-turn"
+  ) || fail 'the fixture handoff did not publish the successor turn'
+  : > "$dir/proceed"
+  wait "$outgoing" || fail 'the outgoing Stop did not keep its original success'
+  outgoing=''
+  cmp -s "$dir/successor-turn" "$state/.primary-turn" ||
+    fail 'the outgoing Stop replaced the successor active record'
+  pass 'the outgoing Stop cannot mark the new owner idle after the lock changes'
+)
+
+if [ "${FM_TEST_ONLY:-}" = keeper ]; then
+  test_hook_arm_attaches_to_the_continuity_owner_watcher
+  test_arm_starts_a_watcher_when_the_owner_does_not
+  test_continuity_owner_arm_starts_its_watcher_at_once
+  exit 0
+fi
+
+if [ "${FM_TEST_ONLY:-}" = continuity ]; then
+  test_continuity_delivers_one_pending_batch
+  test_continuity_delivers_one_pending_batch native
+  test_continuity_delivers_one_pending_batch recovered-stop
+  exit 0
+fi
+
+if [ "${FM_TEST_ONLY:-}" = outgoing-stop-owner ]; then
+  test_outgoing_stop_preserves_successor_turn
+  test_outgoing_stop_preserves_successor_turn checked
+  test_outgoing_stop_preserves_successor_turn claim-held
+  exit $?
+fi
+
+if [ "${FM_TEST_ONLY:-}" = recovered-stop-wake ]; then
+  test_continuity_delivers_one_pending_batch recovered-stop
+  exit $?
+fi
 
 if [ "${FM_TEST_ONLY:-}" = rearm-decision ]; then
   test_rearm_resurfaces_durable_queue_and_remote_open_decision
@@ -1745,6 +2332,7 @@ if [ "${FM_TEST_ONLY:-}" = rearm-decision ]; then
 fi
 
 if [ "${FM_TEST_ONLY:-}" = state-removal ]; then
+  test_a_step_failed_by_state_removal_reports_why
   test_watcher_exits_when_its_state_directory_is_removed
   test_watcher_exits_when_its_state_directory_is_removed recovery
   test_watcher_exits_when_its_home_is_removed
@@ -1761,9 +2349,19 @@ test_append_wakes_handling_successor before-ack malformed
 test_append_wakes_handling_successor after-ack missing identical
 test_append_wakes_handling_successor after-ack malformed identical
 test_attached_arm_reports_the_delivered_wake
+test_hook_arm_attaches_to_the_continuity_owner_watcher
+test_arm_starts_a_watcher_when_the_owner_does_not
+test_continuity_owner_arm_starts_its_watcher_at_once
+test_continuity_delivers_one_pending_batch
+test_continuity_delivers_one_pending_batch native
+test_continuity_delivers_one_pending_batch recovered-stop
+test_outgoing_stop_preserves_successor_turn
+test_outgoing_stop_preserves_successor_turn checked
+test_outgoing_stop_preserves_successor_turn claim-held
 test_attached_arm_reports_the_delivered_wake_after_drain
 test_arm_refuses_an_unusable_launch_confirm_window
 test_arm_refuses_a_disposable_validation_checkout
+test_a_step_failed_by_state_removal_reports_why
 test_watcher_exits_when_its_state_directory_is_removed
 test_watcher_exits_when_its_state_directory_is_removed recovery
 test_watcher_exits_when_its_home_is_removed
@@ -1774,7 +2372,8 @@ test_attached_arm_follows_a_slow_live_holder
 test_attached_arm_hands_a_stalled_holder_to_its_replacement
 test_rearm_resurfaces_durable_queue_and_remote_open_decision
 test_slow_rearm_recovery_is_still_surfaced
-test_marker_publish_failure_retains_recovery_evidence
+test_marker_publish_failure_retains_recovery_evidence empty
+test_marker_publish_failure_retains_recovery_evidence queued
 test_delivery_gap_wake_is_recovered_once
 test_interrupted_handling_is_redrained_on_rearm
 test_malformed_marker_is_quarantined_once

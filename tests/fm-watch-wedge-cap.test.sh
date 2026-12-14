@@ -20,6 +20,15 @@ TMP_ROOT=$(fm_test_tmproot fm-watch-wedge-cap-tests)
 # These cases exercise a confirmed live endpoint unless they override it.
 export FM_FAKE_TMUX_DEFAULT_COMMAND=claude
 
+make_cap_case() {  # <name>
+  local dir
+  dir=$(make_case "$1") || return 1
+  # Cap cases drive endpoint observation. Periodic checks are covered by the
+  # watcher-arm and check suites and need not run on each new cap fixture.
+  : > "$dir/state/.last-check"
+  printf '%s\n' "$dir"
+}
+
 ack_stopped_cycle() {  # <state>
   local state=$1 out="$1/.test-drain.out" err="$1/.test-drain.err" rc=0
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out" 2> "$err" || rc=$?
@@ -28,31 +37,11 @@ ack_stopped_cycle() {  # <state>
   return "$rc"
 }
 
-reap() { kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
-
-is_live_non_zombie() {
-  local pid=$1 stat
-  kill -0 "$pid" 2>/dev/null || return 1
-  stat=$(ps -p "$pid" -o stat= 2>/dev/null || true)
-  case "$stat" in
-    Z*) return 1 ;;
-  esac
-  return 0
-}
-
-wait_for_exit() {
-  local pid=$1 limit=${2:-50} i=0
-  while [ "$i" -lt "$limit" ]; do
-    if ! is_live_non_zombie "$pid"; then
-      wait "$pid"
-      return "$?"
-    fi
-    sleep 0.1
-    i=$((i + 1))
-  done
+reap() {
+  local pid=$1 rc=0
   kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-  return 124
+  wait_for_exit "$pid" "$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 10))" || rc=$?
+  [ "$rc" -ne 124 ] || fail "watcher $pid did not exit after TERM"
 }
 
 seen_sig() {
@@ -69,6 +58,12 @@ mark_status_seen() {
     . "$1"
     fm_wake_status_mark_current "$2" "$3"
   ' _ "$ROOT/bin/fm-wake-lib.sh" "$1" "$2"
+}
+
+# The threshold case builds this state through the full ladder. Release cases
+# can start from an existing cap the watcher will recover on its next start.
+seed_fired_cap() {  # <state> <window-key> <stale-hash>
+  printf '%s' "$3" > "$1/.stale-$2" && date +%s > "$1/.wedge-permanent-$2"
 }
 
 # prime_and_ack: run the watcher once on a long STALE_ESCALATE_SECS so it
@@ -230,7 +225,7 @@ queued_wakes_carrying() {  # <state> <window> <needle>
 # PERMANENTLY-WEDGED.
 test_wedge_cap_disabled_by_default() {
   local dir state out capture_file window key pane_hash sig pid
-  dir=$(make_case wedge-cap-disabled); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-disabled); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   window="test:fm-wedge-cap-disabled"
   printf 'wedged default-config pane' > "$capture_file"
@@ -284,7 +279,7 @@ test_wedge_cap_disabled_by_default() {
 # window-scoped cap marker.
 test_wedge_cap_fires_permanently_wedged_at_threshold() {
   local dir state out capture_file window key pane_hash sig
-  dir=$(make_case wedge-cap-fires); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-fires); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   window="test:fm-wedge-cap-fires"
   printf 'idle wedged content' > "$capture_file"
@@ -319,7 +314,7 @@ test_wedge_cap_fires_permanently_wedged_at_threshold() {
 # (no PERMANENTLY-WEDGED wake).
 test_wedge_cap_silences_subsequent_polls_for_same_hash() {
   local dir state out capture_file window key pane_hash
-  dir=$(make_case wedge-cap-silenced); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-silenced); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   window="test:fm-wedge-cap-silenced"
   printf 'idle wedged content' > "$capture_file"
@@ -331,41 +326,19 @@ test_wedge_cap_silences_subsequent_polls_for_same_hash() {
   printf '1\n' > "$state/.count-$key"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
   prime_and_ack "$dir" 3 || fail "prime-and-ack failed"
-  local max n pid i
-  max=3
-  n=1
-  while [ "$n" -le "$max" ]; do
+  local max=3 n
+  for n in 1 2 3; do
     poll_wedge_round "$dir" "$max" ""
-    n=$((n + 1))
   done
   grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null || fail "cap round did not fire PERMANENTLY-WEDGED"
 
-  # Now drive 5 more polls on the SAME hash; none may fire PERMANENTLY-WEDGED.
-  local fakebin
-  fakebin="$dir/fakebin"
-  i=0
-  while [ "$i" -lt 5 ]; do
-    i=$((i + 1))
-    echo $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
-    : > "$out"
-    PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
-      FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
-      FM_STALE_ESCALATE_SECS=1 FM_POLL=1 FM_SIGNAL_GRACE=1 \
-      FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max \
-      "$WATCH" > "$out" &
-    pid=$!
-    # A post-cap poll short-circuits inside wedge_timer_check on the
-    # window-scoped marker and returns 0 without waking; the watcher keeps
-    # polling until the next event. A watcher that exited with a wake of its own
-    # fails this rather than passing quietly.
-    if ! wait_poll_cycle "$state" "$pid" 900; then
-      reap "$pid"
-      fail "post-cap poll $i did not stay alive and silent: $(cat "$out")"
-    fi
-    reap "$pid"
-    ack_stopped_cycle "$state" || true
-    grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null && fail "post-cap poll $i re-fired PERMANENTLY-WEDGED"
-  done
+  # Observe five complete polls from one watcher on the unchanged hash.
+  hold_capped_polls "$dir" "$max" 1 500 5 \
+    || fail "post-cap polls did not stay alive and silent: $(cat "$out")"
+  grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null && fail "an unchanged hash re-fired PERMANENTLY-WEDGED"
+  [ "$(queued_wakes_carrying "$state" "$window" PERMANENTLY-WEDGED)" -eq 0 ] \
+    || fail "an unchanged hash queued another terminal wake"
+  [ -e "$state/.wedge-permanent-$key" ] || fail "unchanged polls cleared the window-scoped cap"
   unset FM_FAKE_CREW_STATE
   pass "subsequent polls on the same hash stay silent while the window-scoped cap marker stands"
 }
@@ -376,7 +349,7 @@ test_wedge_cap_silences_subsequent_polls_for_same_hash() {
 # presents a brand new stale hash.
 test_wedge_cap_window_marker_silences_hash_churning_busy_pane() {
   local dir state out capture_file window key pane_hash sig pid
-  dir=$(make_case wedge-cap-churning); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-churning); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   window="test:fm-wedge-cap-churning"
   fakebin="$dir/fakebin"
@@ -419,11 +392,10 @@ test_wedge_cap_window_marker_silences_hash_churning_busy_pane() {
     n=$((n + 1))
   done
   [ -e "$state/.wedge-permanent-$key" ] || fail "window-scoped cap marker missing after churn cap"
-  local total_terminal i
-  total_terminal=0
-  i=0
-  while [ "$i" -lt 12 ]; do
-    i=$((i + 1))
+  local i
+  # The previous case covers repeated polls on one hash. Exercise distinct
+  # new hashes across restarts to prove the cap belongs to the window.
+  for i in 1 2; do
     printf 'churning wedged pane iteration %d fresh content' "$i" > "$capture_file"
     # New hash on every poll: replace .hash-<key> so the matcher reads a
     # fresh hash each time, which is exactly the churn the window-scoped
@@ -451,14 +423,13 @@ test_wedge_cap_window_marker_silences_hash_churning_busy_pane() {
     fi
     # Stop the still-running watcher before grepping its output.
     reap "$pid"
-    ack_stopped_cycle "$state" || true
+    [ "$(queued_wakes_carrying "$state" "$window" PERMANENTLY-WEDGED)" -eq 0 ] \
+      || fail "post-cap churn poll $i queued another terminal wake"
+    ack_stopped_cycle "$state" || fail "post-cap churn poll $i ack failed"
     [ ! -s "$state/.wedge-escalations-$key" ] \
       || fail "post-cap churn poll $i advanced the escalation counter ($(cat "$state/.wedge-escalations-$key")); the window-scoped marker did not silence the wedge path"
-    if grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null; then
-      total_terminal=$((total_terminal + 1))
-    fi
+    grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null && fail "post-cap churn poll $i re-fired PERMANENTLY-WEDGED"
   done
-  [ "$total_terminal" -eq 0 ] || fail "hash-churning pane re-fired PERMANENTLY-WEDGED $total_terminal times across 12 iterations - window-scoped marker is not silencing the loop"
   [ -e "$state/.wedge-permanent-$key" ] || fail "window-scoped marker was unexpectedly cleared during hash churn"
   unset FM_FAKE_CREW_STATE
   pass "the window-scoped cap marker silences a hash-churning pane across all post-cap polls"
@@ -470,7 +441,7 @@ test_wedge_cap_window_marker_silences_hash_churning_busy_pane() {
 # stands.
 test_wedge_cap_expires_after_horizon() {
   local dir state out capture_file window key pane_hash sig
-  dir=$(make_case wedge-cap-horizon); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-horizon); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-horizon"
@@ -483,16 +454,8 @@ test_wedge_cap_expires_after_horizon() {
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
-  prime_and_ack "$dir" 3 || fail "prime-and-ack failed"
-  local max n pid
-  max=3
-  n=1
-  while [ "$n" -le "$max" ]; do
-    poll_wedge_round "$dir" "$max" ""
-    n=$((n + 1))
-  done
-  grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null || fail "cap round did not fire PERMANENTLY-WEDGED"
-  [ -e "$state/.wedge-permanent-$key" ] || fail "window-scoped marker missing after cap fire"
+  seed_fired_cap "$state" "$key" "$pane_hash" || fail "could not seed the existing cap"
+  local max=3 pid
 
   # Within the (long) horizon, a fresh stale hash in the same window is silent:
   # the window-scoped marker silences wedge_timer_check without firing a wake,
@@ -580,7 +543,7 @@ test_wedge_cap_expires_after_horizon() {
 # wedge then fires through a fresh counter.
 test_wedge_cap_operator_can_rm_marker() {
   local dir state out capture_file window key pane_hash sig
-  dir=$(make_case wedge-cap-operator-rm); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-operator-rm); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-operator-rm"
@@ -593,16 +556,8 @@ test_wedge_cap_operator_can_rm_marker() {
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
-  prime_and_ack "$dir" 3 || fail "prime-and-ack failed"
-  local max n pid
-  max=3
-  n=1
-  while [ "$n" -le "$max" ]; do
-    poll_wedge_round "$dir" "$max" ""
-    n=$((n + 1))
-  done
-  grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null || fail "cap round did not fire PERMANENTLY-WEDGED"
-  [ -e "$state/.wedge-permanent-$key" ] || fail "window-scoped marker missing after cap fire"
+  seed_fired_cap "$state" "$key" "$pane_hash" || fail "could not seed the existing cap"
+  local max=3 pid
 
   rm -f "$state/.wedge-permanent-$key"
   printf '1\n' > "$state/.count-$key"
@@ -629,7 +584,7 @@ test_wedge_cap_operator_can_rm_marker() {
 # degrading into a re-fire loop.
 test_wedge_cap_validates_invalid_overrides() {
   local dir state out capture_file window key pane_hash sig
-  dir=$(make_case wedge-cap-validate); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-validate); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-validate"
@@ -689,7 +644,7 @@ test_wedge_cap_validates_invalid_overrides() {
 # watcher cannot read as a count is a fresh count.
 test_wedge_cap_reads_an_unreadable_counter_as_a_fresh_one() {
   local dir state out capture_file window key pane_hash sig
-  dir=$(make_case wedge-cap-counter-unreadable); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-counter-unreadable); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-counter-unreadable"
@@ -722,7 +677,7 @@ test_wedge_cap_reads_an_unreadable_counter_as_a_fresh_one() {
 # FM_ROLLBACK_SENTINEL_TTL_SECS.
 test_wedge_cap_rollback_writes_sentinel_on_marker_failure() {
   local dir state out capture_file window key pane_hash sig pid n max marker_window sentinel
-  dir=$(make_case wedge-cap-rollback); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-rollback); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-rollback"
@@ -843,7 +798,7 @@ test_wedge_cap_rollback_writes_sentinel_on_marker_failure() {
 # enforce, keeps escalating exactly as it always has.
 test_wedge_cap_unwritable_escalation_count_fails_safe() {
   local dir state out capture_file window key pane_hash sig fakebin max pid round_status sentinel
-  dir=$(make_case wedge-cap-counter-fail); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-counter-fail); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-counter-fail"
   printf 'idle wedged content' > "$capture_file"
@@ -909,7 +864,7 @@ test_wedge_cap_unwritable_escalation_count_fails_safe() {
 # The sentinel must reuse that observation when its escalation timer is due.
 test_wedge_cap_sentinel_probe_keeps_its_cadence() {
   local dir state out capture_file window key pane_hash sig fakebin max sentinel inventory
-  dir=$(make_case wedge-cap-sentinel-cadence); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-sentinel-cadence); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-sentinel-cadence"
   printf 'idle wedged content' > "$capture_file"
@@ -976,7 +931,7 @@ test_wedge_cap_unwritable_counter_reset_fails_safe() {
     return 0
   fi
   local dir state out capture_file window key pane_hash sig fakebin max pid round_status sentinel real_rm queue_before
-  dir=$(make_case wedge-cap-reset-fail); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-reset-fail); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-reset-fail"
   printf 'idle wedged content' > "$capture_file"
@@ -1070,8 +1025,8 @@ SHIM
 # it, so the cap marker goes and a pane that wedges again escalates normally
 # instead of staying silent until the horizon elapses.
 test_wedge_cap_releases_after_genuine_recovery() {
-  local dir state out capture_file window key pane_hash sig pid fakebin max n
-  dir=$(make_case wedge-cap-recovery); state="$dir/state"; capture_file="$dir/pane.txt"
+  local dir state out capture_file window key pane_hash sig pid fakebin max
+  dir=$(make_cap_case wedge-cap-recovery); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-recovery"
   printf 'idle wedged content' > "$capture_file"
@@ -1083,15 +1038,8 @@ test_wedge_cap_releases_after_genuine_recovery() {
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
-  prime_and_ack "$dir" 3 || fail "prime-and-ack failed"
+  seed_fired_cap "$state" "$key" "$pane_hash" || fail "could not seed the existing cap"
   max=3
-  n=1
-  while [ "$n" -le "$max" ]; do
-    poll_wedge_round "$dir" "$max" ""
-    n=$((n + 1))
-  done
-  grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null || fail "cap round did not fire PERMANENTLY-WEDGED"
-  [ -e "$state/.wedge-permanent-$key" ] || fail "window-scoped marker missing after cap fire"
 
   # The crew genuinely resumes: a busy pane whose completed-turn marker is
   # fresh, so it is not over the busy-turn bound and lands on the watcher's
@@ -1142,7 +1090,7 @@ test_wedge_cap_releases_after_genuine_recovery() {
 # unacknowledged terminal row per window is the bound.
 test_wedge_cap_publishes_one_terminal_wake_under_persistent_marker_failure() {
   local dir state out capture_file window key pane_hash sig pid fakebin max marker_window cycle round_status terminal_rows
-  dir=$(make_case wedge-cap-dup-terminal); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-dup-terminal); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-dup-terminal"
   printf 'idle wedged content' > "$capture_file"
@@ -1199,8 +1147,8 @@ test_wedge_cap_publishes_one_terminal_wake_under_persistent_marker_failure() {
 # lifts it (reconciled on the next poll). A window left silent on either half
 # would keep a recovered pane dark for the rest of FM_CAP_HORIZON_SECS.
 test_wedge_cap_releases_after_declared_wait() {
-  local dir state out capture_file window key pane_hash sig pid fakebin max n statusf
-  dir=$(make_case wedge-cap-declared-wait); state="$dir/state"; capture_file="$dir/pane.txt"
+  local dir state out capture_file window key pane_hash sig pid fakebin max statusf
+  dir=$(make_cap_case wedge-cap-declared-wait); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-declared-wait"
   statusf="$state/wedge-cap-declared-wait.status"
@@ -1213,15 +1161,8 @@ test_wedge_cap_releases_after_declared_wait() {
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
-  prime_and_ack "$dir" 3 || fail "prime-and-ack failed"
+  seed_fired_cap "$state" "$key" "$pane_hash" || fail "could not seed the existing cap"
   max=3
-  n=1
-  while [ "$n" -le "$max" ]; do
-    poll_wedge_round "$dir" "$max" ""
-    n=$((n + 1))
-  done
-  grep -F "PERMANENTLY-WEDGED" "$out" >/dev/null || fail "cap round did not fire PERMANENTLY-WEDGED"
-  [ -e "$state/.wedge-permanent-$key" ] || fail "window-scoped marker missing after cap fire"
 
   # The crew declares an external wait, so the pane is absorbed on the long
   # pause cadence - the wedge episode it was in ends there, not on the busy
@@ -1289,7 +1230,7 @@ test_wedge_cap_releases_after_declared_wait() {
 # stays quiet instead of re-reporting it or re-firing the terminal wake.
 test_wedge_cap_reports_gone_endpoint_while_capped() {
   local dir state out capture_file window key pane_hash sig pid fakebin max gone round
-  dir=$(make_case wedge-cap-gone-endpoint); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-gone-endpoint); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-gone-endpoint"
   printf 'idle wedged content' > "$capture_file"
@@ -1350,7 +1291,7 @@ test_wedge_cap_reports_gone_endpoint_while_capped() {
 # re-firing the cap inside one episode still publishes no second row (case 10).
 test_wedge_cap_new_episode_publishes_its_own_terminal_wake() {
   local dir state out capture_file window key pane_hash sig pid fakebin max post_hash terminal_rows
-  dir=$(make_case wedge-cap-new-episode); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-new-episode); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-new-episode"
   printf 'idle wedged content' > "$capture_file"
@@ -1419,7 +1360,7 @@ test_wedge_cap_new_episode_publishes_its_own_terminal_wake() {
 # there, which is exactly the verdict that leaves the timer alone.
 test_wedge_cap_probe_keeps_its_cadence_while_capped() {
   local dir state out capture_file window key pane_hash sig fakebin max inventory
-  dir=$(make_case wedge-cap-probe-cadence); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-probe-cadence); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-probe-cadence"
   printf 'idle wedged content' > "$capture_file"
@@ -1464,7 +1405,7 @@ test_wedge_cap_probe_keeps_its_cadence_while_capped() {
 # queue flood this cap exists to bound.
 test_wedge_cap_unwritable_terminal_marker_does_not_flood() {
   local dir state out capture_file window key pane_hash sig pid fakebin max marker_window marker_episode cycle round_status terminal_rows
-  dir=$(make_case wedge-cap-unwritable-marker); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-unwritable-marker); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-unwritable-marker"
   printf 'idle wedged content' > "$capture_file"
@@ -1524,7 +1465,7 @@ test_wedge_cap_unwritable_terminal_marker_does_not_flood() {
 # be left unread while FM_WEDGE_MAX_ESCALATIONS is not above 0.
 test_wedge_cap_off_ignores_leftover_markers() {
   local dir state out capture_file window key pane_hash sig marker sentinel
-  dir=$(make_case wedge-cap-off-leftover); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-off-leftover); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"
   window="test:fm-wedge-cap-off-leftover"
   printf 'idle wedged content' > "$capture_file"
@@ -1578,7 +1519,7 @@ test_wedge_cap_off_ignores_leftover_markers() {
 drive_first_sight_release() {  # <route>
   local route=$1 dir state fakebin out capture_file window key statusf
   local fire_verdict route_verdict pid fresh_hash away_record=0
-  dir=$(make_case "wedge-cap-release-$route")
+  dir=$(make_cap_case "wedge-cap-release-$route")
   state="$dir/state"; fakebin="$dir/fakebin"
   out="$dir/watch.out"; capture_file="$dir/pane.txt"
   window="test:fm-wedge-cap-release-$route"
@@ -1709,7 +1650,7 @@ test_wedge_cap_releases_on_every_first_sight_route() {
 # fresh wedge escalates immediately.
 test_wedge_cap_releases_after_nonterminal_stale_episode() {
   local dir state out capture_file window key pane_hash sig pid fakebin max n statusf
-  dir=$(make_case wedge-cap-nonterminal-reset); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-nonterminal-reset); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-nonterminal-reset"
   statusf="$state/wedge-cap-nonterminal-reset.status"
@@ -1750,7 +1691,8 @@ test_wedge_cap_releases_after_nonterminal_stale_episode() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max \
     "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" 900 || { reap "$pid"; fail "non-terminal reset poll did not settle: $(cat "$out")"; }
+  wait_for_exit "$pid" 900 || { reap "$pid"; fail "non-terminal reset poll did not surface: $(cat "$out")"; }
+  grep -Fxq "stale: $window" "$out" || fail "non-terminal reset poll did not report the stale pane: $(cat "$out")"
   reap "$pid"
   ack_stopped_cycle "$state" || fail "non-terminal reset ack failed"
 
@@ -1770,29 +1712,6 @@ test_wedge_cap_releases_after_nonterminal_stale_episode() {
   pass "a non-terminal stale poll ends the episode, releases the cap, and lets the fresh wedge escalate immediately"
 }
 
-test_wedge_cap_disabled_by_default
-test_wedge_cap_fires_permanently_wedged_at_threshold
-test_wedge_cap_silences_subsequent_polls_for_same_hash
-test_wedge_cap_window_marker_silences_hash_churning_busy_pane
-test_wedge_cap_expires_after_horizon
-test_wedge_cap_operator_can_rm_marker
-test_wedge_cap_validates_invalid_overrides
-test_wedge_cap_reads_an_unreadable_counter_as_a_fresh_one
-test_wedge_cap_rollback_writes_sentinel_on_marker_failure
-test_wedge_cap_unwritable_escalation_count_fails_safe
-test_wedge_cap_sentinel_probe_keeps_its_cadence
-test_wedge_cap_unwritable_counter_reset_fails_safe
-test_wedge_cap_releases_after_genuine_recovery
-test_wedge_cap_publishes_one_terminal_wake_under_persistent_marker_failure
-test_wedge_cap_releases_after_declared_wait
-test_wedge_cap_reports_gone_endpoint_while_capped
-test_wedge_cap_new_episode_publishes_its_own_terminal_wake
-test_wedge_cap_probe_keeps_its_cadence_while_capped
-test_wedge_cap_unwritable_terminal_marker_does_not_flood
-test_wedge_cap_releases_on_every_first_sight_route
-test_wedge_cap_releases_after_nonterminal_stale_episode
-test_wedge_cap_off_ignores_leftover_markers
-
 # The dead-record guarantee has to hold on the one wedge route that reaches the
 # ladder through a GATE. The terminal-status route is entered on a repeated hash
 # only while a wedge timer is running for it, and a fired cap ends the episode by
@@ -1804,7 +1723,7 @@ test_wedge_cap_off_ignores_leftover_markers
 # re-armed for it, which is what that window looks like for the whole horizon.
 test_wedge_cap_reports_gone_endpoint_on_terminal_override_route() {
   local dir state out capture_file window key pane_hash pid fakebin max statusf round
-  dir=$(make_case wedge-cap-terminal-override); state="$dir/state"; capture_file="$dir/pane.txt"
+  dir=$(make_cap_case wedge-cap-terminal-override); state="$dir/state"; capture_file="$dir/pane.txt"
   out="$dir/watch.out"; fakebin="$dir/fakebin"
   window="test:fm-wedge-cap-terminal-override"
   statusf="$state/wedge-cap-terminal-override.status"
@@ -1886,4 +1805,33 @@ test_wedge_cap_reports_gone_endpoint_on_terminal_override_route() {
   pass "a cap fired on the terminal-override route still reports a gone endpoint exactly once"
 }
 
-test_wedge_cap_reports_gone_endpoint_on_terminal_override_route
+case "${FM_TEST_SUITE_PART:-0}" in
+  0)
+    test_wedge_cap_disabled_by_default
+    test_wedge_cap_fires_permanently_wedged_at_threshold
+    test_wedge_cap_silences_subsequent_polls_for_same_hash
+    test_wedge_cap_window_marker_silences_hash_churning_busy_pane
+    test_wedge_cap_expires_after_horizon
+    test_wedge_cap_operator_can_rm_marker
+    test_wedge_cap_validates_invalid_overrides
+    test_wedge_cap_reads_an_unreadable_counter_as_a_fresh_one
+    test_wedge_cap_rollback_writes_sentinel_on_marker_failure
+    test_wedge_cap_unwritable_escalation_count_fails_safe
+    test_wedge_cap_sentinel_probe_keeps_its_cadence
+    test_wedge_cap_unwritable_counter_reset_fails_safe
+    ;;
+  1)
+    test_wedge_cap_releases_after_genuine_recovery
+    test_wedge_cap_publishes_one_terminal_wake_under_persistent_marker_failure
+    test_wedge_cap_releases_after_declared_wait
+    test_wedge_cap_reports_gone_endpoint_while_capped
+    test_wedge_cap_new_episode_publishes_its_own_terminal_wake
+    test_wedge_cap_probe_keeps_its_cadence_while_capped
+    test_wedge_cap_unwritable_terminal_marker_does_not_flood
+    test_wedge_cap_releases_on_every_first_sight_route
+    test_wedge_cap_releases_after_nonterminal_stale_episode
+    test_wedge_cap_off_ignores_leftover_markers
+    test_wedge_cap_reports_gone_endpoint_on_terminal_override_route
+    ;;
+  *) fail "invalid suite part: $FM_TEST_SUITE_PART" ;;
+esac

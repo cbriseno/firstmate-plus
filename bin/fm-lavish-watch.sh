@@ -13,7 +13,8 @@
 # none, 2 on error. Stopping, pausing, relaunching or closing that worker would
 # strand the board (captain rule 27); fm-control.sh and fm-teardown.sh refuse.
 #
-# Called every fm-watch cycle, even when no process-event registry exists.
+# Called on fm-watch's coverage scan (when its inputs change, else every
+# FM_EVENTS_INTERVAL seconds), even when no process-event registry exists.
 # Reads saved sessions, local server health, and this home's task metadata.
 # Ownership is confined to FM_HOME/.lavish, FM_HOME/data, recorded task
 # worktrees, and boards already registered in this home's process-event store.

@@ -219,6 +219,9 @@ install_guard_scripts() {
   cp "$ROOT/bin/fm-path-lib.sh" "$dir/bin/fm-path-lib.sh"
   cp "$ROOT/bin/fm-hook-host-lib.sh" "$dir/bin/fm-hook-host-lib.sh"
   cp "$ROOT/bin/fm-session-lock-lib.sh" "$dir/bin/fm-session-lock-lib.sh"
+  cp "$ROOT/bin/fm-pr-lib.sh" "$dir/bin/fm-pr-lib.sh"
+  cp "$ROOT/bin/fm-check-lib.sh" "$dir/bin/fm-check-lib.sh"
+  cp "$ROOT/bin/fm-codex-native-lib.sh" "$dir/bin/fm-codex-native-lib.sh"
   cp "$ROOT/bin/fm-diag.sh" "$dir/bin/fm-diag.sh"
   # Launch probe sibling of; keep it next to the copy so a
   # fixture that ever verifies an executable does not source a missing file.
@@ -226,6 +229,17 @@ install_guard_scripts() {
   mkdir -p "$dir/docs"
   cp -R "$ROOT/docs/supervision-protocols" "$dir/docs/supervision-protocols"
   chmod +x "$dir/bin/fm-turnend-guard.sh" "$dir/bin/fm-operational-input.sh" "$dir/bin/fm-supervision-instructions.sh" "$dir/bin/fm-harness.sh"
+}
+
+# The tracked Codex hook runs under `bash -lc`, whose login profile rebuilds
+# PATH. The isolated test profile has none, so a jq the operator's own profile
+# puts on PATH would be missing and the hook would stand down. This profile
+# keeps the suite's PATH for the login shell.
+codex_login_home() {
+  local home="$TMP_ROOT/codex-login-profile"
+  mkdir -p "$home"
+  printf 'PATH=%q\nexport PATH\n' "$PATH" > "$home/.bash_profile"
+  printf '%s\n' "$home"
 }
 
 mark_codex_hook_root() {
@@ -751,15 +765,25 @@ test_hook_silent_without_stdin() {
 }
 
 test_hook_runs_fast() {
-  local dir elapsed_s
+  local dir elapsed_s blind_ps="$BLIND_BIN/ps" BLIND_BIN
   dir=$(make_primary_dir "$TMP_ROOT/hook-timing")
   : > "$dir/state/task1.meta"
+  BLIND_BIN=$(fm_fakebin "$dir/ps-probe")
+  cat > "$BLIND_BIN/ps" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+  '-A -ww -o pid=PID -o ppid=PPID '*) printf '%s\n' snapshot >> "$dir/ancestry" ;;
+esac
+exec "$blind_ps" "\$@"
+SH
+  chmod +x "$BLIND_BIN/ps"
   # Bash SECONDS crosses whole-second boundaries during the measurement, so
   # it can report three seconds for a run that took less than three.
   elapsed_s=$(
     export LC_ALL=C
     { time -p run_hook "$dir" false >/dev/null; } 2>&1 | awk '$1 == "real" { print $2 }'
   )
+  [ ! -s "$dir/ancestry" ] || fail 'Stop scanned process ancestry for a home without a session lock'
   awk -v elapsed="$elapsed_s" 'BEGIN { exit !(elapsed ~ /^[0-9]+\.[0-9]+$/ && elapsed < 3) }' \
     || fail "hook took ${elapsed_s:-unknown}s, expected well under a second (generous 3s CI margin)"
   pass "fm-turnend-guard: runs well under the generous timing margin (${elapsed_s}s)"
@@ -784,7 +808,6 @@ test_hook_runs_fast() {
 # guarding them would REMOVE the guard from Grok rather than deduplicate it
 # (docs/subagent-guard.md "Known residual gap", docs/primary-write-guard.md).
 # They are asserted to stay unguarded so an exception cannot be closed silently.
-
 test_codex_hook_uses_process_pwd_when_payload_cwd_is_outside_root() {
   local settings command dir expected_root outside payload out status
   settings="$ROOT/.codex/hooks.json"
@@ -803,7 +826,7 @@ cat
 EOF
   chmod +x "$dir/bin/fm-turnend-guard.sh"
   payload=$(jq -cn --arg cwd "$outside" '{cwd:$cwd,stop_hook_active:false}')
-  out=$(printf '%s' "$payload" | (cd "$dir" && bash -c "$command") 2>&1); status=$?
+  out=$(printf '%s' "$payload" | (cd "$dir" && HOME="$(codex_login_home)" bash -c "$command") 2>&1); status=$?
   expect_code 0 "$status" "codex hook must execute successfully when payload cwd is outside the firstmate root"
   assert_contains "$out" "guard=$expected_root/bin/fm-turnend-guard.sh" "codex hook must use the hook process root"
   assert_contains "$out" "$payload" "codex hook must pass the original payload to the guard"
@@ -841,7 +864,7 @@ EOF
   subdir="$nested/deep/path"
   mkdir -p "$subdir"
   payload=$(jq -cn --arg cwd "$subdir" '{cwd:$cwd,stop_hook_active:false}')
-  out=$(printf '%s' "$payload" | (cd "$dir" && bash -c "$command") 2>&1); status=$?
+  out=$(printf '%s' "$payload" | (cd "$dir" && HOME="$(codex_login_home)" bash -c "$command") 2>&1); status=$?
   expect_code 0 "$status" "codex hook must not execute a nested project guard"
   assert_contains "$out" "guard=$expected_root/bin/fm-turnend-guard.sh" "codex hook must keep using the outer firstmate guard"
   assert_not_contains "$out" "nested guard executed" "codex hook must not execute nested project code"
@@ -888,6 +911,8 @@ record_autoarm_owner() {
 install_integrated_autoarm() {
   local dir=$1
   cp "$ROOT/bin/fm-claude-stop-autoarm.sh" "$dir/bin/fm-claude-stop-autoarm.sh"
+  cp "$ROOT/bin/fm-claude-wake-delivery-lib.sh" "$dir/bin/fm-claude-wake-delivery-lib.sh"
+  cp "$ROOT/bin/fm-claude-wake-ack.py" "$dir/bin/fm-claude-wake-ack.py"
   cp "$ROOT/bin/fm-primary-scope-lib.sh" "$dir/bin/fm-primary-scope-lib.sh"
   cp "$ROOT/bin/fm-supervision-lib.sh" "$dir/bin/fm-supervision-lib.sh"
   cp "$ROOT/bin/fm-wake-lib.sh" "$dir/bin/fm-wake-lib.sh"
@@ -1900,6 +1925,692 @@ test_hook_no_afk_ignores_poll_derived_grace() {
   pass "fm-turnend-guard: with away mode off, the poll-derived grace never applies"
 }
 
+test_post_install_stop_continues_once() (
+  local scenario=$1 dir="$TMP_ROOT/post-install-$1" state project checkout watch_pid='' rc head next_head key seq stamp id pin
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  state="$dir/state"; project="$dir/sample"; checkout="$dir/ship-copy"
+  mkdir -p "$dir/data/delivery" "$dir/data/next" "$dir/config" "$dir/projects"
+  ln -s "$BASH" "$dir/codex"
+  git init -q -b main "$project" || fail 'fixture project'
+  git -C "$project" commit -qm base --allow-empty || fail 'fixture base'
+  git -C "$project" worktree add --quiet -b fm/delivery "$checkout" || fail 'fixture ship copy'
+  git -C "$checkout" commit -qm delivery --allow-empty || fail 'fixture exact delivery'
+  head=$(git -C "$checkout" rev-parse HEAD)
+  git -C "$project" switch -qc local || fail 'fixture overlay'
+  printf 'private overlay\n' > "$project/overlay.txt"
+  git -C "$project" add overlay.txt || fail 'fixture stage private patch'
+  git -C "$project" commit -qm overlay || fail 'fixture private patch'
+  printf 'project=%s\nkind=ship\nmode=local-only\nbranch=fm/delivery\nworktree=%s\nspawn_gen=delivery-fixture\n' \
+    "$project" "$checkout" > "$state/delivery.meta"
+  printf 'done: exact delivery\n' > "$state/delivery.status"
+  printf 'backend = "markdown"\n[markdown]\npath = "data/backlog.md"\n' > "$dir/.tasks.toml"
+  printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  tasks-axi add delivery 'Exact delivery' --kind ship --repo sample --file "$dir/data/backlog.md" >/dev/null || fail 'fixture delivered row'
+  tasks-axi start delivery --file "$dir/data/backlog.md" >/dev/null || fail 'fixture delivered task in flight'
+  tasks-axi add next 'First ordinary continuation' --kind ship --repo sample --file "$dir/data/backlog.md" >/dev/null || fail 'fixture queued task'
+  printf -- '- sample [local-only +yolo] - Fixture project at %s (added 2026-01-01)\n' "$project" > "$dir/data/projects.md"
+  cat > "$dir/data/next/brief.md" <<'BRIEF'
+# Task
+## Captain's intent
+Continue the installed delivery.
+## Firstmate spec
+Exercise the ordinary dispatch and record first work.
+Delivery contract: mode=local-only
+Ship branch: fm/next
+Dispatch harness: codex
+Dispatch model: fixture
+Dispatch effort: high
+BRIEF
+  printf '6\nmax-load1 8\npressure-file %s\n' "$dir/pressure.json" > "$dir/config/lane-capacity"
+  printf '%s\n' '{"schema":"lookout.beat","schema_version":"1.0","host":"fixture","interval_s":600,"machine":{"pressure":{"level":"ok"},"load":{"l1":6.5},"mem":{"avail_gb":4,"total_gb":8},"disks":[{"label":"home","free_gb":20}]}}' > "$dir/pressure.json"
+  printf '123\nFixture pause\nnext\n' > "$state/.pause-general"
+  cp "$state/.pause-general" "$dir/pause.before"
+  cp "$dir/config/lane-capacity" "$dir/capacity.before"
+  for id in held-1a held-051; do
+    pin=1111111111111111111111111111111111111111
+    [ "$id" != held-051 ] || pin=2222222222222222222222222222222222222222
+    { printf '%s\n' "$project"; printf '%s\0' "$id" "$project" --mode local-only --local-base-commit "$pin"; } > "$state/$id.spawn-deferred"
+    cp "$state/$id.spawn-deferred" "$dir/$id.before"
+  done
+  stamp=$(date +%s)
+  printf '%s\t18722\tcheck\tworker-idle:held-051\tcheck: retained continuation\n' "$stamp" > "$state/.wake-queue"
+  printf '18722\n' > "$state/.wake-queue.seq"
+  cp "$state/.wake-queue" "$dir/queue.before"
+  cat > "$dir/bin/fm-guard.sh" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+  cat > "$dir/bin/fm-spawn.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+[ "$1" = next ] && [ "${FM_AUTODISPATCH:-0}" = 1 ] || exit 2
+printf '%s\n' "$1" >> "$FM_HOME/orders"
+printf 'kind=ship\nmode=local-only\nspawn_gen=next-fixture\n' > "$FM_STATE_OVERRIDE/next.meta"
+tasks-axi start next --file "$FM_DATA_OVERRIDE/backlog.md" >/dev/null
+FM_TASK_ID=next bash "${BASH_SOURCE[0]%/*}/fm-task-status.sh" next working 'First work through the ordinary fixture' >/dev/null
+SH
+  chmod +x "$dir/bin/fm-guard.sh" "$dir/bin/fm-spawn.sh"
+  mv "$dir/bin/fm-primary-action.sh" "$dir/bin/fm-primary-action-native.sh"
+  cat > "$dir/bin/fm-primary-action.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+native="${BASH_SOURCE[0]%/*}/fm-primary-action-native.sh"
+if [ "${FM_TEST_LOSE_PUBLICATION_RESULT:-0}" = 1 ] && [ "$1" = open ]; then
+  bash "$native" "$@"
+  test -f "$FM_STATE_OVERRIDE/primary-actions/$2/.check-published-$3"
+  exit 75
+fi
+exec bash "$native" "$@"
+SH
+  chmod +x "$dir/bin/fm-primary-action.sh"
+  sleep 900 & watch_pid=$!
+  trap 'if [ -n "$watch_pid" ]; then kill -TERM "$watch_pid" 2>/dev/null || true; wait "$watch_pid" 2>/dev/null || true; fi' EXIT
+  record_watcher_lock "$dir" "$watch_pid" "$(watcher_identity "$dir" "$watch_pid")"
+  touch "$state/.last-watcher-beat"
+  fixture() {
+    FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
+      FM_DATA_OVERRIDE="$dir/data" FM_DIAGNOSTICS=0 "$@"
+  }
+  refresh_continuations() {
+    # shellcheck disable=SC2016 # The watcher reads its own fixture paths.
+    fixture bash -c '
+      . "$FM_HOME/bin/fm-watch.sh"
+      plan=$(bash "$SCRIPT_DIR/fm-tasks-axi.sh" work continuations --poll) || exit
+      fm_primary_backlog_tick "$plan"
+    '
+  }
+  end_turn() {
+    touch "$state/.last-watcher-beat"
+    # shellcheck disable=SC2016 # The fixture writes the lock in its owning process.
+    fixture "$dir/codex" -c '
+      printf "%s\n" "$$" > "$FM_STATE_OVERRIDE/.lock"
+      printf "%s\n" "$$" >> "$FM_HOME/stop-owners"
+      printf "%s\n" "$1" |
+        bash "$FM_HOME/bin/fm-turnend-guard.sh"
+      rc=$?
+      exit "$rc"
+    ' _ "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":${1:-false}}"
+  }
+  fixture bash "$dir/bin/fm-merge-local.sh" delivery > "$dir/merge.out" 2>&1 || fail "native install failed: $(cat "$dir/merge.out")"
+  refresh_continuations || fail 'watcher did not publish continuations after installation'
+  [ "$(git -C "$project" rev-parse main)" = "$head" ] || fail 'fixture did not install the exact main head'
+  git -C "$project" merge-base --is-ancestor "$head" HEAD || fail 'fixture did not verify the overlay'
+  # The first Stop hits an unavailable queue. The successor must finish the same publication.
+  mv "$state/.wake-queue" "$dir/queue.saved"
+  mkdir "$state/.wake-queue"
+  rc=0; end_turn > "$dir/first.out" 2>&1 || rc=$?
+  expect_code 2 "$rc" 'installed delivery left no continuation at Stop'
+  rmdir "$state/.wake-queue"
+  mv "$dir/queue.saved" "$state/.wake-queue"
+  if [ "$scenario" = publication-cut ]; then
+    rc=0; FM_TEST_LOSE_PUBLICATION_RESULT=1 end_turn > "$dir/published.out" 2>&1 || rc=$?
+    expect_code 2 "$rc" 'publication result was interrupted'
+  fi
+  rc=0; end_turn > "$dir/successor.out" 2>&1 || rc=$?
+  expect_code 2 "$rc" "successor did not receive the continuation: $(cat "$dir/successor.out")"
+  key="after-install-delivery-$head"
+  assert_present "$state/primary-actions/next/.check-published-$key" 'missing durable continuation'
+  seq=$(awk -F '\t' -v key="primary-action:next:$key" '$3=="check" && $4==key {print $2}' "$state/.wake-queue")
+  case "$seq" in ''|*[!0-9]*) fail 'expected exactly one native continuation row' ;; esac
+  [ "$seq" -gt 18722 ] || fail 'continuation did not follow 18722'
+  if [ "$scenario" = overlapping-installs ]; then
+    git -C "$checkout" commit -qm overlap --allow-empty || fail 'fixture overlapping delivery'
+    next_head=$(git -C "$checkout" rev-parse HEAD)
+    fixture bash "$dir/bin/fm-merge-local.sh" delivery > "$dir/merge-overlap.out" 2>&1 || fail "overlapping install failed: $(cat "$dir/merge-overlap.out")"
+    [ "$(git -C "$project" rev-parse main)" = "$next_head" ] || fail 'overlapping delivery did not reach main'
+  fi
+  rc=0; end_turn > "$dir/replay.out" 2>&1 || rc=$?
+  expect_code 2 "$rc" 'the next session must be offered the existing continuation'
+  assert_grep "$key" "$dir/replay.out" 'the next session received a different action'
+  [ "$(tail -n 2 "$dir/stop-owners" | sort -u | wc -l)" -eq 2 ] || fail 'the replay did not use another session'
+  [ ! -f "$dir/orders" ] || fail 'a published action was mistaken for dispatched work'
+  rc=0; end_turn true > "$dir/follow-up.out" 2>&1 || rc=$?
+  expect_code 0 "$rc" 'a follow-up Stop repeated the same continuation within the turn'
+  fixture bash "$dir/bin/fm-autodispatch.sh" next || fail 'the continuation did not dispatch through its native route'
+  assert_grep 'First work through the ordinary fixture' "$state/next.status" 'first work was not recorded'
+  [ "$(cat "$dir/orders")" = next ] || fail 'expected one dispatch order'
+  fixture bash "$dir/bin/fm-primary-action.sh" resolve next "$key" || fail 'fixture continuation resolution'
+
+  # The overlap already left another installation to reconcile. The cut
+  # scenario needs a new installation to exercise a verified empty queue.
+  if [ "$scenario" = publication-cut ]; then
+    git -C "$checkout" commit -qm second --allow-empty || fail 'fixture second delivery'
+    next_head=$(git -C "$checkout" rev-parse HEAD)
+    fixture bash "$dir/bin/fm-merge-local.sh" delivery > "$dir/merge-two.out" 2>&1 || fail "second install failed: $(cat "$dir/merge-two.out")"
+  fi
+  refresh_continuations || fail 'watcher did not verify the updated queue'
+  rc=0; end_turn > "$dir/wait.out" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fixture bash "$dir/bin/fm-tasks-axi.sh" work continuations > "$dir/wait.plan" 2>&1 || true
+    fail "legitimate wait did not end quietly (exit $rc): $(cat "$dir/wait.out" "$dir/wait.plan")"
+  fi
+  assert_grep "$next_head no eligible queued brief" "$state/.post-install-wait" 'missing verified wait'
+  if compgen -G "$state/.post-install-continuations/*.pending" >/dev/null; then
+    fail 'installation receipt still pending after action resolution and verified wait'
+  fi
+  head -n 1 "$state/.wake-queue" | cmp -s "$dir/queue.before" - || fail '18722 changed'
+  [ "$(awk -F '\t' '$4 ~ /^primary-action:next:after-install-/ {n++} END {print n+0}' "$state/.wake-queue")" = 1 ] || fail 'continuation was duplicated'
+  cmp -s "$dir/pause.before" "$state/.pause-general" || fail 'pause changed'
+  cmp -s "$dir/capacity.before" "$dir/config/lane-capacity" || fail 'capacity changed'
+  for id in held-1a held-051; do cmp -s "$dir/$id.before" "$state/$id.spawn-deferred" || fail "$id pin changed"; done
+  pass "$scenario: verified installation continues once across Stop recovery and records first work or a legitimate wait"
+)
+
+# shellcheck disable=SC2030 # These fixture exports belong only to this test subshell.
+test_shared_automatic_continuations() (
+  local dir="$TMP_ROOT/shared-continuations" out rc=0 node count now
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  mkdir -p "$dir/config" "$dir/data" "$dir/tools"
+  printf 'backend = "markdown"\n[markdown]\npath = "data/backlog.md"\n' > "$dir/.tasks.toml"
+  printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  cp "$dir/data/backlog.md" "$dir/empty"
+  tasks-axi add review 'Review the installed result' --kind primary --file "$dir/data/backlog.md" >/dev/null || fail 'primary task setup'
+  cp "$dir/data/backlog.md" "$dir/ready"
+  export FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0
+  node=$(command -v node) || fail "Node required by the canonical reader"
+  # The counts below measure the board projection; parsed text kept on disk
+  # between processes would hide its invalidation.
+  export FM_FIXTURE_NODE="$node" FM_FIXTURE_READER_CALLS="$dir/parser.calls" FM_CANONICAL_CACHE=0
+  cat > "$dir/tools/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = --input-type=module ]; then printf 'parse\n' >> "$FM_FIXTURE_READER_CALLS"; fi
+exec "$FM_FIXTURE_NODE" "$@"
+SH
+  chmod +x "$dir/tools/node"
+  export PATH="$dir/tools:$PATH"
+  ln -sf "$BASH" "$dir/codex"
+
+  native_stop() {
+    # shellcheck disable=SC2016 # The isolated harness owns these expansions.
+    "$dir/codex" -c '
+      printf "%s\n" "$$" > "$FM_STATE_OVERRIDE/.lock"
+      cd "$FM_HOME" || exit 1
+      printf "%s\n" "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":$1}" |
+        bash bin/fm-codex-stop-autoarm.sh --guard
+    ' _ "$1"
+  }
+  refresh_continuations() (
+    # shellcheck source=/dev/null # The watcher is linted separately.
+    . "$dir/bin/fm-watch.sh"
+    ready_work_tick rearm
+  )
+  refresh_continuations > "$dir/watcher.out" 2>&1 || fail "watcher read failed: $(cat "$dir/watcher.out")"
+  [ -s "$dir/state/.primary-backlog-next" ] || fail 'watcher did not publish its duty'
+  count=$(wc -l < "$FM_FIXTURE_READER_CALLS")
+  native_stop false > "$dir/stop.out" 2>&1 || rc=$?
+  [ "$rc" = 2 ] || fail "Stop lost its eligible duty: $(cat "$dir/stop.out")"
+  assert_grep 'Primary-owned work remains eligible: review' "$dir/stop.out" 'Stop requires the eligible duty'
+  [ "$(wc -l < "$FM_FIXTURE_READER_CALLS")" -eq "$count" ] || fail 'Stop queried the canonical board again'
+  out=$(native_stop true 2>&1) || fail "follow-up Stop repeated the block: $out"
+  [ "$(grep -Fc 'primary-work:continue:review' "$dir/state/.wake-queue")" = 1 ] ||
+    fail 'the continuation did not preserve exactly one wake'
+
+  printf 'backend=herdr\nkind=ship\nwindow=fixture:w1:p2\nspawn_gen=worker\n' > "$dir/state/worker.meta"
+  bash "$dir/bin/fm-tasks-axi.sh" work continuations --poll >/dev/null || fail 'cannot refresh the board projection'
+  count=$(wc -l < "$FM_FIXTURE_READER_CALLS")
+  out=$(python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900) || fail 'cannot read the worker census'
+  assert_contains "$out" 'missing observation' 'a cached backlog hid a missing observation'
+  now=$(date +%s)
+  mkdir -p "$dir/state/worker-inventory"
+  printf '%s\tworker\tfixture:w1:p2\tpresent\tworking\tterm-one\n' "$now" > "$dir/state/worker-inventory/worker"
+  out=$(python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900) || fail 'cannot refresh the worker census'
+  [ -z "$out" ] || fail "the census reused its old gap: $out"
+  [ "$(wc -l < "$FM_FIXTURE_READER_CALLS")" -eq "$count" ] || fail 'the worker census rebuilt a matching canonical board'
+  rm -f -- "$dir/state/worker.meta"
+
+  printf '1\nPause this task\n' > "$dir/state/.pause-general"
+  out=$(native_stop false 2>&1) || fail "a newly paused duty held Stop: $out"
+  rm -f -- "$dir/state/.pause-general"
+  count=$(wc -l < "$FM_FIXTURE_READER_CALLS")
+  cp "$dir/empty" "$dir/data/backlog.md"
+  rc=0; out=$(native_stop false 2>&1) || rc=$?
+  [ "$rc" = 2 ] || fail "Stop accepted a stale projection without supervision: $out"
+  assert_not_contains "$out" 'Primary-owned work remains eligible' 'Stop must not repeat a removed task'
+  [ "$(wc -l < "$FM_FIXTURE_READER_CALLS")" -eq "$count" ] || fail 'Stop refreshed the board itself'
+  refresh_continuations || fail 'watcher did not publish the empty queue'
+  out=$(native_stop false 2>&1) || fail "Stop held after a verified empty queue: $out"
+  cp "$dir/ready" "$dir/data/backlog.md"
+  refresh_continuations || fail 'watcher did not publish the recovered duty'
+  rc=0; out=$(native_stop false 2>&1) || rc=$?
+  [ "$rc" = 2 ] || fail "Stop reused an empty verdict after work became eligible: $out"
+  local fresh warm
+  fresh=$(bash "$dir/bin/fm-tasks-axi.sh" work continuations) || fail 'canonical continuation failed'
+  count=$(wc -l < "$FM_FIXTURE_READER_CALLS")
+  warm=$(bash "$dir/bin/fm-tasks-axi.sh" work continuations --poll) || fail 'cached continuation failed'
+  [ "$warm" = "$fresh" ] || fail 'reused continuation lost the dispatch revision or changed the work order'
+  [ "$(wc -l < "$FM_FIXTURE_READER_CALLS")" -eq "$count" ] || fail 'warm continuation rebuilt the canonical view'
+
+  cat > "$dir/data/backlog.md" <<'MD'
+# Backlog
+
+## In flight
+
+## Queued
+
+- [ ] old - Verify the current plan (kind: ship) (created: 2020-01-01)
+
+## Done
+MD
+  fresh=$(bash "$dir/bin/fm-tasks-axi.sh" work continuations --poll) || fail 'continuation with plan review failed'
+  jq -e '.alignment_review.old.review_due and (.tasks | length == 0)' <<< "$fresh" >/dev/null ||
+    fail 'old task did not wait for plan review'
+  count=$(wc -l < "$FM_FIXTURE_READER_CALLS")
+  warm=$(bash "$dir/bin/fm-tasks-axi.sh" work continuations --poll) || fail 'cached plan review failed'
+  [ "$warm" = "$fresh" ] || fail 'reused continuation lost the plan review'
+  [ "$(wc -l < "$FM_FIXTURE_READER_CALLS")" -eq "$count" ] || fail 'warm plan review rebuilt the canonical view'
+
+  mv "$dir/data/backlog.md" "$dir/missing"
+  rc=0; out=$(native_stop false 2>&1) || rc=$?
+  [ "$rc" = 2 ] || fail "Stop accepted an unreadable backlog: $out"
+  assert_contains "$out" 'The watcher has no current continuation view' 'failed source does not reuse the cached answer'
+  pass 'watcher and Stop share one successful projection and recheck changed or missing inputs'
+)
+
+test_primary_owned_work_continues_on_both_harnesses() (
+  local dir="$TMP_ROOT/primary-backlog" harness output rc gaps now scoped
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  mkdir -p "$dir/config" "$dir/data"
+  printf 'backend = "markdown"\n[markdown]\npath = "data/backlog.md"\n' > "$dir/.tasks.toml"
+  printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  tasks-axi add review 'Review the installed result' --kind primary --file "$dir/data/backlog.md" >/dev/null || fail 'primary task setup'
+  native_stop() {
+    local harness=$1
+    # shellcheck disable=SC2016 # Run below the fixture lock owner at the installed adapter entrypoint.
+    FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0 \
+      "$dir/$harness" -c '
+        printf "%s\n" "$$" > "$FM_STATE_OVERRIDE/.lock"
+        cd "$FM_ROOT_OVERRIDE" || exit 1
+        . bin/fm-watch.sh
+        if [ "${2:-}" = observe ]; then
+          plan=$(bash bin/fm-tasks-axi.sh work continuations) || exit 1
+          fm_primary_backlog_tick "$plan" || exit 1
+        fi
+        case "$1" in
+          claude) adapter=(bin/fm-turnend-guard.sh --claude) ;;
+          codex) adapter=(bin/fm-codex-stop-autoarm.sh --guard) ;;
+        esac
+        printf "%s\n" "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":${3:-false}}" | bash "${adapter[@]}"
+      ' _ "$harness" "${2:-}" "${3:-false}"
+  }
+  inventory() {
+    FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900
+  }
+  for harness in codex claude; do
+    ln -sf "$BASH" "$dir/$harness"
+    rc=0
+    output=$(native_stop "$harness" 2>&1) || rc=$?
+    [ "$rc" = 2 ] || fail "$harness accepted a cold Stop without supervision: $output"
+    assert_contains "$output" 'The watcher has no current continuation view' 'the producer must recover'
+  done
+  rc=0
+  output=$(native_stop codex observe 2>&1) || rc=$?
+  [ "$rc" = 2 ] && [ -s "$dir/state/.primary-backlog-next" ] || fail 'watcher failed to preserve the primary duty'
+  mv "$dir/bin/fm-tasks-axi.sh" "$dir/bin/fm-tasks-axi.original"
+  for harness in codex claude; do
+    rc=0
+    output=$(native_stop "$harness" 2>&1) || rc=$?
+    [ "$rc" = 2 ] || fail "$harness lost the current primary duty: $output"
+    assert_contains "$output" 'Primary-owned work remains eligible: review' "$harness used the published duty"
+    output=$(native_stop "$harness" '' true 2>&1) || :
+    assert_not_contains "$output" 'Primary-owned work remains eligible' "$harness repeated the first Stop"
+  done
+  [ "$(grep -Fc 'primary-work:continue:review' "$dir/state/.wake-queue")" = 1 ] ||
+    fail 'the two adapters queued separate copies of the same duty'
+  mv "$dir/bin/fm-tasks-axi.original" "$dir/bin/fm-tasks-axi.sh"
+  printf '1\nPause this task\n' > "$dir/state/.pause-general"
+  FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+    bash -c '. "$FM_ROOT_OVERRIDE/bin/fm-watch.sh"; fm_primary_backlog_tick "$(bash "$SCRIPT_DIR/fm-tasks-axi.sh" work continuations)"' || fail 'could not recheck the paused task'
+  [ ! -e "$dir/state/.primary-backlog-next" ] || fail 'paused work kept the primary running'
+  printf 'backend=herdr\nkind=ship\nwindow=lab:w1:p2\nspawn_gen=example\n' > "$dir/state/example.meta"
+  gaps=$(inventory) || fail 'worker inventory read'
+  assert_contains "$gaps" 'missing observation' 'unreviewed worker omitted'
+  # A running worker pass samples a fresh launch itself; the turn is not held for it.
+  touch "$dir/state/.watch-worker-completion.cursor"
+  gaps=$(FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900 --defer-to-pass) ||
+    fail 'deferred worker inventory read'
+  assert_not_contains "$gaps" 'example' 'a fresh launch the running pass will sample held the turn'
+  assert_contains "$(inventory)" 'missing observation' 'deferral changed the plain inventory'
+  touch -t 202001010000 "$dir/state/example.meta"
+  gaps=$(FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900 --defer-to-pass) ||
+    fail 'deferred worker inventory read'
+  assert_contains "$gaps" 'missing observation' 'a launch the pass keeps skipping was deferred'
+  touch "$dir/state/example.meta"
+  touch -t 202001010000 "$dir/state/.watch-worker-completion.cursor"
+  gaps=$(FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900 --defer-to-pass) ||
+    fail 'deferred worker inventory read'
+  assert_contains "$gaps" 'missing observation' 'a stalled pass was trusted to sample the launch'
+  rm -f "$dir/state/.watch-worker-completion.cursor"
+  for harness in codex claude; do
+    rc=0
+    output=$(native_stop "$harness" 2>&1) || rc=$?
+    [ "$rc" = 2 ] || fail "$harness stopped with an unreviewed worker: $output"
+    assert_contains "$output" 'example' "$harness requires the missing worker observation"
+  done
+  mkdir -p "$dir/state/worker-inventory"
+  now=$(date +%s)
+  printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
+  [ -z "$(inventory)" ] || fail 'fresh pane observation was refused'
+  printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$((now - 1000))" > "$dir/state/worker-inventory/example"
+  assert_contains "$(inventory)" 'observation expired' 'an old sample without a running worker pass'
+  : > "$dir/state/.watch-worker-completion.cursor"
+  [ -z "$(inventory)" ] || fail 'a sample the advancing worker pass had not reached yet blocked the turn'
+  printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$((now - 2800))" > "$dir/state/worker-inventory/example"
+  assert_contains "$(inventory)" 'observation expired' 'a sample the worker pass keeps skipping'
+  rm -f -- "$dir/state/.watch-worker-completion.cursor"
+  printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
+  printf '# Backlog\n\n## In flight\n\n- [ ] example - Preserved worker (kind: ship) (hold: Waiting on input) (hold-kind: parked)\n\n## Queued\n\n## Done\n' \
+    > "$dir/data/backlog.md"
+  mkdir -p "$dir/fake-herdr"
+  cat > "$dir/fake-herdr/herdr" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' call >> "$FM_PANE_CALLS"
+cat "$FM_PANE_LIST"
+SH
+  chmod +x "$dir/fake-herdr/herdr"
+  export FM_BACKEND_HERDR_BIN="$dir/fake-herdr/herdr" FM_BACKEND_HERDR_CLIENT_SESSION=lab
+  export FM_PANE_CALLS="$dir/pane-calls" FM_PANE_LIST="$dir/pane-list"
+  printf '%s\n' '{"result":{"panes":[{"pane_id":"w1:p2"}]}}' > "$FM_PANE_LIST"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'still has a pane' 'parked disposition without a receipt hid a live endpoint'
+  printf 'window=lab:w1:p2\nspawn_gen=example\npark_phase=parked\n' > "$dir/state/example.parked"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'still has a pane' 'parking metadata hid a live endpoint'
+  printf 'backend=herdr\nkind=ship\nwindow=lab:w1:p3\nspawn_gen=other\n' > "$dir/state/other.meta"
+  printf 'window=lab:w1:p3\nspawn_gen=other\npark_phase=parked\n' > "$dir/state/other.parked"
+  printf '%s\tother\tlab:w1:p3\tpresent\tworking\tterm-two\n' "$now" > "$dir/state/worker-inventory/other"
+  : > "$FM_PANE_CALLS"
+  gaps=$(inventory)
+  [ "$(wc -l < "$FM_PANE_CALLS")" -eq 1 ] || fail 'parked workers in one session did not share a pane list'
+  rm -f -- "$dir/state/other.meta" "$dir/state/other.parked" "$dir/state/worker-inventory/other"
+  printf '%s\texample\tlab:w1:p2\tdead\tresolved\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'lacks preservation evidence' 'absence with no preserved work passed the census'
+  mkdir -p "$dir/data/example"
+  printf 'Resume from the preserved copy.\n' > "$dir/data/example/park-note.md"
+  [ -z "$(inventory)" ] || fail 'confirmed parked worker not recognized'
+  printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
+  printf '%s\n' '{"result":{"panes":[]}}' > "$FM_PANE_LIST"
+  [ -z "$(inventory)" ] || fail 'stale present observation blocked an absent parked pane'
+  printf '%s\n' '{"error":"unavailable"}' > "$FM_PANE_LIST"
+  assert_contains "$(inventory)" 'current pane state unavailable' 'unreadable live inventory was accepted'
+  printf '%s\n' '{"result":{"panes":[{"pane_id":"w1:p2"}]}}' > "$FM_PANE_LIST"
+  printf '%s\texample\tlab:w1:p2\tdead\tresolved\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
+  printf '%s\texample\tlab:w1:p2\tdead\tresolved\t-\n' "$now" > "$dir/state/worker-inventory/example"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'no verified terminal' 'absence with no terminal identity passed the census'
+  # A park with no terminal identity is proven by its own process scope instead:
+  # accepted once no process carries it, refused while one still does.
+  printf 'process_scope=%s/example:example\n' "$(cd "$dir/state" && pwd -P)" >> "$dir/state/example.meta"
+  [ -z "$(inventory)" ] || fail 'a parked worker with no process left was refused for its missing terminal'
+  FM_WORKER_PROCESS_SCOPE="$(cd "$dir/state" && pwd -P)/example:example" sleep 30 &
+  scoped=$!
+  gaps=$(inventory)
+  kill "$scoped" 2>/dev/null; wait "$scoped" 2>/dev/null || :
+  assert_contains "$gaps" 'no verified terminal' 'a parked worker with a live scoped process passed without a terminal'
+  printf 'process_scope=%s/other:example\n' "$(cd "$dir/state" && pwd -P)" >> "$dir/state/example.meta"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'no verified terminal' 'a scope naming another task proved the park'
+  sed -i.bak '/^process_scope=/d' "$dir/state/example.meta" && rm -f "$dir/state/example.meta.bak"
+  # The watcher samples a recorded pane's absence even after the worker's
+  # worktree was returned: only a present pane needs one to compare. The real
+  # watcher and adapter run; only Herdr's answer is stubbed.
+  printf 'worktree=%s\n' "$dir/returned-worktree" >> "$dir/state/example.meta"
+  # shellcheck disable=SC2030,SC2031,SC2034,SC2329 # Its own subshell; the watcher calls the stubs.
+  output=$(
+    export FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" \
+      FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0
+    # shellcheck source=/dev/null
+    . "$dir/bin/fm-watch.sh"
+    fm_backend_source herdr || exit 1
+    fm_backend_source() { return 0; }
+    fm_backend_validate_task_endpoint() { FM_BACKEND_VALIDATED_TARGET=lab:w1:p2; }
+    fm_backend_herdr_server_running_state() { echo running; }
+    fm_backend_herdr_cli() { printf '%s\n' '{"error":{"code":"pane_not_found"}}'; return 1; }
+    worker_completion_owner_current() { return 0; }
+    worker_review_herdr_pane example "$dir/state/example.meta" example resolved || exit 1
+    cut -f4 "$dir/state/worker-inventory/example"
+    # A present pane cannot be vouched for without the worktree, even one that
+    # reports no directory of its own. A parked pane this generation already
+    # saw gone is carried forward without asking Herdr, so drop that sample.
+    rm -f -- "$dir/state/worker-inventory/example"
+    fm_backend_herdr_cli() { printf '%s\n' '{"result":{"pane":{"pane_id":"w1:p2","foreground_cwd":"","terminal_id":"term-x"}}}'; }
+    worker_review_herdr_pane example "$dir/state/example.meta" example resolved || exit 1
+    cut -f4 "$dir/state/worker-inventory/example"
+  )
+  [ "$output" = "dead"$'\n'"unknown" ] || fail "a returned worktree hid the pane's absence or vouched for a present pane: $output"
+  sed -i.bak '/^worktree=/d' "$dir/state/example.meta" && rm -f "$dir/state/example.meta.bak"
+  printf '%s\texample\tlab:w1:p2\tdead\tresolved\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
+  printf '# Backlog\n\n## In flight\n\n- [ ] parent-review - Primary action (kind: primary) (hold: Waiting) (hold-kind: parked)\n\n## Queued\n\n## Done\n' \
+    > "$dir/data/backlog.md"
+  [ -z "$(inventory)" ] || fail 'a primary-only row was mistaken for a worker'
+  printf '%s\told\tlab:w1:p2\tdead\tresolved\n' "$now" > "$dir/state/worker-inventory/example"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'launch changed' 'stale generation accepted'
+  printf '%s\texample\tlab:w1:p2\treused\tworking\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'pane terminal changed' 'a reused panel passed the census'
+  printf 'endpoint_task_id=someone-else\n' >> "$dir/state/example.meta"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'different task' 'a foreign binding passed the census'
+  printf 'backend=herdr\nkind=ship\nwindow=lab:w1:p2\n' > "$dir/state/example.meta"
+  printf '%s\t\tlab:w1:p2\tpresent\tworking\n' "$now" > "$dir/state/worker-inventory/example"
+  gaps=$(inventory)
+  assert_contains "$gaps" 'missing launch generation' 'empty generations verified a worker'
+  pass 'normal Stop revalidates primary duties on Codex and Claude and clears a held duty'
+)
+
+# Free lanes with unbriefed queued work hold the primary's Stop once the
+# watcher's duty has stood its grace, and hand off at the continuation limit.
+test_free_lanes_without_briefs_hold_the_primary_stop() (
+  local dir out rc now
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/fm-ready-stop.XXXXXX")
+  mkdir -p "$dir/state" "$dir/config"
+  stop() {  # <continued>
+    # shellcheck disable=SC2016 # Expanded by the inner shell.
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0 bash -c '
+      . "$1/bin/fm-watch.sh"
+      fm_primary_backlog_stop "$2"
+    ' _ "$ROOT" "$1" 2>&1
+  }
+  rc=0; out=$(stop 0) || rc=$?
+  [ "$rc" = 0 ] && [ -z "$out" ] || fail "Stop held with no ready-dispatch duty: rc=$rc $out"
+  now=$(date +%s)
+  printf '%s\n%s\nfree-lanes\n' "$((now - 120))" "$((now - 120))" > "$dir/state/.obligation-ready-dispatch"
+  rc=0; out=$(stop 0) || rc=$?
+  [ "$rc" = 0 ] || fail "a fresh ready-dispatch duty held Stop before its grace: $out"
+  printf '%s\n%s\nfree-lanes\n' "$((now - 900))" "$((now - 900))" > "$dir/state/.obligation-ready-dispatch"
+  rc=0; out=$(stop 0) || rc=$?
+  [ "$rc" = 2 ] || fail "lanes left free for 15 min did not hold Stop: rc=$rc $out"
+  assert_contains "$out" 'Lanes are free and queued work has waited 15 min for a brief' 'Stop reason names the wait'
+  rc=0; out=$(stop 1) || rc=$?
+  [ "$rc" = 0 ] || fail "the continuation limit held Stop again: $out"
+  grep -Fq 'primary-work:continue:ready-dispatch' "$dir/state/.wake-queue" \
+    || fail 'the ready-dispatch duty was lost at the continuation limit'
+  # The overdue brief outranks the primary's own eligible work, which still
+  # holds Stop by itself once the lanes are briefed.
+  own_stop() {
+    # shellcheck disable=SC2016 # Expanded by the inner shell.
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0 bash -c '
+      . "$1/bin/fm-watch.sh"
+      fm_primary_continuations_read() { FM_PRIMARY_CONTINUATION=own-task; }
+      fm_primary_backlog_stop 0
+    ' _ "$ROOT" 2>&1
+  }
+  printf '%s\n' own-task > "$dir/state/.primary-backlog-next"
+  rc=0; out=$(own_stop) || rc=$?
+  [ "$rc" = 2 ] || fail "an overdue brief beside the primary's own work did not hold Stop: rc=$rc $out"
+  assert_contains "$out" 'Lanes are free and queued work has waited 15 min for a brief' 'the overdue brief comes first'
+  rm -f -- "$dir/state/.obligation-ready-dispatch"
+  rc=0; out=$(own_stop) || rc=$?
+  [ "$rc" = 2 ] || fail "the primary's own work stopped holding Stop: rc=$rc $out"
+  assert_contains "$out" 'Primary-owned work remains eligible: own-task' 'own work holds Stop once lanes are briefed'
+  rm -rf "$dir"
+  pass 'free lanes with unbriefed queued work hold the primary Stop past its grace, ahead of its own work'
+)
+
+# Many old tasks due for plan review go to one batch scout, not to the
+# primary one at a time; a few stay with the primary.
+test_many_plan_reviews_are_delegated_to_one_scout() (
+  local dir="$TMP_ROOT/plan-review-batch" many few
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  mkdir -p "$dir/config" "$dir/data"
+  many='{"alignment_review":{"a":{"review_due":true},"b":{"review_due":true},"c":{"review_due":true},"d":{"review_due":true},"e":{"review_due":false}}}'
+  few='{"alignment_review":{"a":{"review_due":true},"b":{"review_due":true}}}'
+  tick() {
+    FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" \
+      FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0 \
+      bash -c '. "$FM_ROOT_OVERRIDE/bin/fm-watch.sh"; fm_primary_plan_review_tick "$1"' _ "$1"
+  }
+  # An obligation surfaces its reason at its deadline: seed one already due.
+  due() { local old=$(( $(date +%s) - 1000 )); printf '%s\n%s\n%s\n%s\n' "$old" "$old" "$1" "$((old + 1))" > "$dir/state/.obligation-plan-alignment"; }
+  rm -f "$dir/state/.obligation-plan-alignment"
+  tick "$many" 2> "$dir/tick.err" || fail 'review tick that opens the obligation'
+  [ ! -s "$dir/tick.err" ] || fail "opening the obligation wrote to stderr: $(cat "$dir/tick.err")"
+  due due-reviews
+  tick "$many" 2> "$dir/tick.err" || fail 'review tick with four due tasks'
+  [ ! -s "$dir/tick.err" ] || fail "the review tick wrote to stderr: $(cat "$dir/tick.err")"
+  [ "$(sed -n 3p "$dir/state/.obligation-plan-alignment")" = due-reviews ] ||
+    fail "the obligation changed its identity: $(cat "$dir/state/.obligation-plan-alignment")"
+  # The per-task obligation sweep keeps it: no task record matches its key.
+  # shellcheck disable=SC2016 # the child shell expands FM_ROOT_OVERRIDE.
+  FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" \
+    FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0 \
+    bash -c '. "$FM_ROOT_OVERRIDE/bin/fm-watch.sh"; obligation_status_tick' >/dev/null 2>&1 || :
+  [ -f "$dir/state/.obligation-plan-alignment" ] || fail 'the per-task obligation sweep deleted the plan alignment obligation'
+  # With no live primary the watcher absorbs the wake into its triage log.
+  notices() { cat "$dir/state/.wake-queue" "$dir/state/.watch-triage.log" 2>/dev/null; }
+  notices | grep -F '4 tasks older than seven days' | grep -F 'dispatch one scout' | grep -F 'need no captain or parent authorization' >/dev/null ||
+    fail "four due reviews were not delegated to one scout: $(notices)"
+  # Reviewing a task shrinks the list but keeps the opened deadline.
+  rm -f "$dir/state/.wake-queue" "$dir/state/.watch-triage.log"
+  due due-reviews
+  opened=$(sed -n 1p "$dir/state/.obligation-plan-alignment")
+  tick '{"alignment_review":{"a":{"review_due":true},"b":{"review_due":true},"c":{"review_due":true}}}' || fail 'review tick after one review'
+  [ "$(sed -n 1p "$dir/state/.obligation-plan-alignment")" = "$opened" ] || fail 'one review restarted the obligation deadline'
+  notices | grep -F '3 tasks older than seven days' >/dev/null || fail "the shrunken list did not remind the primary: $(notices)"
+  # A newly due task keeps the deadline too.
+  tick '{"alignment_review":{"a":{"review_due":true},"z":{"review_due":true}}}' || fail 'review tick with a new task'
+  [ "$(sed -n 1p "$dir/state/.obligation-plan-alignment")" = "$opened" ] || fail 'a newly due task restarted the deadline'
+  rm -f "$dir/state/.obligation-plan-alignment" "$dir/state/.wake-queue" "$dir/state/.watch-triage.log"
+  due due-reviews
+  tick "$few" || fail 'review tick with two due tasks'
+  notices | grep -F '2 tasks older than seven days' >/dev/null || fail 'two due reviews were not announced'
+  ! notices | grep -F 'dispatch one scout' >/dev/null || fail 'two due reviews were sent to a scout'
+  rm -rf "$dir"
+  pass 'more than three plan reviews go to one batch scout; a few stay with the primary'
+)
+
+# An undated external hold lasts one review window from when the watcher first
+# saw it, even if its reason is rewritten: the watcher then dates it today and
+# the task is ready again. A dated, linked, captain-held or blocked row, and a
+# started task whose worker is still live, are left alone; a reason that names
+# the captain goes to the primary instead.
+test_unchecked_external_holds_reach_the_primary() (
+  local dir="$TMP_ROOT/hold-review" seen now identity ready
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  mkdir -p "$dir/config" "$dir/data"
+  printf 'backend = "markdown"\n[markdown]\npath = "data/backlog.md"\n' > "$dir/.tasks.toml"
+  printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  b=$dir/data/backlog.md
+  for id in open dated linked captain behind first deferred; do
+    tasks-axi add "$id" "Check $id, after the release" --kind ship --file "$b" >/dev/null || fail "add $id"
+  done
+  for id in parked gone live; do
+    tasks-axi add "$id" "Check $id, after the review" --kind ship --start --file "$b" >/dev/null || fail "add $id"
+    tasks-axi hold "$id" --kind external --reason 'Wait for the review' --file "$b" >/dev/null || fail "hold $id"
+  done
+  printf 'window=w:1\n' > "$dir/state/parked.meta"
+  printf 'window=w:1\npark_phase=stopping\npark_phase=parked\n' > "$dir/state/parked.parked"
+  printf 'window=w:2\n' > "$dir/state/live.meta"
+  tasks-axi block behind --by first --file "$b" >/dev/null || fail 'block'
+  tasks-axi hold open --kind external --reason 'Wait for the release, then measure an hour' --file "$b" >/dev/null || fail 'hold open'
+  tasks-axi hold dated --kind external --reason 'Wait for the release' --until 2999-01-01 --file "$b" >/dev/null || fail 'hold dated'
+  tasks-axi hold linked --kind external --reason 'Wait for the linked check' --file "$b" >/dev/null || fail 'hold linked'
+  tasks-axi hold captain --kind captain --reason 'Captain decides' --file "$b" >/dev/null || fail 'hold captain'
+  tasks-axi hold behind --kind external --reason 'Wait for first' --file "$b" >/dev/null || fail 'hold behind'
+  tasks-axi hold deferred --kind external --reason 'Later, until the captain orders it' --file "$b" >/dev/null || fail 'hold deferred'
+  printf '%s\n' '{"primary_waits": {"linked": {"hold": {"kind": "external", "reason": "Wait for the linked check"}, "action": "primary-wait-x"}}}' \
+    > "$dir/data/work-structure.json"
+  tick() {
+    # shellcheck disable=SC2016 # the child shell expands FM_ROOT_OVERRIDE.
+    FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" \
+      FM_CONFIG_OVERRIDE="$dir/config" FM_DIAGNOSTICS=0 "$@" \
+      bash -c '. "$FM_ROOT_OVERRIDE/bin/fm-watch.sh"; fm_primary_hold_review_tick'
+  }
+  # Released rows carry today's date, a gate already lifted.
+  released() {
+    local id today
+    today=$(date +%Y-%m-%d)
+    for id in behind deferred gone live open parked; do
+      tasks-axi show "$id" --file "$b" | grep -Eq "hold_until: \"?$today" && printf '%s ' "$id"
+    done
+    return 0
+  }
+  seen=$dir/state/.hold-review
+  tick env || fail 'first review'
+  [ "$(cut -f1,4 "$seen" | tail -n +2 | sort | tr '\t\n' ': ')" = 'behind:1 deferred:0 gone:0 open:0 parked:0 ' ] ||
+    fail "the review kept the wrong holds: $(cat "$seen")"
+  [ -z "$(released)" ] || fail "a hold first seen now was already released: $(released)"
+  # Rewriting a reason does not restart its clock.
+  tasks-axi hold open --kind external --reason 'Release seen at 10:00; measure until 11:00' --file "$b" >/dev/null || fail 'rewrite'
+  tick env FM_HOLD_REVIEW_POLL_SECS=0 || fail 'review after the rewrite'
+  # An hour later, without a relisting, the unchanged and rewritten holds are due.
+  now=$(date +%s)
+  awk -F '\t' -v OFS='\t' -v old=$((now - 3700)) 'NR > 1 { $3 = old } { print }' "$seen" > "$seen.new" && mv "$seen.new" "$seen"
+  tick env FM_HOLD_RELEASE_BATCH=2 || fail 'first due review'
+  [ "$(released | wc -w | tr -d ' ')" = 2 ] || fail "the first pass did not release exactly two holds: $(released)"
+  tick env || fail 'second due review'
+  [ "$(released)" = 'gone open parked ' ] || fail "the due holds were not all released: $(released)"
+  tasks-axi ready --file "$b" | grep -q '^  open,' || fail 'the released queued task is not ready'
+  tasks-axi show open --file "$b" | grep -F 'Release seen at 10:00; measure until 11:00' >/dev/null ||
+    fail 'the released hold lost the reason its worker should check'
+  identity=$(sed -n 3p "$dir/state/.obligation-hold-review" 2>/dev/null)
+  [ "$identity" = ' deferred' ] || fail "the primary got '$identity', not the hold naming the captain"
+  tick env FM_HOLD_REVIEW_POLL_SECS=0 || fail 'review after the release'
+  [ "$(tail -n +2 "$seen" | cut -f1 | LC_ALL=C sort | tr '\n' ' ')" = 'behind deferred ' ] ||
+    fail "released holds stayed under review: $(cat "$seen")"
+  rm -rf "$dir"
+  pass 'undated external holds are released an hour after they are first seen'
+)
+
+if [ "${FM_TEST_ONLY:-}" = test_unchecked_external_holds_reach_the_primary ]; then
+  test_unchecked_external_holds_reach_the_primary
+  exit $?
+fi
+if [ "${FM_TEST_ONLY:-}" = test_many_plan_reviews_are_delegated_to_one_scout ]; then
+  test_many_plan_reviews_are_delegated_to_one_scout
+  exit $?
+fi
+if [ "${FM_TEST_ONLY:-}" = test_shared_automatic_continuations ] || [ "${FM_TEST_CONTINUATION_POLL_ONLY:-0}" = 1 ]; then
+  test_shared_automatic_continuations
+  exit $?
+fi
+if [ "${FM_TEST_ONLY:-}" = test_hook_runs_fast ]; then
+  test_hook_runs_fast
+  exit $?
+fi
+if [ "${FM_TEST_PRIMARY_BACKLOG_ONLY:-0}" = 1 ] || [ "${FM_TEST_ONLY:-}" = test_primary_owned_work_continues_on_both_harnesses ]; then
+  test_primary_owned_work_continues_on_both_harnesses
+  exit $?
+fi
+case "${FM_TEST_POST_INSTALL_STOP_ONLY:-0}" in
+  publication-cut|overlapping-installs) test_post_install_stop_continues_once "$FM_TEST_POST_INSTALL_STOP_ONLY"; exit $? ;;
+  1)
+    test_post_install_stop_continues_once publication-cut || exit $?
+    test_post_install_stop_continues_once overlapping-installs
+    exit $? ;;
+esac
+test_post_install_stop_continues_once publication-cut || exit $?
+test_post_install_stop_continues_once overlapping-installs || exit $?
+test_primary_owned_work_continues_on_both_harnesses || exit $?
+test_unchecked_external_holds_reach_the_primary || exit $?
+test_many_plan_reviews_are_delegated_to_one_scout || exit $?
+test_free_lanes_without_briefs_hold_the_primary_stop || exit $?
 test_predicate_healthy_no_inflight
 test_predicate_unhealthy_no_beacon
 test_predicate_uses_one_fleet_query || exit $?

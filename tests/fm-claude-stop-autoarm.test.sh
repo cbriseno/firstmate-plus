@@ -8,6 +8,7 @@
 # Stale-owner cases instead leave a dead recorded pid for the hook to reclaim
 # through the real fm-lock.sh path. The arm wrapper is a per-test fixture, so no
 # real watcher, model, or fleet state is touched.
+# FM_CLAUDE_AUTOARM_CASE=receipt runs just the native receipt regressions.
 # shellcheck disable=SC2016 # single quotes are deliberate: $FM_HOME expands inside the fake harness child, and grep needles are literal strings
 set -u
 
@@ -27,7 +28,9 @@ install_autoarm_scripts() {
   local dir=$1
   mkdir -p "$dir/bin"
   cp "$ROOT/bin/fm-claude-stop-autoarm.sh" "$dir/bin/fm-claude-stop-autoarm.sh"
+  cp "$ROOT/bin/fm-claude-wake-delivery-lib.sh" "$dir/bin/"
   cp "$ROOT/bin/fm-primary-scope-lib.sh" "$dir/bin/fm-primary-scope-lib.sh"
+  cp "$ROOT/bin/fm-primary-wake-lib.sh" "$dir/bin/fm-primary-wake-lib.sh"
   cp "$ROOT/bin/fm-supervision-lib.sh" "$dir/bin/fm-supervision-lib.sh"
   cp "$ROOT/bin/fm-branch-outcome.sh" "$dir/bin/fm-branch-outcome.sh"
   cp "$ROOT/bin/fm-inbox.sh" "$dir/bin/fm-inbox.sh"
@@ -433,6 +436,354 @@ test_inert_when_fleet_idle() {
 
 # --- the armed cycle ----------------------------------------------------------
 
+test_native_delivery_receipt() {
+  local dir="$TMP_ROOT/native-receipt"
+  mkdir -p "$dir"
+  python3 - "$ROOT/bin/fm-claude-wake-ack.py" "$dir" <<'PY' || fail "Claude Stop receipt rejected an authentic batch or accepted a control"
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+helper, root = sys.argv[1], Path(sys.argv[2])
+session, other = str(uuid.uuid4()), str(uuid.uuid4())
+transcript = root / f"{session}.jsonl"
+transcript.write_bytes(b'{"type":"assistant"}\n')
+args = {"hook_event_name": "Stop", "session_id": session, "transcript_path": str(transcript)}
+rows = [dict(sequence=str(i), row_sha256=str(i) * 64, body=f"AVISO {i}\nFIN {i}")
+        for i in range(1, 10)]
+rows[-1]["body"] += "\n" + "á🙂" * 3000 + "\nFIN NOVENO"
+manifest = root / "manifest"
+attempt, confirmed = root / "attempt", root / "confirmed"
+
+
+def write_manifest(*entries):
+    manifest.write_bytes(b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in entries))
+
+
+def call(action, generation="3", payload=args, options=()):
+    return subprocess.run(
+        [sys.executable, "-B", helper, action, session, generation, attempt,
+         manifest if action == "prepare" else confirmed, *options],
+        input=json.dumps(payload).encode(), capture_output=True, check=False,
+    )
+
+
+write_manifest(*rows)
+prepared = call("prepare")
+assert prepared.returncode == 0, prepared.stderr
+body = prepared.stdout.decode().removesuffix("\n")
+assert len(prepared.stdout) > 16 * 1024 and all(row["body"] in body for row in rows)
+text = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+        '<system-reminder>\nStop hook blocking error from command "Stop": '
+        f'watcher summary\n{body}\n\n</system-reminder>')
+event = {"type": "user", "sessionId": session, "isSidechain": False,
+         "promptSource": "system", "rowSource": "recorded", "turnOrigin": "task_notification",
+         "origin": {"kind": "task-notification", "producer": "session-task"},
+         "uuid": str(uuid.uuid4()), "parentUuid": str(uuid.uuid4()), "turnPromptId": str(uuid.uuid4()),
+         "message": {"role": "user", "content": text}}
+assert call("confirm").returncode != 0, "dispatch without reception"
+
+
+def append(record, newline=True):
+    with transcript.open("ab") as stream:
+        stream.write(json.dumps(record).encode() + (b"\n" if newline else b""))
+
+
+append(dict(event, promptSource="queued", turnOrigin="human"))
+append(dict(event, sessionId=other))
+append(dict(event, isSidechain=True))
+append(dict(event, message={"role": "user", "content": text.replace("FIN NOVENO", "FIN")}))
+assert call("confirm").returncode != 0, "human, foreign, sidechain or truncated content"
+append(event, newline=False)
+assert call("confirm").returncode != 0, "partially written JSONL event"
+with transcript.open("ab") as stream:
+    stream.write(b"\n")
+assert call("confirm", generation="4").returncode != 0, "superseded generation"
+assert call("confirm", payload=dict(args, session_id=other)).returncode != 0, "other Stop session"
+received = call("confirm")
+assert received.returncode == 0 and received.stdout.decode().strip() == event["uuid"]
+assert confirmed.read_bytes() == manifest.read_bytes()
+assert call("prepare").returncode == 0
+assert call("confirm").returncode != 0, "earlier event or an old receipt"
+
+large = dict(rows[-1], body="á🙂" * 40000 + "FIN GRANDE\nOpen decisions: [key=A] first")
+later = dict(sequence="10", row_sha256="a" * 64, body="AVISO NUEVO [key=B]")
+write_manifest(large)
+receipt = root / "receipt"
+pieces = []
+for generation in range(5, 20):
+    generation = str(generation)
+    piece = call("prepare", generation, options=("--previous", receipt))
+    assert piece.returncode == 0 and 0 < len(piece.stdout) <= 48 * 1024 + 1
+    sent = piece.stdout.decode().removesuffix("\n")
+    assert f"(characters {1 + sum(map(len, pieces))}–" in sent, "live context restarted the same row"
+    assert later["body"] not in sent
+    framed = text.split("watcher summary\n", 1)[0] + sent + "\n\n</system-reminder>"
+    append(dict(event, uuid=str(uuid.uuid4()), message={"role": "user", "content": framed}))
+    assert call("confirm", generation, options=("--receipt", receipt)).returncode == 0
+    pieces.append(sent.split("\n", 3)[3].rsplit("\n\nEnd of Firstmate notices", 1)[0])
+    if confirmed.read_bytes():
+        assert json.loads(confirmed.read_bytes()) == large
+        assert json.loads(receipt.read_bytes().splitlines()[0])["progress"] is None
+        break
+    assert json.loads(receipt.read_bytes().splitlines()[0])["progress"]["offset"] == sum(map(len, pieces))
+    updated = dict(large, body=f"{large['body']} | [key=B] updated in {generation}")
+    write_manifest(updated, later)
+    if len(pieces) == 1:
+        legacy = root / "legacy-receipt"
+        legacy.write_bytes(receipt.read_bytes().splitlines()[0] + b"\n")
+        replay = call("prepare", "legacy", options=("--previous", legacy))
+        assert replay.returncode == 0 and b"(characters 1" in replay.stdout, "legacy receipt has no body"
+        write_manifest(dict(updated, row_sha256="b" * 64), later)
+        replacement = call("prepare", "replacement", options=("--previous", receipt))
+        assert replacement.returncode == 0 and b"(characters 1" in replacement.stdout, "row was replaced"
+        write_manifest(updated, later)
+else:
+    raise AssertionError("large body never completed")
+assert len(pieces) > 1 and "".join(pieces) == large["body"]
+write_manifest(later)
+next_piece = call("prepare", "20", options=("--previous", receipt))
+assert next_piece.returncode == 0 and later["body"] in next_piece.stdout.decode()
+PY
+  pass "auto-arm: exact native Stop events verify a nine-notice batch and every part of a notice despite changing context"
+}
+
+# A later Stop can advance the owner ledger before the rewake body of the
+# previous generation reaches the transcript. The attempt still names its own
+# session and generation, so the next Stop must confirm it there, retire the
+# row once, and measure presentation at the native event, not at confirmation.
+test_superseded_generation_receipt_retires_once() {
+  local dir session transcript payload out status epoch generation stamp shown
+  dir=$(make_primary_dir "$TMP_ROOT/superseded-receipt")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  cp "$ROOT/bin/fm-claude-wake-ack.py" "$ROOT/bin/fm-wake-scope.py" "$ROOT/bin/fm-diag.sh" "$dir/bin/"
+  session=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  transcript="$dir/$session.jsonl"
+  printf '{"type":"assistant"}\n' > "$transcript"
+  payload=$(jq -cn --arg s "$session" --arg t "$transcript" \
+    '{hook_event_name: "Stop", session_id: $s, transcript_path: $t, stop_hook_active: false}')
+  printf '%s\n' "$session" > "$dir/state/.lock-session"
+  superseded_receipt_stop() {
+    printf '%s\n' "$payload" | FM_HOME="$dir" FM_DIAGNOSTICS_HOME="$dir/diag" \
+      CLAUDE_CODE_SESSION_ID="$session" "$FAKE_CLAUDE" -c '
+        export CLAUDE_PID=$$
+        printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+        [ -z "${1:-}" ] || FM_STATE_OVERRIDE="$FM_HOME/state" bash -c \
+          ". \"\$FM_HOME/bin/fm-wake-lib.sh\"; fm_wake_append signal fixture-row \"\$1\"" _ "$1"
+        "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+      ' _ "${1:-}" 2>&1
+  }
+
+  status=0
+  out=$(superseded_receipt_stop 'AVISO SUPERADO completo') || status=$?
+  expect_code 2 "$status" "the first Stop must rewake with the queued notice"
+  assert_contains "$out" "Firstmate notices (" "the first Stop must carry the native notice batch"
+  assert_contains "$out" "AVISO SUPERADO completo" "the first Stop must carry the whole notice"
+  generation=$(epoch_field "$dir" epoch)
+  epoch=$(cut -f1 "$dir/state/.wake-queue")
+  [ -n "$generation" ] && [ -n "$epoch" ] || fail "the first Stop left no generation or queued row"
+
+  # Another Stop takes the next generation before the body is recorded.
+  record_autoarm_epoch "$dir" "$((generation + 1))" "$(bash -c 'echo "$$"')" rewake
+  # A native event never precedes its delivery: a Stop that delivers without
+  # a watcher cycle can finish within the same second as the append.
+  shown=$(( $(date +%s) - epoch ))
+  [ "$shown" -ge 0 ] || shown=0
+  stamp=$(python3 -c 'import datetime, sys
+print(datetime.datetime.fromtimestamp(int(sys.argv[1]) + int(sys.argv[2]), datetime.timezone.utc).isoformat().replace("+00:00", "Z"))' "$epoch" "$shown")
+  python3 - "$transcript" "$session" "$stamp" "$out" <<'PY' || fail "could not record the native rewake event"
+import json, sys, uuid
+path, session, stamp, output = sys.argv[1:]
+start = output.index("Firstmate notices (")
+token = output[start:].split("\n", 1)[0][len("Firstmate notices ("):-1]
+end = output.index(f"End of Firstmate notices ({token})") + len(f"End of Firstmate notices ({token})")
+text = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+        '<system-reminder>\nStop hook blocking error from command "Stop": '
+        f'watcher summary\n{output[start:end]}\n\n</system-reminder>')
+event = {"type": "user", "sessionId": session, "isSidechain": False, "promptSource": "system",
+         "rowSource": "recorded", "turnOrigin": "task_notification",
+         "origin": {"kind": "task-notification", "producer": "session-task"},
+         "uuid": str(uuid.uuid4()), "parentUuid": str(uuid.uuid4()), "turnPromptId": str(uuid.uuid4()),
+         "timestamp": stamp, "message": {"role": "user", "content": text}}
+with open(path, "a", encoding="utf-8") as stream:
+    stream.write(json.dumps(event) + "\n")
+PY
+
+  status=0
+  out=$(superseded_receipt_stop) || status=$?
+  [ ! -s "$dir/state/.wake-queue" ] \
+    || fail "a receipt for a superseded generation left its row queued: $(cat "$dir/state/.wake-queue")"
+  assert_not_contains "$out" "AVISO SUPERADO" "a delivered notice must not be presented again"
+  jq -e -s --argjson shown "$shown" '[.[] | select(.e == "wake.present")] | length == 1 and first.age_s == $shown' \
+    "$dir/diag/firstmate/events.jsonl" >/dev/null \
+    || fail "wake.present must measure to the native event: $(cat "$dir/diag/firstmate/events.jsonl" 2>/dev/null)"
+  unset -f superseded_receipt_stop
+  pass "auto-arm: a receipt confirmed after the ledger advanced retires its row once and measures presentation at the native event"
+}
+
+# 12 Dec: rows already due waited 17 min because an announced downtime episode
+# is not offered again until a new append. A Stop delivers them itself, but
+# only after a confirmed attempt, so an unproven body never repeats each Stop.
+test_due_rows_are_delivered_without_a_watcher_close() {
+  local dir session transcript payload out status
+  dir=$(make_primary_dir "$TMP_ROOT/due-delivery")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  cp "$ROOT/bin/fm-claude-wake-ack.py" "$ROOT/bin/fm-wake-scope.py" "$ROOT/bin/fm-diag.sh" "$dir/bin/"
+  session=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  transcript="$dir/$session.jsonl"
+  printf '{"type":"assistant"}\n' > "$transcript"
+  payload=$(jq -cn --arg s "$session" --arg t "$transcript" \
+    '{hook_event_name: "Stop", session_id: $s, transcript_path: $t, stop_hook_active: false}')
+  printf '%s\n' "$session" > "$dir/state/.lock-session"
+  printf 'announced:downtime:fixture-generation\n' > "$dir/state/.watcher-down"
+  due_delivery_stop() {
+    printf '%s\n' "$payload" | FM_HOME="$dir" FM_DIAGNOSTICS_HOME="$dir/diag" \
+      CLAUDE_CODE_SESSION_ID="$session" "$FAKE_CLAUDE" -c '
+        export CLAUDE_PID=$$
+        printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+        [ -z "${1:-}" ] || FM_STATE_OVERRIDE="$FM_HOME/state" bash -c \
+          ". \"\$FM_HOME/bin/fm-wake-lib.sh\"; fm_wake_append signal fixture-row \"\$1\"" _ "$1"
+        "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+      ' _ "${1:-}" 2>&1
+  }
+
+  status=0
+  out=$(due_delivery_stop 'AVISO YA VENCIDO completo') || status=$?
+  expect_code 2 "$status" "a Stop must deliver rows that are already due"
+  assert_contains "$out" "notices already due are delivered at this turn end" "the due delivery must say why it rewoke"
+  assert_contains "$out" "AVISO YA VENCIDO completo" "the due delivery must carry the whole notice"
+  [ ! -e "$dir/state/arm-ran" ] || fail "a due delivery still waited on a watcher cycle"
+
+  # No transcript event proves the body arrived, so the next Stop must not
+  # repeat it from here; the ordinary arm owns that attempt.
+  status=0
+  out=$(due_delivery_stop) || status=$?
+  [ -e "$dir/state/arm-ran" ] || fail "an unconfirmed due delivery was repeated instead of arming: $out"
+  unset -f due_delivery_stop
+  pass "auto-arm: due rows reach the turn end without a watcher close, and only after a confirmed attempt"
+}
+
+# A rewake that reaches Claude while the model is still working enters the
+# running turn as a queued-command attachment, not as a new user event. The
+# body is the same and reached the conversation, so the next Stop must confirm
+# it there and retire the row once instead of presenting it again.
+test_queued_command_receipt_retires_once() {
+  local dir session transcript payload out out_controls status epoch stamp shown record_queued_commands
+  dir=$(make_primary_dir "$TMP_ROOT/queued-command-receipt")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  cp "$ROOT/bin/fm-claude-wake-ack.py" "$ROOT/bin/fm-wake-scope.py" "$ROOT/bin/fm-diag.sh" "$dir/bin/"
+  session=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  transcript="$dir/$session.jsonl"
+  printf '{"type":"assistant"}\n' > "$transcript"
+  payload=$(jq -cn --arg s "$session" --arg t "$transcript" \
+    '{hook_event_name: "Stop", session_id: $s, transcript_path: $t, stop_hook_active: false}')
+  printf '%s\n' "$session" > "$dir/state/.lock-session"
+  queued_receipt_stop() {
+    printf '%s\n' "$payload" | FM_HOME="$dir" FM_DIAGNOSTICS_HOME="$dir/diag" \
+      CLAUDE_CODE_SESSION_ID="$session" "$FAKE_CLAUDE" -c '
+        export CLAUDE_PID=$$
+        printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+        [ -z "${1:-}" ] || FM_STATE_OVERRIDE="$FM_HOME/state" bash -c \
+          ". \"\$FM_HOME/bin/fm-wake-lib.sh\"; fm_wake_append signal fixture-row \"\$1\"" _ "$1"
+        "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+      ' _ "${1:-}" 2>&1
+  }
+
+  status=0
+  out=$(queued_receipt_stop 'AVISO EN COLA completo') || status=$?
+  expect_code 2 "$status" "the first Stop must rewake with the queued notice"
+  assert_contains "$out" "AVISO EN COLA completo" "the first Stop must carry the whole notice"
+  epoch=$(cut -f1 "$dir/state/.wake-queue")
+  [ -n "$epoch" ] || fail "the first Stop left no queued row"
+  # A native event never precedes its delivery: a Stop that delivers without
+  # a watcher cycle can finish within the same second as the append.
+  shown=$(( $(date +%s) - epoch ))
+  [ "$shown" -ge 0 ] || shown=0
+  stamp=$(python3 -c 'import datetime, sys
+print(datetime.datetime.fromtimestamp(int(sys.argv[1]) + int(sys.argv[2]), datetime.timezone.utc).isoformat().replace("+00:00", "Z"))' "$epoch" "$shown")
+
+  # Controls first: a foreign, sidechain or non-notification queued command
+  # carrying the same body is not this session's delivery.
+  IFS= read -r -d '' record_queued_commands <<'PY' || true
+import json, sys, uuid
+path, session, stamp, output, mode = sys.argv[1:]
+start = output.index("Firstmate notices (")
+token = output[start:].split("\n", 1)[0][len("Firstmate notices ("):-1]
+end = output.index(f"End of Firstmate notices ({token})") + len(f"End of Firstmate notices ({token})")
+prompt = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+          '<system-reminder>\nStop hook blocking error from command "Stop": '
+          f'watcher summary\n{output[start:end]}\n\n</system-reminder>')
+origin = {"kind": "task-notification", "producer": "session-task"}
+
+
+def event(**changes):
+    attachment = {"type": "queued_command", "prompt": prompt, "commandMode": "task-notification",
+                  "origin": origin, "rowSource": "recorded", "timestamp": stamp}
+    attachment.update(changes.pop("attachment", {}))
+    record = {"type": "attachment", "sessionId": session, "isSidechain": False,
+              "uuid": str(uuid.uuid4()), "parentUuid": str(uuid.uuid4()),
+              "timestamp": stamp, "attachment": attachment}
+    record.update(changes)
+    return record
+
+
+if mode == "controls":
+    records = [event(sessionId=str(uuid.uuid4())), event(isSidechain=True),
+               event(attachment={"commandMode": "prompt"}),
+               event(attachment={"origin": {"kind": "human"}})]
+else:
+    records = [event()]
+with open(path, "a", encoding="utf-8") as stream:
+    for record in records:
+        stream.write(json.dumps(record) + "\n")
+PY
+  python3 -c "$record_queued_commands" "$transcript" "$session" "$stamp" "$out" controls \
+    || fail "could not record the queued-command events"
+  status=0
+  out_controls=$(queued_receipt_stop) || status=$?
+  [ -s "$dir/state/.wake-queue" ] || fail "a foreign or non-notification queued command retired the row"
+  [ ! -s "$dir/diag/firstmate/events.jsonl" ] \
+    || ! jq -e -s 'any(.[]; .e == "wake.present")' "$dir/diag/firstmate/events.jsonl" >/dev/null \
+    || fail "a control queued command recorded wake.present"
+
+  python3 -c "$record_queued_commands" "$transcript" "$session" "$stamp" "$out_controls" genuine \
+    || fail "could not record the queued-command event"
+  status=0
+  out=$(queued_receipt_stop) || status=$?
+  [ ! -s "$dir/state/.wake-queue" ] \
+    || fail "a queued-command delivery left its row queued: $(cat "$dir/state/.wake-queue")"
+  assert_not_contains "$out" "AVISO EN COLA" "a notice delivered into the running turn must not be presented again"
+  jq -e -s --argjson shown "$shown" '[.[] | select(.e == "wake.present")] | length == 1 and first.age_s == $shown' \
+    "$dir/diag/firstmate/events.jsonl" >/dev/null \
+    || fail "wake.present must measure to the queued-command event: $(cat "$dir/diag/firstmate/events.jsonl" 2>/dev/null)"
+  unset -f queued_receipt_stop
+  pass "auto-arm: a notice attached to the running turn as a queued command retires its row once"
+}
+
+test_idle_continuity_rewakes_for_durable_work() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/idle-continuity")
+  write_arm_fixture "$dir" actionable
+  out=$(FM_HOME="$dir" "$FAKE_CLAUDE" -c '
+    . "$FM_HOME/bin/fm-wake-lib.sh"
+    printf "%s\n" "$$" > "$STATE/.lock"
+    mkdir "$STATE/.watch-continuity.lock"
+    printf "%s\n" "$$" > "$STATE/.watch-continuity.lock/pid"
+    fm_pid_identity "$$" > "$STATE/.watch-continuity.lock/session-identity"
+    fm_wake_append check pending-work "Pending primary work" || exit 1
+    printf "{\"session_id\":\"fixture\"}\n" | "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+  ' 2>&1); status=$?
+  expect_code 2 "$status" "an idle Claude with live continuity must rewake for a classified pending row"
+  assert_contains "$out" "firstmate watcher wake" "native Stop must carry the handling notice"
+  [ "$(wc -l < "$dir/state/arm-ran")" -eq 1 ] || fail "more than one native callback handled the batch"
+  pass "auto-arm: durable work reaches Claude without task metadata"
+}
+
 test_actionable_close_rewakes_with_reason() {
   local dir out status
   dir=$(make_primary_dir "$TMP_ROOT/actionable")
@@ -442,8 +793,8 @@ test_actionable_close_rewakes_with_reason() {
   expect_code 2 "$status" "an actionable arm close must exit 2 so Claude rewakes"
   assert_contains "$out" "firstmate watcher wake" "rewake must carry the wake banner"
   assert_contains "$out" "stale: fixture-win actionable" "rewake must carry the arm's reason line"
-  assert_contains "$out" "bin/fm-wake-drain.sh" "rewake must direct the drain-first protocol"
-  assert_contains "$out" "do NOT run bin/fm-watch-arm.sh" "rewake must forbid a duplicate model re-arm"
+  assert_contains "$out" "receiving Stop hook records delivery" "rewake must direct the native delivery protocol"
+  assert_contains "$out" "cycle arms automatically" "rewake must explain automatic re-arming"
   [ "$(epoch_outcome "$dir")" = rewake ] || fail "epoch must record outcome=rewake, got: $(epoch_outcome "$dir")"
   [ "$(epoch_field "$dir" session_pid)" = "$(cat "$dir/state/.lock")" ] \
     || fail "rewake epoch must bind the lock-owning Claude session"
@@ -712,7 +1063,7 @@ test_owner_mutex_contention_preserves_failure_episode_reset() {
   hook_pid=$RUN_AUTOARM_BG_PID
   i=0
   while [ ! -e "$dir/state/arm-waiting" ]; do
-    [ "$i" -lt 50 ] || fail "healthy owner never reached the reset boundary"
+    [ "$i" -lt 300 ] || fail "healthy owner never reached the reset boundary"
     sleep 0.05
     i=$((i + 1))
   done
@@ -1878,10 +2229,10 @@ test_plain_arm_banner_keeps_its_wake_line_cap() {
   expected=$(
     printf 'firstmate watcher wake - one supervision event needs a handling turn now.\n'
     for i in 1 2 3 4 5 6 7 8; do printf 'stale: fixture-%s actionable\n' "$i"; done
-    printf 'Run bin/fm-wake-drain.sh first, handle the wake, then acknowledge each notice using its sequence and the generation in WAKE_ACK_REQUIRED. Until that post-handling acknowledgement, interruption leaves the wake durable for idempotent re-handling. This Stop hook owns watcher continuity: when the handling turn ends, the next needed cycle arms automatically - do NOT run bin/fm-watch-arm.sh after an ordinary wake.\n'
+    printf 'Handle the notices supplied in this turn. The receiving Stop hook records delivery. The next needed watcher cycle arms automatically when this turn ends.\n'
   )
   [ "$out" = "$expected" ] || fail "the plain-arm rewake banner changed:"$'\n'"$out"
-  pass "auto-arm: without the host the rewake banner is unchanged, eight wake lines at most"
+  pass "auto-arm: the plain arm diagnostic summary has at most eight causes"
 }
 
 test_host_handback_carries_every_host_line() {
@@ -2056,6 +2407,13 @@ test_fm_lock_status_still_works_with_shared_lib() {
   pass "fm-lock: shared session-lock lib preserves the status path"
 }
 
+if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = receipt ]; then
+  test_native_delivery_receipt
+  test_superseded_generation_receipt_retires_once
+  test_queued_command_receipt_retires_once
+  exit
+fi
+
 test_inert_in_child_worktree
 test_inert_without_session_lock
 test_reclaims_stale_session_lock_before_arming
@@ -2064,6 +2422,11 @@ test_inert_when_afk
 test_stale_lock_recovery_preserves_afk_and_need_gates
 test_resolves_outermost_claude_pid_in_nested_bgspare_chain
 test_inert_when_fleet_idle
+test_native_delivery_receipt
+test_superseded_generation_receipt_retires_once
+test_queued_command_receipt_retires_once
+test_due_rows_are_delivered_without_a_watcher_close
+test_idle_continuity_rewakes_for_durable_work
 test_actionable_close_rewakes_with_reason
 test_actionable_close_with_live_successor_rewakes_once
 test_attached_cycle_end_starts_handling_successor

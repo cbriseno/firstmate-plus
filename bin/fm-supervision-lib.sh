@@ -25,14 +25,16 @@ fm_sup_stat_mtime() {
 # Read the existing outcome/inbox owners without advancing either cursor.
 # Return 0 only with no pending primary obligation, 1 when one is present,
 # 2 when an owner read cannot be completed. Each read has a 10-second bound.
+# With FM_BRANCH_OUTCOME_TRY_LOCK=1, a contended outcome lock returns 75.
 fm_supervision_main_clear() {
-  local sup_home=$1 sup_state=$2 sup_bin=${BASH_SOURCE[0]%/*} outcomes inbox
+  local sup_home=$1 sup_state=$2 sup_bin=${BASH_SOURCE[0]%/*} outcomes inbox rc=0
   if ! command -v fm_run_timed >/dev/null 2>&1; then
     # shellcheck source=bin/fm-timeout-lib.sh
     . "$sup_bin/fm-timeout-lib.sh" || return 2
   fi
   outcomes=$(FM_HOME="$sup_home" FM_STATE_OVERRIDE="$sup_state" \
-    fm_run_timed 10 bash "$sup_bin/fm-branch-outcome.sh" present 2>/dev/null) || return 2
+    fm_run_timed 10 bash "$sup_bin/fm-branch-outcome.sh" present 2>/dev/null) || rc=$?
+  case "$rc" in 0) ;; 75) return 75 ;; *) return 2 ;; esac
   inbox=$(FM_HOME="$sup_home" FM_STATE_OVERRIDE="$sup_state" \
     fm_run_timed 10 bash "$sup_bin/fm-inbox.sh" receipts 2>/dev/null) || return 2
   printf '%s\n' "$outcomes" | jq -e -s 'all(.[]; .verdict == "routine")' >/dev/null 2>&1 || return 1

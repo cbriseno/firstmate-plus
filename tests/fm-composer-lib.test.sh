@@ -207,8 +207,9 @@ test_matrix_claude_named_session_titled_rule() {
   assert_screen "named claude idle on tmux" empty "$CAPS_TMUX" "$idle" 2 "$claude_idle"
   # A multiword session name renders the same way, at the same width.
   multi='────────────────── Andrew Chen ─'
+  # Bash 3.2 keeps quote characters around a quoted substitution's replacement.
   assert_screen "multiword named claude idle on herdr" empty "$CAPS_STYLED" \
-    "${idle/"$titled"/"$multi"}" '' "$claude_idle"
+    "transcript line"$'\n'"$multi"$'\n'"❯$NBSP"$'\n'"$rule"$'\n  ⏵⏵ auto mode on (shift+tab to cycle)' '' "$claude_idle"
   assert_screen "multiword named claude typed on herdr" pending "$CAPS_STYLED" \
     "transcript line"$'\n'"$multi"$'\n'"❯ fix the login bug"$'\n'"$rule" '' "$claude_idle"
   # Claude's prompt suggestion is dim ghost text, not input.
@@ -376,6 +377,29 @@ test_matrix_codex_dim_hint_row() {
   assert_screen "codex idle on cursorless" empty "$CAPS_STYLED_NOID" "$styled"
   assert_screen "codex idle on plain backends" unknown "$CAPS_PLAIN" "$plain"
   pass "matrix: codex's dim hint is empty when styling proves it, unknown (never pending) when it cannot"
+}
+
+test_codex_dim_prompt_requires_native_idle() {
+  # Codex CLI 0.177.3 on Herdr, with both the glyph and the hint dim.
+  local bg="${ESC}[48;2;65;69;76m" row head tail plain identity
+  head="${ESC}[0m${ESC}[1m${ESC}[2m${bg}›${ESC}[0m"
+  plain='Ask Codex to do anything'
+  tail=$'\n\n  model and context\n  window\n  ^c copy · enter copy & follow · esc clear'
+  row="${head}${ESC}[2m${bg} $plain          ${ESC}[0m"
+  identity=$'codex\tidle'
+  assert_screen "dim Codex hint needs a native identity" need-identity "$CAPS_STYLED" "$row$tail"
+  assert_screen "dim Codex hint, confirmed idle" empty "$CAPS_STYLED" "$row$tail" '' "$identity"
+  assert_screen "dim Codex hint, Herdr CRLF" empty "$CAPS_STYLED" "$row"$'\r'"$tail" '' "$identity"
+  assert_screen "dim Codex hint, absent identity" unknown "$CAPS_STYLED" "$row" '' probe-absent
+  assert_screen "dim Codex hint, no identity capability" unknown "$CAPS_STYLED_NOID" "$row" '' "$identity"
+  assert_screen "dim Codex hint, different harness" unknown "$CAPS_STYLED" "$row" '' $'claude\tidle'
+  assert_screen "dim Codex hint, active" unknown "$CAPS_STYLED" "$row" '' $'codex\tbusy'
+  assert_screen "dim Codex hint, unstyled" unknown "$CAPS_PLAIN" "› $plain" '' "$identity"
+  assert_screen "typed exact hint" pending "$CAPS_STYLED" "${head}${bg} $plain${ESC}[0m" '' "$identity"
+  assert_screen "bright trailing draft" pending "$CAPS_STYLED" "${row}draft" '' "$identity"
+  assert_screen "another dim sentence" unknown "$CAPS_STYLED" "${head}${ESC}[2m${bg} ask something else${ESC}[0m" '' "$identity"
+  assert_screen "continued draft" pending "$CAPS_STYLED" "$row"$'\n  more text' '' "$identity"
+  pass "a fully dim Codex hint requires the native idle evidence and preserves drafts"
 }
 
 test_matrix_muse_truecolor_glyph_survives_signal_loss() {
@@ -908,6 +932,7 @@ test_composer_footer_demotion_needs_a_proven_pair
 test_composer_footer_zone_is_shape_independent
 test_composer_footer_zone_refuses_rather_than_allows
 test_matrix_codex_dim_hint_row
+test_codex_dim_prompt_requires_native_idle
 test_matrix_muse_truecolor_glyph_survives_signal_loss
 test_matrix_cursor_reverse_video_placeholder_remnant
 test_matrix_cursor_fully_dim_placeholder
@@ -1001,7 +1026,8 @@ test_background_exit_picker_stays_pending_and_blocks_retry() {
   [ "$out" = pending ] || fail "a cursorless picker should stay pending, got '$out'"
   unset FM_COMPOSER_DIALOG_SINK
   rm -f "$sink"
-  FM_TEST_PICKER_SCREEN=$screen
+  # Claude Code 2.1.341 renders lowercase keys, while older releases capitalize them.
+  FM_TEST_PICKER_SCREEN=${screen%$'\n'*}$'\nenter to confirm · esc to cancel'
   FM_TEST_PICKER_ENTERS=$(mktemp)
   : > "$FM_TEST_PICKER_ENTERS"
   fm_composer_dialog_sink_prepare || fail "the dialog sink could not be prepared"
@@ -1016,6 +1042,24 @@ test_background_exit_picker_stays_pending_and_blocks_retry() {
   rm -f "$FM_TEST_PICKER_ENTERS"
   unset FM_TEST_PICKER_SCREEN FM_TEST_PICKER_ENTERS
   pass "the Claude background-task exit picker stays pending and receives no confirming Enter"
+}
+
+test_background_exit_picker_survives_viewport_variants() {
+  local screen
+  screen=$(exit_picker_screen)
+  screen=${screen/❯ 1./  1.}
+  screen=${screen/  2./❯ 2.}
+  [ "$(fm_composer_blocking_dialog "$screen")" = 'Claude background-task exit picker' ] \
+    || fail "the picker must remain recognised when its selection moves"
+  [ "$(fm_composer_blocking_dialog "${screen/❯ 2./  2.}")" = 'Claude background-task exit picker' ] \
+    || fail "the complete picker and footer must match without a visible selection"
+  screen=${screen%$'\n'*}
+  [ "$(fm_composer_blocking_dialog "$screen")" = 'Claude background-task exit picker' ] \
+    || fail "the full picker must remain recognised when the viewport clips its footer"
+  if fm_composer_blocking_dialog "$screen"$'\n❯ actual composer'; then
+    fail "the clipped-footer rule must not match above a composer"
+  fi
+  pass "the Claude background-task exit picker survives a changed selection and a clipped footer"
 }
 
 # The picker's own text, shown the way a worker pane shows it when it prints
@@ -1109,6 +1153,7 @@ test_quoted_exit_picker_text_is_not_a_dialog() {
 }
 
 test_background_exit_picker_stays_pending_and_blocks_retry
+test_background_exit_picker_survives_viewport_variants
 test_dialog_heading_and_footer_must_be_the_recorded_lines
 test_dialog_note_skips_the_match_when_no_sink_is_set
 test_quoted_exit_picker_text_is_not_a_dialog

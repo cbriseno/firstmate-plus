@@ -3,8 +3,9 @@
 # Usage: FM_HOME=/absolute/home bash bin/fm-supervisor-activity.sh [--json]
 #        FM_HOME=/absolute/home bash bin/fm-supervisor-activity.sh
 #          --state coordinating|waiting|idle --summary TEXT [--ttl 300] [--json]
-# The supervisor declares its purpose once at an actual coordination transition.
-# Readers never refresh it. After TTL (1..900 seconds), current state is unknown;
+# Declare a material coordination milestone or a change of state once.
+# Reads and repeats of the same state and summary never refresh the declaration,
+# even when the caller changes the TTL. After TTL (1..900 seconds), state is unknown;
 # the last declaration, source, instant and age remain visible as stale evidence.
 # Writes state/supervisor-activity.json atomically. No wake, daemon or lifecycle
 # change; no pid/spinner/lock is accepted as evidence of current model execution.

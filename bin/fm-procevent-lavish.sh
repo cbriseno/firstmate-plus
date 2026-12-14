@@ -405,7 +405,7 @@ cmd_arm() {
 # The park itself must run outside the worker it stops, so it is a task job the
 # watcher starts. A failed submission leaves the worker running as before.
 request_owner_park() {  # <task-id>
-  if python3 "$SCRIPT_DIR/fm-task-job.py" "$STATE" "$1" "lavish-park-$(date +%s)-$$" \
+  if python3 "$SCRIPT_DIR/fm-task-job.py" --lifecycle "$STATE" "$1" "lavish-park-$(date +%s)-$$" \
       env FM_HOME="$FM_HOME" bash "$SCRIPT_DIR/fm-procevent-lavish.sh" _park-owner "$1" >/dev/null; then
     printf 'park: requested once %s is idle on its declared wait\n' "$1"
   else
@@ -995,16 +995,12 @@ cmd_capture_review_supported() { return 0; }
 # Apply the close to the exact report occurrence captured in the registration
 # when the review opened. Feedback is already durable before this runs, so a
 # failed or stale mark never consumes the captain's message.
-cmd_capture_review() {  # <source-id> <result-file>
-  local id=${1-} file=${2-} registration review_task review_occurrence kind content_rc ended
+cmd_capture_review() {  # <source-id> <result-file> <review-task> <review-occurrence>
+  local id=${1-} file=${2-} review_task=${3-} review_occurrence=${4-} kind content_rc ended
   local current current_occurrence current_review payload applied
   [ -n "$id" ] && [ -n "$file" ] || usage
   fm_procevent_source_id_valid "$id" || die "source id is invalid: $id"
   [ -f "$file" ] && [ ! -L "$file" ] || die "result file does not exist: $file"
-  registration="$STATE/procevent/$id.source"
-  [ -f "$registration" ] && [ ! -L "$registration" ] || return 0
-  review_task=$(sed -n 's/^review_task=//p' "$registration" | head -1)
-  review_occurrence=$(sed -n 's/^review_occurrence=//p' "$registration" | head -1)
   [ -n "$review_task" ] || return 0
   fm_procevent_review_context_valid "$review_task" "$review_occurrence" \
     || die "registered report review context is invalid: $id"
@@ -1029,16 +1025,18 @@ cmd_capture_review() {  # <source-id> <result-file>
   current_review=$(printf '%s\n' "$current" | jq -r '.presentation.outcome.review // empty') || return 1
   [ "$current_occurrence" = "$review_occurrence" ] || return 1
   case "$current_review" in
-    done) return 0 ;;
-    needed) ;;
+    done) ;;
+    needed)
+      payload=$(jq -cn --arg target "task:$review_task" --arg occurrence "$review_occurrence" \
+        '{target:$target,occurrence:$occurrence,review:"done",expected_review:"needed"}') || return 1
+      applied=$(printf '%s\n' "$payload" | FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+        bash "$SCRIPT_DIR/fm-tasks-axi.sh" work outcome.review) || return 1
+      printf '%s\n' "$applied" | jq -e --arg occurrence "$review_occurrence" \
+        '.ok == true and .state == "applied" and .occurrence == $occurrence' >/dev/null || return 1
+      ;;
     *) return 0 ;;
   esac
-  payload=$(jq -cn --arg target "task:$review_task" --arg occurrence "$review_occurrence" \
-    '{target:$target,occurrence:$occurrence,review:"done",expected_review:"needed"}') || return 1
-  applied=$(printf '%s\n' "$payload" | FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
-    bash "$SCRIPT_DIR/fm-tasks-axi.sh" work outcome.review) || return 1
-  printf '%s\n' "$applied" | jq -e --arg occurrence "$review_occurrence" \
-    '.ok == true and .state == "applied" and .occurrence == $occurrence' >/dev/null
+  fm_procevent_lavish_record_effect "$file" "review:$review_task:$review_occurrence"
 }
 
 # Print `key<TAB>answer<TAB>label[<TAB>mode]` for each non-reconcile structured choice the

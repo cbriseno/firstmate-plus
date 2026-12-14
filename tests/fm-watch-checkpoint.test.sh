@@ -16,8 +16,8 @@ make_home() {
 }
 
 wait_for_checkpoint_lock() {
-  local home=$1 i=0
-  while [ "$i" -lt 100 ]; do
+  local home=$1 pid=$2 i=0
+  while [ "$i" -lt 400 ] && is_live_non_zombie "$pid"; do
     if [ -s "$home/state/.watch.lock/pid" ] \
       && [ -e "$home/state/.last-watcher-beat" ]; then
       return 0
@@ -194,9 +194,9 @@ test_queue_append_during_checkpoint_still_resurfaces() {
   err="$home/err.txt"
 
   FM_HOME="$home" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 \
-    "$CHECKPOINT" --seconds 5 >"$out" 2>"$err" &
+    "$CHECKPOINT" --seconds 30 >"$out" 2>"$err" &
   checkpoint_pid=$!
-  wait_for_checkpoint_lock "$home" || {
+  wait_for_checkpoint_lock "$home" "$checkpoint_pid" || {
     kill "$checkpoint_pid" 2>/dev/null || true
     wait "$checkpoint_pid" 2>/dev/null || true
     fail "queue-append checkpoint did not take the watcher lock"
@@ -216,17 +216,22 @@ test_queue_append_during_checkpoint_still_resurfaces() {
 }
 
 test_signal_passes_through_and_exits_zero() {
-  local home out err status drained
+  local home out err status drained checkpoint_pid
   home=$(make_home signal)
   out="$home/out.txt"
   err="$home/err.txt"
-  (
-    sleep 1
-    printf 'done: synthetic wake\n' > "$home/state/demo.status"
-  ) &
+  FM_HOME="$home" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 \
+    "$CHECKPOINT" --seconds 30 >"$out" 2>"$err" &
+  checkpoint_pid=$!
+  wait_for_checkpoint_lock "$home" "$checkpoint_pid" || {
+    kill "$checkpoint_pid" 2>/dev/null || true
+    wait "$checkpoint_pid" 2>/dev/null || true
+    fail "signal checkpoint did not take the watcher lock: $(cat "$out" "$err")"
+  }
+  printf 'done: synthetic wake\n' > "$home/state/demo.status"
   status=0
-  FM_HOME="$home" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 "$CHECKPOINT" --seconds 8 >"$out" 2>"$err" || status=$?
-  expect_code 0 "$status" "signal checkpoint exit"
+  wait "$checkpoint_pid" || status=$?
+  expect_code 0 "$status" "signal checkpoint exit: $(cat "$out" "$err")"
   assert_contains "$(cat "$out")" "signal:" "signal wake was not passed through"
   drained=$(FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh")
   assert_contains "$drained" $'\tsignal\tdemo.status\t' "signal wake was not queued durably"
@@ -246,8 +251,9 @@ SH
   FM_HOME="$home" "$ROOT/bin/fm-check-register.sh" env-check >/dev/null \
     || fail "could not register checkpoint custom check"
   status=0
-  FM_HOME="$home" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=1 "$CHECKPOINT" --seconds 5 >"$out" 2>"$err" || status=$?
-  expect_code 0 "$status" "check checkpoint exit"
+  FM_HOME="$home" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=1 \
+    "$CHECKPOINT" --seconds 30 >"$out" 2>"$err" || status=$?
+  expect_code 0 "$status" "check checkpoint exit: $(cat "$out" "$err")"
   assert_contains "$(cat "$out")" "check:" "check wake was not passed through"
   assert_contains "$(cat "$out")" "FM_CHECK_INTERVAL=1" "watcher environment was not preserved"
   pass "checkpoint preserves watcher environment for registered custom checks"
@@ -483,7 +489,7 @@ test_stop_before_the_bound_still_publishes_downtime() {
   FM_HOME="$home" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 \
     "$CHECKPOINT" --seconds 30 >"$out" 2>"$err" &
   checkpoint_pid=$!
-  wait_for_checkpoint_lock "$home" || {
+  wait_for_checkpoint_lock "$home" "$checkpoint_pid" || {
     kill "$checkpoint_pid" 2>/dev/null || true
     wait "$checkpoint_pid" 2>/dev/null || true
     fail "early-stop checkpoint did not take the watcher lock"
@@ -498,14 +504,6 @@ test_stop_before_the_bound_still_publishes_downtime() {
     *) fail "a stop before the bound did not publish downtime: $marker" ;;
   esac
   pass "a watcher stopped before its bound still publishes downtime"
-}
-
-ack_presented_wakes() {  # <home> <drain-stderr-file>
-  local command
-  command=$(sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run //p' "$2")
-  [ -n "$command" ] || return 1
-  # shellcheck disable=SC2086  # the printed command is one word per argument
-  FM_HOME="$1" "$ROOT"/$command
 }
 
 test_supervision_loop_lands_each_delivery_on_one_wake() {
@@ -533,10 +531,12 @@ test_supervision_loop_lands_each_delivery_on_one_wake() {
     expect_code 0 "$status" "supervision-loop checkpoint exit"
     assert_contains "$(cat "$out")" "signal:" "a delivery did not arrive as a signal"
     wakes=$((wakes + 1))
-    drained=$(FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh" 2>"$home/drain.err") \
+    FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh" >"$home/drain.out" 2>"$home/drain.err" \
       || fail "drain failed: $(cat "$home/drain.err")"
+    drained=$(cat "$home/drain.out")
     assert_contains "$drained" "signal" "the drain did not present the delivery"
-    ack_presented_wakes "$home" "$home/drain.err" || fail "the drain printed no acknowledgement"
+    FM_HOME="$home" ack_drain_output "$home/state" "$home/drain.out" "$home/drain.err" \
+      || fail "the drain printed no valid acknowledgement"
   done
 
   [ "$wakes" -eq 2 ] || fail "expected one wake per delivery batch, got $wakes wakes and $quiet quiet closes"
@@ -569,7 +569,7 @@ test_supervision_loop_lands_each_delivery_on_one_wake
 
 # Exercise the ordinary watcher start, which used to reopen the same old queue.
 test_unchanged_queue_is_not_reannounced_on_ordinary_start() {
-  local home out pid i
+  local home out pid
   home=$(make_home unchanged-queue)
   out="$home/out.txt"
   append_wake "$home/state" check decision:worker 'check: pending worker decision' || fail "append failed"
@@ -579,13 +579,9 @@ test_unchanged_queue_is_not_reannounced_on_ordinary_start() {
   FM_HOME="$home" FM_CHECK_INTERVAL=999999 FM_POLL=1 \
     bash "$ROOT/bin/fm-watch.sh" >"$out" 2>&1 &
   pid=$!
-  wait_for_checkpoint_lock "$home" || fail "ordinary watcher did not start"
-  i=0
-  while [ "$i" -lt 30 ]; do
-    is_live_non_zombie "$pid" || fail "unchanged queue reannounced: $(cat "$out")"
-    sleep 0.1
-    i=$((i + 1))
-  done
+  wait_for_checkpoint_lock "$home" "$pid" || fail "ordinary watcher did not start"
+  wait_poll_cycle "$home/state" "$pid" \
+    || fail "ordinary watcher exited before completing an unchanged-queue poll: $(cat "$out")"
   kill -TERM "$pid"
   wait "$pid" 2>/dev/null || true
   assert_not_contains "$(cat "$out")" 'check: rearm-resurface' "unchanged queue reannounced"
@@ -604,17 +600,73 @@ test_progress_reconciliation_waits_for_terminal_status() {
   printf 'working: assignment started\n' > "$home/state/worker.status"
   # Keep the signal scan from preempting the slow progress check.
   FM_HOME="$home" bash -c '. "$1/bin/fm-wake-lib.sh"; fm_wake_status_mark_current "$2" "$2/worker.status"' _ "$ROOT" "$home/state"
+  date +%s > "$home/state/.cleanup-low-disk"
   status=0
-  FM_HOME="$home" FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=1 "$CHECKPOINT" --seconds 2 >"$out" 2>&1 || status=$?
+  FM_HOME="$home" FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=1 "$CHECKPOINT" --seconds 30 >"$out" 2>&1 || status=$?
   expect_code 124 "$status" "progress-only checkpoint"
+  assert_contains "$(cat "$home/state/.progress-reconciliation" 2>/dev/null)" 'worker:' \
+    "checkpoint ended before the progress check classified the worker"
   assert_not_contains "$(cat "$out")" 'progress reconciliation required' "progress check created a separate turn"
   printf 'done: worker finished\n' >> "$home/state/worker.status"
-  FM_HOME="$home" FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=1 "$CHECKPOINT" --seconds 10 >"$out" 2>&1
+  status=0
+  FM_HOME="$home" FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=1 "$CHECKPOINT" --seconds 30 >"$out" 2>&1 || status=$?
+  expect_code 0 "$status" "terminal checkpoint exit: $(cat "$out")"
   assert_contains "$(cat "$out")" 'signal: ' "terminal status did not wake"
   FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh" >"$home/drain.txt" 2>"$home/drain.err"
   assert_contains "$(cat "$home/drain.txt")" 'progress reconciliation:' "terminal wake omitted progress reconciliation"
   pass "progress reconciliation accompanies the next terminal status wake"
 }
 
+test_progress_check_reads_only_worker_presentations() {
+  local home
+  home=$(make_home progress-policy)
+  printf '## In flight\n\n- [ ] worker - Worker\n\n## Queued\n\n- [ ] other-a - Other A\n- [ ] other-b - Other B\n\n## Done\n' > "$home/data/backlog.md"
+  printf 'kind=scout\n' > "$home/state/worker.meta"
+  printf 'working: assignment started\n' > "$home/state/worker.status"
+  # The hold policy needs the checked tasks' presentations alone; a board of
+  # retained rows must not be read in full on every drain.
+  FM_HOME="$home" FM_SIGNAL_GRACE=0 python3 - "$ROOT" "$home" <<'PY' || fail "the progress check read presentations it does not need"
+import pathlib, sys
+sys.path.insert(0, sys.argv[1] + '/bin')
+import fm_delivery, fm_work
+read, original = [], fm_work.read_presentation
+def counting(home, task, *args, **kwargs):
+    read.append(task)
+    return original(home, task, *args, **kwargs)
+fm_work.read_presentation = counting
+lines = fm_delivery.progress_check(pathlib.Path(sys.argv[2]))
+assert set(read) == {'worker'}, read
+assert any(line.startswith('worker: ') for line in lines), lines
+PY
+  pass "the progress check reads the hold policy of its workers only"
+}
+
+test_progress_check_parses_each_text_once() {
+  local home
+  home=$(make_home progress-parse-once)
+  printf '## In flight\n\n- [ ] worker - Worker\n\n## Done\n' > "$home/data/backlog.md"
+  printf '[markdown]\npath = "data/backlog.md"\n' > "$home/.tasks.toml"
+  printf 'kind=scout\n' > "$home/state/worker.meta"
+  printf 'working: assignment started\n' > "$home/state/worker.status"
+  # The board load and its delivery history read the same config and backlog;
+  # each Node start took about half a second of every drain on a loaded host.
+  FM_HOME="$home" FM_SIGNAL_GRACE=0 python3 - "$ROOT" "$home" <<'PY' || fail "the progress check parsed one text more than once"
+import pathlib, subprocess, sys
+sys.path.insert(0, sys.argv[1] + '/bin')
+import fm_delivery
+parsed, original = [], subprocess.run
+def counting(cmd, *args, **kwargs):
+    if pathlib.Path(str(cmd[0])).name == 'node':
+        parsed.append(kwargs.get('input'))
+    return original(cmd, *args, **kwargs)
+subprocess.run = counting
+fm_delivery.progress_check(pathlib.Path(sys.argv[2]))
+assert parsed and len(parsed) == len(set(parsed)), parsed
+PY
+  pass "the progress check parses each config and backlog text once"
+}
+
 test_unchanged_queue_is_not_reannounced_on_ordinary_start
 test_progress_reconciliation_waits_for_terminal_status
+test_progress_check_reads_only_worker_presentations
+test_progress_check_parses_each_text_once

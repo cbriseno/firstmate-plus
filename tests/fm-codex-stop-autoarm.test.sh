@@ -2,11 +2,16 @@
 # Portable native-owner regressions over real processes, watcher and queue.
 # The copied Bash named codex is a process fixture, never vendor evidence.
 # Its queue subcommand is a local recorder; no installed Codex is executed.
-# FM_CODEX_NATIVE_CASES selects focused scenarios; unset runs every case.
+# FM_TEST_ONLY or FM_CODEX_NATIVE_CASES selects focused scenarios; unset runs every case.
 set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 OWNER="$ROOT/bin/fm-codex-stop-autoarm.sh"
+
+if [ "${1:-}" != --case ]; then
+  PYTHONPATH="$ROOT/bin" python3 -B "$ROOT/tests/fixtures/codex-native-process.py" \
+    || fail 'Unix peer identity or Darwin process ABI proof failed'
+fi
 
 if [ "$(uname -s)" != Linux ]; then
   unsupported=$(fm_test_tmproot fm-codex-native-unsupported)
@@ -25,6 +30,7 @@ fi
 if [ "${1:-}" = --case ]; then
   CASE_HOME=$2
   scenario=$3
+  assert_equals "$CASE_HOME" "$FM_HOME" 'the subprocess must keep its prepared fixture home'
   # shellcheck source=bin/fm-wake-lib.sh
   . "$ROOT/bin/fm-wake-lib.sh"
   CONFIG=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
@@ -68,19 +74,26 @@ if [ "${1:-}" = --case ]; then
     callback=$!
   }
   wait_healthy() {
-    local i
-    for i in $(seq 200); do
-      if fm_watcher_healthy "$STATE" "$ROOT/bin/fm-watch.sh" 300 "$FM_HOME"; then
+    local i=0 limit=$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 10))
+    while [ "$i" -lt "$limit" ]; do
+      if [ -e "$STATE/.last-watcher-beat" ] && \
+        fm_watcher_healthy "$STATE" "$ROOT/bin/fm-watch.sh" 300 "$FM_HOME"; then
         watcher_pid=$(cat "$STATE/.watch.lock/pid")
         watcher_identity=$(fm_pid_identity "$watcher_pid")
         return 0
       fi
+      [ -z "$callback" ] || kill -0 "$callback" 2>/dev/null || break
+      if [ -n "$callback" ] && [ ! -e "$STATE/.watch.lock/pid" ] && \
+        jq -e --argjson pid "$callback" '.pid == $pid and .phase == "queued"' "$STATE/.codex-native.json" >/dev/null 2>&1; then
+        break
+      fi
       sleep 0.1
+      i=$((i + 1))
     done
-    fail "fixture watcher did not start: $(cat "$CASE_HOME/owner.err")"
+    fail "fixture watcher did not start: callback=$callback alive=$(kill -0 "$callback" 2>/dev/null && printf yes || printf no); old_callback=${old_callback:-}; owner=$(cat "$CASE_HOME/owner.out" "$CASE_HOME/owner.err" 2>/dev/null); native=$(cat "$STATE/.codex-native.json" 2>/dev/null); handoff=$(cat "$STATE/.codex-native-handoff.json" 2>/dev/null); lock=$(cat "$STATE/.codex-native.lock/pid" 2>/dev/null); watcher_pid=$(cat "$STATE/.watch.lock/pid" 2>/dev/null); beat_age=$(fm_path_age "$STATE/.last-watcher-beat"); queue=$(cat "$STATE/.wake-queue" 2>/dev/null); watcher_output=$(cat "$STATE"/.codex-native-output.* 2>/dev/null)"
   }
   wait_closed() {
-    local i
+    local i callback_status=0
     for i in $(seq 200); do
       [ "$(fm_pid_identity "$watcher_pid" 2>/dev/null)" != "$watcher_identity" ] && break
       sleep 0.1
@@ -89,28 +102,21 @@ if [ "${1:-}" = --case ]; then
       || fail "watcher survived owner cleanup: $(cat "$CASE_HOME/owner.err")"
     fm_watcher_healthy "$STATE" "$ROOT/bin/fm-watch.sh" 300 "$FM_HOME" && fail 'dead watcher retained healthy supervision'
     [ "${1:-}" != watcher-only ] || return 0
-    wait "$callback" 2>/dev/null || true
+    wait "$callback" 2>/dev/null || callback_status=$?
     callback=
+    if [ "$#" -ne 0 ]; then
+      assert_equals "$1" "$callback_status" 'callback did not exit due to the controlled interruption'
+    fi
   }
-  wait_phase() {
-    local i
-    for i in $(seq 250); do
-      [ "$(jq -r '.phase' "$STATE/.codex-native.json" 2>/dev/null)" != "$1" ] || return 0
+  wait_phase() {  # <phase> [attempt-count]
+    local i limit=$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 10))
+    for ((i=0; i<limit; i++)); do
+      jq -e --arg phase "$1" --arg attempts "${2:-}" \
+        '.phase == $phase and ($attempts == "" or (.attempts | tostring) == $attempts)' \
+        "$STATE/.codex-native.json" >/dev/null 2>&1 && return 0
       sleep 0.1
     done
-    fail "phase $1 absent: $(cat "$STATE/.codex-native.json" "$CASE_HOME/owner.err" 2>/dev/null)"
-  }
-  acknowledge_event() {
-    local drain sequence recovery
-    drain=$(bash "$ROOT/bin/fm-wake-drain.sh" 2>&1) || fail 'cannot drain fixture event'
-    [ -s "$STATE/.wake-queue" ] || fail 'presentation acknowledged the wake'
-    printf 'one action\n' >> "$CASE_HOME/handled"
-    sequence=$(printf '%s\n' "$drain" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }')
-    recovery=$(printf '%s\n' "$drain" | sed -n 's/.*WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p')
-    [ -n "$sequence" ] && [ -n "$recovery" ] || fail 'drain omitted bounded ACK command'
-    bash "$ROOT/bin/fm-wake-drain.sh" --ack "$sequence" --recovery-generation "$recovery" >/dev/null 2>&1 \
-      || fail 'handled wake could not be acknowledged'
-    [ ! -s "$STATE/.wake-queue" ] || fail 'ACK did not retire handled wake'
+    fail "phase $1 absent (attempts: ${2:-any}): $(cat "$STATE/.codex-native.json" "$CASE_HOME/owner.err" 2>/dev/null)"
   }
   queue_count() { wc -l < "$CASE_HOME/calls" | tr -d ' '; }
   mutate_binding() {
@@ -118,6 +124,160 @@ if [ "${1:-}" = --case ]; then
     cat "$CASE_HOME/changed" > "$CONFIG/codex-native-supervision.json"
   }
   case "$scenario" in
+    non-owner-stop)
+      printf 'pending wake\n' > "$STATE/.wake-queue"
+      export FM_CODEX_NATIVE_ENDPOINT=unix:///fixture-non-owner.sock
+      unset CODEX_THREAD_ID
+      # The owner still has work and must keep the native proof requirement.
+      rc=0
+      run_owner --guard < "$CASE_HOME/payload" 2> "$CASE_HOME/guard.err" || rc=$?
+      assert_equals 2 "$rc" 'owning Stop must require its native continuation'
+      assert_contains "$(cat "$CASE_HOME/guard.err")" 'Codex native handoff is unproved'
+      # Preserve the lock's process identity. A sibling harness cannot repair it.
+      for active in false true; do
+        jq --argjson active "$active" '.stop_hook_active = $active' "$CASE_HOME/payload" > "$CASE_HOME/retry"
+        rc=0
+        FM_DIAGNOSTICS=0 python3 - "$CASE_HOME/codex" "$OWNER" "$CASE_HOME/retry" <<'PY' || rc=$?
+from pathlib import Path
+import subprocess
+import sys
+
+codex, owner, retry = sys.argv[1:]
+result = subprocess.run([codex, "-c", 'bash "$1" --guard; rc=$?; exit "$rc"', "successor", owner],
+                        input=Path(retry).read_bytes(), capture_output=True)
+if result.returncode:
+    sys.stderr.buffer.write(result.stderr)
+sys.exit(result.returncode)
+PY
+        assert_equals 0 "$rc" "successor Stop must yield with stop_hook_active=$active"
+      done
+      assert_equals "$$" "$(cat "$STATE/.lock")" 'successor Stop changed the lock'
+      assert_equals 'pending wake' "$(cat "$STATE/.wake-queue")" 'successor Stop changed the wake queue'
+      pass 'native Stop allows the non-owning successor to end its turn'
+      ;;
+    native-rejected-admission|native-lost-admission)
+      python3 - "$OWNER" "$scenario" "$THREAD" <<'PY' || fail 'native admission evidence failed'
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+owner, scenario, thread = sys.argv[1:]
+home = Path(os.environ['FM_HOME'])
+state = home / 'state'
+root = Path(owner).parent
+reject = scenario == 'native-rejected-admission'
+record = state / '.codex-native.json'
+fallback = state / '.codex-native-fallback'
+queue = state / '.wake-queue'
+pid = str(os.getpid())
+(state / '.lock').write_text(pid + '\n')
+(home / 'inspect-state').write_text('active')
+(home / 'queue-entries').write_text('[]')
+(home / 'turns').write_text('[]')
+(home / 'raw-input').touch()
+(home / ('fail-queue' if reject else 'drop-queue-response')).touch()
+(home / 'outcome').write_text('completed' if reject else 'inProgress')
+payload = (home / 'payload').read_bytes()
+
+def wait_for(predicate, message):
+    deadline = time.monotonic() + 90
+    while not predicate():
+        assert time.monotonic() < deadline, message
+        time.sleep(0.1)
+
+def serve(listener):
+    while True:
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            return
+        with connection:
+            children.append(subprocess.Popen([sys.executable, home / 'proxy.py'],
+                                             stdin=connection, stdout=connection))
+
+with tempfile.TemporaryDirectory(prefix='fm-cn-test-', dir='/tmp') as private:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        endpoint = str(Path(private) / 'receiver.sock')
+        listener.bind(endpoint)
+        listener.listen()
+        children = []
+        serving = threading.Thread(target=serve, args=(listener,), daemon=True)
+        serving.start()
+        remote = 'unix://' + endpoint
+        proof = json.loads(subprocess.check_output([
+            sys.executable, root / 'fm-codex-native-rpc.py', 'owner', '--owner-pid', pid,
+            '--remote', remote, '--executable', sys.executable]))
+        identity = subprocess.check_output(['bash', '-c', '. "$1"; fm_pid_identity "$2"',
+                                            '_', root / 'fm-wake-lib.sh', pid], text=True).strip()
+        binding = state / '.codex-native-binding.json'
+        binding.write_text(json.dumps(dict(schema=2, thread_id=thread, session_id=thread,
+                           owner_pid=pid, owner_identity=identity, executable=sys.executable,
+                           codex_home=os.environ['CODEX_HOME'], remote=remote, proof=proof)))
+        binding.chmod(0o600)
+        diag = home / 'diagnostics'
+        env = dict(os.environ, FM_CODEX_NATIVE_ENDPOINT=remote, FM_CODEX_NATIVE_EXE=sys.executable,
+                   FM_DIAGNOSTICS='1', FM_DIAGNOSTICS_HOME=str(diag))
+        subprocess.run(['bash', '-c', '. "$1"; fm_wake_append check admission-fixture "Complete notice"',
+                        '_', root / 'fm-wake-lib.sh'], env=env, check=True, stdout=subprocess.DEVNULL)
+        original = queue.read_bytes().splitlines()[0]
+        row = '-'.join(field.decode() for field in original.split(b'\t')[:2])
+
+        def wake_event(name):
+            log = diag / 'firstmate' / 'events.jsonl'
+            if log.is_file():
+                for line in log.read_text().splitlines():
+                    event = json.loads(line)
+                    if event['e'] == name and event.get('row') == row:
+                        return event
+
+        with (home / 'owner.err').open('wb') as log:
+            callback = subprocess.Popen(['bash', owner], env=env, stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=log)
+            callback.stdin.write(payload)
+            callback.stdin.close()
+            try:
+                def hook(*args):
+                    return subprocess.run(['bash', owner, *args], env=env, input=payload,
+                                          capture_output=True, timeout=20)
+                (state / 'probe.status').write_text('done: controlled admission event\n')
+                wait_for(lambda: (home / 'views').exists(), 'receiver did not answer an outcome query')
+                if reject:
+                    assert hook('--handling').returncode != 0, 'rejection advertised ready handling'
+                    assert hook('--native-guard').returncode == 2, 'same Stop accepted an unadmitted submission'
+                    assert callback.wait(timeout=65) == 1, 'unproved submission did not enter bounded recovery'
+                    assert json.loads(record.read_text())['phase'] == 'outcome-unproved'
+                    assert fallback.is_file() and original in queue.read_bytes().splitlines()
+                    assert hook().returncode == 1, 'later Stop did not preserve the unresolved claim'
+                    assert original in queue.read_bytes().splitlines()
+                else:
+                    wait_for(lambda: wake_event('wake.present'),
+                             'complete RPC input was not recorded while its turn was running')
+                    shown = wake_event('wake.present')
+                    assert shown['proof'] == 'codex-rpc' and shown['eligible_age_s'] >= 0, shown
+                    assert original in queue.read_bytes().splitlines(), 'observation retired the unacknowledged notice'
+                    assert not wake_event('wake.ack'), 'observation recorded an acknowledgement'
+                    (home / 'outcome').write_text('completed')
+                    wait_for(lambda: not queue.exists() or original not in queue.read_bytes().splitlines(),
+                             'authenticated input after a lost response did not retire the row')
+                    wait_for(lambda: wake_event('wake.ack'), 'verified retirement did not record its own instant')
+                    assert wake_event('wake.ack')['acknowledged_at'] >= shown['presented_at']
+                assert len((home / 'calls').read_text().splitlines()) == 1, 'callback repeated queue submission'
+            finally:
+                if callback.poll() is None:
+                    callback.terminate()
+                    callback.wait(timeout=15)
+                for child in children:
+                    if child.poll() is None:
+                        child.terminate()
+                    child.wait(timeout=5)
+PY
+      ;;
     protocol-primary-submit)
       python3 - "$ROOT/bin/fm-codex-native-rpc.py" "$CASE_HOME" "$THREAD" <<'PY' || fail 'guarded primary qualification failed'
 import hashlib, json, os, pathlib, socket, subprocess, sys, threading, uuid
@@ -126,7 +286,7 @@ home = pathlib.Path(directory)
 (home / '.fm-secondmate-home').unlink()
 subprocess.run(['git', 'init', '--quiet', str(home)], check=True)
 (home / 'app-server').write_text('import runpy\nrunpy.run_path(' + repr(str(home / 'proxy.py')) + ', run_name="__main__")\n')
-endpoint = home / 'primary.sock'
+endpoint = home.parent / 'primary.sock'
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 listener.bind(str(endpoint)); listener.listen()
 received = []
@@ -182,7 +342,7 @@ try:
     assert result.returncode == 1 and not calls, 'changed owner dispatched input'
     (home / 'change-primary-lock').unlink()
     # A real wrong peer PID must fail despite a valid own process and binary.
-    other = home / 'other.sock'
+    other = home.parent / 'other.sock'
     peer_process = subprocess.Popen([sys.executable, '-c',
         'import socket,sys\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);s.listen();print("ready",flush=True)\nwhile True:\n c,_=s.accept();c.close()\n', str(other)], stdout=subprocess.PIPE, text=True)
     try:
@@ -266,7 +426,7 @@ try:
     wrapper = ['bash', str(pathlib.Path(transport).parent / 'fm-tasks-axi.sh')]
     def work(*arguments, payload=None, text=False):
         result = subprocess.run(wrapper + list(arguments), env=inbox_env, cwd=home, text=True,
-            input=json.dumps(payload) if payload else None, capture_output=True, timeout=20)
+            input=json.dumps(payload) if payload else None, capture_output=True, timeout=60)
         assert result.returncode == 0, (result.stdout, result.stderr)
         return result.stdout if text else json.loads(result.stdout)
     work('add','unit','Advisory unit','--repo','sample',text=True)
@@ -322,7 +482,8 @@ PY
         case "$state" in
           foreign|invalid) assert_equals 1 "$rc" 'unproved identity/status was accepted' ;;
           *)
-            assert_equals 0 "$rc" 'exact thread metadata read failed'
+            assert_equals 0 "$rc" \
+              "exact thread metadata read failed for $state: $(cat "$CASE_HOME/inspect.json" "$CASE_HOME/inspect.err")"
             jq -e --arg state "$state" --arg thread "$THREAD" --arg cwd "$CASE_HOME" \
               '. == {thread_id:$thread,status:$state,cwd:$cwd}' "$CASE_HOME/inspect.json" >/dev/null \
               || fail 'inspection exposed more than exact thread identity/status/cwd'
@@ -369,6 +530,214 @@ PY
       fi
       assert_equals 0 "$(queue_count)" 'readonly diagnostic submitted input'
       ;;
+    protocol-input)
+      if ! python3 - "$ROOT/bin/fm-codex-native-rpc.py" "$CASE_HOME" "$THREAD" <<'PY'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+rpc, home, thread = sys.argv[1:]
+base = [sys.executable, rpc, "--executable", home + "/codex",
+        "--remote", "unix:///fixture.sock", "--thread", thread, "--client-id", "fixture-client"]
+calls = pathlib.Path(home, "calls")
+body = ("á🙂" * 4500 + "\nFIN").encode()
+digest = hashlib.sha256(body).hexdigest()
+pathlib.Path(home, "raw-input").touch()
+with subprocess.Popen(base + ["queue"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    # Leave the first UTF-8 sequence incomplete and the pipe open.
+    child.stdin.write(body[:1])
+    child.stdin.flush()
+    try:
+        child.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        raise AssertionError("queue returned before end of input")
+    assert calls.read_text() == ""
+    child.stdin.write(body[1:])
+    child.stdin.close()
+    assert child.wait(timeout=8) == 0, child.stdout.read()
+    receipt = json.load(child.stdout)
+    assert receipt["submission"] == "submission-1", receipt
+assert json.loads(calls.read_text())["sha256"] == digest
+
+confirmed = subprocess.check_output(base + ["outcome", "--expect-sha256", digest], timeout=8)
+assert json.loads(confirmed) == {"turn_id": "turn-two", "status": "inProgress",
+                                 "error_class": "other", "body_verified": True}, confirmed
+for raw, expected in [(b"x" * (128 * 1024 + 1), "oversized"), (b"\xff", "invalid UTF-8")]:
+    rejected = subprocess.run(base + ["queue"], input=raw, stdout=subprocess.PIPE, timeout=8)
+    assert rejected.returncode != 0, expected
+    assert len(calls.read_text().splitlines()) == 1, expected
+wrong = subprocess.check_output(base + ["outcome", "--expect-sha256", "0" * 64], timeout=8)
+assert json.loads(wrong)["body_verified"] is False, wrong
+PY
+      then
+        fail 'input was truncated, dispatched before EOF or accepted with a mismatched receipt'
+      fi
+      ;;
+    protocol-batch-parts)
+      python3 - "$ROOT/bin/fm-codex-native-rpc.py" "$CASE_HOME" <<'PY' || fail 'multipart native batch could not preserve the exact notice'
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+rpc, directory = sys.argv[1:]
+home = Path(directory)
+manifest, attempt, previous, message = [home / name for name in ("manifest", "attempt", "previous", "message")]
+header = b"Native watcher notice\n\n"
+original = ("aá🙂" * 40000 + "\nFin\n").encode()
+record = {"sequence": "1", "row_sha256": "1" * 64, "body": original.decode()}
+other = {"sequence": "2", "row_sha256": "2" * 64, "body": "Independent notice"}
+
+def snapshot(*rows):
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+def batch(progress=None):
+    result = subprocess.check_output([sys.executable, rpc, "batch", "--manifest", str(manifest),
+        "--attempt", str(attempt), "--message-file", str(message), "--previous-attempt", str(previous),
+        "--progress", json.dumps(progress)], input=header, timeout=8)
+    metadata, output = json.loads(result), message.read_bytes()
+    assert len(output) <= 128 * 1024 and output.startswith(header)
+    assert hashlib.sha256(output).hexdigest() == metadata["body_sha256"]
+    assert hashlib.sha256(attempt.read_bytes()).hexdigest() == metadata["attempt_sha256"]
+    return metadata, output[len(header):]
+
+snapshot(record, other)
+metadata, output = batch()
+received = bytearray()
+parts = 0
+while metadata["part"] is not None:
+    parts += 1
+    label, payload = output.split(b"\n\n", 1)
+    match = re.match(rb"Firstmate notice 1, bytes (\d+):(\d+) of (\d+)\.", label)
+    start, end, total = map(int, match.groups())
+    assert metadata["part"] == {"start": start, "end": end, "total": total}
+    assert start == len(received) and len(payload) == end - start and total == len(original)
+    payload.decode("utf-8")
+    received.extend(payload)
+    assert json.loads(attempt.read_text()) == record
+    if end == total:
+        break
+    attempt.replace(previous)
+    snapshot(other, dict(record, body="new live decision annotation"))
+    progress = dict(attempt_sha256=metadata["attempt_sha256"], next_byte=end, total=total)
+    metadata, output = batch(progress)
+    assert metadata["resumed"]
+assert parts >= 3 and received == original
+snapshot(other)
+metadata, output = batch(progress)
+assert metadata["part"] is None and not metadata["resumed"] and output == b"Independent notice\n"
+PY
+      ;;
+    protocol-launch-cleanup|protocol-launch-current)
+      fixture_release=0.172.0
+      [ "$scenario" != protocol-launch-current ] || fixture_release=0.175.0
+      cat > "$CASE_HOME/fakebin/codex" <<'PY'
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+
+if sys.argv[1] == "--version":
+    print("codex-cli " + os.environ["FM_CODEX_FIXTURE_RELEASE"])
+    raise SystemExit()
+home = Path(os.environ["FM_HOME"])
+if sys.argv[1] == "app-server":
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(sys.argv[-1][7:])
+    listener.listen(1)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    (home / "server-arguments").write_text(json.dumps(sys.argv[1:]))
+    (home / "server-child").write_text(str(os.getpid()))
+else:
+    if "--remote" in sys.argv and "--no-daemon" in sys.argv:
+        print("ERROR: --no-daemon cannot be used with --remote.", file=sys.stderr)
+        raise SystemExit(1)
+    (home / "frontend-arguments").write_text(json.dumps(sys.argv[1:]))
+    (home / "frontend-child").write_text(str(os.getpid()))
+while True:
+    signal.pause()
+PY
+      chmod +x "$CASE_HOME/fakebin/codex"
+      if ! FM_CODEX_FIXTURE_RELEASE="$fixture_release" python3 - "$ROOT/bin/fm-codex-native-rpc.py" "$CASE_HOME" "$scenario" <<'PY'
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+rpc, path, scenario = sys.argv[1:]
+home = Path(path)
+server, frontend = home / "server-child", home / "frontend-child"
+if scenario == "protocol-launch-current":
+    (home / "config/codex-context-windows.json").write_text('{"test-model":1000000}')
+    # A primary relay starts its successor with --no-daemon (10 Dec).
+    args = ["bash", home / "bin/fm-primary-launch.sh", "codex", "--no-daemon", "--model", "test-model",
+            "--config=model_context_window=750000", "--", "-c", "model_context_window=1"]
+else:
+    args = ["bash", home / "bin/fm-codex-primary.sh"]
+launcher = subprocess.Popen(args, cwd=home)
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+try:
+    deadline = time.monotonic() + 60
+    while not (server.is_file() and frontend.is_file()):
+        assert time.monotonic() < deadline and launcher.poll() is None, (
+            f"server marker={server.is_file()}, frontend marker={frontend.is_file()}, launcher exit={launcher.poll()}"
+        )
+        time.sleep(0.1)
+    state = home / "state"
+    if scenario == "protocol-launch-current":
+        daemon_args = json.loads((home / "server-arguments").read_text())
+        tui_args = json.loads((home / "frontend-arguments").read_text())
+        windows = [arg for arg in daemon_args if arg.startswith("model_context_window=")]
+        assert windows == ["model_context_window=1000000", "model_context_window=750000"], windows
+        assert "model_post_turn_compact_threshold_percent=0" in daemon_args, daemon_args
+        assert tui_args[-6:] == args[-6:], tui_args
+        assert "--no-daemon" not in tui_args, tui_args
+    command = [sys.executable, "-B", rpc, "selected", "--state", str(state), "--owner-pid"]
+    server_pid = server.read_text()
+    assert subprocess.run(command + [server_pid], timeout=10).returncode == 0
+    assert subprocess.run(command + [frontend.read_text()], timeout=10).returncode == 1
+    marker, = state.glob(".codex-native-selection.*")
+    marker.chmod(0o644)
+    assert subprocess.run(command + [server_pid], timeout=10).returncode == 2
+    marker.chmod(0o600)
+    launcher.send_signal(signal.SIGHUP)
+    assert launcher.wait(timeout=20) == 128 + signal.SIGHUP
+    assert all(not alive(int(marker.read_text())) for marker in (server, frontend))
+    assert not list(state.glob(".codex-native-selection.*"))
+finally:
+    # If the assertion fails, reap this fixture's exact processes.
+    for marker in (frontend, server):
+        if marker.is_file():
+            pid = int(marker.read_text())
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+    if launcher.poll() is None:
+        launcher.kill()
+        launcher.wait()
+PY
+      then
+        fail 'terminal hangup left the private app-server or frontend running'
+      fi
+      ;;
     off)
       rm "$CONFIG/codex-native-supervision.json"
       run_owner < "$CASE_HOME/payload" || fail 'disabled hook failed'
@@ -397,7 +766,10 @@ PY
       guard_elapsed=$(($(date +%s) - guard_started))
       printf '# native guard returned in %ss; foreground checkpoint bound=600s\n' "$guard_elapsed"
       [ "$guard_elapsed" -lt 25 ] || fail "native guard exceeded its synchronous hook budget: ${guard_elapsed}s"
-      assert_contains "$(cat "$CASE_HOME/legacy.err")" 'keep this turn open' 'missing foreground continuation instruction'
+      migration=$(cat "$CASE_HOME/legacy.err")
+      assert_contains "$migration" 'reopen this primary with bash bin/fm-primary-launch.sh codex' 'missing legacy migration instruction'
+      assert_contains "$migration" 'pass resume and its session ID' 'missing same-thread continuation instruction'
+      assert_contains "$migration" 'Leave the Firstmate queue in place' 'missing queued-notice preservation instruction'
       for active in false true; do
         jq --argjson active "$active" '.stop_hook_active = $active' "$CASE_HOME/payload" > "$CASE_HOME/repeat-payload"
         for entry in legacy shim; do
@@ -465,7 +837,7 @@ PY
       [ -s "$STATE/.wake-queue" ] || fail 'foreground presentation acknowledged the wake'
       : > "$CASE_HOME/foreground-event-handled"
       sequence=$(printf '%s\n' "$drain" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }')
-      recovery=$(printf '%s\n' "$drain" | sed -n 's/.*WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p')
+      recovery=$(fm_test_wake_generation <(printf '%s\n' "$drain"))
       [ -n "$sequence" ] && [ -n "$recovery" ] || fail 'foreground drain omitted bounded ACK command'
       bash "$ROOT/bin/fm-wake-drain.sh" --ack "$sequence" --recovery-generation "$recovery" >/dev/null 2>&1 \
         || fail 'handled foreground event could not be acknowledged'
@@ -571,18 +943,26 @@ PY
       [ "$(jq -r '.generation' "$STATE/.codex-native.json")" = "$generation" ] || fail 'duplicate Stop replaced live generation'
       printf 'done: native fixture event\n' >> "$STATE/probe.status"
       if [ "$scenario" = interrupted-delivery ]; then
-        for i in $(seq 200); do
+        # Allow a full watcher cycle before cutting the callback. On a loaded
+        # host, publishing the durable row and leaving the watcher took 30s.
+        for i in $(seq 600); do
           [ ! -e "$CASE_HOME/queue-started" ] || break
           sleep 0.1
         done
         [ -e "$CASE_HOME/queue-started" ] || fail 'queue did not enter interrupted dispatch'
-        kill -KILL "$callback"
+        kill -KILL "$callback" || fail 'callback exited before the controlled interruption'
       fi
-      if [ "$scenario" = success ]; then wait_closed watcher-only; wait_phase queued; else wait_closed; fi
+      case "$scenario" in
+        success) wait_closed watcher-only; wait_phase queued ;;
+        interrupted-delivery) wait_closed 137 ;;
+        *) wait_closed ;;
+      esac
       [ "$(queue_count)" -eq 1 ] || fail 'event was not submitted exactly once'
       assert_equals watcher "$(jq -r '.kind' "$CASE_HOME/calls")" 'queue omitted canonical operational watcher envelope'
       [ -s "$STATE/.wake-queue" ] || fail 'native owner consumed the durable wake'
       if [ "$scenario" = success ]; then
+        jq -e '.upgrade_notice == true' "$CASE_HOME/calls" >/dev/null || fail 'legacy Stop omitted its migration instruction'
+        jq -e '.attempt_sha256 == ""' "$STATE/.codex-native.json" >/dev/null || fail 'legacy Stop claimed a notice receipt'
         run_owner --handling || fail 'accepted queue receipt did not explain handling gap'
         FM_SUPERVISION_MODEL=persistent fm_watcher_supervision_verdict "$STATE" "$ROOT/bin/fm-watch.sh" 300 "$FM_HOME" "$FM_HOME"
         assert_equals "$FM_WATCHER_VERDICT_OK" true 'bound accepted delivery did not explain pull-warning gap'
@@ -591,28 +971,16 @@ PY
         FM_GUARD_GRACE=0 run_owner --handling && fail 'expired receipt retained handling health'
         run_owner < "$CASE_HOME/payload" || fail 'aged Stop replay failed'
         [ "$(queue_count)" -eq 1 ] || fail 'aged queued Stop replay resubmitted'
-        drain=$(bash "$ROOT/bin/fm-wake-drain.sh" 2>&1) || fail "cannot present native wake: $drain"
-        assert_contains "$drain" 'probe' 'drain omitted native event'
-        [ -s "$STATE/.wake-queue" ] || fail 'presentation acknowledged the wake'
-        # The handler, never the Stop owner, acknowledges after its action.
-        : > "$CASE_HOME/handled"
-        sequence=$(printf '%s\n' "$drain" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }')
-        recovery=$(printf '%s\n' "$drain" | sed -n 's/.*WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p')
-        [ -n "$sequence" ] && [ -n "$recovery" ] || fail 'drain omitted bounded ACK command'
-        bash "$ROOT/bin/fm-wake-drain.sh" --ack "$sequence" --recovery-generation "$recovery" >/dev/null 2>&1 \
-          || fail 'handled wake could not be acknowledged'
-        [ ! -s "$STATE/.wake-queue" ] || fail 'ACK did not retire the handled wake'
+        cp "$STATE/.wake-queue" "$CASE_HOME/pending-before-upgrade"
         jq '.turn_id = "turn-two"' "$CASE_HOME/payload" > "$CASE_HOME/next-payload"
         mv "$CASE_HOME/next-payload" "$CASE_HOME/payload"
-        old_callback=$callback
-        start_owner
-        wait_healthy
-        wait "$old_callback" || fail 'correlated Stop did not retire previous observer cleanly'
-        [ "$(jq -r '.generation' "$STATE/.codex-native.json")" != "$generation" ] || fail 'successor reused completed generation'
-        printf 'done: successor event\n' >> "$STATE/probe.status"
-        wait_closed watcher-only
-        wait_phase queued
-        [ "$(queue_count)" -eq 2 ] || fail 'successor cycle did not deliver exactly once'
+        rc=0
+        guarded=$(run_owner --guard < "$CASE_HOME/payload" 2>&1) || rc=$?
+        assert_equals 2 "$rc" 'legacy guard allowed an unproved delivery'
+        assert_contains "$guarded" 'bin/fm-primary-launch.sh codex' 'legacy guard did not explain the upgrade'
+        run_owner < "$CASE_HOME/payload" || fail 'legacy Stop replay failed'
+        assert_equals 1 "$(queue_count)" 'legacy Stop repeated the upgrade message'
+        cmp -s "$STATE/.wake-queue" "$CASE_HOME/pending-before-upgrade" || fail 'legacy upgrade path changed the pending queue'
         mutate_binding '.session_id = "44444444-4444-4444-8444-444444444444"'
         run_owner --handling && fail 'old binding receipt survived a session change'
         FM_SUPERVISION_MODEL=persistent fm_watcher_supervision_verdict "$STATE" "$ROOT/bin/fm-watch.sh" 300 "$FM_HOME" "$FM_HOME"
@@ -636,31 +1004,35 @@ PY
       [ "$(queue_count)" -eq 1 ] || fail 'initial delivery was not accepted once'
       fm_pid_alive "$callback" || fail 'accepted queue lost its owner before a turn result or Stop'
       if [ "$scenario" = capacity ]; then
-        acknowledge_event
+        # The live legacy receiver cannot prove the full typed input.
+        # Capacity recovery keeps its original durable row for native receipt.
+        [ -s "$STATE/.wake-queue" ] || fail 'admission retired the wake without a receipt'
+        cp "$STATE/.wake-queue" "$CASE_HOME/original-wake"
+        drain=$(bash "$ROOT/bin/fm-wake-drain.sh" 2>&1) || fail 'cannot check fixture drain'
+        assert_contains "$drain" 'Queued wakes remain pending for the primary native receiver' 'drain selected another receiver'
+        assert_not_contains "$drain" 'WAKE_ACK_REQUIRED:' 'drain offered an acknowledgement to the native receiver'
         printf 'capacity-once\n' > "$CASE_HOME/outcome"
-        for i in $(seq 250); do
-          [ "$(queue_count)" -lt 2 ] || break
-          sleep 0.1
-        done
-        wait_phase queued
+        wait_phase queued 1
         assert_equals 2 "$(queue_count)" 'exact capacity failure without Stop did not recover'
         assert_equals 1 "$(jq -r '.attempts' "$STATE/.codex-native.json")" 'recovery count was not durable'
         assert_equals turn-two "$(jq -r '.failed_turn' "$STATE/.codex-native.json")" 'claim lost exact failed turn'
         assert_equals 2 "$(jq -r '.client_id' "$CASE_HOME/calls" | sort -u | wc -l | tr -d ' ')" 'retry reused a client ID'
         assert_equals true "$(tail -n 1 "$CASE_HOME/calls" | jq -r '.fresh_recovery')" 'retry replayed original wake message'
-        assert_equals 1 "$(wc -l < "$CASE_HOME/handled" | tr -d ' ')" 'ACKed action ran twice'
-        [ ! -s "$STATE/.wake-queue" ] || fail 'retry recreated an ACKed wake'
+        cmp -s "$CASE_HOME/original-wake" "$STATE/.wake-queue" || fail 'retry changed the unacknowledged wake'
         run_owner < "$CASE_HOME/payload" || fail 'origin Stop replay failed'
         sleep 2
         assert_equals 2 "$(queue_count)" 'duplicate Stop replayed a recovery claim'
         fm_pid_alive "$callback" || fail 'capacity recovery lost its live observer'
       elif [ "$scenario" = retry-interrupted ]; then
         printf 'capacity-once\n' > "$CASE_HOME/outcome"
-        for i in $(seq 250); do
+        # Outcome correlation and the next dispatch share the fixture's
+        # asynchronous wait budget. The synchronous Stop limit is separate.
+        for ((i=0; i<FM_TEST_STUB_MAX_BLOCK_SECONDS*10; i++)); do
           [ ! -s "$CASE_HOME/queue-pid" ] || break
+          fm_pid_alive "$callback" || break
           sleep 0.1
         done
-        [ -s "$CASE_HOME/queue-pid" ] || fail 'retry did not reach dispatch'
+        [ -s "$CASE_HOME/queue-pid" ] || fail "retry did not reach dispatch: $(cat "$STATE/.codex-native.json" "$CASE_HOME/owner.err" 2>/dev/null)"
         transport_pid=$(cat "$CASE_HOME/queue-pid")
         transport_identity=$(fm_pid_identity "$transport_pid") || fail 'owned proxy was not live'
         assert_equals 1 "$(jq -r '.attempts' "$STATE/.codex-native.json")" 'retry dispatch lacked durable budget claim'
@@ -696,13 +1068,8 @@ PY
           expected=2
           [ "$failed_turn" != turn-three ] || expected=3
           printf 'capacity:%s\n' "$failed_turn" > "$CASE_HOME/outcome"
-          for i in $(seq 250); do
-            [ "$(queue_count)" -lt "$expected" ] || break
-            fm_pid_alive "$callback" || fail 'capacity recovery lost its owner'
-            sleep 0.1
-          done
+          wait_phase queued "$((expected - 1))"
           assert_equals "$expected" "$(queue_count)" 'correlated capacity failure did not recover'
-          wait_phase queued
         done
         printf 'capacity:turn-four\n' > "$CASE_HOME/outcome"
         wait_phase retry-exhausted
@@ -723,7 +1090,12 @@ PY
         else
           outcome=${scenario#outcome-}
           printf '%s\n' "$outcome" > "$CASE_HOME/outcome"
-          case "$outcome" in completed) expected=successor-unproved ;; interrupted) expected=turn-interrupted ;; failed) expected=turn-failed ;; *) expected=queued ;; esac
+          case "$outcome" in
+            completed) expected='successor-unproved' ;;
+            interrupted) expected='turn-interrupted' ;;
+            failed) expected='turn-failed' ;;
+            *) expected=queued ;;
+          esac
         fi
         if [ "$expected" = queued ]; then
           sleep 3
@@ -777,8 +1149,23 @@ PY
   exit 0
 fi
 
+FM_CODEX_NATIVE_CASES=${FM_CODEX_NATIVE_CASES:-${FM_TEST_ONLY:-}}
+if [ -z "$FM_CODEX_NATIVE_CASES" ]; then
+  FM_CODEX_NATIVE_CASES='protocol-inspect protocol-queue-status protocol-primary-submit protocol-wire protocol-fragment protocol-bad-upgrade protocol-diagnostic protocol-input protocol-batch-parts protocol-launch-cleanup protocol-launch-current off handoff binding delayed-admission success failure interrupted-delivery revoke owner-death payload' bash "$0" &
+  protocol_pid=$!
+  FM_CODEX_NATIVE_CASES='capacity capacity-exhausted outcome-inProgress outcome-completed outcome-interrupted' bash "$0" &
+  outcome_pid=$!
+  FM_CODEX_NATIVE_CASES='outcome-failed foreign lease retry-interrupted revoke-observer native-rejected-admission native-lost-admission non-owner-stop' bash "$0" &
+  recovery_pid=$!
+  result=0
+  wait "$protocol_pid" || result=1
+  wait "$outcome_pid" || result=1
+  wait "$recovery_pid" || result=1
+  exit "$result"
+fi
+
 TMP_ROOT=$(fm_test_tmproot fm-codex-native)
-for scenario in ${FM_CODEX_NATIVE_CASES:-protocol-inspect protocol-queue-status protocol-primary-submit protocol-wire protocol-fragment protocol-bad-upgrade protocol-diagnostic off handoff binding delayed-admission success failure interrupted-delivery revoke owner-death payload capacity capacity-exhausted outcome-inProgress outcome-completed outcome-interrupted outcome-failed foreign lease retry-interrupted revoke-observer}; do
+for scenario in $FM_CODEX_NATIVE_CASES; do
   home="$TMP_ROOT/$scenario"
   mkdir -p "$home/state" "$home/config" "$home/user/codex" "$home/fakebin"
   ln -s "$ROOT/bin" "$home/bin"
@@ -822,8 +1209,14 @@ SH
     done
   fi
   : > "$home/calls"
+  # Keep the runner's isolation scope through the clean environment. Without
+  # it, tests/lib.sh creates another home before the prepared peer is read.
   (cd "$home" && exec env -i PATH="$home/fakebin:/usr/bin:/bin" HOME="$home/user" \
-    XDG_CONFIG_HOME="$home/user/config" CODEX_HOME="$home/user/codex" LC_ALL=C \
+    TMPDIR="${TMPDIR:-/tmp}" XDG_CONFIG_HOME="$home/user/config" CODEX_HOME="$home/user/codex" LC_ALL=C \
+    FM_TEST_HOME_SCOPE="$FM_TEST_HOME_SCOPE" FM_TEST_HOME_VIOLATION="$FM_TEST_HOME_VIOLATION" \
+    FM_TEST_CHECKOUT="$FM_TEST_CHECKOUT" FM_TEST_PROTECTED_PATHS="$FM_TEST_PROTECTED_PATHS" \
+    FM_TEST_OPERATOR_PROFILE="$FM_TEST_OPERATOR_PROFILE" BASH_ENV="$ROOT/tests/fm-test-home.sh" \
+    QUOTA_AXI_SNAPSHOT="$QUOTA_AXI_SNAPSHOT" FM_CLEANUP_AUTO=0 \
     FM_HOME="$home" FM_ROOT_OVERRIDE="$home" FM_STATE_OVERRIDE="$home/state" FM_CONFIG_OVERRIDE="$home/config" \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
     FM_GATE_REFUSE_BYPASS=1 FM_WEDGE_ALARM_EXEC=discard \

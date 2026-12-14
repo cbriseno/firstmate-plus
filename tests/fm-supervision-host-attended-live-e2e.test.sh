@@ -70,6 +70,11 @@ stop_lab() {  # <lab>
   pid=$(cat "$fm/state/.watch.lock/pid" 2>/dev/null || true)
   [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
   FM_HOME="$fm" FM_PROCEVENT_CLAIM_ROOT="$lab/claims" "$fm/bin/fm-procevent.sh" sweep-home >/dev/null 2>&1 || true
+  if [ -f "$lab/remote-jobs/worker.pid" ]; then
+    # shellcheck source=bin/fm-remote-job-lib.sh
+    . "$ROOT/bin/fm-remote-job-lib.sh"
+    fm_remote_job_stop_worker_tree "$(cat "$lab/remote-jobs/worker.pid")" || return 1
+  fi
   rm -rf "${PROJECTS:?}/$(printf '%s' "$fm" | sed 's/[^A-Za-z0-9]/-/g')"
 }
 cleanup() {

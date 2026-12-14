@@ -277,6 +277,7 @@ SUCCESSOR_PID=
 SUCCESSOR_OUT=
 SUCCESSOR_WATCHER=
 SUCCESSOR_GENERATION=
+SUCCESSOR_ATTACHED=0
 ENGINE_RUNNING=0
 # The successor arm a predecessor's pass-through left for main, which the
 # first cycle takes over.
@@ -567,9 +568,16 @@ stream_ready_line() {
 # Wait for the current arm to close. Returns 0 with ARM_TEXT set,
 # or 1 when the park boundary arrives first.
 await_close() {
-  local i
+  local i settled=
   while fm_pid_alive "$ARM_PID"; do
-    refresh_process "$ARM_PID"
+    # The arm's identity changes once, at its exec, and the arm writes its
+    # output only after that exec. One refresh once output exists is the last
+    # one needed; refreshing every poll forked an identity read and an awk
+    # scan each second for the whole park (11 Dec).
+    if [ "$settled" != "$ARM_PID" ]; then
+      [ ! -s "$ARM_OUT" ] || settled=$ARM_PID
+      refresh_process "$ARM_PID"
+    fi
     [ "$READY_PENDING" -eq 0 ] || stream_ready_line
     boundary_reached && return 1
     # Probe the arm's exit twice a second between POLL-cadence checks, without
@@ -609,12 +617,14 @@ emit() {  # [line...]
 
 # Stop the successor cycle: the state main's own turn end starts from without
 # the host.
+# A successor that only attached leaves the watcher to the arm that started
+# it, such as the session's continuity owner, which keeps it running for main.
 retire_successor() {
   [ -n "$SUCCESSOR_PID" ] || return 0
   retire_arm "$SUCCESSOR_PID" "$SUCCESSOR_OUT"
   SUCCESSOR_PID=
   SUCCESSOR_OUT=
-  "$SCRIPT_DIR/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
+  [ "$SUCCESSOR_ATTACHED" = 1 ] || "$SCRIPT_DIR/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
 }
 
 # Hand the close to main: stop the successor cycle, print the close, why, and
@@ -686,11 +696,13 @@ stand_down() {  # <why>
 }
 
 # Start the successor cycle and wait until it proves a live watcher. Sets
-# SUCCESSOR_WATCHER and SUCCESSOR_GENERATION (empty when the arm attached).
+# SUCCESSOR_WATCHER, SUCCESSOR_GENERATION (empty when the arm attached) and
+# SUCCESSOR_ATTACHED.
 start_successor() {  # <predecessor-arm-pid>
   local deadline line
   SUCCESSOR_WATCHER=
   SUCCESSOR_GENERATION=
+  SUCCESSOR_ATTACHED=0
   start_arm "$1" || return 1
   SUCCESSOR_PID=$STARTED_ARM_PID
   SUCCESSOR_OUT=$STARTED_ARM_OUT
@@ -702,6 +714,7 @@ start_successor() {  # <predecessor-arm-pid>
       case "$line" in
         *' recovery-generation='*) SUCCESSOR_GENERATION=${line##* recovery-generation=} ;;
       esac
+      case "$line" in 'watcher: attached '*) SUCCESSOR_ATTACHED=1 ;; esac
       refresh_process "$SUCCESSOR_PID"
       return 0
     fi

@@ -9,14 +9,24 @@ TMP_ROOT=$(fm_test_tmproot fm-supervision-instructions)
 RENDER="$ROOT/bin/fm-supervision-instructions.sh"
 
 test_selected_harness_block_only() {
-  local out
+  local out start
   out=$("$RENDER" --harness codex)
   assert_contains "$out" "SUPERVISION OPERATING INSTRUCTIONS - primary harness: codex" "codex heading missing"
-  assert_contains "$out" "Mode: Codex foreground checkpoint." "codex snippet missing"
+  assert_contains "$out" "Mode: Codex session-bound watcher." "codex snippet missing"
+  # A large SessionStart can lose the middle of the operating block.
+  # Exercise the visible prefix of the rendered protocol after substitution.
+  start=${out#*Mode: Codex session-bound watcher.}
+  start=${start:0:800}
+  assert_contains "$start" '// @exec: {"yield_time_ms": 30000}' 'startup lost the outer cell wait'
+  assert_contains "$start" 'bin/fm-wake-drain.sh' 'startup lost the drain command'
+  assert_contains "$start" 'WAKE_ACK_REQUIRED' 'startup lost the acknowledgement contract'
+  assert_contains "$start" 'bin/fm-watch-arm.sh --idle-ready' 'startup lost the idle check'
+  assert_contains "$start" 'let the session go idle' 'startup lost the end of a normal turn'
+  assert_contains "$start" 'keep routine checks in the acknowledgement' 'startup lost quiet wake handling'
+  assert_contains "$out" 'bin/fm-watch-arm.sh --idle-ready' 'codex has no idle readiness check'
+  assert_contains "$out" 'let the session go idle' 'codex still requires an open turn after readiness'
   assert_contains "$out" "bin/fm-watch-checkpoint.sh" "codex checkpoint helper missing"
-  assert_contains "$out" 'There is no verified post-final native wake adapter' 'codex promises an unproved callback'
-  assert_contains "$out" 'Keep the turn active' 'codex has no supported active-turn continuation'
-  assert_contains "$out" "Set \`yield_time_ms\` to about 50000" 'codex checkpoint has no tool-level wait'
+  assert_contains "$out" 'yield_time_ms: 5000' 'codex fallback has no five-second poll'
   assert_not_contains "$out" "Mode: Claude Stop-hook-owned supervision." "renderer printed the claude snippet too"
   assert_not_contains "$out" "Mode: Pi extension background wake." "renderer printed the pi snippet too"
   pass "renderer prints exactly the selected harness block"
@@ -40,6 +50,7 @@ test_supervision_host_protocol_on_a_claude_home_unless_off() {
     "a claude home without config/supervision-host must render exactly what an opted-in claude home renders"
   assert_contains "$hosted" "- Supervision host: on;" "an opted-in claude home did not render the host state line"
   assert_contains "$hosted" "Mode: Claude Stop-hook-owned supervision." "the host protocol replaced the claude protocol instead of adding to it"
+  assert_not_contains "$hosted" '// @exec:' "Codex tool guidance leaked into Claude supervision"
   assert_contains "$hosted" "supervision-host: cycle boundary" "the host protocol did not tell main how to handle a park boundary"
   assert_contains "$hosted" "never run the return from it" "the host protocol did not say a handed-back wake is not the captain's return"
   [ "$(printf '%s\n' "$hosted" | grep -vF -e '- Supervision host: on;' | head -n "$(printf '%s\n' "$plain" | wc -l)")" = "$plain" ] \
@@ -88,6 +99,7 @@ test_supervision_host_protocol_on_every_arm_owner() {
       || fail "$harness: the protocol must say once what /afk does here: $body"
   done
   hosted=$(FM_HOME="$home" FM_CONFIG_OVERRIDE="$config" "$RENDER" --harness codex)
+  assert_contains "$hosted" 'next foreground bin/fm-watch-checkpoint.sh' "codex host lost its foreground path"
   assert_contains "$hosted" 'FM_CODEX_WATCH_CHECKPOINT_AWAY' "codex must learn that an away checkpoint holds longer"
   assert_contains "$hosted" 'checkpoint: no actionable wake within' "codex must learn how the park boundary arrives"
   pass "renderer gives each non-Pi arm owner the host protocol in its own terms"
@@ -113,7 +125,7 @@ test_conditional_stanzas() {
   assert_contains "$out" "- Away mode: active" "afk stanza missing"
   assert_contains "$out" "- X mode: active" "x-mode stanza missing"
   assert_contains "$out" "$config/x-mode.env" "x-mode stanza did not render the effective config path"
-  assert_contains "$out" 'Mode: Codex foreground checkpoint.' "codex snippet missing"
+  assert_contains "$out" 'Mode: Codex session-bound watcher.' "codex snippet missing"
   assert_not_contains "$out" "Source \`config/x-mode.env\`" "snippet kept the repo-relative x-mode config path"
   pass "renderer includes read-only, afk, and effective x-mode current-state stanzas"
 }
@@ -186,8 +198,8 @@ test_cross_harness_ordinary_continuation_and_repair_matrix() {
 
   out=$("$RENDER" --harness codex)
   ordinary=$(printf '%s\n' "$out" | grep -F -- '- Ordinary wake:')
-  assert_contains "$ordinary" "next foreground" "codex ordinary-wake line lost its foreground checkpoint"
-  assert_contains "$ordinary" "bin/fm-watch-checkpoint.sh" "codex ordinary-wake line lost the checkpoint command"
+  assert_contains "$ordinary" 'drain, handle and ACK' 'codex ordinary wake lost its durable handling'
+  assert_contains "$ordinary" 'check idle delivery' 'codex ordinary wake no longer lets the turn end when ready'
   assert_not_contains "$ordinary" "bin/fm-watch-arm.sh" "codex ordinary-wake line incorrectly uses a background arm"
   out=$("$RENDER" --harness codex --repair-line)
   assert_contains "$out" "foreground checkpoint" "codex recovery line lost its checkpoint repair"
@@ -196,6 +208,43 @@ test_cross_harness_ordinary_continuation_and_repair_matrix() {
   pass "renderer preserves every harness ordinary-continuation and missing-cycle repair path"
 }
 
+test_reporting_attribution_in_native_home_contracts() {
+  local home codex claude
+  home="$TMP_ROOT/reporting-home"
+  mkdir -p "$home"
+  cp "$ROOT/SUPERVISOR.md" "$home/SUPERVISOR.md"
+  bash "$ROOT/bin/fm-home-instructions.sh" "$home" >/dev/null
+  codex=$(cat "$home/AGENTS.override.md")
+  grep -qFx '@SUPERVISOR.md' "$home/CLAUDE.local.md" || fail "Claude home did not import the supervisor contract"
+  claude=$(cat "$home/SUPERVISOR.md")
+  for contract in "$codex" "$claude"; do
+    assert_contains "$contract" 'identify who gave the original instruction' 'reporting contract omits the original author'
+    assert_contains "$contract" 'preserve its affirmative or negative meaning' 'reporting contract omits instruction polarity'
+    assert_contains "$contract" "distinguish it from the agent's observation and the proposed repair" 'reporting contract conflates the instruction and the agent observation'
+    assert_contains "$contract" 'naming the person responsible for that repair explicitly' 'reporting contract omits the repair owner'
+  done
+  pass 'both native home contracts preserve attribution, polarity, observation, and repair ownership'
+}
+
+test_scoped_dispatch_review_for_an_owning_primary() {
+  local home harness out
+  home="$TMP_ROOT/scoped-dispatch"
+  mkdir -p "$home/data" "$home/config" "$home/state"
+  printf '{}\n' > "$home/data/work-structure.json"
+  for harness in claude codex pi; do
+    out=$(FM_HOME="$home" "$RENDER" --harness "$harness")
+    assert_contains "$out" 'work continuations' "$harness: dispatch guidance has no native order read"
+    assert_contains "$out" 'work dispatch-check --task ID --order-revision REV' "$harness: dispatch guidance omits the guarded selection"
+    assert_contains "$out" 'review.yields' "$harness: dispatch guidance omits the yield decision"
+    assert_not_contains "$out" 'work snapshot' "$harness: dispatch guidance still asks for the full view"
+    out=$(FM_HOME="$home" "$RENDER" --harness "$harness" --read-only 1)
+    assert_not_contains "$out" 'review.yields' "$harness: a read-only session gets lifecycle guidance"
+  done
+  pass 'owning primaries get scoped dispatch guidance across harnesses'
+}
+
+test_scoped_dispatch_review_for_an_owning_primary
+test_reporting_attribution_in_native_home_contracts
 test_supervision_host_protocol_on_a_claude_home_unless_off
 test_supervision_host_protocol_on_every_arm_owner
 test_selected_harness_block_only

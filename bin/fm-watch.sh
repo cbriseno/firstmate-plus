@@ -6,7 +6,8 @@
 # primary only while a durable event still requires action from that actor.
 # Blockers, failures, captured messages, actual endpoint or delivery failures,
 # eligible dispatch opportunities, open decisions and results retain immediate
-# delivery. Information shares the hourly delivery deadline. Declared waits, routine
+# delivery. A Codex primary keeps informational batches local and reviews a
+# verified idle worker once per completed turn and task revision. Declared waits, routine
 # progress, healthy heartbeat/re-arm/relay events, successful automatic closes,
 # maintenance observations share the fleet-wide batch owned by
 # fm-push-transition-lib.sh. That owner also defines FM_INFO_SUMMARY_SECS.
@@ -15,12 +16,16 @@
 #
 # Printed reason prefixes remain signal:, stale:, check:, and heartbeat.
 # The watcher queues before advancing its status/transition suppression marker.
+# A live test attempt gets one notice when local execution stops or the remote
+# attachment loses verification. FM_TEST_STALL_SECS changes the positive
+# threshold (default 600 seconds, with a two-heartbeat minimum remotely).
+# FM_TEST_STALL_POLL_SECS changes the sampling interval (default 30 seconds).
 # No wake automatically interrupts, discards, or restarts ordinary worker work.
 # Steering-inbox retry/recovery is owned by fm-task-inbox-lib.sh; secondmate
 # recovery by fm-secondmate-liveness-lib.sh; process capture by fm-procevent.sh.
 # Below, each producer owns the evidence for its event, not a second wake policy.
 # The existing wedge/declaration probes retain their own tuning and markers.
-# Unresolved obligations are rechecked after 900 seconds by default. Set
+# Unresolved obligations are rechecked after 300 seconds by default. Set
 # config/obligation-seconds to a positive whole number, or override it for a
 # watcher with FM_OBLIGATION_SECONDS. The producer rechecks the live condition.
 #
@@ -35,7 +40,13 @@ SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
+OWNED_WAIT_SCRIPT="$SCRIPT_DIR/fm_owned_wait.py"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+if [ -e "$FM_HOME/.fm-lab-home" ] || [ -L "$FM_HOME/.fm-lab-home" ]; then
+  # shellcheck source=bin/fm-gate-refuse-lib.sh
+  . "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
+  fm_lab_maintenance_env "$FM_HOME" "${SCRIPT_DIR%/bin}" || exit 1
+fi
 mkdir -p "$STATE"
 if [ "${1:-}" = --refresh-usage ]; then
   # shellcheck source=/dev/null # Canonical lint root, already reached by the poll.
@@ -64,10 +75,14 @@ WATCH_HOME_EXISTED=0
 # runtime needlessly spends per-root CI lint memory while adding no uncovered file.
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/fm-push-transition-lib.sh"
+# shellcheck source=/dev/null # Canonical lint root.
+. "$SCRIPT_DIR/fm-task-dependency-lib.sh"
 # shellcheck source=bin/fm-platform-lib.sh
 . "$SCRIPT_DIR/fm-platform-lib.sh"
 # shellcheck source=bin/fm-obligation-lib.sh
 . "$SCRIPT_DIR/fm-obligation-lib.sh"
+# shellcheck source=bin/fm-local-review-lib.sh
+. "$SCRIPT_DIR/fm-local-review-lib.sh"
 # shellcheck source=bin/fm-supervision-lib.sh
 . "$SCRIPT_DIR/fm-supervision-lib.sh"
 # shellcheck source=bin/fm-diag.sh
@@ -110,6 +125,8 @@ WATCH_HOME_EXISTED=0
 # (inbox_steer_check below).
 # shellcheck source=bin/fm-task-inbox-lib.sh
 . "$SCRIPT_DIR/fm-task-inbox-lib.sh"
+# shellcheck source=bin/fm-primary-wake-lib.sh
+. "$SCRIPT_DIR/fm-primary-wake-lib.sh"
 # The away-posture record (state/.afk-contract) is the posture in both the
 # attended and the afk session; bin/fm-afk-contract.sh owns its schema and its
 # away-or-quiet reading, which is all this watcher reads (away_record_present
@@ -129,6 +146,14 @@ WATCH_HOME_EXISTED=0
 . "$SCRIPT_DIR/fm-project-capacity-lib.sh"
 # shellcheck source=bin/fm-autodispatch-pause-lib.sh
 . "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
+# shellcheck source=bin/fm-dispatch-wait-lib.sh
+. "$SCRIPT_DIR/fm-dispatch-wait-lib.sh"
+# shellcheck source=bin/fm-quota-axi-lib.sh
+. "$SCRIPT_DIR/fm-quota-axi-lib.sh"
+# shellcheck source=bin/fm-host-task-lib.sh
+. "$SCRIPT_DIR/fm-host-task-lib.sh"
+# shellcheck source=bin/fm-spawn-argv-lib.sh
+. "$SCRIPT_DIR/fm-spawn-argv-lib.sh"
 
 # shellcheck source=bin/fm-supervisor-target-lib.sh
 . "$SCRIPT_DIR/fm-supervisor-target-lib.sh"
@@ -182,6 +207,18 @@ HEARTBEAT=${FM_HEARTBEAT:-600}        # base seconds between heartbeat scans
 HEARTBEAT_MAX=${FM_HEARTBEAT_MAX:-7200}  # heartbeat backoff cap
 CHECK_INTERVAL=${FM_CHECK_INTERVAL:-300}  # seconds between *.check.sh sweeps
 CHECK_TIMEOUT=${FM_CHECK_TIMEOUT:-30}     # seconds allowed per *.check.sh
+# Longest the process-event and Lavish coverage scan may wait while none of its
+# inputs changed (watcher_events_due); a change in them starts it sooner.
+EVENTS_INTERVAL=${FM_EVENTS_INTERVAL:-60}
+case "$EVENTS_INTERVAL" in
+  ''|*[!0-9]*|0) EVENTS_INTERVAL=60 ;;
+esac
+# Seconds between detached lane-capacity publications; bin/fm-capacity.sh's
+# header owns the variable and its default.
+LANE_CAPACITY_PUBLISH_INTERVAL=${FM_LANE_CAPACITY_PUBLISH_INTERVAL:-300}
+case "$LANE_CAPACITY_PUBLISH_INTERVAL" in
+  ''|*[!0-9]*) LANE_CAPACITY_PUBLISH_INTERVAL=300 ;;
+esac
 HOME_SUMMARY_INTERVAL=${FM_HOME_SUMMARY_INTERVAL:-300}
 case "$HOME_SUMMARY_INTERVAL" in
   ''|*[!0-9]*|0) HOME_SUMMARY_INTERVAL=300 ;;
@@ -189,6 +226,7 @@ esac
 SIGNAL_GRACE=${FM_SIGNAL_GRACE:-30}   # seconds to linger after a signal so trailing
                                       # signals (a status write, then the same turn's
                                       # turn-end hook) coalesce into one wake
+TURN_END_SETTLE_SECS=300              # bounded rechecks for an incomplete turn end
 SIGNAL_DELIVERY_MARGIN=5              # seconds a checkpoint's bound leaves to
                                       # classify and queue a pending signal
 CLEANUP_LOCK_BOUND=${FM_WATCHER_CLEANUP_LOCK_BOUND:-2}  # seconds EXIT cleanup may
@@ -249,6 +287,12 @@ SECONDMATE_LIVENESS_MAX_ATTEMPTS=${FM_SECONDMATE_LIVENESS_MAX_ATTEMPTS:-}
 case "$SECONDMATE_LIVENESS_MAX_ATTEMPTS" in ''|*[!0-9]*|0) SECONDMATE_LIVENESS_MAX_ATTEMPTS=3 ;; esac
 SECONDMATE_LIVENESS_WINDOW_SECS=${FM_SECONDMATE_LIVENESS_WINDOW_SECS:-}
 case "$SECONDMATE_LIVENESS_WINDOW_SECS" in ''|*[!0-9]*|0) SECONDMATE_LIVENESS_WINDOW_SECS=3600 ;; esac
+# A remote host off the route (powered off, booted into another system) holds
+# each probe for the SSH connect timeout inside this pass, so after an
+# unreachable probe the next one for that mate waits this long; any other
+# answer restores the ordinary cadence. 0 probes it on the ordinary cadence.
+SECONDMATE_UNREACHABLE_SECS=${FM_SECONDMATE_UNREACHABLE_SECS:-}
+case "$SECONDMATE_UNREACHABLE_SECS" in ''|*[!0-9]*) SECONDMATE_UNREACHABLE_SECS=600 ;; esac
 # A crew that declared a pause is idling on a known external wait, so its stale
 # pane is absorbed rather than wedge-escalated.
 # A captain-held or paused crew whose agent has confidently exited uses the same
@@ -315,9 +359,9 @@ hash_pane() {
 # busy fallbacks and the launch-prompt backstop that keeps a launch pinned at
 # its fm-spawn seed from reading as provably working.
 # Retains WINDOW_BUSY_VERDICT so idle-pause triage reuses this same read.
-window_is_busy() {  # <window> <tail40>
-  local w=$1 tail40=$2 task meta verdict
-  task=$(window_to_task "$w" "$STATE")
+window_is_busy() {  # <window> <tail40> [<observed-task>]
+  local w=$1 tail40=$2 task=${3:-} meta verdict
+  [ -n "$task" ] || task=$(window_to_task "$w" "$STATE")
   meta="$STATE/$task.meta"
   if [ -n "$task" ] && [ -f "$meta" ]; then
     verdict=$(fm_busy_classify_meta "$meta" "$task" "$STATE" "$tail40")
@@ -330,37 +374,28 @@ window_is_busy() {  # <window> <tail40>
 }
 
 window_kind() {
-  local w=$1 meta kind
-  meta=$(fm_backend_meta_for_window "$w" "$STATE" 2>/dev/null || true)
-  if [ -n "$meta" ]; then
-    kind=$(grep '^kind=' "$meta" | cut -d= -f2- || true)
-    [ -n "$kind" ] || kind=ship
-    echo "$kind"
-    return 0
+  local meta kind=''
+  if fm_backend_meta_for_window "$1" "$STATE" meta; then
+    fm_meta_get "$meta" kind kind
+    printf '%s\n' "${kind:-ship}"
+  else
+    printf '%s\n' unknown
   fi
-  echo unknown
 }
 
-# window_backend: the backend recorded in the meta whose window= matches <w>,
-# defaulting to tmux (absent backend= means tmux; the P1 compatibility
-# contract) when no matching meta carries the field, or none matches at all.
+# An absent backend in a legacy record means tmux.
 window_backend() {
-  local w=$1 meta backend
-  meta=$(fm_backend_meta_for_window "$w" "$STATE" 2>/dev/null || true)
-  if [ -n "$meta" ]; then
-    backend=$(grep '^backend=' "$meta" | cut -d= -f2- || true)
-    [ -n "$backend" ] || backend=tmux
-    echo "$backend"
-    return 0
+  local meta backend=''
+  if fm_backend_meta_for_window "$1" "$STATE" meta; then
+    fm_meta_get "$meta" backend backend
   fi
-  echo tmux
+  printf '%s\n' "${backend:-tmux}"
 }
 
 window_harness() {
-  local w=$1 meta
-  meta=$(fm_backend_meta_for_window "$w" "$STATE" 2>/dev/null || true)
-  [ -n "$meta" ] || return 0
-  grep '^harness=' "$meta" | cut -d= -f2- || true
+  local meta
+  fm_backend_meta_for_window "$1" "$STATE" meta || return 0
+  fm_meta_get "$meta" harness
 }
 
 window_label() {
@@ -379,20 +414,22 @@ window_label() {
 # alone: a second copy is how a future change to it silently orphans a window's
 # markers instead of clearing them. The helpers below take the derived key
 # rather than re-deriving it, so one poll of one window derives it once.
-window_key() {  # <window>
-  local key=${1//:/_}
-  key=${key//\//_}
-  printf '%s' "${key//./_}"
+window_key() {  # <window> [output-variable]
+  local _wk_value=${1//:/_}
+  _wk_value=${_wk_value//\//_}
+  _wk_value=${_wk_value//./_}
+  if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_wk_value"
+  else printf '%s' "$_wk_value"; fi
 }
 
-inbox_steer_escalate_unavailable() {  # <window> <task> <record>
+inbox_steer_escalate() {  # <window> <task> <record> <reason>
   local w=$1 task=$2 rec=$3 reason
-  reason="stale: $w (unread firstmate instruction: $rec is unhandled and the worker's agent has exited or its endpoint is missing, so the doorbell was not typed; recover the worker)"
+  reason="stale: $w (unread firstmate instruction: $rec $4)"
   if [ ! -d "${rec%/*}" ] || [ ! -f "$rec" ]; then
     fm_task_inbox_due_action "$STATE" "$task" >/dev/null || true
     return 0
   fi
-  watch_event_append stale "$w" "$reason" || exit 1
+  watch_event_append stale "inbox-ack:$task:${rec##*/}" "$reason" || exit 1
   if ! fm_task_inbox_record_escalated "$STATE" "$task" "$rec"; then
     echo "error: stale wake was queued for $task but its inbox escalation marker could not be written" >&2
     exit 1
@@ -430,17 +467,25 @@ inbox_steer_check() {  # <window> <task>
       if [ "$verb" = retry ]; then
         fm_task_inbox_clear_retry "$STATE" "$task" "$rec" || true
       else
-        inbox_steer_escalate_unavailable "$w" "$task" "$rec"
+        inbox_steer_escalate "$w" "$task" "$rec" 'is unhandled and the agent has exited or its endpoint is missing. Recover the worker.'
       fi
       return 0
       ;;
   esac
-  # A live worker waiting for its own decision already has a status signal.
-  [ "$(status_worker_wait_verb "$STATE/$task.status")" != needs-decision ] || return 0
+  if [ "$(status_worker_wait_verb "$STATE/$task.status")" = needs-decision ]; then
+    if [ "$verb" != retry ] && fm_task_inbox_ack_overdue "$rec"; then
+      inbox_steer_escalate "$w" "$task" "$rec" 'inbox acknowledgement overdue while the worker waits for a decision'
+    fi
+    return 0
+  fi
   watcher_capture "$backend" "$w" 40 "$(window_label "$w")" || WATCHER_CAPTURE=
   tail40=$WATCHER_CAPTURE
   if window_is_busy "$w" "$tail40"; then
     [ "$verb" != retry ] || return 0
+    if fm_task_inbox_ack_overdue "$rec"; then
+      inbox_steer_escalate "$w" "$task" "$rec" 'inbox acknowledgement overdue while the worker is busy'
+      return 0
+    fi
     if ! count=$(fm_task_inbox_record_busy "$STATE" "$task" "$rec"); then
       [ -f "$rec" ] || return 0
       reason="stale: $w (steering-inbox busy bookkeeping unwritable: ${rec%/*}/.busy-state cannot be written while $rec stays unhandled; inspect the inbox directory)"
@@ -457,7 +502,7 @@ inbox_steer_check() {  # <window> <task>
       ring_rc=0
       fm_task_inbox_ring "$backend" "$w" "$rec" "$(window_label "$w")" || ring_rc=$?
       if [ "$ring_rc" -eq 3 ]; then
-        inbox_steer_escalate_unavailable "$w" "$task" "$rec"
+        inbox_steer_escalate "$w" "$task" "$rec" 'is unhandled and the agent has exited or its endpoint is missing. Recover the worker.'
         return 0
       fi
       if ! fm_task_inbox_record_ring "$STATE" "$task" "$rec"; then
@@ -484,148 +529,338 @@ inbox_steer_check() {  # <window> <task>
       triage_log "steer-inbox retry ring: $task ${rec##*/} result=$ring_rc"
       ;;
     escalate)
-      reason=${reason:-"stale: $w (unread firstmate instruction: $rec still unhandled after $count doorbell delivery attempts with an idle pane; inspect the worker)"}
-      if [ ! -d "${rec%/*}" ] || [ ! -f "$rec" ]; then
-        fm_task_inbox_due_action "$STATE" "$task" >/dev/null || true
-        return 0
-      fi
-      watch_event_append stale "$w" "$reason" || exit 1
-      if ! fm_task_inbox_record_escalated "$STATE" "$task" "$rec"; then
-        echo "error: stale wake was queued for $task but its inbox escalation marker could not be written" >&2
-        exit 1
-      fi
-      wake "$reason"
+      inbox_steer_escalate "$w" "$task" "$rec" \
+        "${reason:-still unhandled after $count doorbell delivery attempts. Inspect the worker.}"
       ;;
   esac
 }
 
-# Cache the current backlog holds once per watcher poll. A backlog read
-# failure is unknown, not evidence that an old worker deadline is actionable.
-pause_backlog_hold() {  # <task>: 0 held, 1 not held, 2 unavailable
-  local rows data=${FM_DATA_OVERRIDE:-$FM_HOME/data}
+# Reuse the current backlog holds for as long as its file-backed inputs match.
+# A backlog read failure is unknown, not evidence that an old worker deadline is actionable.
+# The same scan names the open captain calls (CAPTAIN_HOLD_IDS) and the parked
+# rows (PARKED_HOLD_IDS): unfinished rows whose hold is the captain's or parked.
+# A blocked backlog row waits for its dependency just as a held row waits
+# for its hold to clear.
+pause_backlog_hold() {  # <task>: 0 held or blocked, 1 neither, 2 unavailable
+  local rows ids data=${FM_DATA_OVERRIDE:-$FM_HOME/data} store="$STATE/.watch-backlog-holds" signature prior=''
   if [ -z "${PAUSE_HOLD_SCAN:-}" ]; then
     PAUSE_HOLD_SCAN=unavailable
-    rows=$(FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$data" \
-      bash "$SCRIPT_DIR/fm-tasks-axi.sh" list --state held 2>/dev/null) || return 2
-    PAUSE_HOLD_IDS=$(printf '%s\n' "$rows" | python3 -c '
+    [ "$WATCH_BACKLOG_PROBED" = 1 ] || watcher_backlog_probe
+    signature=${WATCH_BACKLOG_SIG:+holds-and-blocked:$WATCH_BACKLOG_SIG}
+    if [ -n "$signature" ] && [ -f "$store" ] && [ ! -L "$store" ] &&
+      { IFS= read -r prior && [ "$prior" = "$signature" ] &&
+        IFS= read -r PAUSE_HOLD_IDS && IFS= read -r CAPTAIN_HOLD_IDS && IFS= read -r PARKED_HOLD_IDS; } < "$store"; then
+      PAUSE_HOLD_SCAN=ready
+    else
+      rows=$(FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$data" \
+        bash "$SCRIPT_DIR/fm-tasks-axi.sh" list --state held --fields hold_kind --limit 1000000 2>/dev/null) || return 2
+      ids=$(printf '%s\n' "$rows" | python3 -c '
 import csv, re, sys
+held, captain, parked = [], [], []
+columns = ["id", "state", "kind", "repo", "title", "hold_kind"]
 for line in sys.stdin:
+    header = re.match(r"tasks\[\d+\]\{([^}]*)\}:", line)
+    if header:
+        columns = header.group(1).split(",")
+        continue
     if not line.startswith("  "): continue
-    row = next(csv.reader([line.strip()]))
-    if len(row) >= 5 and re.fullmatch(r"[A-Za-z0-9._-]+", row[0]):
-        print(row[0], end=" ")
+    row = dict(zip(columns, next(csv.reader([line.strip()], escapechar="\\"), [])))
+    if re.fullmatch(r"[A-Za-z0-9._-]+", row.get("id", "")) and len(row) >= 5:
+        held.append(row["id"])
+        if row.get("state") != "done" and row.get("hold_kind") in ("captain", "parked"):
+            (captain if row["hold_kind"] == "captain" else parked).append(row["id"])
+# Without hold kinds the scan cannot prove a row free of either hold.
+kinds = "hold_kind" in columns
+print(" ".join(held))
+print(" ".join(captain) if kinds else "?")
+print(" ".join(parked) if kinds else "?")
 ') || return 2
-    PAUSE_HOLD_SCAN=ready
+      # Command substitution removes trailing newlines, including empty lists.
+      # Restore the three rows before writing or distinguishing empty fields.
+      { IFS= read -r PAUSE_HOLD_IDS; IFS= read -r CAPTAIN_HOLD_IDS || :; IFS= read -r PARKED_HOLD_IDS || :; } <<< "$ids"
+      if rows=$(FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$data" \
+        bash "$SCRIPT_DIR/fm-tasks-axi.sh" list --blocked --limit 1000000 2>/dev/null); then
+        PAUSE_HOLD_IDS+=$(printf '%s\n' "$rows" | awk -F, '/^  [A-Za-z0-9._-]+,/ { sub(/^  /, ""); printf " %s", $1 }')
+      else
+        # Keep the holds we observed and retry the unavailable view next poll.
+        signature=''
+      fi
+      if [ -n "$signature" ]; then
+        watcher_write_memo "$store" "$signature"$'\n'"$PAUSE_HOLD_IDS"$'\n'"$CAPTAIN_HOLD_IDS"$'\n'"$PARKED_HOLD_IDS"
+      fi
+      PAUSE_HOLD_SCAN=ready
+    fi
   fi
   [ "$PAUSE_HOLD_SCAN" = ready ] || return 2
   case " $PAUSE_HOLD_IDS " in *" $1 "*) return 0 ;; esac
   return 1
 }
 
-pause_task_state() (  # <same-home dependency>: see fm_backlog_task_wait_state
-  local target=$1 meta="$STATE/$1.meta" project branch base verb kind
-  # shellcheck source=bin/fm-local-branch-lib.sh
-  . "$SCRIPT_DIR/fm-local-branch-lib.sh"
-  [ ! -L "$meta" ] || return 2
-  if [ -f "$meta" ]; then
-    kind=$(fm_meta_get "$meta" kind)
-    if [ "$kind" = ship ] && [ -f "$STATE/$target.pr-poll-merge-notified" ] && fm_pr_metadata_identity_parse "$meta" \
-      && fm_pr_poll_merge_already_notified "$STATE" "$target" \
-        "$FM_PR_META_PROVIDER" "$FM_PR_META_HOST" "$FM_PR_META_PATH" "$FM_PR_META_NUMBER"; then
-      return 0
-    fi
-    verb=$(status_line_verb "$(status_last_phase_line "$STATE/$target.status")")
-    [ "$verb" != failed ] || return 3
-    [ "$kind" = ship ] && [ "$verb" = 'done' ] || return 1
-    project=$(fm_meta_get "$meta" project)
-    [ -d "$project" ] || return 2
-    branch=$(fm_meta_get "$meta" branch)
-    base=$(fm_meta_get "$meta" base_branch)
-    [ -n "$base" ] || base=$(fm_default_branch "$project") || return 2
-    fm_local_head_in_base "$project" "$base" "refs/heads/${branch:-fm/$target}"
-    return
-  fi
-  # Teardown retires metadata. The backlog still distinguishes closed tasks
-  # from queued or unknown IDs, including when the pause was declared later.
-  # shellcheck source=/dev/null
-  . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
-  # shellcheck source=/dev/null
-  . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
-  fm_backlog_task_wait_state "${FM_DATA_OVERRIDE:-$FM_HOME/data}" "$target"
-)
+# A backlog hold gates dispatch, so it keeps a parked worker parked and a
+# held row unlaunched. A live worker still hears that its own declared wait
+# ended unless the captain holds its row: on 10 Dec a follow-up hold left a
+# live worker idle in its pane for an hour after its job finished.
+pause_hold_silences() {  # <task>: 0 silence the notice, 1 deliver, 2 unavailable
+  local rc=0
+  pause_backlog_hold "$1" || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  fm_task_parking_confirmed "$STATE/$1.parked" && return 0
+  [ "$CAPTAIN_HOLD_IDS" != '?' ] || return 0
+  case " $CAPTAIN_HOLD_IDS " in *" $1 "*) return 0 ;; esac
+  return 1
+}
 
-pause_resume_failure() {  # <task> <declaration-key> <failure-output> <retry-file> <notice-file>
-  local task=$1 key=$2 output=$3 file=$4 marker=$5 old='' count=0 reason
-  if [ -f "$file" ]; then
-    { IFS= read -r old; IFS= read -r count; } < "$file" || true
+resume_wait_observe() {
+  local task=$1 key=$2 cause=$3 parked_gen
+  fm_meta_get "$STATE/$task.parked" spawn_gen parked_gen
+  owned_wait observe resume "$task" "$parked_gen:$key" "$cause" "${@:4}"
+}
+
+clear_resume_wait() {
+  [ ! -e "$STATE/owned-waits/resume/$1" ] || owned_wait clear resume "$1"
+}
+
+pause_operation_running() {  # <lock>
+  local owner
+  { IFS= read -r owner < "$1/pid"; } 2>/dev/null && fm_pid_alive "$owner"
+}
+
+pause_write_wake() {  # <task> <fault|reminder> <reason>
+  local tmp
+  tmp=$(mktemp "$STATE/.watch-pause-wake.XXXXXX") || return 1
+  if ! { printf '%s\n%s\n' "$2" "$3" > "$tmp" && mv -f -- "$tmp" "$STATE/.watch-pause-wake-$1"; }; then
+    rm -f -- "$tmp"
+    return 1
   fi
-  [ "$old" = "$key" ] || count=0
-  case "$count" in ''|*[!0-9]*) count=0 ;; esac
-  count=$((count + 1))
-  if [ "$count" = 2 ]; then
-    reason="check: resume failed twice for $task: $(printf '%s' "$output" | tr '\n\t' '  ')"
-    watch_event_append check "ready-work:primary:pause:$task" "$reason" || return 1
-    printf '%s\n%s\n' "$key" "$count" > "$file" || return 1
-    touch "$marker" || return 1
+}
+
+# The child owns the attempt and its receipts, even across watcher turnover.
+# The watcher publishes a fault from its receipt through the normal wake gate.
+# Both pause paths share a task lock; fm-control still owns the lifecycle lock.
+pause_operation_start() {  # <task> <series-lock-or-empty> <function> [<args>...]
+  local task=$1 series=$2 operation=$3 lock="$STATE/.watch-pause-$1.lock"
+  shift 3
+  (
+    local obligation_batch_reason=''
+    trap '' HUP
+    [ -z "$series" ] || fm_lock_try_acquire "$series" || exit 0
+    trap 'fm_lock_release "$lock"; [ -z "$series" ] || fm_lock_release "$series"' EXIT
+    fm_lock_try_acquire "$lock" || exit 0
+    "$operation" "$task" "$@" || triage_log "pause operation could not record its outcome: $task ($operation)"
+    if [ -n "$obligation_batch_reason" ] && [ ! -f "$STATE/.watch-pause-wake-$task" ]; then
+      pause_write_wake "$task" reminder "$obligation_batch_reason"
+    fi
+  ) </dev/null >>"$TRIAGE_LOG" 2>&1 &
+}
+
+collect_pause_wakes() {
+  local result kind reason task key rc
+  for result in "$STATE"/.watch-pause-wake-*; do
+    [ -f "$result" ] || continue
+    task=${result##*/.watch-pause-wake-}
+    pause_operation_running "$STATE/.watch-pause-$task.lock" && continue
+    { IFS= read -r kind && reason=$(cat); } < "$result" || continue
+    if [ "$kind" = fault ]; then
+      key="ready-work:primary:pause:$task"
+      fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || continue
+      rc=0
+      if ! fm_wake_queued_carries_locked check "$key" &&
+        watch_queued_event_actionable check "$key" "$reason"; then
+        fm_wake_append_locked check "$key" "$reason" try || rc=$?
+      fi
+      fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+      [ "$rc" -ne 75 ] || continue
+      [ "$rc" -eq 0 ] || return "$rc"
+    fi
+    # After publication, the queue owns recovery if the watcher exits here.
+    rm -f -- "$result" || return 1
     wake "$reason"
-  fi
-  printf '%s\n%s\n' "$key" "$count" > "$file"
+  done
 }
 
 # A declared condition gets the same resume steer a human would send, once
 # per declaration. Run before pane triage, including for changing panes:
 # resumption must not depend on a stale hash or a supervisor handling a wake.
-# Only the semantic busy contract (a turn provably in progress) defers it.
+# An active turn can still receive the durable response through the inbox.
 # fm-send owns durable delivery; a parked worker with a queued notice needs
 # lifecycle recovery before the ordinary inbox retry can ring its pane.
-paused_until_resume() {  # <window> <task> <declared-wait-line>
-  local win=$1 task=$2 last=$3 until threshold load ceiling marker key before after hold_rc wait_rc=1 legacy stamp age message check_rc due=0 timed=0 migration=0 unsafe=0
-  local old_marker notice parked=0 retry=0 reason wait_task wait_problem='' target visited
-  local retry_file retry_output retry_rc
-  [ -n "$task" ] || return 0
-  # The general pause (bin/fm-pause-general.sh) is itself the wait: nothing
-  # expires or resumes while it stands, and its lifting resumes what it parked.
-  [ ! -e "$STATE/.pause-general" ] || return 0
-  [ "$(fm_meta_get "$STATE/$task.parked" park_cause)" != general-pause ] || return 0
-  marker="$STATE/.pause-notice-$task"
-  retry_file="$STATE/.pause-retries-$task"
-  old_marker="$STATE/.paused-resumed-$(window_key "$win")"
-  if ! status_is_paused "$last"; then
-    rm -f "$marker" "$old_marker" "$STATE/.pause-legacy-checked-$task" "$retry_file"
-    fm_obligation_clear "pause-$task" || return 1
+# Every control action resolves a task by its record, so a parked record whose
+# task record is gone can never be resumed, and its declared wait retried that
+# resume forever. Past a settling delay, a closed or absent task retires the
+# record into its data folder; an open task pages the primary once.
+parked_orphan_tick() {  # <task>
+  local task=$1 rc=0 data=${FM_DATA_OVERRIDE:-$FM_HOME/data} name age period=${FM_PARKED_ORPHAN_SECS:-600}
+  age=$(age_of "$STATE/$task.parked")
+  if [ "$age" -lt "$period" ]; then
+    # The scan started before age was measured, so this can only retry early.
+    if [ -n "${wait_scan_now:-}" ] && [[ "$period" =~ ^[0-9]{1,9}$ ]]; then
+      wait_recheck_at=$((wait_scan_now + 10#$period - age))
+    fi
     return 0
   fi
-  if wait_task=$(status_wait_task_id "$last"); then
-    target=$wait_task
-    visited=" $task "
-    while [ -n "$target" ]; do
-      case "$visited" in
-        *" $target "*) wait_problem="Task waits form a cycle through $target." ; break ;;
-      esac
-      wait_rc=0
-      pause_task_state "$target" || wait_rc=$?
-      case "$wait_rc" in
-        0) [ "$target" = "$wait_task" ] || wait_rc=1; break ;;
-        1) ;;
-        3) wait_problem="Dependency $target has no open task or completion."; break ;;
-        *) wait_problem="The state of dependency $target could not be verified."; break ;;
-      esac
-      visited="$visited$target "
-      target=$(status_wait_task_id "$(status_declared_wait_line "$STATE/$target.status")") || target=
-    done
+  fm_watch_backlog_wait_state "$task" || rc=$?
+  case "$rc" in
+    0|3)
+      mkdir -p "$data/$task" || return 1
+      name="parked-orphan.$(fm_platform_epoch)"
+      mv -f -- "$STATE/$task.parked" "$data/$task/$name" || return 1
+      rm -f -- "$STATE/.pause-notice-$task" "$STATE/.pause-retries-$task" "$STATE/.pause-legacy-checked-$task" \
+        "$STATE/.pause-resume-failed-$task" "$STATE/.parked-orphan-$task"
+      fm_obligation_clear "pause-$task" || return 1
+      triage_log "retired the parked record of $task, which has no task record (backlog: $([ "$rc" = 0 ] && echo closed || echo absent)); kept as data/$task/$name" ;;
+    1)
+      [ ! -e "$STATE/.parked-orphan-$task" ] || return 0
+      : > "$STATE/.parked-orphan-$task" || return 1
+      fm_wake_append check "firstmate-fault:parked-orphan-$task" \
+        "check: FIRSTMATE FAULT: open task $task is parked without its task record (state/$task.meta), so no resume can reach it. Relaunch it from its brief or close it" ;;
+  esac
+}
+
+# Suite progress is independent of declared waits and terminal backend state.
+test_run_stall_tick() {
+  local poll=${FM_TEST_STALL_POLL_SECS:-30} limit=${FM_TEST_STALL_SECS:-600}
+  local dir=${FM_TEST_LOCK_DIR:-/tmp} task runner suite mark key condition reason rows
+  [[ $poll =~ ^[1-9][0-9]{0,8}$ ]] || poll=30
+  [[ $limit =~ ^[1-9][0-9]{0,8}$ ]] || limit=600
+  [ "$SECONDS" -ge "${TEST_STALL_NEXT_POLL:-0}" ] || return 0
+  TEST_STALL_NEXT_POLL=$((SECONDS + poll))
+  compgen -G "$dir/firstmate-testrun-*.root" >/dev/null || return 0
+  rows=$(python3 -B "$SCRIPT_DIR/fm_test_progress.py" "$STATE" "$dir" "$limit") || return 1
+  [ -n "$rows" ] || return 0
+  while IFS=$'\t' read -r key mark task runner suite condition; do
+    reason="check: $task: test runner PID $runner ($suite): $condition. Review the task job receipt and runner log."
+    fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || continue
+    if [ -d "${mark%/*}" ] && [ ! -e "$mark" ]; then
+      if fm_wake_queued_keys_locked check | grep -Fxq -- "$key" \
+        || fm_wake_append_locked check "$key" "$reason" try; then
+        : > "$mark" || true
+      fi
+    fi
+    fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+  done <<< "$rows"
+}
+
+paused_until_resume() {  # <window> <task> <declared-wait-line>
+  local win=$1 task=$2 last=$3 until='' threshold='' load ceiling marker key hold_rc wait_rc=1 legacy stamp age message check_rc due=0 timed=0 migration=0 unsafe=0
+  local old_marker notice parked=0 retry=0 reason wait_task='' wait_problem='' target
+  local answer remote_wait=0 park_cause win_key action_key='' action_rc=0 parked_gen general_paused=0
+  local load_cleared=0 job_declared=0 reminders='' dependency_failed='' legacy_due='' wait_review=''
+  [ -n "$task" ] || return 0
+  pause_operation_running "$STATE/.watch-pause-$task.lock" && return 0
+  fm_general_pause_applies "$STATE" "$task" && general_paused=1
+  if [ "$general_paused" = 1 ] && ! fm_task_parking_confirmed "$STATE/$task.parked"; then
+    [ -z "${wait_scan_now:-}" ] || wait_recheck_at=0
+    return 0
+  fi
+  fm_meta_get "$STATE/$task.parked" park_cause park_cause
+  case "$park_cause" in
+    general-pause|codex-weekly-quota)
+      [ -z "${wait_scan_now:-}" ] || wait_recheck_at=0
+      return 0 ;;
+  esac
+  marker="$STATE/.pause-notice-$task"
+  # Values are read in place: this runs for every paused task on every pass,
+  # and each command substitution forks the whole watcher.
+  window_key "$win" win_key
+  old_marker="$STATE/.paused-resumed-$win_key"
+  if ! status_is_paused "$last"; then
+    rm -f "$marker" "$old_marker" "$STATE/.pause-legacy-checked-$task"
+    clear_resume_wait "$task" || return 1
+    fm_obligation_clear "pause-$task" || return 1
+    fm_obligation_clear "wait-$task" || return 1
+    [ -z "${wait_scan_now:-}" ] || wait_recheck_at=0
+    return 0
+  fi
+  if fm_task_notice_paused "$task"; then
+    [ -z "${wait_scan_now:-}" ] || wait_recheck_at=0
+    return 0
+  fi
+  if status_wait_action_key "$last" action_key; then
+    pause_primary_action_ready "$task" "$last" "$action_key" || action_rc=$?
+    if [ "$action_rc" != 0 ]; then
+      # A parked worker can name a closed action or a key that nobody
+      # registered. Both lack a current owner to deliver the next result.
+      if [ "$action_rc" = 2 ] && [ -z "$park_cause" ] && fm_task_parking_confirmed "$STATE/$task.parked"; then
+        fm_meta_get "$STATE/$task.parked" spawn_gen parked_gen
+        worker_parked_step_review "$task" "$parked_gen" "$last" "$action_key" || return 1
+        # A writer can leave without creating an action file. Its lock
+        # is outside the action directory used for scan invalidation.
+        [ -z "${wait_scan_now:-}" ] || wait_recheck_at=$((wait_scan_now + 60))
+        return 0
+      fi
+      [ -z "${wait_scan_now:-}" ] || wait_recheck_at=0
+      return 0
+    fi
+    wait_rc=0
+  elif status_wait_task_id "$last" wait_task; then
+    target=$(fm_dependency_cycle "$task" "$wait_task") || target=
+    wait_rc=0
+    fm_dependency_state "$wait_task" || wait_rc=$?
+    case "$wait_rc" in
+      0|1) ;;
+      3)
+        if [ -f "$STATE/$wait_task.meta" ]; then
+          # A known failure is a result for the waiter to act on. Keep the
+          # declared wait until the waiter resolves or replaces it.
+          wait_rc=1
+          dependency_failed=failed
+        elif fm_dependency_has_remote_routes; then
+          wait_rc=1
+          remote_wait=1
+        else
+          wait_problem="Dependency $wait_task has no open task or completion."
+        fi ;;
+      *) wait_problem="The state of dependency $wait_task could not be verified." ;;
+    esac
+    if [ -n "$target" ]; then
+      wait_problem="Task waits form a cycle through $target."
+    fi
+    if [ "$wait_rc" -le 1 ]; then
+      hold_rc=0; pause_backlog_hold "$task" || hold_rc=$?
+      if [ "$hold_rc" = 1 ]; then
+        if [[ "$wait_task" = *:* ]] || [ "$remote_wait" = 1 ]; then
+          dependency_remote_waits+=("$task" "$wait_task" "$last")
+        elif [ "$wait_rc" = 0 ]; then
+          # Deliver unread results before the notice that clears this wait.
+          # That notice itself can carry the final local publication.
+          status_last_phase_line "$STATE/$wait_task.status" answer
+          fm_dependency_local_result "$task" "$wait_task" "$last" satisfied "$answer" ||
+            { triage_log "dependency delivery deferred: $task"; return 0; }
+        else
+          fm_dependency_local_result "$task" "$wait_task" "$last" "$dependency_failed" ||
+            triage_log "dependency delivery deferred: $task"
+        fi
+      fi
+    fi
   else
     # A legacy free-text pause gets one recheck without guessing its process.
     wait_rc=2
     case "$last" in
-      *'[wait-job='*|*'[wait-pid='*) wait_rc=0 ;;
+      *'[wait-job='*|*'[wait-pid='*) wait_rc=0; job_declared=1 ;;
       *) [ ! -d "$STATE/$task.jobs" ] || wait_rc=0 ;;
     esac
     if [ "$wait_rc" = 0 ]; then
-      python3 "$SCRIPT_DIR/fm-pause-job.py" "$STATE" "$task" "$last" || wait_rc=$?
+      # Verify positive job waits together, once per pass. Always recheck
+      # missing or changed declarations before allowing a worker to resume.
+      if [ -n "${wait_scan_now:-}" ] && [[ "$last" = *'[wait-job='* ]] &&
+        [ -z "${verified_job_waits:-}" ]; then
+        verified_job_waits=$(python3 "$SCRIPT_DIR/fm-pause-job.py" --running "$STATE") || verified_job_waits=''
+        verified_job_waits=$'\n'"$verified_job_waits"$'\n'
+      fi
+      if [[ "${verified_job_waits:-}" = *$'\n'"$task"$'\t'"$last"$'\n'* ]]; then
+        wait_rc=3
+      else
+        python3 "$SCRIPT_DIR/fm-pause-job.py" "$STATE" "$task" "$last" || wait_rc=$?
+      fi
+      if [ "$wait_rc" = 3 ]; then
+        wait_rc=1
+        reminders=once
+        wait_review="the declared jobs for $task are still running"
+      fi
     fi
   fi
   legacy="$STATE/.pause-legacy-checked-$task"
-  if threshold=$(status_paused_load1 "$last"); then
+  if [ -z "$action_key" ] && status_paused_load1 "$last" threshold; then
     check_rc=0
     ceiling=$(FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" bash "$SCRIPT_DIR/fm-capacity.sh" --check-load-wait "$threshold") || check_rc=$?
     case "$check_rc" in 0) unsafe=1 ;; 1) ;; *) unsafe=2 ;; esac
@@ -633,11 +868,11 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
     load=$(LC_ALL=C uptime 2>/dev/null | sed -nE 's/.*load averages?:[[:space:]]*([0-9]+([.][0-9]+)?).*/\1/p')
     case "$load" in
       ''|*[!0-9.]*) ;;
-      *) awk -v l="$load" -v t="$threshold" 'BEGIN {exit !(l < t)}' && due=1 ;;
+      *) if awk -v l="$load" -v t="$threshold" 'BEGIN {exit !(l < t)}'; then due=1; load_cleared=1; fi ;;
     esac
     timed=1
   fi
-  if until=$(status_paused_until "$last"); then
+  if [ -z "$action_key" ] && status_paused_until "$last" until; then
     [ "$(fm_platform_epoch)" -lt "$until" ] || due=1
     timed=1
   fi
@@ -648,14 +883,69 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
   [ "$wait_rc" != 0 ] || due=1
   [ "$unsafe" = 0 ] || due=1
   [ -z "$wait_problem" ] || due=1
+  if [ "$due" = 1 ] && fm_task_parking_confirmed "$STATE/$task.parked"; then
+    if [ -n "$wait_problem" ] || [ "$unsafe" != 0 ]; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" open "$task" \
+        clarify-parked-wait "Verify the parked worker's prerequisite before resume. ${wait_problem:-The load threshold could not be met or verified.}" ||
+        return 1
+      due=0
+    elif { [ -n "$wait_task" ] || [ "$job_declared" = 1 ]; } && [ "$wait_rc" != 0 ]; then
+      # A date is a recheck point when a separate prerequisite was named.
+      # It cannot by itself authorize starting a parked worker.
+      due=0
+    elif [ -n "$threshold" ] && [ "$load_cleared" = 0 ]; then
+      due=0
+    fi
+  fi
+  # A condition can be valid and still take indefinitely. Review its age
+  # independently of the worker's condition-triggered resume. An explicit
+  # time delegates that first review to the existing timed-resume path.
+  if [ -z "$until" ] && [ "$due" = 0 ] &&
+    { [ -n "$wait_task" ] || [ "$wait_rc" != 2 ] || [ "$timed" = 1 ] || [ -e "$legacy" ]; }; then
+    # Keep the first notice for proven local prerequisites. The poll still
+    # checks them for completion or loss of verification.
+    if [ "$wait_rc" = 1 ] && [ "$remote_wait" = 0 ] && [ -z "$wait_problem" ]; then
+      case "$wait_task" in ''|*:*) ;; *) reminders=once ;; esac
+    fi
+    _fm_status_at_epoch "$last" stamp || :
+    fm_obligation_observe "wait-$task" worker-wait "$last" \
+      "${wait_review:-primary must review the unresolved wait for $task and obtain a dated recheck or resolve its prerequisite}: $last" \
+      "$STATE/$task.status" "$task" "$stamp" "" "$reminders" || return 1
+  else
+    fm_obligation_clear "wait-$task" || return 1
+  fi
   if [ "$due" = 0 ] && [ "$timed" = 0 ] && [ "$wait_rc" = 2 ] && [ ! -e "$legacy" ]; then
     stamp=$(printf '%s' "$last" | sed -n 's/.*\[at=\([0-9][0-9]*\)\].*/\1/p')
     if [ -n "$stamp" ]; then age=$(( $(fm_platform_epoch) - stamp )); else age=$(age_of "$STATE/$task.status"); fi
-    if [ "$age" -ge 60 ]; then due=1; migration=1; fi
+    if [ "$age" -ge 60 ]; then
+      if fm_task_parking_confirmed "$STATE/$task.parked"; then
+        FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" open "$task" \
+          clarify-parked-wait 'Identify the observable condition for this parked worker and resume only when it is met.' || return 1
+        : > "$legacy"
+        return 0
+      fi
+      due=1; migration=1
+    elif [ -n "${wait_scan_now:-}" ]; then
+      legacy_due=$((wait_scan_now + 60 - age))
+    fi
   fi
-  [ "$due" = 1 ] || { fm_obligation_clear "pause-$task"; return 0; }
-  hold_rc=0; pause_backlog_hold "$task" || hold_rc=$?
-  [ "$hold_rc" = 1 ] || { fm_obligation_clear "pause-$task"; return 0; }
+  if [ "$due" = 0 ]; then
+    clear_resume_wait "$task" || return 1
+    fm_obligation_clear "pause-$task" || return 1
+    if [ -n "${wait_scan_now:-}" ] && [ -n "$until" ] &&
+      [ "$wait_rc" = 2 ] && [ -z "$threshold" ] && [ "$until" -gt "$wait_scan_now" ]; then
+      wait_recheck_at=$until
+    elif [ -n "$legacy_due" ]; then
+      wait_recheck_at=$legacy_due
+    fi
+    return 0
+  fi
+  hold_rc=0; pause_hold_silences "$task" || hold_rc=$?
+  if [ "$hold_rc" = 0 ]; then
+    clear_resume_wait "$task" || return 1
+    fm_obligation_clear "pause-$task"
+    return
+  fi
   # Deliver through the durable inbox even during a busy turn: a background
   # wait can keep that turn busy after its declared deadline has passed.
   # The notice belongs to the declaration and task, including after resume
@@ -671,36 +961,47 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
   if [ -f "$STATE/$task.parked" ]; then
     parked=1
     retry=$(fm_task_inbox_grace_secs)
-    reason="parked worker $task has an expired wait; watcher owns resume retries after ${retry}s; Firstmate can inspect the launch failure"
-  fi
-  if [ "$notice" = "$key" ]; then
-    if [ "$parked" = 1 ] && [ "$(age_of "$marker")" -ge "$retry" ]; then
-      if retry_output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-        "$SCRIPT_DIR/fm-control.sh" "$task" resume 2>&1); then
-        rm -f -- "$retry_file"
-        fm_obligation_clear "pause-$task" || return 1
-        triage_log "timed-pause resume retry succeeded: $task ($win)"
-        return 0
-      else
-        retry_rc=$?
-      fi
-      [ -n "$retry_output" ] || retry_output="resume exited with status $retry_rc without a diagnostic"
-      printf '%s\n' "$retry_output" >&2
-      pause_resume_failure "$task" "$key" "$retry_output" "$retry_file" "$marker" || return 1
-      touch "$marker" || return 1
-      triage_log "timed-pause resume retry failed: $task ($win); $retry_output"
+    fm_obligation_clear "pause-$task" || return 1
+    if [ "$general_paused" = 1 ]; then
+      clear_resume_wait "$task"
+      return
     fi
-    fm_obligation_observe "pause-$task" expired-wait "$key" "$reason" "$marker" || return 1
+    if [ "$hold_rc" = 2 ]; then
+      resume_wait_observe "$task" "$key" 'backlog hold verdict unavailable'
+      return
+    fi
+    if [ ! -f "$STATE/owned-waits/resume/$task" ]; then
+      if [ -n "$until" ] && [ "$wait_rc" = 2 ] && [ -z "$threshold" ]; then
+        resume_wait_observe "$task" "$key" '' "$until" || return 1
+      else
+        resume_wait_observe "$task" "$key" '' || return 1
+      fi
+    fi
+  elif [ "$hold_rc" = 2 ]; then
     return 0
   fi
-  if [ "$parked" = 1 ] && [ "$notice" = "pending:$key" ] && [ "$(age_of "$marker")" -lt "$retry" ]; then
-    fm_obligation_observe "pause-$task" expired-wait "$key" "$reason" "$marker"
+  if [ "$notice" = "$key" ]; then
+    if [ "$parked" = 1 ]; then
+      if [ "$(age_of "$marker")" -ge "$retry" ]; then
+        pause_operation_start "$task" '' pause_timed_delivery "$win" "$last" "$key" "$notice" "$reason" "$migration" ''
+      fi
+      return 0
+    fi
+    fm_obligation_observe "pause-$task" expired-wait "$key" "$reason" "$marker" "$task"
     return
   fi
-  before=$(find "$STATE/$task.inbox" -maxdepth 2 -name '*.msg' 2>/dev/null | wc -l)
-  printf '%s' "$key" > "$marker" || return 1
-  [ "$migration" != 1 ] || : > "$legacy"
+  if [ "$parked" = 1 ] && [ "$notice" = "pending:$key" ] && [ "$(age_of "$marker")" -lt "$retry" ]; then
+    return 0
+  fi
   message="Your declared pause condition has been reached. Recheck the waiting condition and resume the task if it has cleared; append resolved with the pause's key when resuming, or declare the remaining wait. Pause: $last"
+  if [ -n "$wait_task" ] && [[ "$wait_task" != *:* ]]; then
+    status_last_phase_line "$STATE/$wait_task.status" answer
+    # Landing can happen after the observer already delivered the result.
+    # Still release the wait, without publishing the same result again.
+    if [ -n "$answer" ] && ! fm_task_inbox_find_message "$STATE" "$task" '' '' "$wait_task" "$answer" >/dev/null; then
+      message="$message
+Task $wait_task: $answer"; fi
+  fi
   if [ "$unsafe" = 1 ]; then
     message="Your load pause threshold $threshold is below the admission ceiling $ceiling and may never clear under current admission. Choose another exit condition and redeclare the wait. Pause: $last"
   elif [ "$unsafe" = 2 ]; then
@@ -708,11 +1009,70 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
   elif [ "$migration" = 1 ]; then
     message="Your older pause has no verifiable reference. Recheck the condition and resume if it cleared. Redeclare with [wait-task=ID] for another task in this home, [wait-job=NAME] for a durable job, or [wait-pid=PID] for a background process. Pause: $last"
   elif [ -n "$wait_problem" ]; then
-    message="$wait_problem Verify the reference and declare a live exit or resume the task. Pause: $last"
+    message="$wait_problem Verify the reference and declare a live exit or resume the task. $message"
   fi
+  pause_operation_start "$task" '' pause_timed_delivery "$win" "$last" "$key" "$notice" "$reason" "$migration" "$message"
+}
+
+# 0 resolved for this wait, 1 pending or unknown, 2 no current action or matching receipt.
+pause_primary_action_ready() { # <task> <declaration> <action-key>
+  local dir="$STATE/primary-actions/$1" stamp action_epoch action_state
+  [ ! -e "$dir/$3" ] && [ ! -L "$dir/$3" ] || return 1
+  if [ ! -e "$dir/.settled-$3" ] && [ ! -L "$dir/.settled-$3" ]; then
+    [ ! -L "$dir" ] && { [ ! -e "$dir" ] || [ -x "$dir" ]; } || return 1
+    return 2
+  fi
+  [ -f "$dir/.settled-$3" ] &&
+    IFS=$'\t' read -r action_epoch action_state _ < "$dir/.settled-$3" &&
+    [ "$action_state" = resolved ] || return 1
+  _fm_status_at_epoch "$2" stamp || :
+  [[ "$action_epoch" =~ ^[0-9]{1,12}$ ]] || return 1
+  [ "$action_epoch" -ge "${stamp:-0}" ] || return 2
+}
+
+pause_timed_delivery() {
+  local task=$1 win=$2 last=$3 key=$4 notice=$5 reason=$6 migration=$7 message=$8
+  local marker="$STATE/.pause-notice-$task" legacy="$STATE/.pause-legacy-checked-$task"
+  local before after parked=0 retry_output retry_rc park_cause action_key retry_note=''
+  # A replacement watcher or a new declaration can overtake the dispatch.
+  fm_meta_get "$STATE/$task.parked" park_cause park_cause
+  case "$park_cause" in general-pause|codex-weekly-quota) return 0 ;; esac
+  [ -f "$STATE/$task.meta" ] && ! task_lifecycle_busy "$task" &&
+    ! fm_general_pause_applies "$STATE" "$task" &&
+    [ "$(status_declared_wait_line "$STATE/$task.status")" = "$last" ] &&
+    [ "$(cat "$marker" 2>/dev/null || true)" = "$notice" ] || return 0
+  if action_key=$(status_wait_action_key "$last"); then
+    pause_primary_action_ready "$task" "$last" "$action_key" || return 0
+  fi
+  [ ! -f "$STATE/$task.parked" ] || parked=1
+  if [ "$notice" = "$key" ]; then
+    [ "$parked" = 1 ] && [ "$(age_of "$marker")" -ge "$(fm_task_inbox_grace_secs)" ] || return 0
+    if pause_alignment_refused "$task"; then
+      resume_wait_observe "$task" "$key" 'resume refused by control-plane alignment'
+      return
+    fi
+    if retry_output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      "$SCRIPT_DIR/fm-control.sh" "$task" resume 2>&1); then
+      clear_resume_wait "$task" || return 1
+      fm_obligation_clear "pause-$task" || return 1
+      triage_log "timed-pause resume retry succeeded: $task ($win)"
+      return 0
+    else
+      retry_rc=$?
+    fi
+    retry_output=${retry_output:-resume exited with status $retry_rc without a diagnostic}
+    pause_alignment_record "$task" "$retry_output"
+    resume_wait_observe "$task" "$key" "$retry_output" || return 1
+    touch "$marker" || return 1
+    triage_log "timed-pause resume deferred: $task ($win); watcher owns resume retries after $(fm_task_inbox_grace_secs)s; $retry_output"
+    return 0
+  fi
+  before=$(find "$STATE/$task.inbox" -maxdepth 2 -name '*.msg' 2>/dev/null | wc -l)
+  printf '%s' "$key" > "$marker" || return 1
+  [ "$migration" != 1 ] || : > "$legacy"
   if retry_output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-    "$SCRIPT_DIR/fm-send.sh" "$task" "$message" 2>&1); then
-    rm -f -- "$retry_file"
+    FM_SEND_NO_GUARD=1 "$SCRIPT_DIR/fm-send.sh" "$task" "$message" 2>&1); then
+    clear_resume_wait "$task" || return 1
     triage_log "sent timed-pause resume: $win"
   else
     retry_rc=$?
@@ -725,21 +1085,23 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
       else
         printf 'pending:%s' "$key" > "$marker" || return 1
       fi
-      if [ "$notice" = "pending:$key" ]; then
-        pause_resume_failure "$task" "$key" "$retry_output" "$retry_file" "$marker" || return 1
-      fi
-      triage_log "$reason"
+      resume_wait_observe "$task" "$key" "$retry_output" || return 1
+      retry_note="; watcher owns resume retries after $(fm_task_inbox_grace_secs)s"
     elif [ "$after" -le "$before" ]; then
       reason="check: unverifiable wait for $task: $message The worker could not be reached; reconcile its wait."
-      if ! watch_event_append check "ready-work:primary:pause:$task" "$reason"; then
+      if ! pause_write_wake "$task" fault "$reason"; then
         rm -f -- "$marker" "$legacy"
         return 1
       fi
-      wake "$reason"
     fi
-    triage_log "timed-pause resume failed: $win (queued=$((after - before)))"
+    # A send that left the message in the inbox delivers it later.
+    if [ "$after" -gt "$before" ]; then
+      triage_log "timed-pause resume queued for later delivery: $win$retry_note"
+    else
+      triage_log "timed-pause resume failed: $win$retry_note"
+    fi
   fi
-  [ ! -f "$marker" ] || fm_obligation_observe "pause-$task" expired-wait "$key" "$reason" "$marker"
+  [ "$parked" = 1 ] || [ ! -f "$marker" ] || fm_obligation_observe "pause-$task" expired-wait "$key" "$reason" "$marker" "$task"
 }
 
 # 0 (benign/absorb) if EVERY task in a no-verb "signal:" wake has positive work
@@ -809,7 +1171,7 @@ signal_turnend_panes_churned() {  # <file> ...
     base=${f##*/}
     case "$base" in
       *.status)     return 1 ;;
-      *.turn-ended) task=${base%.turn-ended}; kind=turn-ended ;;
+      *.turn-ended) task=${base%.turn-ended}; kind='turn-ended' ;;
       *)            return 1 ;;
     esac
     [ -n "$task" ] || return 1
@@ -828,11 +1190,12 @@ signal_turnend_panes_churned() {  # <file> ...
     [ -e "$meta" ] || continue
     rec_task=${meta##*/}
     rec_task=${rec_task%.meta}
-    kind=$(fm_meta_get "$meta" kind)
-    backend=$(fm_backend_of_meta "$meta")
-    w=$(fm_meta_get "$meta" window)
+    fm_meta_get "$meta" kind kind
+    fm_meta_get "$meta" backend backend
+    backend=${backend:-tmux}
+    fm_meta_get "$meta" window w
     key=
-    [ -n "$w" ] && key=$(window_key "$w")
+    [ -z "$w" ] || window_key "$w" key
     label="fm-$rec_task"
     snapshot_tasks+=("$rec_task")
     snapshot_kinds+=("$kind")
@@ -969,6 +1332,11 @@ login_expiry_notice() {  # <backend> <target> <label> <capture>
 
 login_expiry_tick() {
   [ -f "${FM_NOTIFICATION_COMMAND_FILE:-$CONFIG/notification-command.json}" ] || return 0
+  # Each capture is one backend call per pane, 9-15 s a pass on a loaded host,
+  # so the scan runs at most every FM_LOGIN_EXPIRY_SECS: an expired login waits
+  # for a person to sign in again anyway.
+  [ "$(age_of "$STATE/.login-expiry-tick")" -ge "${FM_LOGIN_EXPIRY_SECS:-300}" ] || return 0
+  touch "$STATE/.login-expiry-tick" 2>/dev/null || :
   local target backend w
   # Only a positively discovered primary, never the legacy fallback target.
   if target=$(discover_supervisor_target); then
@@ -990,8 +1358,7 @@ recorded_windows() {
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
     [ ! -f "${meta%.meta}.parked" ] || continue
-    w=$(fm_backend_target_of_meta "$meta")
-    [ -n "$w" ] || continue
+    fm_backend_target_of_meta "$meta" w || continue
     case "$seen" in
       *"|$w|"*) continue ;;
     esac
@@ -1130,14 +1497,14 @@ secondmate_wake_stall_tick() {
   # Endpoint metadata admits this queue-loop check; secondmate-liveness owns registered mates whose endpoint is missing or dead.
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
-    kind=$(fm_meta_get "$meta" kind)
+    fm_meta_get "$meta" kind kind
     [ "$kind" = secondmate ] || continue
-    remote_host=$(fm_meta_get "$meta" remote_host)
+    fm_meta_get "$meta" remote_host remote_host
     [ -z "$remote_host" ] || continue
     task=${meta##*/}
     task=${task%.meta}
     case "$task" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
-    home=$(fm_meta_get "$meta" home)
+    fm_meta_get "$meta" home home
     [ -n "$home" ] || continue
     [ -f "$home/.fm-secondmate-home" ] && [ ! -L "$home/.fm-secondmate-home" ] || continue
     [ "$(cat "$home/.fm-secondmate-home" 2>/dev/null || true)" = "$task" ] || continue
@@ -1155,7 +1522,7 @@ secondmate_wake_stall_tick() {
       fi
       continue
     fi
-    IFS=$(printf '\t') read -r epoch seq _row_kind _row_key _row_payload <<EOF
+    IFS=$'\t' read -r epoch seq _row_kind _row_key _row_payload <<EOF
 $row
 EOF
     case "$epoch" in ''|*[!0-9]*) continue ;; esac
@@ -1240,16 +1607,27 @@ secondmate_liveness_tick() {
   [ "$(age_of "$tick_marker")" -ge "$SECONDMATE_LIVENESS_SECS" ] || return 0
   touch "$tick_marker" || return 1
   local now=$(( $(date +%s) )) meta id kind
-  local bound_marker attempts notify_key reason queued err first_reason='' failed=0
+  local bound_marker attempts notify_key reason queued err first_reason='' failed=0 away_marker returned
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
-    kind=$(fm_meta_get "$meta" kind 2>/dev/null || true)
+    fm_meta_get "$meta" kind kind
     [ "$kind" = secondmate ] || continue
     id=${meta##*/}
     id=${id%.meta}
     case "$id" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+    away_marker="$STATE/.secondmate-unreachable-$id"
+    if [ -e "$away_marker" ] && [ "$(age_of "$away_marker")" -lt "$SECONDMATE_UNREACHABLE_SECS" ]; then
+      continue
+    fi
     fm_secondmate_liveness_lock "$id" || continue
     fm_secondmate_liveness_probe "$meta" "$id" poll
+    returned=0
+    if [ "${FM_SM_LIVE_UNREACHABLE:-0}" = 1 ]; then
+      touch "$away_marker" || true
+    elif [ -e "$away_marker" ]; then
+      rm -f -- "$away_marker"
+      returned=1
+    fi
     bound_marker="$STATE/.secondmate-relaunch-bound-$id"
     reason='' notify_key='' err=''
     case "$FM_SM_LIVE_STATUS" in
@@ -1290,6 +1668,12 @@ secondmate_liveness_tick() {
         triage_log "secondmate $id liveness: $FM_SM_LIVE_REASON"
         ;;
     esac
+    # A host that was away answers again, so work held for its absence (such
+    # as a pause ordered while it was in use elsewhere) can resume now.
+    if [ "$returned" = 1 ] && [ -z "$reason" ]; then
+      reason="check: secondmate $id host answers again after being unreachable; resume work held while it was away"
+      notify_key="secondmate-reachable-$id-$now"
+    fi
     if [ -n "$reason" ]; then
       queued=$(fm_wake_queued_keys check)
       if printf '%s\n' "$queued" | grep -Fx "$notify_key" >/dev/null 2>&1 \
@@ -1725,14 +2109,14 @@ wedge_wait_evidence() {  # <task> -> one wait_record on stdout
   local task=$1 last until statusf run verb
   [ -n "$task" ] || return 1
   statusf="$STATE/$task.status"
-  last=$(status_declared_wait_line "$statusf")
+  status_declared_wait_line "$statusf" last
   if status_is_captain_held "$last"; then
     wait_record 'captain-held' 'awaiting the captain - verified hold transfer' \
       captain 'answer the held decision or release the hold' "$statusf"
     return 0
   fi
   if status_is_paused "$last" \
-    && { ! until=$(status_paused_until "$last") || [ "$(date +%s)" -lt "$until" ]; }; then
+    && { ! status_paused_until "$last" until || [ "$(date +%s)" -lt "$until" ]; }; then
     wait_record 'declared wait' 'awaiting external' \
       external 'confirm the wait still holds' "$statusf"
     return 0
@@ -1962,7 +2346,7 @@ wedge_dead_record() {  # <window> <since-file> <triage-label> <idle-age> <pane-h
   fi
   if [ -n "$task" ]; then
     [ "$(cat "$marker" 2>/dev/null || true)" != "$agent_state $id" ] || prior=$marker
-    fm_obligation_observe "stale-$task" stale "$agent_state $id" "$win: $detail; reconcile this record and preserve unlanded work" "$prior" || exit 1
+    fm_obligation_observe "stale-$task" stale "$agent_state $id" "$win: $detail; reconcile this record and preserve unlanded work" "$prior" "$task" || exit 1
   fi
   if [ "$(cat "$marker" 2>/dev/null || true)" = "$agent_state $id" ]; then
     triage_log "absorbed $label (agent $agent_state, already reported once, idle ${age}s): $win"
@@ -1990,7 +2374,7 @@ worker_dead_relaunch() {  # <task> <kind> <incarnation> <window>
   verb=$(status_line_verb "$last")
   case "$verb" in
     done|failed|needs-decision|captain-held) return 0 ;;
-    paused) until=$(status_paused_until "$last") && [ "$(date +%s)" -lt "$until" ] && return 0 ;;
+    paused) status_paused_until "$last" until && [ "$(date +%s)" -lt "$until" ] && return 0 ;;
   esac
   ledger="@worker-$task"; marker="$STATE/.worker-relaunch-incarnation-$task"
   fm_secondmate_liveness_lock "$ledger" || return 0
@@ -2391,18 +2775,33 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
   esac
 }
 
-# busy_turn_over_age: 0 iff the last completed turn or explicit native-harness
-# progress is at least BUSY_TURN_MAX_SECS old. Progress is actual observed model
+# busy_turn_over_age: 0 iff the last completed turn, explicit native-harness
+# progress and the live session transcript are all at least BUSY_TURN_MAX_SECS old. Progress is actual observed model
 # or tool activity, never a timer or a busy footer. It does not emit a wake or
 # change semantic busy state. Before either marker exists, age the spawn record.
 # The caller checks busy state and routes a crossed bound through inspection.
 busy_turn_over_age() {  # <task>
-  local task=$1 f progress
+  local task=$1 f progress transcript
   f="$STATE/$task.turn-ended"
   [ -e "$f" ] || f="$STATE/$task.meta"
   progress="$STATE/$task.progress"
   if [ -f "$progress" ] && [ "$progress" -nt "$f" ]; then f="$progress"; fi
-  [ "$(age_of "$f")" -ge "$BUSY_TURN_MAX_SECS" ]
+  [ "$(age_of "$f")" -ge "$BUSY_TURN_MAX_SECS" ] || return 1
+  # The harness appends every model call and tool result to the live session
+  # transcript. Codex reports only completed turns, so on 9 Dec a remote host
+  # scout working one long turn woke its primary 49 times as a possible wedge.
+  transcript=$(busy_turn_transcript "$task") && [ "$transcript" -nt "$f" ] || return 0
+  [ "$(age_of "$transcript")" -ge "$BUSY_TURN_MAX_SECS" ]
+}
+
+# The task's active session transcript, from its sessions record.
+busy_turn_transcript() {  # <task>
+  local sessions path
+  sessions=$(fm_meta_get "$STATE/$1.meta" sessions_file) || return 1
+  [ -f "$sessions" ] || return 1
+  path=$(grep '"status": *"active"' "$sessions" | tail -1 | sed -n 's/.*"session": *"\([^"]*\)".*/\1/p')
+  [ -n "$path" ] && [ -f "$path" ] || return 1
+  printf '%s\n' "$path"
 }
 
 # A declared dependency explains waiting in every harness and posture. Keep its
@@ -2410,15 +2809,15 @@ busy_turn_over_age() {  # <task>
 # Timed resumption belongs to paused_until_resume, not to a model reminder.
 handle_paused_stale() {  # <window> <task> <hash>
   local win=$1 task=$2 h=$3 key age declaration last until since evidence
-  key=$(window_key "$win")
+  window_key "$win" key
   printf '%s' "$h" > "$STATE/.stale-$key"
   : > "$STATE/.paused-$key"
   clear_write_tracking "$key"
   age=$(age_of "$STATE/$task.status")
-  last=$(status_declared_wait_line "$STATE/$task.status")
+  status_declared_wait_line "$STATE/$task.status" last
   # A verified backlog hold explains the wait after the worker's deadline.
   # Reuse the ladder's hold cadence and away policy.
-  if status_is_paused "$last" && until=$(status_paused_until "$last") \
+  if status_is_paused "$last" && status_paused_until "$last" until \
     && [ "$(fm_platform_epoch)" -ge "$until" ] && pause_backlog_hold "$task"; then
     since="$STATE/.stale-since-$key"
     [ "$(age_of "$since")" -ge "$STALE_ESCALATE_SECS" ] || return 0
@@ -2428,6 +2827,10 @@ handle_paused_stale() {  # <window> <task> <hash>
     fi
   fi
   wedge_episode_end "$key"
+  if captain_held_silenced "$last"; then
+    triage_log "absorbed declared wait (captain-held, never rechecked while the away-posture record exists): $win"
+    return 0
+  fi
   declaration="declared:$(fm_wake_signal_sig "$STATE/$task.status" || true)"
   resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" "$age" \
     "declared wait: $win; $last" "$declaration"
@@ -2436,8 +2839,9 @@ handle_paused_stale() {  # <window> <task> <hash>
 # A busy pane's declared dependency is the same informational wait as an idle
 # pane's. Undeclared work retains the existing wedge/recovery path.
 busy_turn_bound_check() {  # <window> <task> <hash> <since-file> <escalation-file> [dialog-name] [endpoint-state]
-  local win=$1 task=$2 h=$3 since_file=$4 escalation_file=$5 dialog=${6-} agent_state=${7-} key
-  if status_is_paused_or_captain_held "$(status_declared_wait_line "$STATE/$task.status")"; then
+  local win=$1 task=$2 h=$3 since_file=$4 escalation_file=$5 dialog=${6-} agent_state=${7-} key last
+  status_declared_wait_line "$STATE/$task.status" last
+  if status_is_paused_or_captain_held "$last"; then
     handle_paused_stale "$win" "$task" "$h"
     return 0
   fi
@@ -2512,8 +2916,8 @@ clear_pause_tracking() {  # <window-key>
 # endpoint liveness this function deliberately never reads.
 pause_state_class() {  # <window> <task>
   local win=$1 task=$2 key last recheck_file class agent_alive kind
-  key=$(window_key "$win")
-  last=$(status_declared_wait_line "$STATE/$task.status")
+  window_key "$win" key
+  status_declared_wait_line "$STATE/$task.status" last
   recheck_file="$STATE/.paused-rechecked-$key"
   if ! status_is_paused_or_captain_held "$last"; then
     rm -f "$recheck_file"
@@ -2593,10 +2997,21 @@ STALE_WAIT_DECLARATION=
 
 CAPTAIN_CALL_IDENTITY=
 
+# Whether this poll's hold scan proves that a task has no open captain call.
+# Asking fm-captain-hold.sh costs a process and two backlog reads per task, so
+# only a task the scan lists as captain-held, or any task when the scan is
+# unavailable, asks it.
+captain_call_absent_by_scan() {  # <task>
+  pause_backlog_hold "$1" >/dev/null 2>&1
+  [ "${PAUSE_HOLD_SCAN:-}" = ready ] && [ "$CAPTAIN_HOLD_IDS" != '?' ] || return 1
+  case " $CAPTAIN_HOLD_IDS " in *" $1 "*) return 1 ;; esac
+}
+
 task_captain_call_open() {  # <task>
   local task=$1
   CAPTAIN_CALL_IDENTITY=
   [ -n "$task" ] || return 1
+  ! captain_call_absent_by_scan "$task" || return 1
   CAPTAIN_CALL_IDENTITY=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-captain-hold.sh" \
     open "$task" --identity 2>/dev/null) || return 1
   return 0
@@ -2673,6 +3088,40 @@ captain_call_stale_bound() {  # <window-key> <task>
   stale_wait_throttled "$key" "$STALE_WAIT_DECLARATION"
 }
 
+# One actionable row per completed worker turn and task revision. Screen redraws
+# and wedge timers cannot renew it. An unacknowledged row remains in the normal
+# queue for the primary and its successor.
+# Asked for queued rows on every poll. A live pid keeps its ancestry, so the
+# answer is kept for the lock owner seen last.
+CODEX_PRIMARY_OWNER_PID='' CODEX_PRIMARY_OWNER_RC=1
+codex_primary_owner() {
+  local owner
+  [ -r "$STATE/.lock" ] && read -r owner < "$STATE/.lock" && [[ $owner =~ ^[1-9][0-9]*$ ]] || return 1
+  if [ "$owner" != "$CODEX_PRIMARY_OWNER_PID" ]; then
+    CODEX_PRIMARY_OWNER_RC=1
+    [[ $("$SCRIPT_DIR/fm-harness.sh" ancestry "$owner" 2>/dev/null) == *' codex' ]] && CODEX_PRIMARY_OWNER_RC=0
+    CODEX_PRIMARY_OWNER_PID=$owner
+  fi
+  return "$CODEX_PRIMARY_OWNER_RC"
+}
+
+codex_idle_review() {  # <task> <window>
+  local task=$1 win=$2 revision marker="$STATE/.idle-reviewed-$1" reason
+  [ "$(fm_meta_get "$STATE/$task.meta" harness)" = codex ] || return 1
+  [ "$(status_line_verb "$(status_last_phase_line "$STATE/$task.status")")" = working ] || return 1
+  [ -d "$STATE/$task.inbox" ] && [ -r "$STATE/$task.inbox" ] && [ -x "$STATE/$task.inbox" ] || return 1
+  compgen -G "$STATE/$task.inbox/*.msg" >/dev/null && return 1
+  codex_primary_owner || return 1
+  crew_is_provably_working "$task" && return 1
+  revision=$(python3 "$SCRIPT_DIR/fm-worker-message.py" idle-revision "$STATE" "$task") || return 1
+  [ "$(cat "$marker" 2>/dev/null)" != "$revision" ] || return 0
+  reason="check: completed worker turn awaiting review: $task ($win) revision=$revision"
+  fm_wake_append check "idle-review:$task" "$reason" || exit 1
+  fm_primary_wake_record "$marker" "$revision" || exit 1
+  wake "$reason"
+  return 0
+}
+
 # Surface a stale pane no classifier could resolve, so firstmate inspects it: it
 # may have finished through an interactive menu that wrote no status, be waiting on
 # a decision, or be wedged. pause_state_class deliberately answers `none` for a
@@ -2694,15 +3143,15 @@ captain_call_stale_bound() {  # <window-key> <task>
 # recorded once the captain took the work in hand.
 surface_nonterminal_stale() {  # <window> <hash> [dialog-name]
   local win=$1 h=$2 dialog=${3-} key task last declared=1 bounded=1 throttled=1 until now reason=''
-  key=$(window_key "$win")
+  window_key "$win" key
   task=$(window_to_task "$win" "$STATE")
-  last=$(status_declared_wait_line "$STATE/$task.status")
+  status_declared_wait_line "$STATE/$task.status" last
   STALE_WAIT_DECLARATION=
   if status_is_paused "$last"; then
     declared=0
     bounded=0
     STALE_WAIT_DECLARATION=$(stale_wait_declaration "$task")
-    if until=$(status_paused_until "$last"); then
+    if status_paused_until "$last" until; then
       now=$(date +%s)
       if [ "$now" -lt "$until" ]; then
         throttled=0
@@ -2815,10 +3264,69 @@ unknown_alive_progressing() {  # <task>
 # busy fleet. Persist the schedule as file mtimes instead.
 age_of() {  # seconds since file mtime; "due immediately" if missing
   local f=$1 m now
+  [ -e "$f" ] || [ -L "$f" ] || { echo 999999; return; }
   m=$(stat_mtime "$f") || { echo 999999; return; }
   fm_epoch_seconds_to now
   [ "$m" -le "$now" ] || { echo 999999; return; }
   echo $(( now - m ))
+}
+
+# The coverage scan is liveness repair, not discovery: each source's own child
+# publishes its results. Rerunning it back to back on an unchanged registry and
+# Lavish store only repeats the same answer, so it runs when a registration,
+# the home's Lavish folder or the Lavish session store is newer than the last
+# scan, and otherwise once EVENTS_INTERVAL has passed. An input as new as the
+# marker counts as changed, so a write in the scan's own second is not missed.
+watcher_events_due() {
+  local mark="$STATE/.events-scanned" input
+  [ -e "$mark" ] || return 0
+  for input in "$STATE"/procevent/*.source "$FM_HOME/.lavish" \
+    "${LAVISH_AXI_STATE_DIR:-$HOME/.lavish-axi}/state.json"; do
+    [ -e "$input" ] || continue
+    [ "$mark" -nt "$input" ] || return 0
+  done
+  [ "$(age_of "$mark")" -ge "$EVENTS_INTERVAL" ]
+}
+
+# Stamp before scanning so an input written during the scan is newer and
+# brings the next scan forward.
+watcher_events_mark() {
+  : > "$STATE/.events-scanned" || true
+}
+
+# bin/fm-inactive-reconcile.sh owns the inactive-outcome scan cadence. In a
+# main home its scan does nothing until its record is FM_INACTIVE_RECONCILE_SECS
+# old, so starting its bounded worker every poll only loaded it to learn that.
+# A secondmate home (per-poll ledger pass), the scan's test clock, and a setting
+# the script rejects still start it, so its own decision and errors stand.
+watcher_inactive_due() {
+  local secs=${FM_INACTIVE_RECONCILE_SECS:-900} budget=${FM_INACTIVE_RECONCILE_BUDGET_SECS:-10}
+  local mark="$STATE/.inactive-outcome-reconcile"
+  [ ! -e "$FM_HOME/.fm-secondmate-home" ] && [ ! -L "$FM_HOME/.fm-secondmate-home" ] || return 0
+  [ -z "${FM_INACTIVE_RECONCILE_NOW:-}" ] || return 0
+  case "$secs$budget" in *[!0-9]*) return 0 ;; esac
+  [ "$secs" -ge 60 ] && [ "$secs" -le 1800 ] || return 0
+  [ "$budget" -ge 1 ] && [ "$budget" -le 30 ] || return 0
+  [ -f "$mark" ] && [ ! -L "$mark" ] || return 0
+  [ "$(age_of "$mark")" -ge "$secs" ]
+}
+
+# bin/fm-fleet-ledger.sh owns state/.fleet-ledger-captured: the start of its
+# last complete capture pass. Its per-poll capture only has work when a status
+# log, spool entry, or liveness file is not older than that record, so the
+# watcher starts it then rather than on every cycle. Builtins only.
+watcher_fleet_capture_due() {
+  local mark="$STATE/.fleet-ledger-captured" f
+  [ -e "$CONFIG/fleet-ledger" ] || return 1
+  [ -f "$mark" ] || return 0
+  for f in "$STATE"/.fleet-ledger-spool/* "$STATE"/.fleet-liveness/*.json; do
+    [ ! -e "$f" ] || return 0
+  done
+  for f in "$STATE"/*.status; do
+    [ -f "$f" ] || continue
+    [ "$mark" -nt "$f" ] || return 0
+  done
+  return 1
 }
 
 # Layer 2 + 3 signal scan: status files and turn-end markers.
@@ -2832,35 +3340,63 @@ age_of() {  # seconds since file mtime; "due immediately" if missing
 # when the only bytes it grew past the classified offset are this home's own
 # bookkeeping appends; fm_wake_signal_seen_current (bin/fm-wake-lib.sh) owns that
 # rule and every other signature change still reads as unreported.
-# Pure read: prints one "<seen-file>\t<sig>\t<file>" line per changed file.
+# Prints one "<seen-file>\t<sig>\t<file>" line per changed file.
 # The caller records reported state only after surfacing or intentional absorption,
 # and commits a status classification position only after a successful span read.
 scan_signals() {
-  local f sig sf exclude
+  local f sig sf exclude marker_sig task scope=signals now rc record status_error needs_decision
+  local watch_scan_rows watch_scan_completed='' scan_sig scan_prior
   # A remote mate's own parent channel is not a self-home task status log; the
   # home-shape-aware exclusion and its precedent live in
   # status_scan_parent_channel_exclude (fm-classify-lib.sh).
   exclude=$(status_scan_parent_channel_exclude "$STATE")
   if [ "${1:-}" = turns ]; then
+    scope=turns
     set -- "$STATE"/*.turn-ended
   else
-    set -- "$STATE"/*.status "$STATE"/*.turn-ended
+    [ "${1:-}" != waits ] || scope='wait-signals'
+    set -- "$STATE"/*.status
   fi
+  if [ "$#" -eq 1 ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
+  fm_epoch_seconds_to now
+  watcher_scan_inputs "$scope" "$now"
   for f in "$@"; do
     [ "$f" = "$exclude" ] && continue
     if [ ! -e "$f" ]; then
       case "$f" in *.status) [ -L "$f" ] || continue ;; *) continue ;; esac
     fi
-    sig=$(fm_wake_signal_sig "$f") || continue
+    task=${f##*/}; task=${task%.*}
+    watcher_scan_lookup "$task"
+    [ "$scan_sig" != closed ] || continue
+    if [ -n "$scan_prior" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_prior"$'\n'
+      continue
+    fi
+    fm_wake_signal_sig "$f" sig || continue
     [ -n "$sig" ] || continue
-    sf=$(fm_wake_signal_seen_path "$STATE" "$f")
-    case "$f" in
-      *.status) fm_wake_signal_seen_current "$STATE" "$f" && continue ;;
-      *) [ "$sig" = "$(cat "$sf" 2>/dev/null)" ] && continue ;;
-    esac
-    printf '%s\t%s\t%s\n' "$sf" "$sig" "$f"
+    fm_wake_signal_seen_path_to sf "$STATE" "$f"
+    if [ "$scope" != turns ]; then
+      if ! fm_wake_signal_seen_current "$STATE" "$f" "$sig"; then
+        rc=0
+        if [ "$scope" = wait-signals ]; then
+          worker_wait_signal_record "$f" || rc=$?
+        fi
+        case "$rc" in
+          0) printf '%s\t%s\t%s\n' "$sf" "$sig" "$f"; continue ;;
+          1) ;; # No urgent wait. Ordinary delivery still owns this status.
+          *) continue ;;
+        esac
+      fi
+    elif [ ! -f "$sf" ] || ! marker_sig=$(< "$sf") ||
+      [ "$sig" != "$marker_sig" ]; then
+      printf '%s\t%s\t%s\n' "$sf" "$sig" "$f"
+      continue
+    fi
+    if [ -n "$scan_sig" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_sig"$'\t'"$now"$'\t0\t0\t0\t0\n'
+    fi
   done
-  return 0
+  watcher_scan_record "$scope"
 }
 
 # Deliver a durably queued process-event result to firstmate. Publication is
@@ -2881,14 +3417,17 @@ procevent_surfaced_marker() {  # <queue-key>
 # Only a captured result that is still unhandled can become due again.
 procevent_queue_key_due() {  # <key>
   local marker id seq result
+  id=${1#procevent:}; seq=${id##*:}; id=${id%:*}
+  if [[ $seq != *[!0-9]* ]] && [ -n "$seq" ] && fm_procevent_source_id_valid "$id" &&
+    fm_procevent_is_handled "$STATE" "$id" "$seq"; then
+    return 1
+  fi
   marker=$(procevent_surfaced_marker "$1")
   [ -e "$marker" ] || return 0
-  id=${1#procevent:}; seq=${id##*:}; id=${id%:*}
   case "$seq" in ''|*[!0-9]*) return 1 ;; esac
   fm_procevent_source_id_valid "$id" || return 1
   result="$STATE/procevent-inbox/$id.$seq.result"
-  [ -f "$result" ] && [ ! -e "${result%.result}.handled" ] \
-    && [ "$(age_of "$marker")" -ge 300 ]
+  [ -f "$result" ] && [ "$(age_of "$marker")" -ge 300 ]
 }
 
 procevent_surface_after_output() {
@@ -2922,17 +3461,20 @@ procevent_surface_queued() {
     key="procevent:$id:$seq"
     marker=$(procevent_surfaced_marker "$key")
     [ ! -e "$marker" ] || [ "$(age_of "$marker")" -ge 300 ] || continue
-    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
-    if [ ! -e "${result%.result}.handled" ] \
-      && ! fm_wake_queued_keys_locked check | grep -Fxq -- "$key"; then
-      fm_wake_append_locked check "$key" "check: $line" || true
+    # Share the source-then-queue publication order with reconcile, because
+    # the capture's owner may acknowledge it while this scan runs.
+    fm_procevent_source_lock_try_acquire "$id" || continue
+    if ! fm_procevent_is_handled "$STATE" "$id" "$seq" && fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK"; then
+      fm_wake_append_locked check "$key" "check: $line" try || true
+      fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     fi
-    fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+    fm_procevent_source_lock_release "$id"
   done < <(fm_procevent_pending "$STATE")
   [ -s "$FM_WAKE_QUEUE" ] || return 0
-  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
+  fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || return 0
   while IFS= read -r key; do
     case "$key" in procevent:*) ;; *) continue ;; esac
+    fm_wake_notice_presentable check "$key" '' || continue
     procevent_queue_key_due "$key" || continue
     PROCEVENT_SURFACED="$PROCEVENT_SURFACED $key"
     # A stranded source or one whose launch never proved itself is the opposite
@@ -2978,7 +3520,37 @@ run_check_process() {
     exec gtimeout "$CHECK_TIMEOUT" bash "$c" "$@"
   else
     # shellcheck disable=SC2016  # single quotes are deliberate: Perl expands its own variables.
-    exec perl -e 'my $t = shift; my $owned = shift; my $pid = fork; die "fork failed" unless defined $pid; if (!$pid) { setpgrp(0, 0) unless $owned; exec @ARGV } my $group = $owned ? getpgrp(0) : $pid; my $stop = sub { $SIG{HUP} = $SIG{INT} = $SIG{TERM} = "IGNORE"; kill "TERM", -$group; select undef, undef, undef, 0.2; kill "KILL", -$group; waitpid $pid, 0; exit 124 }; local $SIG{ALRM} = $stop; local $SIG{HUP} = $stop; local $SIG{INT} = $stop; local $SIG{TERM} = $stop; alarm $t; waitpid $pid, 0; exit($? >> 8)' "$CHECK_TIMEOUT" "${FM_CHECK_OWNED_GROUP:-0}" bash "$c" "$@"
+    exec perl -e '
+      use POSIX qw(WIFEXITED WEXITSTATUS WIFSIGNALED WTERMSIG);
+
+      my ($timeout, $owned) = splice @ARGV, 0, 2;
+      my $pid = fork;
+      die "fork failed" unless defined $pid;
+      if (!$pid) {
+        setpgrp(0, 0) unless $owned;
+        exec @ARGV or exit 127;
+      }
+
+      my $group = $owned ? getpgrp(0) : $pid;
+      my $stop = sub {
+        $SIG{HUP} = $SIG{INT} = $SIG{TERM} = "IGNORE";
+        kill "TERM", -$group;
+        select undef, undef, undef, 0.2;
+        kill "KILL", -$group;
+        waitpid $pid, 0;
+        exit 124;
+      };
+      local $SIG{ALRM} = $stop;
+      local $SIG{HUP} = $stop;
+      local $SIG{INT} = $stop;
+      local $SIG{TERM} = $stop;
+      alarm $timeout;
+      exit 1 unless waitpid($pid, 0) == $pid;
+      my $status = $?;
+      exit WEXITSTATUS($status) if WIFEXITED($status);
+      exit 128 + WTERMSIG($status) if WIFSIGNALED($status);
+      exit 1;
+    ' "$CHECK_TIMEOUT" "${FM_CHECK_OWNED_GROUP:-0}" bash "$c" "$@"
   fi
 }
 
@@ -3050,7 +3622,11 @@ run_check_capture() {
   # can drop a trap that is pending when one is parsed (watcher_stop_signals).
   trap 'FM_CHECK_SIGNAL_PENDING=1' HUP INT TERM
   set -m
-  ( FM_CHECK_OWNED_GROUP=1 run_check_process "$@" ) > "$FM_CHECK_OUTPUT" 2>/dev/null &
+  if [ "${capture_check_diagnostic:-0}" = 1 ]; then
+    ( FM_CHECK_OWNED_GROUP=1 run_check_process "$@" ) > "$FM_CHECK_OUTPUT" 2>&1 &
+  else
+    ( FM_CHECK_OWNED_GROUP=1 run_check_process "$@" ) > "$FM_CHECK_OUTPUT" 2>/dev/null &
+  fi
   FM_ACTIVE_CHECK_PID=$!
   FM_ACTIVE_CHECK_PGID=$FM_ACTIVE_CHECK_PID
   set +m
@@ -3062,11 +3638,47 @@ run_check_capture() {
     fm_check_output_cleanup
     return 1
   fi
-  wait "$FM_ACTIVE_CHECK_PID" 2>/dev/null || true
+  if [ "${serve_priority_while_waiting:-0}" = 1 ] && [ -z "${WATCHER_STAGE_NAME:-}" ]; then
+    while fm_pid_alive "$FM_ACTIVE_CHECK_PID"; do
+      watcher_require_owner
+      watcher_surface_priority_queue status
+      sleep 1
+    done
+  fi
+  FM_CHECK_EXIT_STATUS=0
+  wait "$FM_ACTIVE_CHECK_PID" 2>/dev/null || FM_CHECK_EXIT_STATUS=$?
   FM_ACTIVE_CHECK_PID=
   fm_active_check_stop || return 1
   FM_CHECK_RESULT=$(cat "$FM_CHECK_OUTPUT" 2>/dev/null || true)
   fm_check_output_cleanup
+}
+
+watcher_has_lane_policy() {
+  [ -e "$SCRIPT_DIR/../defaults/config/lane-capacity-policy" ] ||
+    [ -L "$SCRIPT_DIR/../defaults/config/lane-capacity-policy" ] ||
+    [ -e "$CONFIG/lane-capacity-policy" ] || [ -L "$CONFIG/lane-capacity-policy" ] ||
+    [ -e "$CONFIG/lane-capacity" ] || [ -L "$CONFIG/lane-capacity" ]
+}
+
+# Capacity reads are safe to abandon when a durable wake ends the current
+# cycle. Keep the original result and timeout semantics for custom checks.
+watcher_capacity_query() {
+  # The live capacity scan has exceeded the custom-check limit. Bound this
+  # read separately so an unavailable verdict defers admission.
+  local serve_priority_while_waiting=1 CHECK_TIMEOUT=90
+  if [ -z "${WATCHER_PID:-}${WATCHER_STAGE_NAME:-}" ]; then
+    if [ "${capture_check_diagnostic:-0}" = 1 ]; then
+      FM_CHECK_RESULT=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        bash "$SCRIPT_DIR/fm-capacity.sh" "$@" 2>&1)
+    else
+      FM_CHECK_RESULT=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        bash "$SCRIPT_DIR/fm-capacity.sh" "$@" 2>/dev/null)
+    fi
+    return $?
+  fi
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    run_check_capture "$SCRIPT_DIR/fm-capacity.sh" "$@" || return 1
+  return "$FM_CHECK_EXIT_STATUS"
 }
 
 FM_CAPTURE_OUTPUT=
@@ -3113,14 +3725,12 @@ watcher_capture() {  # <backend> <target> <lines> [expected-label]
   return "$rc"
 }
 
-# Linger only as long as the newest pending signal could still draw a trailing
-# one: the grace counts from that signal's own write, so a line that landed while
-# no watcher ran delivers at once. A foreground checkpoint's bound is a hard stop
-# that would discard the wake, so the linger also ends in time to deliver it.
-signal_grace_wait() {  # <pending-signal-rows>
+# Use the signal's own write time across polls and rearms. The terminal wait
+# observes this deadline while the rest of the poll continues to run.
+signal_grace_remaining() {  # <pending-signal-rows> [output: SIGNAL_GRACE_REMAINING]
   local now newest=0 mtime sf sig f linger left
   now=$(date +%s)
-  while IFS=$(printf '\t') read -r sf sig f; do
+  while IFS=$'\t' read -r sf sig f; do
     [ -n "$sf" ] || continue
     mtime=$(fm_path_mtime "$f") || mtime=$now
     [ "$mtime" -le "$newest" ] || newest=$mtime
@@ -3132,27 +3742,43 @@ EOF
     left=$((FM_WATCH_CHECKPOINT_DEADLINE - now - SIGNAL_DELIVERY_MARGIN))
     [ "$linger" -le "$left" ] || linger=$left
   fi
-  [ "$linger" -le 0 ] || sleep "$linger"
+  SIGNAL_GRACE_REMAINING=$((linger > 0 ? linger : 0))
 }
 
-# A complete final message without a declaration needs supervision. Recheck at
-# delivery so a resumed or answered worker stays quiet.
-worker_undeclared_message() {  # <turn-ended-file>
+signal_grace_pending() {  # <pending-signal-rows> <deadline-variable>
+  local name=$2 deadline=${!2:-0}
+  if [ -n "$1" ]; then
+    if [ "$deadline" -eq 0 ]; then
+      signal_grace_remaining "$1"
+      deadline=$((SECONDS + SIGNAL_GRACE_REMAINING))
+    fi
+    if [ "$SECONDS" -lt "$deadline" ]; then
+      printf -v "$name" '%s' "$deadline"
+      return 0
+    fi
+  fi
+  printf -v "$name" '%s' 0
+  return 1
+}
+
+# A complete final message without a declaration needs supervision.
+# Exit 1 for a settled suppression, 2 for evidence that may still arrive.
+worker_undeclared_message() {  # <turn-ended-file> [pending-transcript-key]
   local task meta kind last activity sessions harness launch started model effort
   task=${1##*/}; task=${task%.turn-ended}
   case "$task" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
   meta="$STATE/$task.meta"
-  [ -f "$meta" ] || return 1
+  [ -f "$1" ] && [ -f "$meta" ] || return 1
   kind=$(fm_meta_get "$meta" kind)
   case "$kind" in ship|scout|host) ;; *) return 1 ;; esac
   [ ! -e "$STATE/$task.parked" ] || return 1
   last=$(last_status_line "$STATE/$task.status")
   status_is_captain_relevant "$last" && return 1
-  [ -z "$(status_declared_wait_line "$STATE/$task.status")" ] || return 1
+  status_file_has_declared_wait "$STATE/$task.status" && return 1
   [ -z "$(status_own_open_decisions "$STATE/$task.status" "$kind")" ] || return 1
-  crew_is_provably_working "$task" && return 1
+  crew_is_provably_working "$task" && return 2
   sessions=$(fm_meta_get "$meta" sessions_file)
-  [ -n "$sessions" ] || return 1
+  [ -n "$sessions" ] || return 2
   launch=$(fm_meta_get "$meta" spawn_gen)
   [ -n "$launch" ] || launch=$(fm_meta_get "$meta" busy_gen)
   started=$(fm_meta_get "$meta" spawned_at)
@@ -3160,16 +3786,100 @@ worker_undeclared_message() {  # <turn-ended-file>
   model=$(fm_meta_get "$meta" model)
   effort=$(fm_meta_get "$meta" effort)
   activity=$(fm_busy_classify_meta "$meta" "$task" "$STATE")
-  case "${activity%% *}" in
-    idle) python3 "$SCRIPT_DIR/fm-worker-message.py" "$sessions" "$launch" "$started" "$harness" "$model" "$effort" ;;
-    unknown)
-      [ "$harness" = codex ] || return 1
+  local FM_WORKER_MESSAGE_TURN_END="$1"
+  export FM_WORKER_MESSAGE_TURN_END
+  if [ "$#" -gt 1 ]; then
+    local FM_WORKER_MESSAGE_RETRY_KEY="$2"
+    export FM_WORKER_MESSAGE_RETRY_KEY
+  fi
+  case "${activity%% *}:$harness" in
+    idle:codex|unknown:codex)
       python3 "$SCRIPT_DIR/fm-worker-message.py" "$sessions" "$launch" "$started" "$harness" "$model" "$effort" --codex-idle ;;
-    *) return 1 ;;
+    idle:*) python3 "$SCRIPT_DIR/fm-worker-message.py" "$sessions" "$launch" "$started" "$harness" "$model" "$effort" ;;
+    *) return 2 ;;
   esac
 }
 
-# 0 for a completed undeclared message or when a signaled status file carries
+# A marker can precede its session binding, transcript flush, or idle verdict.
+# Leave it unread until a classification can be committed or this retry window
+# expires. The ordinary idle supervision remains in effect after expiration.
+# A Codex worker whose notify callback never arrives (seen after a resume)
+# would sit idle with its pane open: no turn-end marker, so nothing parks or
+# reminds it. Every FM_CODEX_TURN_BACKSTOP_SECS one background reader marks the
+# turn end its rollout already shows; the next pass handles it as usual.
+CODEX_TURN_BACKSTOP_PID=
+codex_turn_backstop_tick() {
+  if [ -n "$CODEX_TURN_BACKSTOP_PID" ]; then
+    kill -0 "$CODEX_TURN_BACKSTOP_PID" 2>/dev/null && return 0
+    wait "$CODEX_TURN_BACKSTOP_PID" 2>/dev/null || true
+    CODEX_TURN_BACKSTOP_PID=
+  fi
+  [ "$(age_of "$STATE/.codex-turn-backstop")" -ge "${FM_CODEX_TURN_BACKSTOP_SECS:-120}" ] || return 0
+  touch "$STATE/.codex-turn-backstop" 2>/dev/null || return 0
+  (
+    set -o pipefail
+    wake() { :; }  # The polling owner presents the durable rows.
+    python3 "$SCRIPT_DIR/fm-codex-activity.py" turn-backstop "$STATE" --failures |
+      while IFS=$'\t' read -r task activity failure category message; do
+        [[ $activity == 'unknown codex-'* && -n $failure ]] || continue
+        worker_report_turn_failure "$task" "$failure" "$category" "$message" || exit 1
+      done
+  ) </dev/null >/dev/null 2>&1 &
+  CODEX_TURN_BACKSTOP_PID=$!
+}
+
+process_worker_turn_ends() {
+  local pending sf sig f task rc excerpt progress_pending reason cached_key prior revision queued=0 settled=0
+  pending=$(scan_signals turns)
+  signal_grace_pending "$pending" TURN_GRACE_DUE_AT && return 0
+  [ -n "$pending" ] || return 0
+  while IFS=$'\t' read -r sf sig f; do
+    [ -n "$sf" ] || continue
+    task=${f##*/}; task=${task%.turn-ended}
+    prior=$(cat "$sf" 2>/dev/null || true)
+    cached_key=
+    case "$prior" in "pending:$sig:"*) cached_key=${prior#"pending:$sig:"} ;; esac
+    rc=0
+    excerpt=$(worker_undeclared_message "$f" "$cached_key") || rc=$?
+    [ "$sig" = "$(fm_wake_signal_sig "$f")" ] || continue
+    case "$rc" in
+      0)
+        excerpt=$(printf '%s\n' "$excerpt" | python3 "$SCRIPT_DIR/fm-redact-log.py") || continue
+        reason="check: worker $task stopped without declared status; last message: $excerpt"
+        progress_pending=$(cat "$STATE/.progress-reconciliation" 2>/dev/null || true)
+        [ -z "$progress_pending" ] || reason="$reason; progress reconciliation: $progress_pending"
+        # Classification already ran. Keep the row durable even if delivery's
+        # live-state recheck sees another transient or a subsequent declaration.
+        revision=''
+        if codex_primary_owner; then
+          revision=$(python3 "$SCRIPT_DIR/fm-worker-message.py" idle-revision "$STATE" "$task") || revision=''
+        fi
+        fm_wake_append_try check "worker-message:$task" "$reason" || rc=$?
+        [ "$rc" -ne 75 ] || break
+        [ "$rc" -eq 0 ] || exit 1
+        [ -z "$revision" ] || fm_primary_wake_record "$STATE/.idle-reviewed-$task" "$revision" || exit 1
+        queued=1 ;;
+      1) watch_info_record signal "$f (declared, superseded or ineligible turn end)" ;;
+      *)
+        if [ "$(fm_path_age "$f")" -lt "$TURN_END_SETTLE_SECS" ]; then
+          # A pending signature does not match scan_signals' settled signature.
+          # It only saves parsing a transcript already found incomplete.
+          if [ -n "$excerpt" ] && [ "$cached_key" != "$excerpt" ]; then
+            [ -n "$cached_key" ] || triage_log "pending worker turn end: $task (incomplete transcript)"
+            printf 'pending:%s:%s' "$sig" "$excerpt" > "$sf"
+          fi
+          continue
+        fi
+        watch_info_record signal "$f (no settled turn evidence within ${TURN_END_SETTLE_SECS}s)" ;;
+    esac
+    printf '%s' "$sig" > "$sf" || exit 1
+    settled=1
+  done < <(scan_signals turns)
+  [ "$settled" = 0 ] || home_summary_changed
+  [ "$queued" = 0 ] || wake 'check: worker completed a message without declared status; inspect the queued message'
+}
+
+# 0 when a signaled status file carries
 # a captain-relevant event or parent-directed secondmate content in the bytes appended since this watcher
 # last classified it. The start offset is the
 # classified-position field in that file's .seen-* marker, and fm-classify-lib.sh's
@@ -3178,8 +3888,7 @@ worker_undeclared_message() {  # <turn-ended-file>
 # routine append - a `working:` note landing inside SIGNAL_GRACE below - from
 # hiding the `needs-decision`, `blocked`, `failed`, or `done` event that arrived
 # just before it: the .seen-* marker advances either way, so an event absorbed
-# here is never re-read. Turn-end markers are checked separately for a
-# complete message from an idle worker without a declaration.
+# here is never re-read. Turn-end markers are handled by process_worker_turn_ends.
 # Also populates FM_SIGNAL_NEEDS_DECISION_FILES (space-separated status-file
 # paths) with exactly the files whose newly classified span carries one of the
 # decision-owned classes defined by the status-span contract, so the caller can
@@ -3187,24 +3896,17 @@ worker_undeclared_message() {  # <turn-ended-file>
 # (docs/supervision-branch.md). Stale and heartbeat rows retain their existing
 # eligibility rules.
 signal_files_actionable() {  # <status-file> ...
-  local f task record rest endpoint ident needs_decision status_error rc found=1
+  local f record rest endpoint ident needs_decision status_error rc found=1
   FM_SIGNAL_SURFACE_ENDPOINTS=''
   FM_SIGNAL_NEEDS_DECISION_FILES=''
   FM_SIGNAL_ACTIONABLE_FILES=''
   FM_SIGNAL_ERROR_FILES=''
   for f in "$@"; do
     case "$f" in
-      *.turn-ended)
-        if worker_undeclared_message "$f" >/dev/null; then
-          found=0
-          FM_SIGNAL_ACTIONABLE_FILES="$FM_SIGNAL_ACTIONABLE_FILES $f"
-        fi
-        continue ;;
       *.status) ;;
       *) continue ;;
     esac
     [ -e "$f" ] || [ -L "$f" ] || continue
-    task=$(basename "$f"); task="${task%.status}"
     record=''; needs_decision=0; status_error=0
     status_span_first_actionable_record "$f" \
       "$(fm_wake_signal_seen_size "$STATE" "$f")" record needs_decision status_error
@@ -3237,26 +3939,32 @@ signal_files_actionable() {  # <status-file> ...
 
 # Waiting workers take priority over slow checks and signal coalescing. Older
 # briefs still append directly; new briefs queue through fm-task-status.sh.
+worker_wait_signal_record() { # <status-file> -> record, needs_decision and status_error
+  record=''; status_error=0; needs_decision=0
+  status_span_first_actionable_record "$1" "$(fm_wake_signal_seen_size "$STATE" "$1")" record needs_decision status_error ||
+    return "$?"
+  printf '%s\n' "${record#*$'\t'*$'\t'}" | grep -Eq '(^| ; )(needs-decision|blocked)( |:)'
+}
+
 worker_wait_signal_tick() {
-  local pending sf sig f record rest endpoint ident rc reason status_error needs_decision
-  pending=$(scan_signals)
+  local pending sf sig f record rest endpoint ident reason status_error needs_decision rc
+  pending=$(scan_signals waits)
   while IFS=$'\t' read -r sf sig f; do
     case "$f" in *.status) ;; *) continue ;; esac
-    record=''; status_error=0; needs_decision=0
-    status_span_first_actionable_record "$f" "$(fm_wake_signal_seen_size "$STATE" "$f")" record needs_decision status_error
-    rc=$?
-    [ "$rc" = 0 ] || continue
-    printf '%s\n' "${record#*$'\t'*$'\t'}" | grep -Eq '(^| ; )(needs-decision|blocked)( |:)' || continue
+    worker_wait_signal_record "$f" || continue
     if [ "$needs_decision" = 1 ]; then
       reason="needs-decision: $f"
     else
       reason="signal: $f"
     fi
     [ "$status_error" = 0 ] || reason="needs-decision: status-error: $f"
-    watch_event_append signal "${f##*/}" "$reason" || exit 1
+    rc=0
+    watch_event_append_try signal "${f##*/}" "$reason" || rc=$?
+    [ "$rc" -ne 75 ] || return 0
+    [ "$rc" -eq 0 ] || exit 1
     endpoint=${record%%$'\t'*}; rest=${record#*$'\t'}; ident=${rest%%$'\t'*}
     fm_wake_status_seen_commit "$STATE" "$f" "$endpoint" "$ident" || true
-    home_summary_refresh_detached
+    home_summary_changed
     wake "signal: $f"
   done <<EOF
 $pending
@@ -3264,31 +3972,117 @@ EOF
 }
 
 # Acknowledging a status wake does not resolve the status or a relay request.
+status_parked_unchanged() {  # <task>: 0 unchanged, 1 no parked snapshot, 2 changed
+  local task=$1 marker="$STATE/.status-held-$1" sig
+  # This poll's hold scan answers whether the row is parked and unfinished
+  # without a backlog read per task; only an unavailable scan reads the row.
+  pause_backlog_hold "$task" >/dev/null 2>&1
+  if [ "${PAUSE_HOLD_SCAN:-}" = ready ] && [ "$PARKED_HOLD_IDS" != '?' ]; then
+    case " $PARKED_HOLD_IDS " in
+      *" $task "*) ;;
+      *) rm -f -- "$marker"; return 1 ;;
+    esac
+  elif ! (
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+    fm_backlog_row_probe "${FM_DATA_OVERRIDE:-$FM_HOME/data}" "$task" &&
+      [ "$FM_BACKLOG_ROW_HOLD_KIND" = parked ] &&
+      [ "${FM_BACKLOG_ROW_STATE%% *}" != 'done' ]
+  ); then
+    rm -f -- "$marker"
+    return 1
+  fi
+  sig=$(fm_wake_signal_sig "$STATE/$task.status") || return 1
+  if [ ! -f "$marker" ]; then
+    printf '%s' "$sig" > "$marker" || return 1
+  fi
+  [ "$(cat "$marker")" = "$sig" ] || return 2
+}
+
+# A worker can have several independently keyed decisions. Suppress its
+# reminder only when each is held for that worker in the canonical backlog.
+worker_decisions_have_calls() {
+  local task=$1 kind=$2 rows key verb _note
+  status_open_decisions "$STATE/$task.status" "$kind" rows || return 1
+  [ -n "$rows" ] || return 1
+  while IFS=$'\t' read -r key verb _note; do
+    [ "$verb" = needs-decision ] && [ -n "$key" ] || return 1
+    ! captain_call_absent_by_scan "$key" || return 1
+    FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-captain-hold.sh" open "$key" --origin "$task" >/dev/null 2>&1 || return 1
+  done <<< "$rows"
+}
+
+watcher_state_sweep() {
+  local record target key live_keys=''
+  # A parked receipt protects its recorded endpoint through park and resume.
+  # The watcher is the only writer of these per-window observation markers.
+  for record in "$STATE"/*.meta "$STATE"/*.parked; do
+    [ -f "$record" ] || continue
+    [ -r "$record" ] || return 1
+    fm_backend_target_of_meta "$record" target || continue
+    window_key "$target" key
+    live_keys+="$key"$'\n'
+  done
+  python3 "$SCRIPT_DIR/fm-watch-state-sweep.py" "$STATE" "$FM_WAKE_QUEUE" <<< "$live_keys"
+}
+
 obligation_status_tick() {
-  local meta task kind last verb gen sessions dir old prefix progress wt data active in_flight
+  local meta task kind last verb gen sessions dir old prefix progress progress_var wt data active in_flight observed obligation_now declared
+  local boundary stamp work_window=${FM_WORK_DEADLINE_SECONDS:-3600} obligation_interval
   data=${FM_DATA_OVERRIDE:-$FM_HOME/data}
+  obligation_now=$(fm_platform_epoch) || obligation_now=
+  obligation_interval=$(fm_obligation_interval) || return 1
+  [[ $work_window =~ ^[1-9][0-9]{0,8}$ ]] || work_window=3600
+  # Every task's observed progress from one process; a task the batch missed,
+  # such as one recorded meanwhile, is observed on its own below.
+  observed=$(python3 "$SCRIPT_DIR/fm-observed-progress.py" --tasks "$STATE" "$data" 2>/dev/null) || observed=
+  watcher_index_rows observed-progress _fm_progress_ $'\t' "$observed"
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] || continue
+    watcher_poll_progress
     task=${meta##*/}; task=${task%.meta}
     case "$task" in ''|*[!a-zA-Z0-9_.-]*) continue ;; esac
-    kind=$(fm_meta_get "$meta" kind)
+    # Each value is assigned in place: a command substitution forks the whole
+    # watcher, and this loop ran about 250 of them per pass (8 Dec: 14-33 s).
+    fm_meta_get "$meta" kind kind
     case "$kind" in host|scout|ship) ;; *) continue ;; esac
     last=$(status_current_line "$STATE/$task.status" "$kind")
-    verb=$(status_line_verb "$last")
+    status_line_verb "$last" verb
     case "$verb" in
       blocked|needs-decision|failed)
-        if { [ "$verb" = blocked ] || [ "$verb" = needs-decision ]; } && task_captain_call_open "$task"; then
+        if { [ "$verb" = blocked ] || [ "$verb" = needs-decision ]; } &&
+          { task_captain_call_open "$task" || status_parked_unchanged "$task" ||
+            { [ "$verb" = needs-decision ] && worker_decisions_have_calls "$task" "$kind"; }; }; then
           fm_obligation_clear "status-$task" || return 1
         else
-          fm_obligation_observe "status-$task" "$verb" "$verb" "$task: $last" "$STATE/$task.status" || return 1
+          fm_obligation_observe "status-$task" "$verb" "$last" \
+            "primary must reconcile $task and resolve its blocker or record the responsible actor and recheck: $last" \
+            "$STATE/$task.status" "$task" || return 1
         fi ;;
-      *) fm_obligation_clear "status-$task" || return 1 ;;
+      *) rm -f -- "$STATE/.status-held-$task"; fm_obligation_clear "status-$task" || return 1 ;;
     esac
     active=0; in_flight=0; progress=unknown
     case "$verb" in working|resolved) active=1; in_flight=1 ;; paused|blocked|needs-decision|captain-held) in_flight=1 ;; esac
+    if [ "$active" = 1 ] || [ -z "$last" ]; then
+      boundary=$(status_last_phase_line "$STATE/$task.status")
+      _fm_status_at_epoch "$boundary" stamp || :
+      fm_obligation_observe "work-$task" active-work "${boundary:-launch}" \
+        "primary must verify the next step or prerequisite for $task with its worker and record a bounded recheck: ${boundary:-launch}" \
+        "$meta" "$task" "$stamp" "$work_window" || return 1
+    elif ! fm_task_notice_paused "$task"; then
+      fm_obligation_clear "work-$task" || return 1
+    fi
     if [ "$in_flight" = 1 ]; then
-      wt=$(fm_meta_get "$meta" worktree)
-      progress=$(python3 "$SCRIPT_DIR/fm-observed-progress.py" "$data/$task/presentation.json" "$wt" "$data/$task" 2>/dev/null) || progress=unknown
+      progress=''
+      ! watcher_index_name progress_var _fm_progress_ "$task" || progress=${!progress_var-}
+      if [ -n "$progress" ]; then
+        progress=${progress#?}
+      else
+        fm_meta_get "$meta" worktree wt
+        progress=$(python3 "$SCRIPT_DIR/fm-observed-progress.py" "$data/$task/presentation.json" "$wt" "$data/$task" 2>/dev/null) || progress=unknown
+      fi
       if [ "$progress" != unknown ] && [ -n "$progress" ]; then
         [ ! -e "$STATE/.progress-unknown-$task" ] || rm -f -- "$STATE/.progress-unknown-$task"
       else
@@ -3297,26 +4091,29 @@ obligation_status_tick() {
     else
       [ ! -e "$STATE/.progress-unknown-$task" ] || rm -f -- "$STATE/.progress-unknown-$task"
     fi
-    if [ "$active" = 1 ] && [ "$progress" != unknown ] && [ -n "$progress" ] \
-      && [ -z "$(status_declared_wait_line "$STATE/$task.status")" ] \
+    declared=
+    [ "$active" != 1 ] || status_declared_wait_line "$STATE/$task.status" declared
+    if [ "$active" = 1 ] && ! fm_task_parking_confirmed "$STATE/$task.parked" \
+      && [ "$progress" != unknown ] && [ -n "$progress" ] \
+      && [ -z "$declared" ] \
       && [ -z "$(status_own_open_decisions "$STATE/$task.status" "$kind")" ]; then
-      fm_obligation_observe "progress-$task" no-progress "$progress" "$task: no observable deliverable progress; ask the worker for its prerequisite or a declared wait" || return 1
+      fm_obligation_observe "progress-$task" no-progress "$progress" "$task: no observable deliverable progress; ask the worker for its prerequisite or a declared wait" "" "$task" || return 1
     else
       fm_obligation_clear "progress-$task" || return 1
     fi
-    gen=$(fm_meta_get "$meta" busy_gen)
-    sessions=$(fm_meta_get "$meta" sessions_file)
+    fm_meta_get "$meta" busy_gen gen
+    fm_meta_get "$meta" sessions_file sessions
     dir=${sessions%/*}
     if [ -n "$gen" ] && [ -n "$sessions" ] && [ -s "$dir/relay-request-$gen" ] \
       && [ ! -s "$dir/relay-note-$gen.md" ]; then
-      fm_obligation_observe "relay-$task" relay "$gen" "$task: context handoff remains unfinished" "$dir/relay-request-$gen" || return 1
+      fm_obligation_observe "relay-$task" relay "$gen" "$task: context handoff remains unfinished" "$dir/relay-request-$gen" "$task" || return 1
     else
       fm_obligation_clear "relay-$task" || return 1
     fi
   done
   for old in "$STATE"/.obligation-status-* "$STATE"/.obligation-relay-* \
     "$STATE"/.obligation-stale-* "$STATE"/.obligation-pause-* "$STATE"/.obligation-close-* \
-    "$STATE"/.obligation-progress-*; do
+    "$STATE"/.obligation-progress-* "$STATE"/.obligation-work-* "$STATE"/.obligation-wait-*; do
     [ -f "$old" ] || continue
     prefix=${old##*/.obligation-}; task=${prefix#*-}
     [ -f "$STATE/$task.meta" ] || fm_obligation_clear "$prefix" || return 1
@@ -3326,15 +4123,29 @@ obligation_status_tick() {
     task=${old##*/.progress-unknown-}
     [ -f "$STATE/$task.meta" ] || rm -f -- "$old" || return 1
   done
-  for old in "$STATE"/.pause-legacy-checked-* "$STATE"/.pause-notice-* "$STATE"/.pause-retries-*; do
+  for old in "$STATE"/.status-held-*; do
+    [ -f "$old" ] || continue
+    task=${old##*/.status-held-}
+    [ -f "$STATE/$task.meta" ] || rm -f -- "$old" || return 1
+  done
+  for old in "$STATE"/.pause-legacy-checked-* "$STATE"/.pause-notice-* "$STATE"/.pause-retries-* "$STATE"/.dependency-result-* "$STATE"/.dependency-request-* \
+    "$STATE"/.worker-close-* "$STATE"/.worker-idle-* "$STATE"/.worker-kept-* "$STATE"/.worker-error-*; do
     [ -f "$old" ] || continue
     case "$old" in
+      */.worker-close-refused-*) task=${old##*/.worker-close-refused-} ;;
+      */.worker-close-*) task=${old##*/.worker-close-} ;;
+      */.worker-idle-*) task=${old##*/.worker-idle-} ;;
+      */.worker-error-*) task=${old##*/.worker-error-} ;;
+      */.worker-kept-*) task=${old##*/.worker-kept-} ;;
       */.pause-notice-*) task=${old##*/.pause-notice-} ;;
+      */.dependency-result-*) task=${old##*/.dependency-result-} ;;
+      */.dependency-request-*) task=${old##*/.dependency-request-}; task=${task%.failed} ;;
       */.pause-retries-*) task=${old##*/.pause-retries-} ;;
       *) task=${old##*/.pause-legacy-checked-} ;;
     esac
     [ -f "$STATE/$task.meta" ] || rm -f -- "$old" || return 1
   done
+  watcher_state_sweep || triage_log "state residue sweep deferred"
 }
 
 # A completed worker normally closes after its turn finishes. A ship that
@@ -3344,53 +4155,540 @@ obligation_status_tick() {
 # open; a previously parked done task closes once its content lands. A done
 # worker kept open for another reason is explained once per reason.
 # Automatic parking requires both an idle turn and a verified process scope.
-worker_wait_park() {  # <task> <current-status-line>
-  local task=$1 last=$2 job
-  # The general pause is the wait condition: every idle worker may park.
-  if [ ! -e "$STATE/.pause-general" ]; then
-    case "$(status_line_verb "$last")" in
-      needs-decision|captain-held|done) ;;
-      paused) status_paused_until "$last" >/dev/null || status_paused_load1 "$last" >/dev/null || return 0 ;;
-      *) return 0 ;;
+worker_wait_park() {  # <task> <current-status-line> [observed launch generation] [cause]
+  local task=$1 last=$2 generation=${3:-} cause=${4:-} job phase job_live=0 reviewed=''
+  # The pause owner checkpoints covered tasks. Exempt tasks follow the
+  # ordinary lifecycle and can still receive directed work after parking.
+  fm_general_pause_applies "$STATE" "$task" && return 0
+  task_lifecycle_busy "$task" && return 0
+  [ ! -e "$STATE/$task.relay-ready" ] || return 0
+  pause_operation_running "$STATE/.watch-pause-$task.lock" && return 0
+  phase=$(fm_meta_get "$STATE/$task.parked" park_phase)
+  # A stopping receipt is already past admission. Its wait or job may have
+  # ended while the agent was stopping, so let control reconcile the endpoint.
+  if [ "$phase" != stopping ]; then
+    if [ "$cause" != codex-weekly-quota ] && ! status_worker_wait_can_park "$STATE/$task.status" "$last" 1; then
+      reviewed=$(reviewed_idle_revision "$task") || return 0
+    fi
+    case "$last" in *'[wait-pid='*) return 0 ;; esac
+    for job in "$STATE/$task.jobs"/*.json; do
+      [ -f "$job" ] || continue
+      if fm_wait_job_declared "$last" "$job"; then
+        if [ "$cause" != codex-weekly-quota ]; then
+          # A queued job needs its worker to remain eligible for dispatch.
+          jq -e '.state == "running"' "$job" >/dev/null 2>&1 || return 0
+          job_live=1
+        fi
+        continue
+      fi
+      fm_task_job_parks_beside "$last" "$job" && continue
+      fm_task_job_quiescent "$job" || return 0
+    done
+    case "$last" in
+      *'[wait-job='*) [ "$cause" = codex-weekly-quota ] || [ "$job_live" = 1 ] || return 0 ;;
     esac
   fi
-  case "$last" in *'[wait-job='*|*'[wait-pid='*) return 0 ;; esac
-  for job in "$STATE/$task.jobs"/*.json; do
-    [ -f "$job" ] || continue
-    jq -e '.state == "done" or .state == "failed"' "$job" >/dev/null 2>&1 || return 0
-  done
-  python3 "$SCRIPT_DIR/fm-worker-processes.py" park-safe "$STATE/$task.meta" || return 0
-  if FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-      bash "$SCRIPT_DIR/fm-control.sh" "$task" park --when-idle >/dev/null 2>&1; then
-    watch_info_record completion "worker parked while waiting: $task; $last"
+  # A stop or backend close can take longer than a worker observation lasts.
+  # Keep the lifecycle attempt under the per-task pause owner, off the sweep.
+  if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
+    pause_operation_start "$task" '' worker_wait_park_run "$last" "$generation" "$cause" "$reviewed"
+  else
+    worker_wait_park_run "$task" "$last" "$generation" "$cause" "$reviewed"
   fi
 }
 
+worker_wait_park_run() {  # <task> <status-line> <generation> <cause> <reviewed-revision>
+  local task=$1 last=$2 generation=$3 cause=$4 reviewed=$5 output rc=0 wait_job=''
+  if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
+    worker_completion_owner_current &&
+      fm_backlog_meta_spawn_gen_optional "$STATE/$task.meta" "$STATE" &&
+      [ "$FM_BACKLOG_META_SPAWN_GEN" = "$generation" ] || return 0
+  fi
+  if [ "$(fm_meta_get "$STATE/$task.parked" park_phase)" != stopping ]; then
+    fm_run_timed 10 python3 "$SCRIPT_DIR/fm-worker-processes.py" park-safe "$STATE/$task.meta" || rc=$?
+    case "$rc" in
+      0) ;;
+      2|124)
+        fm_obligation_observe "park-$task" park-unverified "$generation:scope" \
+          "worker $task has a declared wait but its process scope cannot be verified" "" "$task"
+        return ;;
+      *)
+        worker_kept_open_record "$task" 'processes beyond the agent are still running'
+        return 0 ;;
+    esac
+  fi
+  # The per-task owner keeps this off the sweep. A whole-command timer here
+  # would interrupt control after it has durably committed to stopping.
+  if [ -z "$cause" ] && [[ "$last" == *'[wait-job='* ]]; then wait_job=$last; fi
+  output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    FM_PARK_WAIT_JOB="$wait_job" FM_PARK_WATCH_PID="${WORKER_COMPLETION_OWNER:-}" FM_PARK_WATCH_IDENTITY="${WORKER_COMPLETION_OWNER_IDENTITY:-}" FM_PARK_WATCH_GEN="$generation" \
+    FM_PARK_REVIEWED_IDLE="$reviewed" FM_PARK_CODEX_WEEKLY="$cause" \
+    bash "$SCRIPT_DIR/fm-control.sh" "$task" park --when-idle 2>&1) || rc=$?
+  if [ "$rc" = 0 ]; then
+    fm_obligation_clear "park-$task" || return 1
+    rm -f -- "$STATE/.worker-kept-$task"
+    watch_info_record completion "worker parked while waiting: $task; $last"
+  elif [ "$rc" != 75 ]; then
+    # Keep the screen captured by the control tool private. The owner needs
+    # the refusal, not the text an operator might have left in the pane.
+    output=$(printf '%s\n' "$output" | awk '/^error:/ {print; exit}' | cut -c1-240)
+    fm_obligation_observe "park-$task" park-refused "${generation:-}:$rc:$output" \
+      "unable to park $task (exit $rc): ${output:-inspect the recorded endpoint}" "" "$task" || return 1
+  fi
+}
+
+codex_weekly_worker() {  # <task-meta>; scope is this home's native Codex workers
+  local harness remote kind
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  fm_meta_get "$1" harness harness
+  [ "$(fm_control_harness_family "$harness")" = codex ] || return 1
+  fm_meta_get "$1" kind kind
+  case "$kind" in ship|scout|host) ;; *) return 1 ;; esac
+  fm_meta_get "$1" remote_host remote
+  [ -z "$remote" ]
+}
+
+# Run only under the background completion pass's lock. Claim the cadence
+# before invoking the provider, including on timeouts and watcher handovers.
+codex_weekly_refresh() {
+  local now snapshot sample verdict balance stamp observed meta episode=0 last=unknown
+  command -v quota-axi >/dev/null 2>&1 || return 0
+  now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 1
+  if fm_codex_weekly_read "$STATE"; then
+    [ "$((now - FM_CODEX_WEEKLY_ATTEMPT))" -ge "$FM_DISPATCH_QUOTA_RECHECK_SECONDS" ] || return 0
+    episode=$FM_CODEX_WEEKLY_EPISODE last=$FM_CODEX_WEEKLY_LAST
+  fi
+  for meta in "$STATE"/*.meta; do
+    codex_weekly_worker "$meta" && break
+  done
+  codex_weekly_worker "${meta:-}" || return 0
+  fm_codex_weekly_write "$STATE" "$now" unknown - 0 "$episode" "$last" || return 1
+  snapshot=$(fm_run_timed 5 quota-axi --json --provider codex --no-credential-refresh \
+    --max-age "${FM_DISPATCH_QUOTA_RECHECK_SECONDS}s" 2>/dev/null </dev/null) || return 0
+  sample=$(fm_quota_codex_weekly_sample <<< "$snapshot") || return 0
+  IFS=$'\t' read -r verdict balance stamp credits <<< "$sample"
+  if [[ "${credits:-}" =~ ^[0-9]{1,12}$ ]]; then
+    printf '%s %s\n' "$now" "$credits" > "$STATE/.codex-credits.tmp" &&
+      mv -f "$STATE/.codex-credits.tmp" "$STATE/.codex-credits"
+  fi
+  observed=$now
+  if [ "$stamp" != - ]; then
+    observed=$(python3 -c '
+from datetime import datetime
+import sys
+stamp = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+if stamp.tzinfo is None:
+    sys.exit(1)
+print(int(stamp.timestamp()))
+' "$stamp" 2>/dev/null) || return 0
+  fi
+  if [ "$verdict" = low ] && [ "$last" != low ]; then episode=$now; fi
+  fm_codex_weekly_write "$STATE" "$now" "$verdict" "$balance" "$observed" "$episode" "$verdict"
+}
+
+codex_weekly_notice() {  # <park|resume> <episode> <balance> <affected tasks>
+  local action=$1 episode=$2 balance=$3 tasks=$4 key marker previous='' reason notice rc=0 sent=0
+  local language=${FM_LANGUAGE:-} command_file=${FM_NOTIFICATION_COMMAND_FILE:-$CONFIG/notification-command.json}
+  marker="$STATE/.codex-weekly-notice-$action"
+  key="codex-weekly-quota:$action:$episode"
+  if [ -z "$language" ] && [ -f "$CONFIG/language" ]; then IFS= read -r language < "$CONFIG/language" || :; fi
+  case "$action:${language%%[-_]*}" in
+    quiet:[eE][sS]) notice="Cuota semanal de Codex al $balance %. Firstmate queda en pausa hasta que la cuota se reinicie: no lanza ni reanuda workers de Codex, estaciona los que estén trabajando y no despierta a los primarios. Si el capitán ordena seguir antes, el primario corre bin/fm-quota-floor.sh order." ;;
+    quiet:*) notice="Codex weekly balance is $balance%. Firstmate is paused until the quota resets: no Codex launch or resume, running Codex workers park, and primaries are not woken. If the captain orders work before then, the primary runs bin/fm-quota-floor.sh order." ;;
+    park:[eE][sS]) notice="Cuota semanal de Codex al $balance %. Empezó el estacionamiento al terminar el turno de estos workers: $tasks." ;;
+    resume:[eE][sS]) notice="Cuota semanal de Codex al $balance %. Empezó la reanudación de estos workers según capacidad y orden del backlog: $tasks." ;;
+    park:*) notice="Codex weekly balance is $balance%. Workers parking after their turns: $tasks." ;;
+    resume:*) notice="Codex weekly balance is $balance%. Workers resuming by backlog order and capacity: $tasks." ;;
+  esac
+  reason="check: $notice"
+  if [ ! -f "$command_file" ]; then
+    case "${language%%[-_]*}" in
+      [eE][sS]) reason="$reason Informa al capitán." ;;
+      *) reason="$reason Tell the captain." ;;
+    esac
+  fi
+  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || return 1
+  { IFS= read -r previous < "$marker"; } 2>/dev/null || :
+  if [[ ! "$previous" =~ ^[0-9]{1,11}$ ]] || [ "$previous" -lt "$episode" ]; then
+    if [ "$action" = quiet ] || fm_wake_queued_keys_locked check | grep -Fxq -- "$key" ||
+      fm_wake_append_locked check "$key" "$reason"; then
+      if printf '%s\n' "$episode" > "$marker"; then sent=1; else rc=1; fi
+    else
+      rc=1
+    fi
+  fi
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+  if [ "$sent" = 1 ] && [ -f "$command_file" ]; then
+    python3 "$SCRIPT_DIR/fm-notify.py" --home "$FM_HOME" --command-file "$command_file" \
+      --event "codex-weekly-quota-$action" --text "${notice:0:240}" >/dev/null 2>&1 ||
+      triage_log "optional Codex weekly quota notice could not be delivered ($action)"
+  fi
+  return "$rc"
+}
+
+# A Codex worker can keep one turn open for hours, and parking waits for an
+# idle agent. At the floor its turn is interrupted, at most every ten minutes,
+# so the next pass parks it with its work and native chat for the reset.
+codex_weekly_interrupt() {  # <task> <activity>
+  local task=$1 marker="$STATE/.codex-weekly-interrupt-$1" episode='' at=0 now
+  [ "${2%% *}" = busy ] || return 0
+  fm_quota_floor_quiet "$STATE" || return 0
+  now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 1
+  { read -r episode at < "$marker"; } 2>/dev/null || :
+  [[ "$at" =~ ^[0-9]{1,11}$ ]] || at=0
+  [ "$episode" != "$FM_CODEX_WEEKLY_EPISODE" ] || [ "$((now - at))" -ge 600 ] || return 0
+  printf '%s %s\n' "$FM_CODEX_WEEKLY_EPISODE" "$now" > "$marker" || return 1
+  if FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    bash "$SCRIPT_DIR/fm-control.sh" "$task" interrupt >/dev/null 2>&1; then
+    triage_log "Codex weekly floor: interrupted $task in its turn so it parks"
+  else
+    triage_log "Codex weekly floor: could not interrupt $task; retrying in ten minutes"
+  fi
+}
+
+# Tell the captain once per low episode that the home is quiet, even when no
+# worker was running to park. Only the optional notification command carries
+# it: waking the primary to relay it would spend what the floor protects.
+codex_weekly_quiet_notice() {
+  fm_quota_floor_quiet "$STATE" || return 0
+  codex_weekly_notice quiet "$FM_CODEX_WEEKLY_EPISODE" "$FM_CODEX_WEEKLY_BALANCE" ''
+}
+
+codex_weekly_park_notice() {  # <parked-record>
+  local receipt=$1 meta task cause episode balance previous='' tasks=''
+  fm_meta_get "$receipt" park_cause cause
+  [ "$cause" = codex-weekly-quota ] || return 0
+  fm_meta_get "$receipt" park_quota_episode episode
+  fm_meta_get "$receipt" park_quota_balance balance
+  [[ "$episode" =~ ^[0-9]{1,11}$ ]] && [ -n "$balance" ] || return 0
+  { IFS= read -r previous < "$STATE/.codex-weekly-notice-park"; } 2>/dev/null || :
+  if [[ "$previous" =~ ^[0-9]{1,11}$ ]] && [ "$previous" -ge "$episode" ]; then return 0; fi
+  for meta in "$STATE"/*.meta; do
+    codex_weekly_worker "$meta" || continue
+    task=${meta##*/}; task=${task%.meta}
+    watch_task_finished "$task" && continue
+    [ ! -f "$STATE/$task.parked" ] ||
+      [ "$(fm_meta_get "$STATE/$task.parked" park_quota_episode)" = "$episode" ] || continue
+    tasks="${tasks:+$tasks, }$task"
+  done
+  codex_weekly_notice park "$episode" "$balance" "$tasks"
+}
+
+# Firstmate was handed this exact completed turn for review (codex_idle_review)
+# and the worker has stayed idle since. Activities it left open, or a last
+# line that still says working, are not running work, so after
+# FM_REVIEWED_IDLE_PARK_SECS the pane is released; a steer resumes the task.
+reviewed_idle_revision() {  # <task>
+  local receipt="$STATE/.idle-reviewed-$1" revision
+  [ -s "$receipt" ] && [ "$(age_of "$receipt")" -ge "${FM_REVIEWED_IDLE_PARK_SECS:-600}" ] || return 1
+  revision=$(python3 "$SCRIPT_DIR/fm-worker-message.py" idle-revision "$STATE" "$1" 2>/dev/null) || return 1
+  [ "$revision" = "$(cat "$receipt")" ] || return 1
+  printf '%s\n' "$revision"
+}
+
+worker_completion_owner_current() {
+  local owner='' current_identity
+  { IFS= read -r owner < "$WATCH_LOCK/pid"; } 2>/dev/null || [ -n "$owner" ] || return 1
+  [ "$owner" = "$WORKER_COMPLETION_OWNER" ] &&
+    fm_pid_alive "$WORKER_COMPLETION_OWNER" &&
+    { [ -z "$WORKER_COMPLETION_OWNER_IDENTITY" ] ||
+      { fm_pid_identity "$WORKER_COMPLETION_OWNER" current_identity 2>/dev/null &&
+        [ "$current_identity" = "$WORKER_COMPLETION_OWNER_IDENTITY" ]; }; }
+}
+
+# Record the primary's live observation of its own Herdr worker. A backend
+# error is unknown; a parked record alone is never a pane-absence receipt.
+worker_review_herdr_pane() {
+  local task=$1 meta=$2 generation=$3 current=$4 folder="$STATE/worker-inventory"
+  local presence=unknown target='' temporary sample terminal=- previous='' worktree
+  local backend remote_host sampled_at
+  fm_meta_get "$meta" backend backend
+  [ "$backend" = herdr ] || return 0
+  fm_meta_get "$meta" remote_host remote_host
+  [ -z "$remote_host" ] || return 0
+  # A parked launch whose pane this generation already saw gone stays gone: a
+  # resume starts a new generation. Carry that absence forward rather than ask
+  # Herdr again; with about 60 parked workers those queries took some 20 s of
+  # every pass.
+  if [ -n "$generation" ] && [ -f "$folder/$task" ] && [ ! -L "$folder/$task" ] &&
+    IFS=$'\t' read -r _ sample target presence _ terminal < "$folder/$task" &&
+    [ "$sample" = "$generation" ] && [ "$presence" = dead ] && fm_task_parking_confirmed "$STATE/$task.parked"; then
+    :
+  elif presence=unknown target='' terminal=- && fm_backend_validate_task_endpoint "$meta" "$task" >/dev/null 2>&1; then
+    target=$FM_BACKEND_VALIDATED_TARGET
+    if fm_backend_source herdr && fm_backend_herdr_target_observable "$target"; then
+      worktree=$(fm_backend_meta_exact_value "$meta" worktree) || worktree=
+      # An empty path would resolve to this process's own directory.
+      [ -z "$worktree" ] || worktree=$(CDPATH='' cd -- "$worktree" 2>/dev/null && pwd -P) || worktree=
+      # A missing or returned worktree cannot vouch for a present pane, which
+      # then stays unknown, but the pane's absence needs no worktree.
+      if sample=$(fm_backend_herdr_worker_pane_sample "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" "$worktree"); then
+        IFS=$'\t' read -r presence terminal <<< "$sample"
+      fi
+    fi
+  fi
+  worker_completion_owner_current || return 1
+  fm_backlog_meta_spawn_gen_optional "$meta" "$STATE" && [ "$FM_BACKLOG_META_SPAWN_GEN" = "$generation" ] || return 1
+  [ ! -L "$folder" ] || return 1
+  [ -d "$folder" ] || mkdir -p "$folder" || return 1
+  if [ -n "$generation" ] && [ -f "$folder/$task" ] && [ ! -L "$folder/$task" ]; then
+    previous=$(awk -F '\t' -v gen="$generation" -v target="$target" \
+      '$2 == gen && $3 == target && NF == 6 && $6 ~ /^[a-zA-Z0-9_.:-]+$/ && $6 != "-" {print $6}' "$folder/$task") || return 1
+  fi
+  if [ -n "$previous" ]; then
+    if [ "$presence" = present ] && [ "$terminal" != "$previous" ]; then presence=reused; fi
+    # An interim absence or error does not erase the terminal already bound
+    # to this launch generation.
+    terminal=$previous
+  fi
+  temporary=$(mktemp "$folder/.sample.XXXXXX") || return 1
+  if ! fm_epoch_seconds_to sampled_at ||
+    ! printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$sampled_at" "$generation" "$target" "$presence" "$current" "$terminal" > "$temporary" ||
+    ! _fm_atomic_replace "$temporary" "$folder/$task"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  if fm_task_parking_confirmed "$STATE/$task.parked" && [ "$presence" = present ]; then
+    fm_obligation_observe "parked-pane-$task" parked-pane "$generation:$target" \
+      "the parked worker $task still has its recorded Herdr pane $target; reconcile the current owner and pending work" || return 1
+  elif [ "$presence" != unknown ]; then
+    fm_obligation_clear "parked-pane-$task" || return 1
+  fi
+}
+
+# A worker whose record changed after its own last visit (a result, a turn
+# end, a park) is visited first, so a finished worker no longer waits behind a
+# whole rotation of slower checks, up to ten minutes under load, to release
+# its pane. Each visit is stamped per worker: the watcher hands over every
+# minute or two and cuts the pass short, and a single pass-wide mark then
+# dropped the priority of changed workers the cut pass never reached (24
+# minutes for one worker on 8 Dec). Sets WORKER_COMPLETION_ORDER to the
+# caller's roster from index <first>, changed workers first, and
+# WORKER_COMPLETION_CHANGED to their count.
+worker_completion_order() {  # <first>
+  local first=$1 folder="$STATE/worker-visited" stamp meta task offset count=${#roster[@]}
+  local -a later=()
+  WORKER_COMPLETION_ORDER=()
+  WORKER_COMPLETION_CHANGED=0
+  for ((offset=0; offset<count; offset++)); do
+    meta=${roster[(first+offset)%count]}
+    task=${meta##*/}; task=${task%.meta}
+    stamp="$folder/$task"
+    if [ ! -f "$stamp" ] || [ "$meta" -nt "$stamp" ] || [ "$STATE/$task.status" -nt "$stamp" ] ||
+      [ "$STATE/$task.turn-ended" -nt "$stamp" ] || [ "$STATE/$task.parked" -nt "$stamp" ]; then
+      WORKER_COMPLETION_ORDER+=("$meta")
+    else
+      later+=("$meta")
+    fi
+  done
+  WORKER_COMPLETION_CHANGED=${#WORKER_COMPLETION_ORDER[@]}
+  WORKER_COMPLETION_ORDER+=(${later[@]+"${later[@]}"})
+  for stamp in "$folder"/*; do
+    [ ! -f "$stamp" ] || [ -e "$STATE/${stamp##*/}.meta" ] || rm -f -- "$stamp"
+  done
+}
+
+# A close deferred because this watcher ended while it ran goes first to the
+# next watcher. On 10 Dec a finished worker kept its pane for over an hour:
+# each watcher lived a minute or two, the close took half of that, and every
+# retry waited a whole rotation, to land again near the end of a cycle.
+worker_completion_revisit_first() {  # <meta> <task>
+  local entry previous='' temporary
+  for entry in "${roster[@]}"; do
+    [ "$entry" != "$1" ] || break
+    previous=${entry##*/}
+  done
+  temporary=$(mktemp "$STATE/.worker-pass.XXXXXX") || return 1
+  if ! printf '%s\n' "$previous" > "$temporary" ||
+    ! _fm_atomic_replace "$temporary" "$STATE/.watch-worker-completion.cursor"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  rm -f -- "$STATE/worker-visited/$2"
+}
+
+worker_completion_visit_stamp() {  # <task>
+  [ -d "$STATE/worker-visited" ] || mkdir -p "$STATE/worker-visited" || return 0
+  printf '%s\n' "${EPOCHSECONDS:-0}" > "$STATE/worker-visited/$1" 2>/dev/null || :
+}
+
+worker_idle_record() {  # <marker> <meta> <now>
+  local marker=$1 meta=$2 since=$3 previous='' generation='' target='' old_generation='' old_target='' receipt
+  fm_meta_get "$meta" spawn_gen generation
+  fm_meta_get "$meta" window target
+  if [ -f "$marker" ]; then
+    IFS=$'\t' read -r previous old_generation old_target < "$marker" || :
+    [ -n "$previous" ] && [ "$old_generation" = "$generation" ] && [ "$old_target" = "$target" ] && return 0
+    # Empty legacy markers already carry the start in their mtime. Preserve
+    # their reminder schedule when adding an identity and an episode start.
+    if [ ! -s "$marker" ]; then since=$(stat_mtime "$marker") || return 1; fi
+  fi
+  receipt=$(mktemp "$STATE/.worker-idle.XXXXXX") || return 1
+  if ! printf '%s\t%s\t%s\n' "$since" "$generation" "$target" > "$receipt" ||
+    { [ ! -s "$marker" ] && [ -f "$marker" ] && ! touch -r "$marker" "$receipt"; } ||
+    ! _fm_atomic_replace "$receipt" "$marker"; then
+    rm -f -- "$receipt"
+    return 1
+  fi
+}
+
+# A refused automatic close stands until something it was decided on changes.
+# The refusals come from the task's own records: a scout's follow-up inventory
+# in its metadata, an unread steer, its status or park record, its data. On
+# 8 Dec eight finished scouts without an inventory, the oldest refused since
+# 26 Nov, each ran a full teardown every check interval, a fifth of the
+# processes the machine started. Inputs outside these records, such as the
+# backlog and the worktree, are rechecked at FM_WORKER_CLOSE_REFUSED_RECHECK.
+worker_close_refusal_stands() {  # <task> <marker> <marker-age>
+  local task=$1 marker=$2 data=${FM_DATA_OVERRIDE:-$FM_HOME/data} recorded='' input
+  [ -s "$marker" ] && IFS= read -r recorded < "$marker" && [ "$recorded" = refused ] || return 1
+  [ "$3" -lt "${FM_WORKER_CLOSE_REFUSED_RECHECK:-3600}" ] || return 1
+  for input in "$STATE/$task.meta" "$STATE/$task.status" "$STATE/$task.parked" \
+    "$STATE/$task.inbox" "$data/$task"; do
+    [ ! "$input" -nt "$marker" ] || return 1
+  done
+}
+
+worker_report_turn_failure() (  # <task> <occurrence> <class> <message>
+  local task=$1 occurrence=$2 category=$3 message=$4 previous='' prior_class='' reason
+  local marker="$STATE/.worker-error-$1" key="worker-error:$1:$2"
+  [ "${occurrence%%:*}" = "$(fm_busy_current_gen "$STATE" "$task")" ] || return 0
+  [ -z "${WORKER_COMPLETION_OWNER:-}" ] || worker_completion_owner_current || return 0
+  { IFS=$'\t' read -r previous prior_class < "$marker"; } 2>/dev/null || :
+  [ "$occurrence:$category" != "$previous:$prior_class" ] || return 0
+  message=$(printf '%s\n' "$message" | python3 "$SCRIPT_DIR/fm-redact-log.py") || return 1
+  reason="check: worker $task ended its Codex turn with $category: $message"
+  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || return 1
+  trap 'fm_lock_release "$FM_WAKE_QUEUE_LOCK"' EXIT
+  [ "${occurrence%%:*}" = "$(fm_busy_current_gen "$STATE" "$task")" ] || return 0
+  { IFS=$'\t' read -r previous prior_class < "$marker"; } 2>/dev/null || :
+  if [ "$occurrence" = "$previous" ] &&
+    { [ "$category" = "$prior_class" ] || [ "$category" = systemError ]; }; then return 0; fi
+  if ! fm_wake_queued_carries_locked check "$key" "$reason"; then
+    fm_wake_append_locked check "$key" "$reason" || return 1
+  fi
+  fm_primary_wake_record "$marker" "$occurrence" "$category" || return 1
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK" || return 1
+  trap - EXIT
+  wake "$reason"
+)
+
+# A resolution ends a step, not necessarily the assignment. A past watcher
+# could park the worker before a relay started, leaving no retry or live
+# generation. Return that decision once to the primary without launching work.
+worker_parked_step_review() {  # <task> <parked generation> <declaration> [action without current ownership]
+  local task=$1 generation=$2 last=$3 action=${4:-} cause saved_wait current hold_rc=0 stamp declared action_rc=0
+  local parked="$STATE/$1.parked" key="review-park-$2"
+  local reason='Unfinished assignment parked after resolving a step. Check the current launch, handoff note and work controls. Resume via native admission if eligible or record the actual owner and next trigger. Preserve existing results. Verify useful work before closing this action.'
+  [[ "$generation" =~ ^[A-Za-z0-9._-]+$ ]] || return 0
+  if [ -n "$action" ]; then
+    _fm_status_at_epoch "$last" stamp || return 0
+    key="review-stale-action-$stamp"
+    reason="Parked wait for ${action:0:96} has no current action or matching receipt. Verify the wait. Deliver existing evidence or assign a live prerequisite. Preserve completed work and verify the disposition."
+  fi
+  [ ! -f "$STATE/primary-actions/$task/.check-published-$key" ] || return 0
+  fm_meta_get "$parked" park_cause cause
+  [ -z "$cause" ] || return 0
+  fm_meta_get "$parked" park_wait saved_wait
+  [ "$saved_wait" = "$last" ] || return 0
+  fm_primary_action_held "$task" && return 0
+  status_declared_wait_line "$STATE/$task.status" declared
+  if [ -n "$action" ]; then
+    [ "$declared" = "$last" ] || return 0
+    pause_operation_running "$STATE/.primary-action-$task-$action.lock" && return 0
+    pause_primary_action_ready "$task" "$last" "$action" || action_rc=$?
+    [ "$action_rc" = 2 ] || return 0
+  else
+    [ -z "$declared" ] || return 0
+  fi
+  pause_backlog_hold "$task" || hold_rc=$?
+  [ "$hold_rc" = 1 ] || return 0
+  task_lifecycle_busy "$task" && return 0
+  fm_meta_get "$STATE/$task.meta" spawn_gen current
+  [ "$current" = "$generation" ] && fm_task_parking_confirmed "$parked" || return 0
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" open "$task" "$key" "$reason" --require-check
+}
+
 worker_completion_tick() {
-  local meta task kind last declared activity pending project wt base overlay ref integrated output rc marker reason kept finished landed parked request data=${FM_DATA_OVERRIDE:-$FM_HOME/data} boards='' boards_state='' board
-  local -a teardown_args
+  local meta task kind last declared activity pending project wt base overlay ref integrated output rc marker reason kept finished landed parked request generation data=${FM_DATA_OVERRIDE:-$FM_HOME/data} boards='' boards_state='' board report age
+  local last_verb declared_verb park_phase wait_line own_open
+  local observation failure error_class error_message
+  local watch_scan_rows watch_scan_completed='' scan_sig scan_prior completion_now completion_due receipt_gen
+  local sample_time sample_gen sample_target sample_presence completion_wait completion_until completion_target completion_remote
+  local cursor="$STATE/.watch-worker-completion.cursor" previous='' index first=0 offset temporary
+  local -a teardown_args roster
   # shellcheck source=bin/fm-local-branch-lib.sh
   . "$SCRIPT_DIR/fm-local-branch-lib.sh"
   # shellcheck source=bin/fm-control-lib.sh
   . "$SCRIPT_DIR/fm-control-lib.sh"
   # shellcheck source=bin/fm-tangle-lib.sh
   . "$SCRIPT_DIR/fm-tangle-lib.sh"
-  for meta in "$STATE"/*.meta; do
-    [ -f "$meta" ] || continue
-    kind=$(fm_meta_get "$meta" kind)
+  # shellcheck source=/dev/null # Canonical lint root.
+  . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+  if fm_general_pause_unsettled "$STATE"; then
+    FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      bash "$SCRIPT_DIR/fm-pause-general.sh" --settle || triage_log "general pause incomplete; retrying on next tick"
+  fi
+  roster=("$STATE"/*.meta)
+  [ -n "${roster[0]:-}" ] || return 0
+  fm_epoch_seconds_to completion_now || completion_now=0
+  watcher_scan_inputs completion "$completion_now"
+  if [ -n "${WORKER_COMPLETION_OWNER:-}" ] && [ -f "$cursor" ]; then
+    IFS= read -r previous < "$cursor" || :
+    for ((index=0; index<${#roster[@]}; index++)); do
+      if [[ "${roster[index]##*/}" > "$previous" ]]; then first=$index; break; fi
+    done
+  fi
+  worker_completion_order "$first"
+  for ((offset=0; offset<${#WORKER_COMPLETION_ORDER[@]}; offset++)); do
+    meta=${WORKER_COMPLETION_ORDER[offset]}
+    [ -f "$meta" ] && [ ! -L "$meta" ] || continue
+    task=${meta##*/}; task=${task%.meta}
+    watcher_scan_lookup "$task"
+    if [ -n "$scan_prior" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_prior"$'\n'
+      continue
+    fi
+    if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
+      worker_completion_owner_current || return 0
+      # A new watcher resumes after the last visited worker if the old one
+      # retired during a slow control operation. Workers visited ahead of
+      # the rotation leave its place unchanged.
+      if [ "$offset" -ge "$WORKER_COMPLETION_CHANGED" ]; then
+        temporary=$(mktemp "$STATE/.worker-pass.XXXXXX") || return 1
+        if ! printf '%s\n' "${meta##*/}" > "$temporary" || ! _fm_atomic_replace "$temporary" "$cursor"; then
+          rm -f -- "$temporary"
+          return 1
+        fi
+      fi
+      fm_backlog_meta_spawn_gen_optional "$meta" "$STATE" || continue
+      generation=$FM_BACKLOG_META_SPAWN_GEN
+    else
+      watcher_poll_progress
+    fi
+    task=${meta##*/}; task=${task%.meta}
+    worker_completion_visit_stamp "$task"
+    # Values are read in place: this visits every worker record on every
+    # pass, and each command substitution forks the whole watcher.
+    fm_meta_get "$meta" kind kind
     case "$kind" in host|scout|ship) ;; *) continue ;; esac
     task=${meta##*/}; task=${task%.meta}
-    last=$(status_current_line "$STATE/$task.status" "$kind")
-    finished=0; [ "$(status_line_verb "$last")" != 'done' ] || finished=1
+    status_current_line "$STATE/$task.status" "$kind" last
+    status_line_verb "$last" last_verb
+    if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
+      worker_review_herdr_pane "$task" "$meta" "$generation" "$last_verb" || continue
+    fi
+    finished=0; [ "$last_verb" != 'done' ] || finished=1
     landed=0
     if [ "$kind" = ship ]; then
-      declared=$(status_last_phase_line "$STATE/$task.status")
-      if [ "$(status_line_verb "$declared")" = 'done' ]; then
-        project=$(fm_meta_get "$meta" project); wt=$(fm_meta_get "$meta" worktree)
-        base=$(fm_meta_get "$meta" base_branch)
+      status_last_phase_line "$STATE/$task.status" declared
+      status_line_verb "$declared" declared_verb
+      if [ "$declared_verb" = 'done' ]; then
+        fm_meta_get "$meta" project project; fm_meta_get "$meta" worktree wt
+        fm_meta_get "$meta" base_branch base
         [ -n "$base" ] || base=$(fm_default_branch "$project")
         if fm_local_head_in_base "$wt" "$base"; then
-          landed=1; finished=1; last=$declared
+          landed=1; finished=1; last=$declared; last_verb=$declared_verb
         fi
       fi
     fi
@@ -3399,32 +4697,102 @@ worker_completion_tick() {
       fm_obligation_clear "close-$task" || exit 1
     fi
     parked=0
+    [ ! -f "$STATE/$task.parked" ] || worker_park_receipt_retire_superseded "$task" "${generation:-}" || :
     if [ -e "$STATE/$task.parked" ]; then
-      [ "$finished" = 1 ] && [ "$(fm_meta_get "$STATE/$task.parked" park_phase)" = parked ] || continue
+      fm_meta_get "$STATE/$task.parked" park_phase park_phase
+      if [ "$park_phase" = stopping ]; then
+        worker_wait_park "$task" "$last" "${generation:-}"
+        continue
+      fi
+      fm_task_parking_confirmed "$STATE/$task.parked" || continue
+      codex_weekly_park_notice "$STATE/$task.parked" || return 1
+      if [ "$finished" = 0 ]; then
+        # A confirmed park with no terminal result can reuse this visit. A
+        # stopping park, an old generation, an unverified Herdr observation,
+        # or a ship whose result may land without a status change cannot.
+        receipt_gen=''; fm_meta_get "$STATE/$task.parked" spawn_gen receipt_gen
+        if [ "$last_verb" = resolved ]; then
+          worker_parked_step_review "$task" "$receipt_gen" "$last" || return 1
+        fi
+        # The turn-end worker census requires observations younger than 900s.
+        # Refresh before that bound even while every parked input is unchanged.
+        completion_due=$((completion_now + 600))
+        completion_wait=''; status_declared_wait_line "$STATE/$task.status" completion_wait
+        # These conditions can change without a file change. Only the active
+        # declared wait matters; resolved historical waits must not block reuse.
+        case "$completion_wait" in
+          *'[wait-pid='*|*[Ll][Oo][Aa][Dd]1*) completion_due=0 ;;
+        esac
+        if [ -n "$completion_wait" ] && status_paused_until "$completion_wait" completion_until; then
+          [ "$completion_until" -gt "$completion_now" ] || completion_due=0
+          [ "$completion_until" -ge "$completion_due" ] || completion_due=$completion_until
+        elif [[ "$completion_wait" = *[Uu][Nn][Tt][Ii][Ll]* || "$completion_wait" = *[Hh][Aa][Ss][Tt][Aa]* ]]; then
+          completion_due=0
+        fi
+        sample_presence=dead
+        if [ -n "${WORKER_COMPLETION_OWNER:-}" ] && [ "$(fm_backend_of_meta "$meta")" = herdr ]; then
+          sample_presence='' sample_gen='' sample_time='' sample_target='' completion_target='' completion_remote=''
+          { IFS=$'\t' read -r sample_time sample_gen sample_target sample_presence _ < "$STATE/worker-inventory/$task"; } 2>/dev/null || :
+          fm_meta_get "$meta" window completion_target; fm_meta_get "$meta" remote_host completion_remote
+          if [ "$sample_gen" != "${generation:-}" ] || [ -z "$sample_target" ] ||
+            [ "$sample_target" != "$completion_target" ] || [ -n "$completion_remote" ] ||
+            ! [[ "$sample_time" =~ ^[0-9]{1,12}$ ]] || [ "$sample_time" -lt "$((completion_now - 60))" ] ||
+            [ "$sample_time" -gt "$((completion_now + 60))" ]; then sample_presence=''; fi
+        fi
+        if [ -n "$scan_sig" ] && [ "$completion_due" -gt "$completion_now" ] &&
+          [ -n "${generation:-}" ] && [ "$receipt_gen" = "$generation" ] && [ "$sample_presence" = dead ] &&
+          { [ "$kind" != ship ] || [ "${declared_verb:-}" != "done" ]; }; then
+          watch_scan_completed+="$task"$'\t'"$scan_sig"$'\t'"$completion_now"$'\t'"$completion_due"$'\t0\t0\t0\n'
+        fi
+        continue
+      fi
       parked=1
     fi
     marker="$STATE/.worker-idle-$task"
     kept=
     if [ "$parked" = 0 ]; then
-      activity=$(fm_busy_classify_meta "$meta" "$task" "$STATE")
+      observation=$(fm_busy_classify_meta "$meta" "$task" "$STATE" '' observe)
+      IFS=$'\t' read -r activity failure error_class error_message <<< "$observation"
+      if [ -n "$failure" ]; then
+        worker_report_turn_failure "$task" "$failure" "$error_class" "$error_message" ||
+          triage_log "Codex failure notice could not be queued for $task" || :
+      fi
       if [ "${activity%% *}" != idle ] && ! {
         [ "${activity%% *}" = unknown ] && [ "$landed" = 1 ] &&
           [ "$(fm_control_harness_family "$(fm_meta_get "$meta" harness)")" = codex ];
       }; then
         rm -f -- "$marker" "$STATE/.worker-wait-$task"
-        if [ "$finished" = 1 ] && [ "${activity%% *}" = unknown ]; then
-          worker_kept_open_record "$task" "turn completion could not be verified: $activity"
+        if [ "${activity%% *}" = unknown ] && status_worker_wait_can_park "$STATE/$task.status" "$last" 1; then
+          if [ "$finished" = 1 ]; then worker_kept_open_record "$task" "turn completion could not be verified: $activity"; fi
+          fm_obligation_observe "park-$task" park-unverified "${generation:-}:$activity" \
+            "worker $task has a result or wait, but turn completion is unverified ($activity)" "" "$task" || return 1
+        else
+          fm_obligation_clear "park-$task" || return 1
+        fi
+        if [ -z "$failure" ] && [ "$finished" = 0 ] && [ "$last_verb" != failed ] && codex_weekly_worker "$meta" &&
+          ! fm_general_pause_applies "$STATE" "$task"; then
+          codex_weekly_interrupt "$task" "$activity" || return 1
         fi
         continue
       fi
-      if [ -n "$(status_declared_wait_line "$STATE/$task.status")" ]; then
+      status_declared_wait_line "$STATE/$task.status" wait_line
+      own_open=
+      [ -n "$wait_line" ] || [ "$landed" != 0 ] || own_open=$(status_own_open_decisions "$STATE/$task.status" "$kind")
+      if [ -n "$wait_line" ]; then
         kept='a declared wait follows its result'
-      elif [ "$landed" = 0 ] && [ -n "$(status_own_open_decisions "$STATE/$task.status" "$kind")" ]; then
-        kept="open decision $(status_own_open_decisions "$STATE/$task.status" "$kind" | tr '\n' ' ')"
+      elif [ -n "$own_open" ]; then
+        kept="open decision ${own_open//$'\n'/ } "
+      fi
+      if [ -z "$kept" ] && [ "$finished" = 0 ] && [ "$last_verb" = resolved ]; then
+        worker_wait_park "$task" "$last" "${generation:-}"
+        if fm_task_parking_confirmed "$STATE/$task.parked"; then
+          rm -f -- "$marker"
+          continue
+        fi
       fi
       if [ -n "$kept" ]; then
         rm -f -- "$marker"
-        if [ "$finished" = 0 ]; then worker_wait_park "$task" "$last"; else worker_kept_open_record "$task" "$kept"; fi
+        if [ "$finished" = 0 ]; then worker_wait_park "$task" "$last" "${generation:-}"; else worker_kept_open_record "$task" "$kept"; fi
         continue
       fi
     fi
@@ -3460,12 +4828,26 @@ worker_completion_tick() {
       fi
     fi
     if [ "$finished" = 0 ]; then
-      if [ "$parked" = 0 ] && [ -e "$STATE/.pause-general" ]; then
-        worker_wait_park "$task" "$last"
+      fm_general_pause_applies "$STATE" "$task" && continue
+      if [ "$last_verb" != failed ] &&
+        fm_codex_weekly_is "$STATE" low && codex_weekly_worker "$meta"; then
+        worker_wait_park "$task" "$last" "${generation:-}" codex-weekly-quota
+        if fm_task_parking_confirmed "$STATE/$task.parked"; then
+          rm -f -- "$marker"
+          codex_weekly_park_notice "$STATE/$task.parked" || return 1
+        fi
         continue
       fi
-      [ -e "$marker" ] || touch "$marker"
-      if [ "$(age_of "$marker")" -ge 1800 ] && ! crew_is_provably_working "$task"; then
+      if [ -s "$STATE/.idle-reviewed-$task" ]; then
+        worker_wait_park "$task" "$last" "${generation:-}"
+        if fm_task_parking_confirmed "$STATE/$task.parked"; then
+          rm -f -- "$marker"
+          continue
+        fi
+      fi
+      worker_idle_record "$marker" "$meta" "$completion_now" || return 1
+      if [ "$(age_of "$marker")" -ge 1800 ] && ! fm_general_pause_applies "$STATE" "$task" \
+        && ! crew_is_provably_working "$task"; then
         reason="check: worker idle without a result or declared wait for over 30 minutes: $task; inspect or close with fm-teardown.sh --preserve"
         touch "$marker"
         watch_event_append check "worker-idle:$task" "$reason" || exit 1
@@ -3476,14 +4858,23 @@ worker_completion_tick() {
     pending=$(find "$STATE/$task.inbox" -maxdepth 1 -name '*.msg' -print -quit 2>/dev/null)
     if [ -n "$pending" ]; then
       worker_kept_open_record "$task" "unread steering ${pending##*/}"
+      # A status addressed to a parked worker waits in its inbox for a resume,
+      # which a finished worker never gets, while its close waits for that
+      # message: on 8 Dec nine finished workers had stood so, the oldest since
+      # 20 Nov, among them 1.7 with its favorable review unread. The stalemate
+      # is the primary's to settle, under the same key as a refused close.
+      if fm_task_parking_confirmed "$STATE/$task.parked"; then
+        reason="check: worker automatic close held: $task finished and is parked, but its inbox message ${pending##*/} is unread; resume the worker to answer it, or once the message is routed close it with bin/fm-teardown.sh $task"
+        fm_obligation_observe "close-$task" close-refused "$reason" "$reason" "$pending" "$task" || exit 1
+      fi
       continue
     fi
     if [ "$kind" = ship ] && [ "$landed" = 0 ]; then
       # A published branch awaiting integration must remain available. Accept
       # only content in an integration target, never merely a pushed task
       # branch. Use teardown's same content check, including squash landings.
-      project=$(fm_meta_get "$meta" project); wt=$(fm_meta_get "$meta" worktree)
-      base=$(fm_meta_get "$meta" base_branch)
+      fm_meta_get "$meta" project project; fm_meta_get "$meta" worktree wt
+      fm_meta_get "$meta" base_branch base
       [ -n "$base" ] || base=$(fm_default_branch "$project")
       overlay=$(fm_local_integration_branch "$project")
       integrated=1
@@ -3492,32 +4883,155 @@ worker_completion_tick() {
       done
       if [ "$integrated" != 0 ]; then
         [ "$parked" = 0 ] || continue
-        worker_wait_park "$task" "$last"
+        worker_wait_park "$task" "$last" "${generation:-}"
         continue
       fi
     fi
     marker="$STATE/.worker-close-$task"
-    [ "$(age_of "$marker")" -ge "$CHECK_INTERVAL" ] || continue
+    age=$(age_of "$marker")
+    [ "$age" -ge "$CHECK_INTERVAL" ] || continue
+    if worker_close_refusal_stands "$task" "$marker" "$age"; then
+      # A standing refusal is not retried, but its reminder keeps its own
+      # deadline rather than waiting for the hourly retry.
+      reason=''
+      { IFS= read -r reason < "$STATE/.worker-close-refused-$task"; } 2>/dev/null || :
+      [ -z "$reason" ] || fm_obligation_observe "close-$task" close-refused "$reason" "$reason" "" "$task" || exit 1
+      # The park after the refusal ran under the watcher that refused, which
+      # may have ended first; keep freeing the pane while the refusal stands.
+      [ "$parked" = 1 ] || worker_wait_park "$task" "$last" "${generation:-}"
+      continue
+    fi
     touch "$marker"
     rc=0
     teardown_args=("$task")
     [ "$landed" = 0 ] || teardown_args+=(--landed)
+    if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
+      teardown_args+=(--watcher-close "$WORKER_COMPLETION_OWNER" "$WORKER_COMPLETION_OWNER_IDENTITY" "$generation")
+    fi
     output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" bash "$SCRIPT_DIR/fm-teardown.sh" "${teardown_args[@]}" 2>&1) || rc=$?
+    if [ "$rc" -eq 75 ] && [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
+      rm -f -- "$marker"
+      worker_completion_owner_current || worker_completion_revisit_first "$meta" "$task" || :
+      continue
+    fi
     if [ "$rc" = 0 ] || [ "$rc" = 4 ]; then
       rm -f -- "$marker" "$STATE/.worker-idle-$task" "$STATE/.worker-kept-$task" "$STATE/.worker-close-refused-$task"
       fm_obligation_clear "close-$task" || exit 1
-      watch_info_record completion "worker automatically closed: $task; $last; report=${FM_DATA_OVERRIDE:-$FM_HOME/data}/$task/report.md"
+      report=''
+      if [ -f "$data/$task/report.md" ]; then
+        report="; report=$data/$task/report.md"
+      elif [ -f "$data/$task/report.html" ]; then
+        report="; report=$data/$task/report.html"
+      fi
+      watch_info_record completion "worker automatically closed: $task; $last$report"
       continue
     else
       reason="check: worker automatic close refused: $task; $(printf '%s\n' "$output" | tail -3 | tr '\n' ' ')"
+      # Keep the attempt time as the marker's time: an input that changed
+      # while teardown ran must still count as newer than the refusal.
+      if ! { printf 'refused\n' > "$marker.$$" && touch -r "$marker" "$marker.$$" && mv -f -- "$marker.$$" "$marker"; }; then
+        rm -f -- "$marker.$$"
+      fi
     fi
-    fm_obligation_observe "close-$task" close-refused "$reason" "$reason" || exit 1
-    if [ "$(cat "$STATE/.worker-close-refused-$task" 2>/dev/null || true)" != "$reason" ]; then
+    fm_obligation_observe "close-$task" close-refused "$reason" "$reason" "" "$task" || exit 1
+    # The refusal waits on its owner, not on the worker, so free the idle pane
+    # meanwhile: parking keeps the worktree and records, a steer still resumes
+    # the worker, and the close is retried until the refusal clears.
+    [ "$parked" = 1 ] || worker_wait_park "$task" "$last" "${generation:-}"
+    if ! fm_general_pause_applies "$STATE" "$task" && \
+      [ "$(cat "$STATE/.worker-close-refused-$task" 2>/dev/null || true)" != "$reason" ]; then
       watch_event_append check "worker-close:$task" "$reason" || exit 1
       printf '%s\n' "$reason" > "$STATE/.worker-close-refused-$task" || exit 1
       wake "$reason"
     fi
   done
+  watcher_scan_record completion
+}
+
+worker_completion_cleanup() {
+  local rc=$? elapsed=$((SECONDS - WORKER_COMPLETION_STARTED)) ended
+  fm_diag_emit operation.stage operation=worker-completion stage=pass run="$WORKER_COMPLETION_RUN_PID" \
+    ms="$((elapsed * 1000))" rc="$rc"
+  ended=${EPOCHSECONDS:-$(fm_platform_epoch)} && printf '%s %s\n' "$ended" "$elapsed" > "$STATE/.watch-worker-completion.done" 2>/dev/null || :
+  fm_lock_release "$WORKER_COMPLETION_LOCK"
+}
+
+worker_completion_run() {
+  WORKER_COMPLETION_OWNER=$WATCHER_PID WORKER_COMPLETION_OWNER_IDENTITY=$FM_WATCH_DELIVERY_IDENTITY
+  unset WATCHER_PID
+  worker_completion_owner_current || return 0
+  fm_current_pid WORKER_COMPLETION_RUN_PID || return 1
+  WORKER_COMPLETION_LOCK="$STATE/.watch-worker-completion.lock"
+  fm_lock_try_acquire "$WORKER_COMPLETION_LOCK" || return 0
+  WORKER_COMPLETION_STARTED=$SECONDS
+  trap worker_completion_cleanup EXIT
+  trap 'exit 143' TERM
+  worker_completion_owner_current || return 0
+  # The completion pass publishes through the queue. Only the polling owner
+  # delivers or acknowledges those rows and advances its liveness beacon.
+  wake() { return 0; }
+  # shellcheck source=bin/fm-control-lib.sh
+  . "$SCRIPT_DIR/fm-control-lib.sh"
+  codex_weekly_refresh || triage_log "Codex weekly quota observation unavailable"
+  codex_weekly_quiet_notice || triage_log "Codex weekly floor notice could not be queued"
+  worker_completion_tick
+}
+
+# Back to back, the pass kept one process chain busy all the time. A worker
+# record changed since the last pass ends at once; with no such change the pass
+# rests as long as it last ran, at least FM_WORKER_COMPLETION_REST_SECS (30),
+# so outside changes (a landed branch, a pane gone) wait at most that long and
+# the sweep slows down with the machine instead of adding to its load.
+worker_completion_rested() {
+  local mark="$STATE/.watch-worker-completion.done" ended='' took='' rest=${FM_WORKER_COMPLETION_REST_SECS:-30} now record task signature checked due remaining
+  { read -r ended took < "$mark"; } 2>/dev/null || return 0
+  case "$ended:$took:$rest" in *[!0-9:]*|:*|*::*|*:) return 0 ;; esac
+  for record in "$STATE"/*.meta "$STATE"/*.status "$STATE"/*.turn-ended "$STATE"/*.parked \
+    "$STATE"/*.inbox "$STATE"/*.inbox/*.msg "$STATE"/*.jobs "$STATE"/*.jobs/*.json; do
+    [ "$record" -nt "$mark" ] && return 0
+  done
+  [ "$took" -gt "$rest" ] && rest=$took
+  now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 0
+  if [ -f "$STATE/.watch-scan-completion" ] && [ ! -L "$STATE/.watch-scan-completion" ]; then
+    while IFS=$'\t' read -r task signature checked due remaining; do
+      [[ "$due" =~ ^[0-9]{1,12}$ ]] || continue
+      [ "$due" -eq 0 ] || [ "$now" -lt "$due" ] || return 0
+    done < "$STATE/.watch-scan-completion"
+  fi
+  [ $((now - ended)) -ge "$rest" ] || [ "$now" -lt "$ended" ]
+}
+
+WORKER_COMPLETION_PID=
+worker_completion_start() {
+  if [ -n "$WORKER_COMPLETION_PID" ]; then
+    fm_pid_alive "$WORKER_COMPLETION_PID" && return 0
+    wait "$WORKER_COMPLETION_PID" 2>/dev/null || true
+  fi
+  worker_completion_rested || return 0
+  # A successor can encounter an older pass finishing a lifecycle operation.
+  # The child owns its lock until that operation returns and stops at the next task.
+  (
+    trap - EXIT HUP INT TERM
+    worker_completion_run
+  ) </dev/null >/dev/null 2>&1 &
+  WORKER_COMPLETION_PID=$!
+}
+
+# A resume removes its park receipt only after the replacement is confirmed,
+# so a resume stopped in between leaves the earlier launch's receipt beside a
+# live worker. Every later pass then skipped that worker, which could never be
+# parked again. A receipt naming another spawn generation than the task record
+# is retired into the task's data folder, unless a lifecycle step is running.
+worker_park_receipt_retire_superseded() {  # <task> <current spawn generation>
+  local task=$1 current=$2 receipt="$STATE/$1.parked" recorded name data=${FM_DATA_OVERRIDE:-$FM_HOME/data}
+  [ -n "$current" ] || return 1
+  recorded=$(fm_meta_get "$receipt" spawn_gen)
+  [ -n "$recorded" ] && [ "$recorded" != "$current" ] || return 1
+  ! task_lifecycle_busy "$task" || return 1
+  mkdir -p "$data/$task" || return 1
+  name="parked-superseded.${EPOCHSECONDS:-$(fm_platform_epoch)}"
+  mv -f -- "$receipt" "$data/$task/$name" || return 1
+  triage_log "retired the park receipt of $task's earlier launch $recorded (now $current); kept as data/$task/$name"
 }
 
 # Record once, per distinct reason, why a done worker stays open.
@@ -3535,7 +5049,7 @@ worker_kept_open_record() {  # <task> <reason>
 # re-surfaced by the next heartbeat.
 mark_all_captain_relevant_surfaced() {
   local f endpoint ident rc=0
-  while IFS=$(printf '\t') read -r f endpoint ident; do
+  while IFS=$'\t' read -r f endpoint ident; do
     [ -n "$f" ] || continue
     if [ "$endpoint" = ERROR ]; then
       mark_surface_reported "$f" "$ident" || rc=1
@@ -3553,27 +5067,57 @@ EOF
 # surfaced to firstmate (.hb-surfaced-<task>). It walks every log rather than only
 # those whose LAST line looks captain-relevant, because the event this backstop
 # most needs to catch is precisely one a later routine append has already moved
-# past. Pure detect, no side effects: the caller enqueues first, then marks
-# surfaced. Because every captain-relevant signal/stale already marks itself
+# past. Detection only updates a reusable scan memo. The caller enqueues
+# first, then marks surfaced. Because every captain-relevant signal/stale already marks itself
 # surfaced when it wakes firstmate, this normally finds nothing and the heartbeat
 # is absorbed; it surfaces only an event the per-wake path absorbed by mistake -
 # the fail-safe backstop.
 heartbeat_scan_finds_actionable() {
   local f task record rest endpoint ident rc found=1 sig marker exclude
+  local watch_scan_rows watch_scan_completed='' scan_sig scan_prior now
+  local _FM_OBSERVED_BATCH_N=0 _FM_OBSERVED_PATH _FM_OBSERVED_SIZE _FM_OBSERVED_IDENT
+  local -a _FM_OBSERVED_BATCH_NAMES _FM_OBSERVED_BATCH_ROWS candidates
+  candidates=()
   # Same self-home exclusion as scan_signals: a remote mate's parent channel
   # must not come back through the heartbeat fail-safe backstop.
   exclude=$(status_scan_parent_channel_exclude "$STATE")
   FM_HEARTBEAT_SURFACE_ENDPOINTS=''
+  fm_epoch_seconds_to now
+  watcher_scan_inputs heartbeat "$now"
   for f in "$STATE"/*.status; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     [ "$f" = "$exclude" ] && continue
-    task=$(basename "$f"); task="${task%.status}"
-    record=$(status_span_first_actionable_record "$f" "$(hb_surfaced_offset "$task")" '' '')
-    rc=$?
+    task=${f##*/}; task=${task%.status}
+    watcher_scan_lookup "$task"
+    [ "$scan_sig" != closed ] || continue
+    if [ -n "$scan_prior" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_prior"$'\n'
+    else
+      candidates+=("$f")
+    fi
+  done
+  _status_observe_batch ${candidates[@]+"${candidates[@]}"}
+  for f in ${candidates[@]+"${candidates[@]}"}; do
+    task=${f##*/}; task=${task%.status}
+    watcher_scan_lookup "$task"
+    status_heartbeat_seen_marker_path_to marker "$STATE" "$task"
+    # An upgraded home can already have the exact position and signature
+    # that a no-change scan would write again. Certify that unchanged input
+    # without opening the status log or rewriting its marker.
+    if [ -n "$scan_sig" ] && [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] &&
+      [ -w "$marker" ] && [ ! -L "$marker" ] && status_presentation_marker_load "$marker" &&
+      _status_ident_and_size "$f" &&
+      [ "$STATUS_PRESENTATION_CLASSIFIED" = "${_FM_OBSERVED_SIZE}@${_FM_OBSERVED_IDENT}" ] &&
+      status_observed_signature "$f" "$_FM_OBSERVED_SIZE" "$_FM_OBSERVED_IDENT" sig "$_FM_OBSERVED_PATH" &&
+      [ "$STATUS_PRESENTATION_REPORTED" = "$sig" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_sig"$'\t'"$now"$'\t0\t0\t0\t0\n'
+      continue
+    fi
+    record=''; rc=0
+    status_span_first_actionable_record "$f" "$(hb_surfaced_offset "$task")" record || rc=$?
     [ "$rc" -eq 1 ] && [ -z "$record" ] && continue
     if [ "$rc" -eq 2 ]; then
       sig=$(status_observed_signature "$f")
-      marker=$(_hb_surfaced_path "$task")
       status_presentation_marker_reported_matches "$marker" "$sig" && continue
       FM_HEARTBEAT_SURFACE_ENDPOINTS="${FM_HEARTBEAT_SURFACE_ENDPOINTS}${f}"$'\t'"ERROR"$'\t'"${sig}"$'\n'
       found=0
@@ -3583,6 +5127,7 @@ heartbeat_scan_finds_actionable() {
     FM_HEARTBEAT_SURFACE_ENDPOINTS="${FM_HEARTBEAT_SURFACE_ENDPOINTS}${f}"$'\t'"${endpoint}"$'\t'"${ident}"$'\n'
     [ "$rc" -eq 0 ] && found=0
   done
+  watcher_scan_record heartbeat
   return "$found"
 }
 
@@ -3599,6 +5144,7 @@ heartbeat_scan_finds_actionable() {
 # a second watcher, so every guard/beacon/arm/turn-end mechanism is unchanged.
 event_wait_or_sleep() {
   local w b session first_backend="" first_session="" rec rc
+  local poll_wait=${1:-$POLL}
   local windows=()
   while IFS= read -r w; do
     b=$(window_backend "$w")
@@ -3620,7 +5166,7 @@ event_wait_or_sleep() {
   done < <(recorded_windows)
 
   if [ "${#windows[@]}" -eq 0 ]; then
-    sleep "$POLL"
+    sleep "$poll_wait"
     return
   fi
 
@@ -3636,11 +5182,11 @@ event_wait_or_sleep() {
     _event_cap_fails=0
   fi
   if [ "$_event_cap_ok" != 1 ]; then
-    sleep "$POLL"
+    sleep "$poll_wait"
     return
   fi
 
-  rec=$(FM_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1 fm_backend_wait_transition "$first_backend" "$first_session" "$POLL" "$STATE" "${windows[@]}")
+  rec=$(FM_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1 fm_backend_wait_transition "$first_backend" "$first_session" "$poll_wait" "$STATE" "${windows[@]}")
   rc=$?
   case "$rc" in
     0)
@@ -3678,45 +5224,122 @@ refresh_spawn_deferral_cause() {  # <cause> <marker>...
   done
 }
 
-# A deferral for the home's capacity keeps the task's place in the work order,
-# so a task behind it never launches ahead of it; only a per-project limit,
-# which lets other projects proceed, does not hold the line.
+# A home-wide deferral holds the work order. A project or account-specific
+# constraint can leave capacity for other work.
 spawn_deferral_holds_line() {  # <task-id>
+  if fm_dispatch_wait_read "$1"; then
+    case "$FM_DISPATCH_WAIT_TRIGGER" in
+      codex-weekly-quota|treehouse-slot-available) return 1 ;;
+    esac
+  fi
   case "$(cat "$STATE/$1.spawn-deferred.reason" 2>/dev/null)" in
     project\ *) return 1 ;;
     *) return 0 ;;
   esac
 }
 
+spawn_retry_active() {
+  local pid replay_pid replay_task
+  IFS= read -r pid 2>/dev/null < "$STATE/.spawn-retry.pid" && fm_pid_alive "$pid" || return 1
+  if [ "${1:-}" = identify ]; then
+    # Fresh batches and older watchers only publish a PID.
+    SPAWN_RETRY_TASK=
+    if { IFS=' ' read -r replay_pid replay_task; } 2>/dev/null < "$STATE/.spawn-retry-task" &&
+       [ "$pid" = "$replay_pid" ]; then
+      SPAWN_RETRY_TASK=$replay_task
+    fi
+  fi
+}
+
+# A spawn publishes provisional metadata before its backlog commit. Use the
+# lock it holds through commit or rollback before retiring a saved dispatch.
+retire_dispatched_request() (  # <task-id>
+  local id=$1 meta="$STATE/$1.meta" lock
+  lock=$(fm_meta_lock_path "$meta") || return 1
+  fm_lock_try_acquire "$lock" || return 0
+  trap 'fm_lock_release "$lock"' EXIT
+  [ -f "$meta" ] || return 0
+  fm_dispatch_wait_clear "$id" || return 1
+  rm -f -- "$STATE/$id.spawn-deferred" "$STATE/$id.spawn-deferred.reason"
+)
+
+# Classify the saved installation invocation before trying project admission.
+# The launcher still verifies its exact bytes and owns admission and trust.
+deferred_installation_scout() (  # <task-id> <scratch> <brief> <saved argv>...
+  local id=$1 scratch=$2 brief=$3 data=${FM_DATA_OVERRIDE:-$FM_HOME/data}
+  shift 3
+  fm_task_id_creation_valid "$id" || return 1
+  [[ "$data" = /* ]] && [ ! -L "$data" ] && [ "$scratch" = "$data/$id/work" ] &&
+    [ "$brief" = "$data/$id/brief.md" ] && [ ! -e "$scratch" ] && [ ! -L "$scratch" ] || return 1
+  fm_spawn_parse_arguments "$@" >/dev/null 2>&1 || return 1
+  [ "$INSTALLATION" -eq 1 ] && [ "${POS[0]:-}" = "$id" ] &&
+    fm_installation_scout_brief_valid "$data/$id" >/dev/null 2>&1
+)
+
+# A saved launch that can never be replayed used to return quietly, keep its
+# marker and so hold the line: every briefed task behind it waited forever
+# (an invalid installation scout blocked the queue from late November). Drop
+# it and tell the primary once; autodispatch launches the task from its brief.
+drop_unreplayable_deferral() {  # <task-id> <why>
+  rm -f -- "$STATE/$1.spawn-deferred" "$STATE/$1.spawn-deferred.reason" || return 1
+  fm_wake_append check "spawn-deferred-$1" \
+    "check: the saved launch of $1 cannot be replayed ($2); it was dropped, and the task launches from its brief when ready"
+}
+
 # The replayed launch runs beside the watcher, never inside its poll cycle:
 # under load fm-spawn.sh can take minutes, and the liveness beacon is touched
 # once per cycle. One replay at a time keeps launches serial, as before. The
-# replay leaves its outcome in a file that collect_spawn_retry_results turns
-# into the wake on a later cycle, so the watcher stays the one that wakes.
-retry_deferred_spawn() {  # <task-id> <task-brief>
-  local marker="$STATE/$1.spawn-deferred" id=$1 project capacity_config project_lock reason arg out rpid
+# replay leaves its outcome for the watcher to log and to report on a later
+# cycle, so the watcher stays the one that wakes.
+retry_deferred_spawn() {  # <task-id> <task-brief> [order-revision]
+  local marker="$STATE/$1.spawn-deferred" id=$1 project capacity_config project_lock reason arg out
+  local installation=0
   local -a args
-  rpid=$(cat "$STATE/.spawn-retry.pid" 2>/dev/null || true)
-  [ -z "$rpid" ] || ! kill -0 "$rpid" 2>/dev/null || return 0
-  if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-    bash "$SCRIPT_DIR/fm-capacity.sh" --admit-notice --task-brief "$2" 2>&1 >/dev/null); then
-    reason=$(printf '%s\n' "$out" | sed -n 's/^deferred: .* does not admit another lane: //p; s/^fm-capacity: config\/lane-capacity: /invalid lane capacity: /p' | head -n 1)
-    refresh_spawn_deferral_cause "$reason" "$marker" || return 1
-    return 0
-  fi
-  project=$(head -n 1 "$marker") || return 0
-  [ -d "$project" ] || return 0
-  capacity_config=$(fm_project_capacity_config_dir "$FM_HOME" "$CONFIG") || return 0
-  fm_project_capacity_lookup "$capacity_config" "$(basename "$project")" || return 0
-  if [ -n "$FM_PROJECT_CAPACITY" ]; then
-    project_lock=$(fm_treehouse_project_lock_path "$project") || return 0
-    fm_project_capacity_occupants "$project_lock" "$project" "$STATE" "$id" || return 0
-    [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -lt "$FM_PROJECT_CAPACITY" ] || return 0
-  fi
+  spawn_retry_active && return 0
+  # An attempt can finish between collection and selection in the same poll.
+  [ ! -e "$STATE/.spawn-retry-result-$id" ] || return 0
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 0
   args=()
-  while IFS= read -r -d '' arg; do args+=("$arg"); done < <(tail -n +2 "$marker")
-  rm -f -- "$marker" "$marker.reason" || return 1
+  {
+    IFS= read -r project || [ -n "$project" ] || return 0
+    while IFS= read -r -d '' arg; do
+      args+=("$arg")
+      [ "$arg" != --installation ] || installation=1
+    done
+  } < "$marker"
+  if [ "$installation" -eq 1 ]; then
+    if [ -n "$arg" ] || ! deferred_installation_scout "$id" "$project" "$2" "${args[@]}"; then
+      drop_unreplayable_deferral "$id" 'its installation scout invocation or brief is no longer valid'
+      return
+    fi
+  elif [ ! -d "$project" ]; then
+    drop_unreplayable_deferral "$id" "its project $project is missing"
+    return
+  fi
+  # A marker without an invocation only produces an advisory notice, so keep
+  # its load headroom. A saved launch uses the brief's admission verdict
+  # without that extra margin. The spawner checks again under reservation.
   if [ "${#args[@]}" -eq 0 ]; then
+    if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      bash "$SCRIPT_DIR/fm-capacity.sh" --admit-notice --task-brief "$2" 2>&1 >/dev/null); then
+      reason=$(printf '%s\n' "$out" | sed -n 's/^deferred: .* does not admit another lane: //p; s/^fm-capacity: \(defaults\/\)\{0,1\}config\/lane-capacity[^:]*: /invalid lane capacity: /p' | head -n 1)
+      refresh_spawn_deferral_cause "$reason" "$marker" || return 1
+      return 0
+    fi
+  fi
+  # A dispatch saved before admission needs a native verdict. If the project
+  # is full, spawn records that cause and unrelated projects can proceed.
+  if [ "$installation" -eq 0 ] && [ "$(cat "$marker.reason" 2>/dev/null)" != "$FM_DISPATCH_TASK_SET_WAIT" ]; then
+    capacity_config=$(fm_project_capacity_config_dir "$FM_HOME" "$CONFIG") || return 0
+    fm_project_capacity_lookup "$capacity_config" "$(basename "$project")" || return 0
+    if [ -n "$FM_PROJECT_CAPACITY" ]; then
+      project_lock=$(fm_treehouse_project_lock_path "$project") || return 0
+      fm_project_capacity_occupants "$project_lock" "$project" "$STATE" "$id" || return 0
+      [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -lt "$FM_PROJECT_CAPACITY" ] || return 0
+    fi
+  fi
+  if [ "${#args[@]}" -eq 0 ]; then
+    rm -f -- "$marker" "$marker.reason" || return 1
     reason="check: capacity available: retry deferred task $id"
     fm_wake_append check "spawn-deferred-$id" "$reason" || return 1
     [ ! -e "$CONFIG/fleet-ledger" ] || printf '%s\n' '{}' | FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
@@ -3725,39 +5348,271 @@ retry_deferred_spawn() {  # <task-id> <task-brief>
     return 0
   fi
   (
+    local prior_wait rc detail outcome
+    prior_wait=$(cat "$STATE/$id.dispatch-wait" 2>/dev/null || :)
     rc=0
-    out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" FM_SPAWN_NO_GUARD=1 \
+    out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      FM_SPAWN_NO_GUARD=1 FM_AUTODISPATCH=1 FM_SPAWN_DEFERRED_RETRY=1 FM_WORK_DISPATCH_ORDER="${3:-}" \
       "$SCRIPT_DIR/fm-spawn.sh" "${args[@]}" 2>&1 </dev/null) || rc=$?
-    [ "$rc" -ne "$FM_PROJECT_CAPACITY_DEFER_EXIT" ] || exit 0
-    if [ "$rc" -eq 0 ]; then
-      reason="check: capacity available: launched deferred task $id with its original dispatch"
-    else
-      reason="check: capacity available: automatic launch of deferred task $id failed (exit $rc): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-300); dispatch it manually"
-    fi
-    printf '%s\n' "$reason" > "$STATE/.spawn-retry-tmp-$id" && mv -f -- "$STATE/.spawn-retry-tmp-$id" "$STATE/.spawn-retry-result-$id"
+    # Keep the first error ahead of later rollback errors. For a refusal
+    # without an error prefix, keep the deferral or the native work refusal
+    # ahead of later cleanup output.
+    detail=$(printf '%s\n' "$out" | awk -v rc="$rc" '
+      /^error:/ { error = $0; exit }
+      (/^deferred:/ || /^\{.*"state"[[:space:]]*:[[:space:]]*"rejected"/) && !refusal { refusal = $0 }
+      NF { last = $0 }
+      END {
+        if (error) print error
+        else if (rc != 0) print (refusal ? refusal : last)
+      }')
+    detail=${detail//$'\t'/ }
+    detail=${detail//$'\r'/ }
+    [ "$rc" -eq 0 ] || detail=${detail:-no diagnostic output}
+    outcome="exit $rc${detail:+; ${detail:0:300}}"
+    reason=
+    case "$rc" in
+      0)
+        if rm -f -- "$marker" "$marker.reason"; then
+          reason=$(printf '%s\n' "$out" | sed -n 's/^note: re-resolved the saved dispatch of [^:]*: //p' | head -n 1)
+          reason="check: capacity available: launched deferred task $id with ${reason:+a re-resolved dispatch: }${reason:-its original dispatch}"
+        else
+          outcome="$outcome (could not retire saved launch)"
+        fi ;;
+      "$FM_PROJECT_CAPACITY_DEFER_EXIT"|78) ;;  # Preserve native admission and order reselection.
+      76)
+        # Retry the exact saved request once the allocation lock clears.
+        rm -f -- "$STATE/.autodispatch-lock-$id" ;;
+      *)
+        if [ "$(cat "$STATE/$id.dispatch-wait" 2>/dev/null || :)" = "$prior_wait" ]; then
+          fm_dispatch_wait_record "$id" internal "spawn-$rc" "The saved launch failed with $outcome." ||
+            outcome="$outcome (could not record dispatch wait)"
+        fi ;;
+    esac
+    printf '%s\n%s\n' "$outcome" "$reason" > "$STATE/.spawn-retry-tmp-$id" &&
+      mv -f -- "$STATE/.spawn-retry-tmp-$id" "$STATE/.spawn-retry-result-$id"
   ) </dev/null >/dev/null 2>&1 &
-  printf '%s\n' "$!" > "$STATE/.spawn-retry.pid" || return 1
+  local pid=$!
+  printf '%s %s\n' "$pid" "$id" > "$STATE/.spawn-retry-task" &&
+    printf '%s\n' "$pid" > "$STATE/.spawn-retry.pid"
 }
 
-# Turn each finished replay's outcome into its wake, from the watcher's own cycle.
+# Launch the ready tasks outside the poll, in queue order. A launch takes
+# minutes on a loaded host, and a poll that waited for it left every other
+# signal unserved. The launches share the saved replay's single-launch slot,
+# and the next poll reports them.
+ready_launch_start() {  # <order-revision> <task-id>...
+  local order_revision=$1
+  shift
+  rm -f -- "$STATE/.spawn-retry-task" || return 1
+  (
+    local id candidate rc result out stop episode balance
+    for candidate in "$@"; do
+      if [[ "$candidate" = unblocked:* ]]; then
+        id=${candidate#unblocked:}
+        fm_autodispatch_paused "$STATE" && break
+        if backlog_blocked_resume_due "$id"; then
+          FM_WORK_DISPATCH_ORDER="$order_revision" pause_resume_worker "$id" backlog-blocked || :
+        fi
+        continue
+      fi
+      if [[ "$candidate" = resume:* ]]; then
+        id=${candidate#resume:}
+        fm_autodispatch_paused "$STATE" && break
+        if ! fm_codex_weekly_is "$STATE" available || ! codex_weekly_resume_due "$id"; then break; fi
+        episode=$FM_CODEX_WEEKLY_EPISODE balance=$FM_CODEX_WEEKLY_BALANCE
+        if FM_WORK_DISPATCH_ORDER="$order_revision" pause_resume_worker "$id" codex-weekly-quota; then
+          codex_weekly_notice resume "$episode" "$balance" "${quota_resume_tasks:-$id}" || exit 1
+        fi
+        break
+      fi
+      id=$candidate
+      ready_dispatch_in_progress "$id" && continue
+      rc=0 result=other
+      out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" FM_WORK_DISPATCH_ORDER="$order_revision" \
+        bash "$SCRIPT_DIR/fm-autodispatch.sh" "$id" 2>&1 </dev/null) || rc=$?
+      stop=0
+      case "$rc" in
+        0) fm_dispatch_wait_clear "$id" || exit 1
+           result=launched ;;
+        75)
+          # Only a shared limit can defer all the remaining candidates.
+          watcher_capacity_query --admit || stop=1
+          # A lighter task behind it must not take the capacity this one waits for.
+          ! spawn_deferral_holds_line "$id" || stop=1 ;;
+        76) # A supervised waiter can retry without waiting for a poll.
+          if ! python3 "$SCRIPT_DIR/fm-task-job.py" --autodispatch "$STATE" "$id" "$FM_HOME" "$CONFIG" "$order_revision" ||
+            ! python3 "$SCRIPT_DIR/fm-task-job.py" --dispatch "$STATE"; then
+            printf '%s\n' 'error: could not start automatic allocation waiter' > "$STATE/.autodispatch-failed-$id"
+            result=failed
+          fi ;;
+        77|78) stop=1 ;;  # Pause or superseded selection: recompute the batch.
+        3)
+          # The dispatcher recorded its own input, dependency or permission
+          # result before returning the ordinary "not auto-launchable" code.
+          if ! ready_dispatch_in_progress "$id" && fm_dispatch_wait_read "$id"; then
+            fm_dispatch_wait_publish "$id" >/dev/null || triage_log "dispatch wait notice unavailable for $id"
+          fi ;;
+        *)
+          if ! ready_dispatch_in_progress "$id"; then
+            fm_dispatch_wait_auto_failure "$id" "$rc" "$out" || exit 1
+            fm_dispatch_wait_publish "$id" >/dev/null || triage_log "dispatch wait notice unavailable for $id"
+          fi
+          ;;
+      esac
+      printf '%s\n' "$result" > "$STATE/.ready-launch-tmp-$id" && mv -f -- "$STATE/.ready-launch-tmp-$id" "$STATE/.ready-launch-result-$id"
+      [ "$stop" -eq 0 ] || break
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" > "$STATE/.spawn-retry.pid"
+}
+
+# A worker parked on open backlog blockers returns once its row is listed as
+# a ready continuation again; the caller passes only such rows.
+backlog_blocked_resume_due() {  # <task>
+  local id=$1 receipt="$STATE/$1.parked" cause phase
+  [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+  fm_meta_get "$receipt" park_cause cause
+  [ "$cause" = backlog-blocked ] || return 1
+  fm_meta_get "$receipt" park_phase phase
+  [ "$phase" = parked ] || return 1
+  fm_dispatch_wait_may_retry "$id" || return 1
+  ! fm_general_pause_applies "$STATE" "$id" && ! task_lifecycle_busy "$id" &&
+    ! watch_task_finished "$id" &&
+    { [ ! -e "$STATE/.pause-resume-failed-$id" ] || [ "$(age_of "$STATE/.pause-resume-failed-$id")" -ge 120 ]; }
+}
+
+codex_weekly_resume_due() {  # <task>; the caller owns freshness and backlog order
+  local id=$1 receipt="$STATE/$1.parked" cause phase
+  [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+  fm_meta_get "$receipt" park_cause cause
+  [ "$cause" = codex-weekly-quota ] || return 1
+  fm_meta_get "$receipt" park_phase phase
+  [ "$phase" = parked ] ||
+    { [ "$phase" = stopping ] && compgen -G "$STATE/$id.inbox/*.msg" >/dev/null; } || return 1
+  if fm_dispatch_wait_read "$id" && [ "$FM_DISPATCH_WAIT_TRIGGER" = treehouse-slot-available ]; then
+    fm_dispatch_wait_may_retry "$id" || return 1
+  fi
+  ! fm_general_pause_applies "$STATE" "$id" && ! task_lifecycle_busy "$id" &&
+    ! watch_task_finished "$id" &&
+    { [ ! -e "$STATE/.pause-resume-failed-$id" ] || [ "$(age_of "$STATE/.pause-resume-failed-$id")" -ge 120 ]; }
+}
+
+# Log each completed replay, retain the last refusal for the stall scanner,
+# and deliver successful launches through the ordinary success wake.
 collect_spawn_retry_results() {
-  local result id reason
+  local result id outcome reason
   for result in "$STATE"/.spawn-retry-result-*; do
     [ -f "$result" ] || continue
     id=${result##*/.spawn-retry-result-}
-    reason=$(cat "$result") || continue
+    {
+      IFS= read -r outcome || continue
+      IFS= read -r reason || :
+    } < "$result"
+    case "$outcome" in
+      'check: '*) reason=$outcome ;;  # A successful replay left by an older watcher.
+      *)
+        triage_log "deferred launch replay of $id: $outcome"
+        if [ -z "$reason" ]; then
+          # A replay observation is separate from the spawner's wait record:
+          # diagnosis must not change its retry schedule or admission owner.
+          mv -f -- "$result" "$STATE/.spawn-retry-failure-$id" || return 1
+          continue
+        fi ;;
+    esac
     fm_wake_append check "spawn-deferred-$id" "$reason" || return 1
     [ ! -e "$CONFIG/fleet-ledger" ] || printf '%s\n' '{}' | FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
       "$SCRIPT_DIR/fm-fleet-ledger.sh" entity task.dispatch_wait "$id" >/dev/null 2>&1 || true
     rm -f -- "$result" || return 1
-    fm_obligation_wake "$reason"
+    [ -z "$reason" ] || fm_obligation_wake "$reason"
   done
 }
 
 # A validation in progress has no branch-ready result to hand off. Reuse the
 # existing readiness gate; acceptance and merge authority still belong to main.
-ready_local_result() {
-  local id=$1 meta="$STATE/$1.meta" project wt branch last tip base
+# Land a ready local-only result whose task carries yolo=on without a primary
+# turn, when this home opts in: config/auto-land holding "on", or FM_AUTO_LAND=1.
+# fm-merge-local.sh keeps every gate (the reviewed head, captain holds, a clean
+# rebase and the audience checks). One background attempt per head keeps the
+# watcher pass short; state/.auto-land-<task> records "<head> <state> [<start>]",
+# and a refusal stays in front of the primary through the result's notice.
+auto_land_enabled() {
+  local value=${FM_AUTO_LAND:-}
+  if [ -z "$value" ] && [ -f "$CONFIG/auto-land" ]; then IFS= read -r value < "$CONFIG/auto-land" || :; fi
+  case "$value" in 1|on|yes|true) return 0 ;; *) return 1 ;; esac
+}
+
+auto_land_start() {  # <task> <ready head>
+  local id=$1 tip=$2 meta="$STATE/$1.meta" marker="$STATE/.auto-land-$1" old='' state='' started=''
+  [ "$(fm_meta_get "$meta" yolo)" = on ] || return 0
+  # An open primary action on the task, such as a requested independent
+  # review, is a decision still pending; the result stays with the primary
+  # until that action is resolved.
+  fm_local_review_open_action "$STATE" "$id" && return 0
+  if [ -f "$marker" ]; then read -r old state started < "$marker" || :; fi
+  if [ "$old" = "$tip" ]; then
+    case "$state" in
+      75) ;; # A review opened during the attempt and has now cleared.
+      running)
+        [[ $started =~ ^[0-9]+$ ]] && [ "$(($(date +%s) - started))" -lt 900 ] && return 0 ;;
+      *) return 0 ;;
+    esac
+  fi
+  printf '%s running %s\n' "$tip" "$(date +%s)" > "$marker" || return 1
+  # shellcheck disable=SC2016 # The background Bash owns its positional parameters.
+  env FM_AUTOMATIC_LOCAL_LANDING=1 FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    ${FM_DATA_OVERRIDE:+"FM_DATA_OVERRIDE=$FM_DATA_OVERRIDE"} \
+    nohup bash -c '"$1" --expect-head "$2" "$3" > "$4.log" 2>&1; printf "%s %s\n" "$2" "$?" > "$4"' _ \
+    "${FM_MERGE_LOCAL_BIN:-$SCRIPT_DIR/fm-merge-local.sh}" "$tip" "$id" "$marker" </dev/null >/dev/null 2>&1 &
+  triage_log "automatic landing started: $id ${tip:0:12}"
+}
+
+local_review_tick() {
+  local record id work generation
+  for record in "$STATE"/local-reviews/*.json; do
+    [ -f "$record" ] && [ ! -L "$record" ] || continue
+    id=${record##*/}; id=${id%.json}
+    [ -f "$STATE/$id.meta" ] || continue
+    watcher_poll_progress
+    # The review can be the very condition a delivery worker is waiting for.
+    fm_task_notice_paused "$id" && continue
+    fm_meta_get "$STATE/$id.meta" spawn_gen generation
+    [ -n "$generation" ] || continue
+    work=$(jq -er --arg gen "$generation" '
+      if ((.returns // []) | length > 0) then "changes"
+      elif .generation != $gen then
+        if .verdict == "changes" and (.released == true or .release_started == true) and .processed != true
+        then "changes" else empty end
+      elif has("pending_hold") then "link"
+      elif .processed != true and .verdict != null then .verdict
+      else empty end' "$record") || continue
+    case "$work" in
+      link|approve) local_review_reconcile "$id" ;;
+      changes)
+        if ! pause_operation_running "$STATE/.watch-pause-$id.lock"; then
+          pause_operation_start "$id" '' local_review_reconcile
+        fi ;;
+    esac
+  done
+}
+
+local_review_reconcile() {
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    fm_run_timed 20 bash "$SCRIPT_DIR/fm-local-review.sh" --reconcile "$1" ||
+    triage_log "independent review reconciliation deferred: $1"
+}
+
+auto_land_refusal() {  # <task> -> why the automatic landing of its current head failed
+  local marker="$STATE/.auto-land-$1" tip state line
+  [ -f "$marker" ] && read -r tip state _ < "$marker" || return 1
+  case "$state" in ''|running|0|75) return 1 ;; esac
+  line=$(grep -Ei 'refus|error|conflict|cannot' "$marker.log" 2>/dev/null | tail -n 1) || line=
+  [ -n "$line" ] || line=$(tail -n 1 "$marker.log" 2>/dev/null) || line=
+  printf 'automatic landing of %s refused (exit %s): %s\n' "${tip:0:12}" "$state" "$(printf '%s' "$line" | tr -d '\r' | cut -c1-200)"
+}
+
+ready_local_result() {  # <task> [now]
+  local id=$1 meta="$STATE/$1.meta" project wt branch last tip base memo key verdict reuse now=${2:-}
+  local brief_dir="${FM_DATA_OVERRIDE:-${DATA:-$FM_HOME/data}}/$1" content=''
   last=$(last_status_line "$STATE/$id.status")
   [ "$(status_line_verb "$last")" = 'done' ] || return 1
   [ -f "$meta" ] && [ "$(fm_meta_get "$meta" mode)" = local-only ] &&
@@ -3771,17 +5626,42 @@ ready_local_result() {
   project=$(fm_meta_get "$meta" project)
   wt=$(fm_meta_get "$meta" worktree)
   [ -d "$project" ] && [ -d "$wt" ] || return 1
+  # shellcheck source=bin/fm-secondmate-parent-lib.sh
+  . "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
+  fm_secondmate_parent_returns_project "$FM_HOME" "$project" && return 1
   tip=$(git -C "$project" rev-parse --verify "refs/heads/$branch" 2>/dev/null) || return 1
   [ "$(git -C "$wt" rev-parse --verify HEAD 2>/dev/null)" = "$tip" ] || return 1
+  # A cached acceptance can outlive a later review decision.
+  fm_local_review_landing_check "$SCRIPT_DIR" "$STATE" "$id" "$tip" >/dev/null 2>&1 || return 1
   # shellcheck source=bin/fm-tangle-lib.sh
   . "$SCRIPT_DIR/fm-tangle-lib.sh"
   base=$(fm_meta_get "$meta" base_branch)
   [ -n "$base" ] || base=$(fm_default_branch "$project") || return 1
   git -C "$project" rev-parse --verify "refs/heads/$base" >/dev/null 2>&1 || return 1
   git -C "$project" merge-base --is-ancestor "$tip" "refs/heads/$base" 2>/dev/null && return 1
-  # shellcheck source=bin/fm-dod-lib.sh
-  . "$SCRIPT_DIR/fm-dod-lib.sh"
-  fm_dod_accept_ship_done ship local-only "$wt" "$project" "$last" "$STATE" "$id" "$meta" >/dev/null 2>&1 || return 1
+  # The acceptance check costs from 0.4 to 2 s under load, and every poll
+  # repeats it for each unlanded result. Reuse its verdict while the named
+  # head, the status line, the brief and its acceptance record are unchanged.
+  # Inputs it reads elsewhere, such as a reassignment destination or a
+  # delivered notice, count again after FM_READY_ACCEPT_REUSE_SECS (900).
+  memo="$STATE/.ready-accept-$id"
+  key="$tip $last"$'\n'$(cksum "$brief_dir/brief.md" "$brief_dir/acceptance.json" 2>/dev/null)
+  reuse=${FM_READY_ACCEPT_REUSE_SECS:-900}
+  case "$reuse" in ''|*[!0-9]*) reuse=900 ;; esac
+  [ -n "$now" ] || now=$(date +%s)
+  [ ! -f "$memo" ] || IFS= read -r -d '' content < "$memo" || :
+  verdict=${content%%$'\n'*}
+  if [ "${content#*$'\n'}" = "$key" ] && [[ $verdict =~ ^([0-9]+)\ ([01])$ ]] &&
+    [ "$((now - BASH_REMATCH[1]))" -ge 0 ] && [ "$((now - BASH_REMATCH[1]))" -lt "$reuse" ]; then
+    verdict=${BASH_REMATCH[2]}
+  else
+    # shellcheck source=bin/fm-dod-lib.sh
+    . "$SCRIPT_DIR/fm-dod-lib.sh"
+    verdict=1
+    fm_dod_accept_ship_done ship local-only "$wt" "$project" "$last" "$STATE" "$id" "$meta" >/dev/null 2>&1 || verdict=0
+    printf '%s %s\n%s' "$now" "$verdict" "$key" > "$memo" 2>/dev/null || rm -f -- "$memo"
+  fi
+  [ "$verdict" = 1 ] || return 1
   printf '%s\n' "$tip"
 }
 
@@ -3790,6 +5670,22 @@ ready_local_result() {
 # sequence of one turn raises nothing), print the actionable cause for the ready-work
 # notice; the obligation owns repeats. State: state/.unbriefed-seen-<id> holds the
 # first-seen epoch and is removed once the row is briefed, launched or not queued.
+# A task queued after the general pause began may serve the current course,
+# which the pause pre-approves (data/captain-shared.md), but every launch
+# path skips a paused row, so nothing showed it to the primary: on 12 Dec two
+# P0 root tasks sat queued and unseen. Tell the primary once per such task;
+# rows that predate the pause stay quiet. State: state/.pause-arrival-<id>.
+paused_arrival_notice_due() {  # <data-dir> <task-id>
+  local since created
+  [ ! -e "$STATE/.pause-arrival-$2" ] || return 1
+  IFS= read -r since < "$STATE/.pause-general" 2>/dev/null || return 1
+  [[ "$since" =~ ^[0-9]+$ ]] || return 1
+  : > "$STATE/.pause-arrival-$2" || return 1
+  [ -f "$1/$2/creation.json" ] && created=$(stat_mtime "$1/$2/creation.json") || return 1
+  [[ "$created" =~ ^[0-9]+$ ]] && [ "$created" -gt "$since" ] || return 1
+  printf '%s\n' "check: $2 was queued during the general pause, so it stays paused and unlaunched; if it serves the current course, admit it through bin/fm-pause-general.sh, otherwise leave it paused"
+}
+
 unbriefed_notice_due() {  # <task-id> <now>
   local seen="$STATE/.unbriefed-seen-$1" first grace=${FM_UNBRIEFED_GRACE_SECS:-120}
   case "$grace" in ''|*[!0-9]*) grace=120 ;; esac
@@ -3802,56 +5698,327 @@ unbriefed_notice_due() {  # <task-id> <now>
 # Lifting the general pause (bin/fm-pause-general.sh off) resumes each worker
 # it parked, one per tick and only while capacity admits it; this runs before
 # new launches so resumed work is not starved by them.
+pause_park_cause_release() {  # <parked-record> <task> <reason>
+  local tmp
+  tmp=$(mktemp "$1.XXXXXX") || return 1
+  grep -v '^park_cause=general-pause$' "$1" > "$tmp" || true
+  mv -f -- "$tmp" "$1" || { rm -f -- "$tmp"; return 1; }
+  rm -f -- "$STATE/.pause-resume-failed-$2"
+  triage_log "general pause lifted: $2 stays parked for $3"
+}
+
+# A resume that plan alignment refuses waits for a new verdict, not a timer.
+# Verdicts and plan changes are written to the work controls file, so the
+# next attempt follows a change to it. On 8 Dec four remote host workers retried
+# every two to four minutes for three hours, 211 refusals, each taking the
+# work lock the ready-work view needed.
+pause_alignment_refused() {  # <task>
+  local marker="$STATE/.alignment-refused-$1" controls="${FM_DATA_OVERRIDE:-$FM_HOME/data}/work-structure.json"
+  [ -f "$marker" ] || return 1
+  if [ "$controls" -nt "$marker" ]; then
+    rm -f -- "$marker"
+    return 1
+  fi
+}
+
+pause_alignment_record() {  # <task> <resume-output>
+  case "$2" in *'"plan_alignment"'*) : > "$STATE/.alignment-refused-$1" ;; esac
+}
+
 pause_resume_tick() {
-  local parked task
-  [ ! -e "$STATE/.pause-general" ] || return 0
-  for parked in "$STATE"/.pause-resume-failed-*; do
+  local parked task last verb cause denied='' data="${FM_DATA_OVERRIDE:-$FM_HOME/data}" series="$STATE/.watch-general-resume.lock"
+  for parked in "$STATE"/.pause-resume-failed-* "$STATE"/.alignment-refused-*; do
     [ -e "$parked" ] || continue
-    [ -f "$STATE/${parked##*/.pause-resume-failed-}.parked" ] || rm -f -- "$parked"
+    task=${parked##*/.pause-resume-failed-}; task=${task##*/.alignment-refused-}
+    [ -f "$STATE/$task.meta" ] || rm -f -- "$parked"
+    [[ $parked != */.pause-resume-failed-* ]] || [ -f "$STATE/$task.parked" ] || rm -f -- "$parked"
   done
+  pause_operation_running "$series" && return 0
   for parked in "$STATE"/*.parked; do
-    [ -f "$parked" ] || continue
-    [ "$(fm_meta_get "$parked" park_cause)" = general-pause ] || continue
-    [ "$(fm_meta_get "$parked" park_phase)" = parked ] || continue
+    fm_task_parking_confirmed "$parked" || continue
+    watcher_poll_progress
+    fm_meta_get "$parked" park_cause cause
+    [ "$cause" = general-pause ] || continue
     task=${parked##*/}; task=${task%.parked}
+    fm_general_pause_applies "$STATE" "$task" && continue
+    pause_operation_running "$STATE/.watch-pause-$task.lock" && continue
+    # Without its task record the resume is refused forever; keep the parked record.
+    [ -f "$STATE/$task.meta" ] || { pause_park_cause_release "$parked" "$task" 'no task record'; continue; }
     task_lifecycle_busy "$task" && continue
+    # Only work the pause interrupted comes back. A worker that had finished
+    # or declared its own wait stays parked under that wait: the ordinary
+    # resume owns it, and closure owns a finished one. Resuming them opened
+    # idle panes, and refused resumes retried every two minutes forever.
+    last=$(status_last_phase_line "$STATE/$task.status")
+    status_line_verb "$last" verb
+    case "$verb" in
+      done|failed) pause_park_cause_release "$parked" "$task" "finished ($verb)"; continue ;;
+    esac
+    if status_worker_wait_can_park "$STATE/$task.status" "$last" 0; then
+      pause_park_cause_release "$parked" "$task" "its own wait ($verb)"; continue
+    fi
     # A failed resume waits two minutes before its retry so it never starves the rest.
     [ ! -e "$STATE/.pause-resume-failed-$task" ] || [ "$(age_of "$STATE/.pause-resume-failed-$task")" -ge 120 ] || continue
-    FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-      bash "$SCRIPT_DIR/fm-capacity.sh" --admit >/dev/null 2>&1 || return 0
-    if FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-        bash "$SCRIPT_DIR/fm-control.sh" "$task" resume >/dev/null 2>&1; then
-      rm -f -- "$STATE/.pause-resume-failed-$task"
-      triage_log "general pause lifted: resumed $task"
-      return 0
+    # A backlog hold outlives the general pause, and its owner lifts it.
+    if pause_backlog_hold "$task"; then
+      pause_park_cause_release "$parked" "$task" 'its backlog hold'; continue
     fi
-    : > "$STATE/.pause-resume-failed-$task"
-    triage_log "general pause lifted: resume of $task failed; retrying in two minutes"
+    if pause_alignment_refused "$task"; then
+      resume_wait_observe "$task" general-pause 'resume refused by control-plane alignment' || return 1
+      continue
+    fi
+    if [ -n "$denied" ]; then
+      resume_wait_observe "$task" general-pause "$denied" || return 1
+      continue
+    fi
+    if ! capture_check_diagnostic=1 watcher_capacity_query --admit --task-brief "$data/$task/brief.md"; then
+      denied=${FM_CHECK_RESULT:-capacity verdict unavailable}
+      resume_wait_observe "$task" general-pause "$denied" || return 1
+      continue
+    fi
+    pause_operation_start "$task" "$series" pause_general_resume "$last"
+    pause_general_dispatched=1
+    return 0
   done
+}
+
+pause_general_resume() {
+  local task=$1 last=$2 parked="$STATE/$1.parked" failed="$STATE/.pause-resume-failed-$1"
+  [ -f "$STATE/$task.meta" ] && ! task_lifecycle_busy "$task" &&
+    ! fm_general_pause_applies "$STATE" "$task" &&
+    fm_task_parking_confirmed "$parked" &&
+    [ "$(fm_meta_get "$parked" park_cause)" = general-pause ] &&
+    [ "$(status_last_phase_line "$STATE/$task.status")" = "$last" ] || return 0
+  [ ! -e "$failed" ] || [ "$(age_of "$failed")" -ge 120 ] || return 0
+  pause_resume_worker "$task" general-pause
+}
+
+pause_resume_worker() {  # <task> <park-cause>
+  local task=$1 cause=$2 failed="$STATE/.pause-resume-failed-$1" output rc=0
+  # Keep a full-pool retry with the watcher that owns the parked task's order.
+  output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    FM_ARCHIVE_RESUME_QUEUE_OWNER=watch bash "$SCRIPT_DIR/fm-control.sh" "$task" resume 2>&1) || rc=$?
+  if [ "$rc" = 0 ]; then
+    rm -f -- "$failed"
+    clear_resume_wait "$task" || return 1
+    triage_log "resumed parked task: $task ($cause)"
+    return 0
+  fi
+  resume_wait_observe "$task" "$cause" "${output:-resume exited with status $rc without a diagnostic}" || return 1
+  case "$cause:$rc" in codex-weekly-quota:75|codex-weekly-quota:78) return "$rc" ;; esac
+  : > "$failed" || return 1
+  pause_alignment_record "$task" "$output"
+  output=$(printf '%s\n' "$output" | awk '/^error:/ {print; exit}' | cut -c1-200)
+  triage_log "resume of parked task $task ($cause) failed${output:+ ($output)}; retrying in two minutes"
+  [ "$cause" = general-pause ] || return "$rc"
 }
 
 # Queue primary obligations before capacity admission. Replay deferred and
 # fresh dispatches in the same order, leaving admission to fm-spawn.sh.
-ready_work_tick() {
-  local now capacity free=0 rows marker reason launched failed left id task_state rc out stop=0 fmark result cause paused=0 unbriefed='' failed_seen=''
-  local data="${FM_DATA_OVERRIDE:-$FM_HOME/data}" previous next obligation pending='' pending_read=0 key observed_results='' old_result prior
-  collect_spawn_retry_results || return 1
-  now=$(date +%s)
-  if [ "$((now - ${READY_WORK_PROBED_AT:-0}))" -lt 30 ]; then
-    # A deferred launch must observe recovered capacity on every watcher poll.
-    # With no deferred launch, keep the ordinary ready-work probe throttled.
-    for fmark in "$STATE"/*.spawn-deferred; do [ ! -f "$fmark" ] || break; done
-    [ -f "$fmark" ] || return 0
+# Keep why the spawn refused in the wait so its owner can act on the cause
+# rather than on an exit code: its last error line, else its last line (a
+# failed spawn may report its own cleanup after the error).
+# The queue projection can predate a concurrent spawn. The native task record
+# or a live per-task spawn owner is stronger evidence until that attempt ends.
+ready_dispatch_in_progress() {  # <task>
+  local owner
+  [ ! -f "$STATE/$1.meta" ] || return 0
+  fm_lock_read_value owner "$STATE/.spawn-$1.lock/pid"
+  { [ -n "$owner" ] && fm_pid_alive "$owner"; } || [ -f "$STATE/$1.meta" ]
+}
+
+# Dispatch eligibility comes from the ready view. Admission only supplies the
+# cause, so a full or unavailable machine never interrupts the clock.
+ready_stall_scan() {  # <rows tsv> <data dir> <capacity cause> <replay blocker> <active replay> <task denials>
+  local rows=$1 data=$2 capacity=$3 blocker=$4 active_replay=$5 denials=$6 verdict
+  local id task_state task_kind cause blocked_by='' replay_failure observed='' attempt
+  while IFS=$'\t' read -r id task_state task_kind; do
+    [ -n "$id" ] && [ "$task_state" = queued ] && [ -f "$data/$id/brief.md" ] || continue
+    [ ! -f "$STATE/$id.meta" ] || continue
+    # The course pause takes a task out of the eligible set. Its arrival
+    # has a separate notice. Exempt tasks still accrue admission time.
+    fm_general_pause_applies "$STATE" "$id" && continue
+    if fm_dispatch_explicit_order "$id" "$task_kind" "$data/$id/brief.md" &&
+      ! fm_dispatch_wait_has_request "$STATE/$id.spawn-deferred"; then
+      continue
+    fi
+    cause=
+    if fm_dispatch_wait_read "$id"; then
+      case "$FM_DISPATCH_WAIT_KIND" in permission|dependency) continue ;; esac
+      cause=$FM_DISPATCH_WAIT_REASON
+    fi
+    replay_failure=
+    if [ -f "$STATE/$id.spawn-deferred" ] && [ -f "$STATE/.spawn-retry-failure-$id" ]; then
+      IFS= read -r replay_failure < "$STATE/.spawn-retry-failure-$id" || :
+    fi
+    [ -n "$cause" ] || { IFS= read -r cause < "$STATE/$id.spawn-deferred.reason"; } 2>/dev/null || :
+    [ -n "$cause" ] || { IFS= read -r cause < "$STATE/.autodispatch-failed-$id"; } 2>/dev/null || :
+    cause=${replay_failure:-$cause}
+    # A current per-task verdict supersedes a previous dispatch attempt.
+    if [[ $denials == *$'\n'"$id"$'\t'* ]]; then
+      verdict=${denials#*$'\n'"$id"$'\t'}
+      cause=${verdict%%$'\n'*}
+    fi
+    attempt=
+    if [ -z "$cause" ] && { [ "$id" = "$active_replay" ] || ready_dispatch_in_progress "$id"; }; then
+      attempt='launch attempt is in progress'
+    fi
+    if [ "$id" = "$blocker" ]; then
+      cause=${cause:-${attempt:-${capacity:-saved launch in progress}}}
+      blocked_by="waiting behind $id: $cause"
+    else
+      cause=${blocked_by:-${cause:-${attempt:-${capacity:-no recorded launch verdict}}}}
+    fi
+    [ ! -f "$STATE/$id.meta" ] || continue
+    observed="$observed$id"$'\t'"${cause//$'\n'/ }"$'\n'
+  done <<< "$rows"
+  if [ -n "$observed" ] || [ -d "$STATE/owned-waits/dispatch" ]; then
+    printf '%s' "$observed" | owned_wait dispatch
   fi
-  READY_WORK_PROBED_AT=$now
-  if [ -s "$data/secondmates.md" ] && [ ! -e "$FM_HOME/.fm-secondmate-home" ] &&
+}
+
+owned_wait() {
+  FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" FM_OWNED_WAIT_SECS="${FM_OWNED_WAIT_SECS:-${FM_READY_STALL_SECS:-900}}" \
+    python3 -B "$OWNED_WAIT_SCRIPT" "$STATE" "$@"
+}
+
+owned_wait_pages() (
+  local pages key detail previous_key rc lock="$STATE/.owned-wait-pages.lock"
+  fm_lock_try_acquire "$lock" || return 0
+  trap 'fm_lock_release "$lock"' EXIT
+  pages=$(owned_wait pages "$@") || return 1
+  [ -n "$pages" ] || return 0
+  mkdir -p -- "$STATE/owned-waits/paged" || return 1
+  while IFS=$'\t' read -r key detail previous_key; do
+    [ ! -e "$STATE/owned-waits/paged/$key" ] || continue
+    fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || continue
+    rc=0
+    if [ ! -e "$STATE/owned-waits/paged/$key" ]; then
+      # A pre-upgrade watcher can have queued the same page before writing its receipt.
+      if fm_wake_queued_carries_locked check "$key" ||
+        { [ -n "$previous_key" ] && fm_wake_queued_carries_locked check "$previous_key"; } ||
+        fm_wake_append_locked check "$key" "check: FIRSTMATE FAULT: $detail. Inspect bin/fm-budgets.py autonomy." try; then
+        if : > "$STATE/owned-waits/paged/$key"; then
+          case "$key" in firstmate-fault:ready-stall:*|firstmate-fault:ready-work-view:*) captain_fault_notice "$detail" ;; esac
+        else
+          rc=1
+        fi
+      else
+        rc=$?
+      fi
+    fi
+    fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || return "$rc"
+  done <<< "$pages"
+)
+
+# A dispatch fault reaches the captain directly through the optional
+# notification command, not only through the primary's wake: on 8 Dec the
+# primary read a stopped dispatch as routine for half an hour and told no one.
+# The notice runs detached so a slow command never lengthens the watcher pass.
+captain_fault_notice() {  # <text>
+  nohup python3 "$SCRIPT_DIR/fm-captain-notice.py" --home "$FM_HOME" --kind fault \
+    --title "$1" </dev/null >/dev/null 2>&1 &
+}
+
+# A broken ready view is itself a wait owned by Firstmate.
+ready_work_view_failed() {  # <reason>
+  triage_log "ready-work view unavailable: $1"
+  owned_wait observe dispatch-view ready-work-view ready-work-view "$1" || return 1
+  owned_wait_pages dispatch
+}
+
+watcher_ready_backlog_changed() {
+  local observed='' marker="$STATE/.watch-ready-backlog"
+  [ "$WATCH_BACKLOG_LIVE" = 0 ] || return 0
+  [ -n "$WATCH_BACKLOG_SIG" ] || return 1
+  [ ! -L "$marker" ] && [ ! -d "$marker" ] || return 0
+  if ! { IFS= read -r observed < "$marker"; } 2>/dev/null; then
+    # An upgrade has no prior generation to compare. Adopt the first input
+    # as the baseline and let the ordinary ready ordering observe its rows.
+    watcher_write_memo "$marker" "$WATCH_BACKLOG_SIG"
+    return 1
+  fi
+  [ "$observed" != "$WATCH_BACKLOG_SIG" ]
+}
+
+ready_work_tick() {
+  local delivery_event delivery_verb
+  local now capacity free=0 row_free capacity_read=0 rows marker reason launched failed left id task_state task_kind rc out stop=0 fmark result cause paused=0 unbriefed='' failed_seen=''
+  local data="${FM_DATA_OVERRIDE:-$FM_HOME/data}" previous next obligation pending='' pending_read=0 key observed_obligations='' old_result prior queued_ids capacity_cause=''
+  local service=${1:-poll} launches='' deferred_due view_code retry_at=0 probed_at=0 probe_owner
+  local order_revision implementation_wait uncovered_implementation_wait quota_resume_tasks='' can_resume_quota=0 delivery_mode
+  local denials=$'\n'
+  local replay_blocker='' SPAWN_RETRY_TASK='' arrival resuming=0
+  collect_spawn_retry_results || return 1
+  # An admitted general-pause resume takes precedence over launches. Keep
+  # observing ready rows while that resume has the dispatch position.
+  if [ "${pause_general_dispatched:-0}" = 1 ] || pause_operation_running "$STATE/.watch-general-resume.lock"; then
+    resuming=1
+    stop=1
+  fi
+  now=$(date +%s)
+  if [ -n "${WATCHER_STAGE_OWNER:-}" ] && [ -r "$STATE/.watch-ready-probe" ]; then
+    read -r probe_owner probed_at retry_at < "$STATE/.watch-ready-probe" || :
+    if [ "$probe_owner" != "$WATCHER_STAGE_OWNER" ] ||
+      ! [[ "$probed_at:$retry_at" =~ ^[0-9]{1,12}:[0-9]{1,12}$ ]]; then
+      probed_at=0 retry_at=0
+    fi
+  fi
+  [ "$now" -ge "$retry_at" ] || return 0
+  if [ "$retry_at" -eq 0 ] && [ "$((now - probed_at))" -lt 30 ] &&
+    ! watcher_ready_backlog_changed; then
+    # A deferred launch that could start now must observe recovered capacity
+    # on every watcher poll, and a finished background launch is reported and
+    # followed at once. Otherwise keep the ordinary ready-work probe throttled.
+    # The full probe costs hundreds of processes, so a deferral counts only
+    # when the pass below could replay it: the general pause does not cover
+    # its task and its wait schedule admits a retry.
+    deferred_due=0
+    for fmark in "$STATE"/*.spawn-deferred "$STATE"/.ready-launch-result-*; do
+      [ -f "$fmark" ] || continue
+      if [[ $fmark == *.spawn-deferred ]]; then
+        id=${fmark##*/}; id=${id%.spawn-deferred}
+        fm_general_pause_applies "$STATE" "$id" && continue
+        fm_dispatch_wait_may_retry "$id" || continue
+      fi
+      deferred_due=1
+      break
+    done
+    [ "$deferred_due" = 1 ] || return 0
+  fi
+  [ -z "${WATCHER_STAGE_OWNER:-}" ] || watcher_write_memo "$STATE/.watch-ready-probe" "$WATCHER_STAGE_OWNER $now 0"
+  local_review_tick
+  if [ "$service" != rearm ] && [ -s "$data/secondmates.md" ] && [ ! -e "$FM_HOME/.fm-secondmate-home" ] &&
     [[ $(< "$data/secondmates.md") = *" (host:"* ]]; then
-    FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-remote-land.sh" --tick </dev/null >/dev/null 2>&1 &
+    FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      "$SCRIPT_DIR/fm-remote-land.sh" --tick </dev/null >/dev/null 2>&1 &
   fi
   marker="$STATE/.ready-work-wake"
-  rows=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-    bash "$SCRIPT_DIR/fm-tasks-axi.sh" work continuations 2>/dev/null) || return 0
-  rows=$(jq -r '.tasks[] | [.id, .state] | @tsv' <<< "$rows") || return 0
+  if ! rows=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    bash "$SCRIPT_DIR/fm-tasks-axi.sh" work continuations --poll 2>/dev/null); then
+    cause=$(jq -r 'if type == "object" then "\(.code // "error"): \(.message // "")" else empty end' <<< "$rows" 2>/dev/null) || cause=
+    view_code=${cause%%:*}
+    # Give a transient owner transaction another ordinary poll without
+    # sleeping inside this one or creating a second launch process.
+    if [ "$view_code" = busy ] && [ -n "${WATCHER_STAGE_OWNER:-}" ]; then
+      watcher_write_memo "$STATE/.watch-ready-probe" "$WATCHER_STAGE_OWNER 0 $(($(date +%s) + 5))"
+    fi
+    ready_work_view_failed "${cause:-no readable answer}" || return 1
+    return 0
+  fi
+  fm_primary_backlog_tick "$rows" || triage_log 'primary work projection unavailable'
+  fm_primary_hold_review_tick || triage_log 'external hold review unavailable'
+  order_revision=$(jq -r '.dispatch_revision // empty' <<< "$rows") || return 1
+  implementation_wait=$'\n'$(jq -r '(.implementation_wait // {}) | keys[]' <<< "$rows")$'\n' || return 1
+  uncovered_implementation_wait=$(jq -r '.uncovered_implementation_wait[]?' <<< "$rows") || return 1
+  if ! rows=$(jq -r '.tasks[] | [.id, .state, .kind] | @tsv' <<< "$rows"); then
+    ready_work_view_failed 'unreadable answer' || return 1
+    return 0
+  fi
+  if [ -e "$STATE/owned-waits/dispatch-view/ready-work-view" ]; then
+    owned_wait clear dispatch-view ready-work-view || return 1
+  fi
   for fmark in "$STATE"/.autodispatch-lock-*; do
     [ -f "$fmark" ] || continue
     id=${fmark##*/.autodispatch-lock-}
@@ -3859,17 +6026,74 @@ ready_work_tick() {
       rm -f -- "$fmark" || return 1
     fi
   done
+  # A saved launch whose task is no longer queued here (blocked, finished,
+  # moved or removed) is never retried, yet its marker kept the full ready-work
+  # probe running on every poll. If the task becomes ready again, autodispatch
+  # launches it from its brief.
+  queued_ids=$'\n'$(awk -F '\t' '$2 == "queued" { print $1 }' <<< "$rows")$'\n'
+  for fmark in "$STATE"/*.spawn-deferred; do
+    [ -f "$fmark" ] || continue
+    id=${fmark##*/}; id=${id%.spawn-deferred}
+    [ ! -f "$STATE/$id.meta" ] || continue
+    # Keep the original order while a newer plan or scope awaits its review.
+    [[ $implementation_wait != *$'\n'"$id"$'\n'* ]] || continue
+    [[ $queued_ids == *$'\n'"$id"$'\n'* ]] || rm -f -- "$fmark" "$fmark.reason" || return 1
+  done
+  for fmark in "$STATE"/.spawn-retry-failure-*; do
+    [ -f "$fmark" ] || continue
+    id=${fmark##*/.spawn-retry-failure-}
+    [ -f "$STATE/$id.spawn-deferred" ] || rm -f -- "$fmark" || return 1
+  done
   previous=$(cat "$marker" 2>/dev/null || true)
   next=; reason=
-  while IFS=$'\t' read -r id task_state; do
+  # These tasks cannot launch, but their unowned prerequisites need the primary
+  # independently of worker capacity. The same queue key owns the later reminder.
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    fm_task_notice_paused "$id" && continue
+    obligation="plan:$id"
+    result="$id awaits an implementation plan or independent review: commission the missing work per firstmate-planning, record the review verdict, or hold the row"
+    fm_obligation_observe "ready-plan-$id" ready-work "$obligation" "$result" '' "$id" || return 1
+    observed_obligations="$observed_obligations plan-$id"
+    next=${next:+"$next"$'\n'}$obligation
+    [[ $'\n'"$previous"$'\n' == *$'\n'"$obligation"$'\n'* ]] && continue
+    if [ "$pending_read" -eq 0 ]; then
+      pending=$(fm_wake_queued_keys check) || return 1
+      pending_read=1
+    fi
+    key="obligation:ready-plan-$id"
+    [[ $'\n'"$pending"$'\n' == *$'\n'"$key"$'\n'* ]] && continue
+    reason="check: ready work for the primary: $result"
+    fm_wake_append check "$key" "$reason" || return 1
+  done <<< "$uncovered_implementation_wait"
+  while IFS=$'\t' read -r id task_state task_kind; do
     [ "$task_state" = in_flight ] || continue
-    result=$(ready_local_result "$id") || continue
+    # Read the latest event in this shell. Paused rows can dominate the
+    # fleet, and forking the watcher for each of them stalled the poll.
+    [ -f "$STATE/$id.meta" ] || continue
+    fm_meta_get "$STATE/$id.meta" mode delivery_mode
+    [ "$delivery_mode" = local-only ] || continue
+    watcher_poll_progress
+    _fm_status_latest_line_into '' "$STATE/$id.status" delivery_event
+    status_line_verb "$delivery_event" delivery_verb
+    [ "$delivery_verb" = 'done' ] || continue
+    # Recheck inside the result probe before considering a landing.
+    result=$(ready_local_result "$id" "$now") || continue
     obligation="result:$id:$result"
-    result="$id (check acceptance, merge authority and current holds, then use fm-merge-local.sh if approved)"
+    result="$id (review it before new dispatch: check acceptance, merge authority and current holds, then land it with fm-merge-local.sh or return it to its owner)"
     prior=
     [[ $'\n'"$previous"$'\n' != *$'\n'"$obligation"$'\n'* ]] || prior=$marker
-    observed_results="$observed_results result-$id"
-    fm_obligation_observe "ready-result-$id" result "$obligation" "$result" "$prior" || return 1
+    observed_obligations="$observed_obligations result-$id"
+    fm_general_pause_applies "$STATE" "$id" && continue
+    if auto_land_enabled; then
+      auto_land_start "$id" "${obligation##*:}" || return 1
+      # A refusal is a new notice for the primary, not the same unread result.
+      if fmark=$(auto_land_refusal "$id"); then
+        result="$id ($fmark; resolve the cause or return it to its owner)"
+        obligation="$obligation:auto-land-refused"
+      fi
+    fi
+    fm_obligation_observe "ready-result-$id" result "$obligation" "$result" "$prior" "$id" || return 1
     next=${next:+"$next"$'\n'}$obligation
     [[ $'\n'"$previous"$'\n' == *$'\n'"$obligation"$'\n'* ]] && continue
     # If the previous watcher stopped after queueing but before writing the
@@ -3884,47 +6108,136 @@ ready_work_tick() {
     reason="check: ready work for the primary: $result"
     fm_wake_append check "$key" "$reason" || return 1
   done <<< "$rows"
-  for old_result in "$STATE"/.obligation-ready-result-* "$STATE"/.obligation-ready-brief-*; do
+  for old_result in "$STATE"/.obligation-ready-result-* "$STATE"/.obligation-ready-brief-* "$STATE"/.obligation-ready-plan-*; do
     [ -f "$old_result" ] || continue
     id=${old_result##*/.obligation-ready-}
-    case " $observed_results " in *" $id "*) ;; *) fm_obligation_clear "ready-$id" || return 1 ;; esac
+    case " $observed_obligations " in *" $id "*) ;; *) fm_obligation_clear "ready-$id" || return 1 ;; esac
   done
-  if [ -f "$CONFIG/lane-capacity" ]; then
-    if capacity=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-      bash "$SCRIPT_DIR/fm-capacity.sh" --json 2>/dev/null); then
-      free=$(jq -r 'if .verdict.admit then .verdict.free_lanes else 0 end' <<< "$capacity")
-    fi
-    [[ "$free" =~ ^[0-9]+$ ]] || free=0
-    if [ "$free" -eq 0 ] && cause=$(jq -r '.verdict.reasons | join("; ")' <<< "$capacity" 2>/dev/null); then
-      refresh_spawn_deferral_cause "$cause" "$STATE"/*.spawn-deferred || return 1
-    fi
-  fi
+  for old_result in "$STATE"/.ready-accept-*; do
+    [ -f "$old_result" ] || continue
+    id=${old_result##*/.ready-accept-}
+    [[ $'\n'"$rows"$'\n' == *$'\n'"$id"$'\t'in_flight$'\n'* ]] || rm -f -- "$old_result" || return 1
+  done
+  watcher_poll_progress
   launched=; failed=; left=
+  for fmark in "$STATE"/.ready-launch-result-*; do
+    [ -f "$fmark" ] || continue
+    id=${fmark##*/.ready-launch-result-}
+    case "$(cat "$fmark" 2>/dev/null)" in
+      launched) launched="$launched $id" ;;
+      failed) failed="$failed $id" ;;
+    esac
+    rm -f -- "$fmark" || return 1
+  done
   # A general pause (fm-autodispatch.sh --pause) launches, replays and reports nothing.
   fm_autodispatch_paused "$STATE" && paused=1
-  while IFS=$'\t' read -r id task_state; do
+  if [ "$paused" -eq 0 ] && fm_codex_weekly_is "$STATE" available; then can_resume_quota=1; fi
+  while IFS=$'\t' read -r id task_state task_kind; do
     [ "$paused" -eq 0 ] || break
-    [ "$task_state" = queued ] && [ ! -f "$STATE/$id.meta" ] || continue
+    if [ "$resuming" -eq 0 ] && [ "$task_state" = in_flight ] && backlog_blocked_resume_due "$id"; then
+      launches="$launches unblocked:$id"
+      continue
+    fi
+    if [ "$task_state" = in_flight ] && [ "$can_resume_quota" = 1 ] && codex_weekly_resume_due "$id"; then
+      quota_resume_tasks="${quota_resume_tasks:+$quota_resume_tasks, }$id"
+      if [ "$stop" -eq 0 ]; then
+        launches="$launches resume:$id"
+        stop=1
+      fi
+      continue
+    fi
+    [ "$task_state" = queued ] || continue
+    ready_dispatch_in_progress "$id" && continue
+    watcher_poll_progress
+    if fm_general_pause_applies "$STATE" "$id"; then
+      # Most paused rows were already seen: decide that without a subshell.
+      if [ ! -e "$STATE/.pause-arrival-$id" ] && arrival=$(paused_arrival_notice_due "$data" "$id"); then
+        fm_wake_append check "pause-arrival-$id" "$arrival" || return 1
+      fi
+      continue
+    fi
+    fm_dispatch_wait_may_retry "$id" || continue
+    if [ -f "$data/$id/brief.md" ] && [ ! -f "$STATE/$id.spawn-deferred" ] &&
+      [ ! -f "$STATE/.autodispatch-lock-$id" ] && [ ! -f "$STATE/.autodispatch-failed-$id" ] &&
+      fm_dispatch_explicit_order "$id" "$task_kind" "$data/$id/brief.md"; then
+      if ! declare -F fm_brief_task_content_valid >/dev/null; then
+        # shellcheck source=bin/fm-dod-lib.sh
+        . "$SCRIPT_DIR/fm-dod-lib.sh"
+      fi
+      if ! fm_brief_task_placeholders_present "$data/$id/brief.md" && fm_brief_task_content_valid "$data/$id/brief.md"; then
+        fm_dispatch_wait_record "$id" dependency explicit-order "$FM_DISPATCH_EXPLICIT_ORDER" || return 1
+        continue
+      fi
+    fi
+    if [ "$stop" -ne 0 ] && [ -f "$data/$id/brief.md" ]; then continue; fi
+    if [ -f "$data/$id/brief.md" ] && fm_dispatch_wait_has_request "$STATE/$id.spawn-deferred"; then
+      # Only a saved invocation can use the spawner as its capacity check.
+      # Do not wait for the bulk report before this row's live reservation.
+      if spawn_retry_active; then
+        stop=1
+        continue
+      fi
+      row_free=1
+    elif [ "$service" = rearm ] && watcher_has_lane_policy && [ -s "$data/$id/brief.md" ]; then
+      # In this turn ask the ordinary launcher for its reserved verdict. An
+      # aggregate capacity snapshot cannot authorize or reject this request.
+      row_free=1
+    elif [ -f "$STATE/.pause-general" ] && watcher_has_lane_policy; then
+      # The aggregate report always sees the pause. Only the task's own
+      # admission check can explain why an exempt launch was refused.
+      if ! capture_check_diagnostic=1 watcher_capacity_query --admit --task-brief "$data/$id/brief.md"; then
+        cause=${FM_CHECK_RESULT:-capacity verdict unavailable}
+        denials+="$id"$'\t'"${cause//$'\n'/ }"$'\n'
+        continue
+      fi
+      row_free=1
+    else
+      if [ "$capacity_read" -eq 0 ] && watcher_has_lane_policy; then
+        capacity_read=1
+        capacity=
+        if capture_check_diagnostic=1 watcher_capacity_query --json; then
+          capacity=$FM_CHECK_RESULT
+          free=$(jq -r 'if .verdict.admit then .verdict.free_lanes // 1 else 0 end' <<< "$capacity")
+        else
+          capacity_cause=${FM_CHECK_RESULT:-capacity verdict unavailable}
+        fi
+        [[ "$free" =~ ^[0-9]+$ ]] || free=0
+        if [ "$free" -eq 0 ] && cause=$(jq -r '.verdict.reasons | join("; ")' <<< "$capacity" 2>/dev/null); then
+          for fmark in "$STATE"/*.spawn-deferred; do
+            [ -f "$fmark" ] || continue
+            fm_dispatch_wait_has_request "$fmark" && continue
+            refresh_spawn_deferral_cause "$cause" "$fmark" || return 1
+          done
+        fi
+      fi
+      row_free=$free
+    fi
+    ready_dispatch_in_progress "$id" && continue
     if [ ! -f "$data/$id/brief.md" ]; then
       # Autodispatch only takes briefed work: tell the primary once, after a short grace, that this row waits for its brief.
-      [ "$free" -gt 0 ] || continue
+      # The grace runs from the first sighting; a pass without a free lane
+      # withholds the notice but keeps that clock.
       unbriefed="$unbriefed $id"
-      if cause=$(unbriefed_notice_due "$id" "$now"); then left="${left:+$left; }$id: $cause"; fi
+      cause=$(unbriefed_notice_due "$id" "$now") || continue
+      [ "$row_free" -gt 0 ] || continue
+      left="${left:+$left$'\n'}$id: $cause"
       continue
     fi
     [ "$stop" -eq 0 ] || continue
-    [ ! -e "$STATE/.pause-general" ] || continue
     if [ -f "$STATE/$id.spawn-deferred" ]; then
-      [ ! -f "$CONFIG/lane-capacity" ] || [ "$free" -gt 0 ] || continue
-      result=$(retry_deferred_spawn "$id" "$data/$id/brief.md") || return 1
+      if watcher_has_lane_policy && [ "$row_free" -le 0 ]; then continue; fi
+      result=$(retry_deferred_spawn "$id" "$data/$id/brief.md" "$order_revision") || return 1
       reason=${result:-$reason}
       # A task waiting for home capacity, or whose replay just claimed it, keeps its place.
-      if [ ! -f "$STATE/$id.spawn-deferred" ] || spawn_deferral_holds_line "$id"; then stop=1; fi
+      if spawn_retry_active || [ ! -f "$STATE/$id.spawn-deferred" ] || spawn_deferral_holds_line "$id"; then
+        stop=1
+        replay_blocker=$id
+      fi
       continue
     fi
-    [ "$free" -gt 0 ] || continue
+    [ "$row_free" -gt 0 ] || continue
     if [ -f "$STATE/.autodispatch-lock-$id" ]; then
-      if ! python3 "$SCRIPT_DIR/fm-task-job.py" --autodispatch "$STATE" "$id" "$FM_HOME" "$CONFIG" ||
+      if ! python3 "$SCRIPT_DIR/fm-task-job.py" --autodispatch "$STATE" "$id" "$FM_HOME" "$CONFIG" "$order_revision" ||
         ! python3 "$SCRIPT_DIR/fm-task-job.py" --dispatch "$STATE"; then
         printf '%s\n' 'error: could not start automatic allocation waiter' > "$STATE/.autodispatch-failed-$id"
         rm -f -- "$STATE/.autodispatch-lock-$id"
@@ -3937,44 +6250,56 @@ ready_work_tick() {
       case "$(cat "$STATE/.autodispatch-failed-$id" 2>/dev/null)" in
         'error: another Treehouse slot allocation or return is in progress for '*) rm -f -- "$STATE/.autodispatch-failed-$id" ;;
         "error: this home's task set is locked by another spawn;"*) rm -f -- "$STATE/.autodispatch-failed-$id" ;;
+        # Older background retries kept a cleanup line in place of the launch
+        # error; a launch failure now retries on its dispatch-wait schedule.
+        'warning: herdr presentation cleanup could not verify the exact pane;'*|'cleanup: closed endpoint '*)
+          rm -f -- "$STATE/.autodispatch-failed-$id" ;;
+        # They also kept a refusal the dispatcher had recorded as a wait. Its
+        # own schedule, checked above, already admitted this retry.
+        'not auto-launchable after waiting for allocation: '*)
+          if fm_dispatch_wait_read "$id"; then
+            rm -f -- "$STATE/.autodispatch-failed-$id"
+          else
+            cause=$(cat "$STATE/.autodispatch-failed-$id" 2>/dev/null)
+            fm_obligation_observe "ready-failed-$id" ready-work "failed:$id:$cause" \
+              "$id (automatic launch failed: $cause; dispatch it manually or hold it)" "" "$id" || return 1
+            failed_seen="$failed_seen ready-failed-$id"
+            continue
+          fi ;;
         *)
           # The failure wake fired once; free lanes with this task still queued stay an obligation.
           cause=$(cat "$STATE/.autodispatch-failed-$id" 2>/dev/null)
           fm_obligation_observe "ready-failed-$id" ready-work "failed:$id:$cause" \
-            "$id (automatic launch failed: $cause; dispatch it manually or hold it)" || return 1
+            "$id (automatic launch failed: $cause; dispatch it manually or hold it)" "" "$id" || return 1
           failed_seen="$failed_seen ready-failed-$id"
           continue ;;
       esac
     fi
-    rc=0
-    out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-      bash "$SCRIPT_DIR/fm-autodispatch.sh" "$id" 2>&1 </dev/null) || rc=$?
-    case "$rc" in
-      0) launched="$launched $id" ;;
-      75)
-        # Only a shared limit can defer all the remaining candidates.
-        FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-          bash "$SCRIPT_DIR/fm-capacity.sh" --admit >/dev/null 2>&1 || stop=1
-        # A lighter task behind it must not take the capacity this one waits for.
-        ! spawn_deferral_holds_line "$id" || stop=1 ;;
-      76) # A supervised waiter can retry without waiting for this cycle.
-        if ! python3 "$SCRIPT_DIR/fm-task-job.py" --autodispatch "$STATE" "$id" "$FM_HOME" "$CONFIG" ||
-          ! python3 "$SCRIPT_DIR/fm-task-job.py" --dispatch "$STATE"; then
-          printf '%s\n' 'error: could not start automatic allocation waiter' > "$STATE/.autodispatch-failed-$id"
-          failed="$failed $id"
-        fi ;;
-      3) cause=$(printf '%s\n' "$out" | sed -n 's/^not auto-launchable: //p' | tail -n 1)
-         left="${left:+$left; }$id: ${cause:-no automatic dispatch route}" ;;
-      *)
-         printf '%s\n' "$out" | tail -n 1 | cut -c1-300 > "$STATE/.autodispatch-failed-$id" || true
-         failed="$failed $id" ;;
-    esac
+    launches="$launches $id"
   done <<< "$rows"
+  if [ "$paused" -eq 0 ]; then
+    for fmark in "$STATE"/*.dispatch-wait; do
+      [ -f "$fmark" ] && [ ! -L "$fmark" ] || continue
+      id=${fmark##*/}; id=${id%.dispatch-wait}
+      if [ -f "$STATE/$id.meta" ]; then
+        retire_dispatched_request "$id" || return 1
+      elif ! ready_dispatch_in_progress "$id"; then
+        if [[ $queued_ids != *$'\n'"$id"$'\n'* ]] && fm_dispatch_wait_read "$id" &&
+          [ "$FM_DISPATCH_WAIT_TRIGGER" = explicit-dispatch ]; then
+          fm_dispatch_wait_clear "$id" explicit-dispatch || return 1
+        elif ! fm_task_notice_paused "$id"; then
+          fm_dispatch_wait_publish "$id" >/dev/null || triage_log "dispatch wait notice unavailable for $id"
+        fi
+      fi
+    done
+  fi
+  # shellcheck disable=SC2086 # Task ids are single words.
+  if [ -n "$launches" ] && ! spawn_retry_active; then ready_launch_start "$order_revision" $launches || return 1; fi
   for fmark in "$STATE"/*.spawn-deferred; do
     [ -f "$fmark" ] || continue
     id=${fmark##*/}; id=${id%.spawn-deferred}
     [ -f "$STATE/$id.meta" ] || continue
-    rm -f -- "$fmark" "$fmark.reason"
+    retire_dispatched_request "$id" || return 1
   done
   for fmark in "$STATE"/.obligation-ready-failed-*; do
     [ -f "$fmark" ] || continue
@@ -3985,10 +6310,32 @@ ready_work_tick() {
     [ -f "$fmark" ] || continue
     printf '%s\n' "$rows" | cut -f1 | grep -Fxq -- "${fmark##*/.autodispatch-failed-}" || rm -f -- "$fmark"
   done
+  for fmark in "$STATE"/.pause-arrival-*; do
+    [ -f "$fmark" ] || continue
+    id=${fmark##*/.pause-arrival-}
+    [[ $queued_ids == *$'\n'"$id"$'\n'* ]] && [ -f "$STATE/.pause-general" ] && continue
+    rm -f -- "$fmark"
+  done
   for fmark in "$STATE"/.unbriefed-seen-*; do
     [ -f "$fmark" ] || continue
-    case " $unbriefed " in *" ${fmark##*/.unbriefed-seen-} "*) ;; *) rm -f -- "$fmark" ;; esac
+    id=${fmark##*/.unbriefed-seen-}
+    case " $unbriefed " in *" $id "*) continue ;; esac
+    # A row this pass skipped is still waiting for its brief; on 9 Dec a
+    # skipped row restarted its grace and its notice came 7 minutes late.
+    [[ $queued_ids == *$'\n'"$id"$'\n'* ]] && [ ! -f "$data/$id/brief.md" ] && continue
+    rm -f -- "$fmark"
   done
+  spawn_retry_active identify || :
+  if [ "$paused" -ne 0 ]; then
+    capacity_cause='automatic dispatch is paused'
+  elif [ "$resuming" = 1 ]; then
+    capacity_cause='waiting for the general-pause resume already in progress'
+  elif [ "$capacity_read" -eq 1 ] && [ "$free" -eq 0 ]; then
+    [ -n "$capacity_cause" ] || capacity_cause=$(jq -r '.verdict.reasons | join("; ")' <<< "$capacity" 2>/dev/null) || :
+    capacity_cause=${capacity_cause:-capacity verdict unavailable}
+  fi
+  ready_stall_scan "$rows" "$data" "$capacity_cause" "${SPAWN_RETRY_TASK:-$replay_blocker}" "$SPAWN_RETRY_TASK" "$denials" || return 1
+  if [ -d "$STATE/owned-waits/dispatch" ]; then owned_wait_pages dispatch || return 1; fi
   # A wake ends this watcher turn, so queue every outcome first and wake once.
   if [ -n "$launched" ]; then
     reason="check: ready work launched automatically with its dispatch rules:$launched"
@@ -3998,11 +6345,22 @@ ready_work_tick() {
     reason="check: automatic launch of ready task $id failed: $(cat "$STATE/.autodispatch-failed-$id" 2>/dev/null); dispatch it manually"
     fm_wake_append check "autodispatch-failed-$id" "$reason" || return 1
   done
+  # Recheck native evidence at publication as admission can finish while later
+  # rows are examined. A failed attempt loses its lock and is eligible next poll.
+  result=
+  while IFS= read -r cause; do
+    [ -n "$cause" ] || continue
+    id=${cause%%:*}
+    ready_dispatch_in_progress "$id" && continue
+    result="${result:+$result; }$cause"
+  done <<< "$left"
+  left=$result
   if [ -n "$left" ]; then
     result="check: ready work has free lanes: review and dispatch eligible queued tasks ($left)"
     prior=
     [[ $'\n'"$previous"$'\n' != *$'\n'"$result"$'\n'* ]] || prior=$marker
-    fm_obligation_observe ready-dispatch ready-work "$result" "$result" "$prior" || return 1
+    # The rows change as briefs arrive; the duty and its clock stay while lanes are free.
+    fm_obligation_observe ready-dispatch ready-work free-lanes "$result" "$prior" || return 1
     next=${next:+"$next"$'\n'}$result
     if [[ $'\n'"$previous"$'\n' != *$'\n'"$result"$'\n'* ]]; then
       fm_wake_append check ready-work:primary:dispatch "$result" || return 1
@@ -4018,76 +6376,636 @@ ready_work_tick() {
       rm -f -- "$marker"
     fi
   fi
+  if [ -n "$WATCH_BACKLOG_SIG" ] && watcher_ready_backlog_changed; then
+    watcher_write_memo "$STATE/.watch-ready-backlog" "$WATCH_BACKLOG_SIG"
+  fi
   [ -z "$reason" ] || fm_obligation_wake "$reason"
 }
 
-# Cheap disk probe only; the dispatched worker owns du and cleanup.
+# Cheap disk probe; the reclaim itself is bin/fm-cleanup.sh --apply, run
+# detached at most hourly while disk is low and weekly otherwise, so du never
+# stalls supervision. Disk still low after a finished run wakes the primary at
+# most every 6 hours. FM_CLEANUP_AUTO=0 restores the old reminder-only probe.
+# A low-disk run repeats only once free space has fallen a further
+# FM_CLEANUP_LOW_DISK_DROP_KIB since the last run finished, or after
+# FM_CLEANUP_LOW_DISK_RECHECK: on 8 Dec the hourly run measured 1,800
+# directories to remove 780 KiB, because what fills the disk is not disposable.
 cleanup_tick() {
-  local now total free floor reason last marker
+  local now total free floor reason last marker pid log=$STATE/cleanup-last.log settled_at settled_free
   [ -f "${FM_DATA_OVERRIDE:-$FM_HOME/data}/backlog.md" ] || return 0
   now=$(date +%s)
-  [ "$((now - ${CLEANUP_PROBED_AT:-0}))" -ge 60 ] || return 0
-  CLEANUP_PROBED_AT=$now
+  [ "$(age_of "$STATE/.cleanup-probed")" -ge 60 ] || return 0
+  touch "$STATE/.cleanup-probed" || return 1
   [ -f "$STATE/.cleanup-weekly" ] || printf '%s\n' "$now" > "$STATE/.cleanup-weekly" || return 1
   read -r total free < <(df -Pk "$FM_HOME" 2>/dev/null | awk 'NR==2{print $2, $4}')
   [[ "$total" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || return 0
   floor=$(awk '$1=="min-disk-gb" && $2+0>5 {print $2}' "$CONFIG/lane-capacity" 2>/dev/null)
   reason=$(awk -v t="$total" -v f="$free" -v g="${floor:-5}" 'BEGIN{if(f<t*.15 || f<g*3*1048576) print "low-disk"; else print "weekly"}')
+  pid=$(cat "$STATE/.cleanup-run" 2>/dev/null || true)
+  if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  if [ -n "$pid" ]; then
+    rm -f -- "$STATE/.cleanup-run"
+    printf '%s %s\n' "$now" "$free" > "$STATE/.cleanup-settled" || return 1
+    last=$(cat "$STATE/.cleanup-wake" 2>/dev/null || true)
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    if [ "$reason" = low-disk ] && [ "$((now - last))" -ge 21600 ]; then
+      printf '%s\n' "$now" > "$STATE/.cleanup-wake" || return 1
+      reason="check: disk still low after automatic cleanup ($(awk '$1=="removed_kib"{print $2}' "$log" 2>/dev/null || true) KiB removed, log $log): $free KiB free of $total; free space now: delete disposable material directly and tell the captain which large consumers remain"
+      watch_event_append check disk-low "$reason" || return 1
+      fm_obligation_wake "$reason"
+      return 0
+    fi
+  fi
   marker="$STATE/.cleanup-$reason"
   last=$(cat "$marker" 2>/dev/null || true)
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
   [ "$((now - last))" -ge "$([ "$reason" = low-disk ] && echo 3600 || echo 604800)" ] || return 0
-  reason="check: disk cleanup ($reason): $free KiB free of $total; dispatch a cleanup worker to run fm-cleanup.sh --dry-run then --apply for safe candidates; report other disk use to the user"
-  watch_info_record maintenance "$reason"
+  if [ "$reason" = low-disk ] && [ -r "$STATE/.cleanup-settled" ] &&
+    read -r settled_at settled_free < "$STATE/.cleanup-settled" &&
+    [[ "$settled_at" =~ ^[0-9]+$ && "$settled_free" =~ ^[0-9]+$ ]] &&
+    [ "$((now - settled_at))" -lt "${FM_CLEANUP_LOW_DISK_RECHECK:-86400}" ] &&
+    [ "$free" -gt "$((settled_free - ${FM_CLEANUP_LOW_DISK_DROP_KIB:-1048576}))" ]; then
+    return 0
+  fi
   printf '%s\n' "$now" > "$marker" || return 1
+  if [ "${FM_CLEANUP_AUTO:-1}" = 0 ]; then
+    watch_info_record maintenance "check: disk cleanup ($reason): $free KiB free of $total; run fm-cleanup.sh --apply"
+    return 0
+  fi
+  FM_HOME="$FM_HOME" nohup nice -n 10 bash "$SCRIPT_DIR/fm-cleanup.sh" --apply </dev/null >"$log" 2>&1 &
+  printf '%s\n' "$!" > "$STATE/.cleanup-run" || return 1
+  watch_info_record maintenance "disk cleanup ($reason) started: $free KiB free of $total"
 }
 
-# Surface a dated future hold once after its date, including across watcher restarts.
-future_hold_tick() {
-  local rows id until marker reason data=${FM_DATA_OVERRIDE:-$FM_HOME/data} observed='' old prior
-  rows=$(FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$data" \
-    bash "$SCRIPT_DIR/fm-tasks-axi.sh" list --state queued --fields hold_kind,hold_until,blocked_by 2>/dev/null) || return 1
-  while IFS=' ' read -r id until; do
-    [ -n "$id" ] || continue
-    observed="$observed $id"
-    marker="$STATE/.future-hold-$id"
-    prior=
-    [ "$(cat "$marker" 2>/dev/null || true)" != "$until" ] || prior=$marker
-    fm_obligation_observe "future-$id" expired-wait "$until" "future hold for $id expired; review ready work" "$prior" || return 1
-    [ "$(cat "$marker" 2>/dev/null || true)" != "$until" ] || continue
-    reason="check: future hold due: $id (until $until); review ready work"
-    watch_event_append check "future-hold-$id" "$reason" || return 1
-    printf '%s' "$until" > "$marker" || return 1
-    fm_obligation_wake "$reason"
-  done < <(printf '%s\n' "$rows" | python3 -c '
-import csv, datetime, re, sys
-lines = sys.stdin.read().splitlines()
-for line in lines:
-    if not line.startswith("  "): continue
-    row = next(csv.reader([line.strip()]))
-    if len(row) != 8: continue
-    task, _, _, _, _, kind, until, blocked = row
-    if (re.fullmatch(r"[A-Za-z0-9._-]+", task) and kind == "future"
-            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until)
-            and until <= datetime.date.today().isoformat() and blocked in ("none", "-")):
-        print(task, until)
-')
-  for old in "$STATE"/.obligation-future-*; do
-    [ -f "$old" ] || continue
-    id=${old##*/.obligation-future-}
-    case " $observed " in *" $id "*) ;; *) fm_obligation_clear "future-$id" || return 1 ;; esac
+# Retention runs separately from disk cleanup. A slow Treehouse inventory or
+# return cannot delay the supervision poll.
+worktree_archive_tick() {
+  local marker="$STATE/.worktree-archive-tick" meta
+  [ "$(age_of "$marker")" -ge 300 ] || return 0
+  for meta in "$STATE"/*.meta; do
+    [ -f "$meta" ] || continue
+    touch "$marker" || return 1
+    (
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        bash "$SCRIPT_DIR/fm-worktree-archive.sh" maintain 2>&1 |
+        python3 "$SCRIPT_DIR/fm-redact-log.py" > "$STATE/worktree-archive-last.log"
+    ) </dev/null &
+    break
   done
+}
+
+# A worker result can still need integration. Confirm backlog closure before
+# treating a completed worker result as a finished task.
+primary_action_task_closed() { # <task>
+  local task=$1 last state=0
+  fm_watch_backlog_wait_state "$task" obligation || state=$?
+  # An authoritative archive entry supersedes runtime residues. The query
+  # checks for a current backlog row before it accepts archived history.
+  [ "$state" != 6 ] || return 0
+  [ "$state" = 0 ] || return 1
+  [ ! -f "$STATE/$task.parked" ] || return 1
+  if [ -f "$STATE/$task.meta" ]; then
+    last=$(status_last_phase_line "$STATE/$task.status")
+    [ "$(status_line_verb "$last")" = "done" ] || return 1
+  fi
+  return 0
+}
+
+# Bind the file-backed backlog view to the active adapter configuration and
+# both of its files. A non-markdown or unreadable source runs the live probes.
+BACKLOG_WAIT_STATE_SIG='' BACKLOG_WAIT_ARCHIVE=''
+WATCH_BACKLOG_SIG='' WATCH_BACKLOG_PROBED=0 WATCH_BACKLOG_LIVE=0
+watcher_write_memo() { # <path> <value>
+  [ ! -L "$1" ] && [ ! -d "$1" ] || return 0
+  fm_primary_wake_record "$1" "$2" 2>/dev/null || :
+}
+
+watcher_backlog_probe() {
+  local data=${FM_DATA_OVERRIDE:-$FM_HOME/data} config_sig prior='' archive='' record="$STATE/.watch-backlog-source"
+  local root backend
+  WATCH_BACKLOG_PROBED=1
+  WATCH_BACKLOG_SIG='' WATCH_BACKLOG_LIVE=0
+  config_sig=$(python3 "$SCRIPT_DIR/fm-watch-inputs.py" backlog-config "$data") || return 0
+  if [ -f "$record" ] && [ ! -L "$record" ]; then
+    { IFS= read -r prior && IFS= read -r archive; } < "$record" || archive=
+  fi
+  if [ "$prior" != "$config_sig" ] || [ -z "$archive" ]; then
+    archive=$(
+      # shellcheck source=/dev/null
+      . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+      # shellcheck source=/dev/null
+      . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+      if fm_backlog_markdown_archive_path "$data"; then
+        exit 0
+      fi
+      root=$(fm_backlog_root "$data") || exit 1
+      backend=$(fm_tasks_axi_backend "$root") || exit 1
+      [ "$backend" != markdown ] || exit 1
+      printf 'live\n'
+    ) 2>/dev/null || return 0
+    watcher_write_memo "$record" "$config_sig"$'\n'"$archive"
+  fi
+  if [ "$archive" = live ]; then
+    WATCH_BACKLOG_LIVE=1
+    return 0
+  fi
+  BACKLOG_WAIT_ARCHIVE=$archive
+  WATCH_BACKLOG_SIG=$(python3 "$SCRIPT_DIR/fm-watch-inputs.py" backlog "$data" "$archive" "$config_sig") || WATCH_BACKLOG_SIG=''
+}
+
+# The input snapshot precedes all effects. If a producer writes during the
+# pass, its next fingerprint differs even if this pass read the old value.
+# A receipt is optional evidence, never a source of work or wake ownership.
+watcher_scan_inputs() { # <scope> <epoch> [output: watch_scan_rows]
+  local source
+  case "$1" in
+    actions|waits) [ "$WATCH_BACKLOG_PROBED" = 1 ] || watcher_backlog_probe ;;
+    signals|turns|wait-signals|heartbeat) [ -z "$WATCH_BACKLOG_SIG" ] || watcher_backlog_wait_load ;;
+  esac
+  source=$WATCH_BACKLOG_SIG
+  [ "$1" != queue-status ] || source=$FM_WAKE_QUEUE
+  local rows
+  rows=$(python3 "$SCRIPT_DIR/fm-watch-inputs.py" "$1" "$STATE" "$CONFIG" \
+    "${FM_DATA_OVERRIDE:-$FM_HOME/data}" "$source" "$2") || rows=''
+  WATCH_SCAN_GEN=$((WATCH_SCAN_GEN + 1))
+  watch_scan_rows=_fm_scan${WATCH_SCAN_GEN}_
+  watcher_index_rows "$1" "$watch_scan_rows" $'\t' "$rows"
+}
+
+watcher_scan_lookup() { # <task> [output: scan_sig, scan_prior]
+  local name row
+  scan_sig='' scan_prior=''
+  watcher_index_name name "${watch_scan_rows:-}" "$1" || return 0
+  row=${!name-}
+  [ -n "$row" ] || return 0
+  row=${row#?}
+  scan_sig=${row%%$'\t'*}
+  [[ "$row" = *$'\t'* ]] && scan_prior=$row
+  return 0
+}
+
+# Memo tables hold one row per task and are read once per task every round.
+# A pattern match over the whole table costs time in proportion to its size on
+# every read, which made a few hundred rows cost seconds of CPU per round, so
+# each table is split once into one variable per task and read by name.
+# Bash 3.2 has no associative arrays; the task id is encoded into the name.
+WATCH_SCAN_GEN=0
+watcher_index_name() { # <output-var> <prefix> <task>; fails for an unindexable task
+  local enc=$3
+  [ -n "$2" ] || return 1
+  case "$enc" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  enc=${enc//_/_0} enc=${enc//./_1} enc=${enc//-/_2}
+  printf -v "$1" '%s' "$2$enc"
+}
+
+# Replace the index named by <slot> with <rows>: each line is a task, the
+# separator, and its value. The first row for a task wins, as a scan would find
+# it; a stored value carries one leading marker so an empty value is present.
+watcher_index_rows() { # <slot> <prefix> <separator> <rows>
+  local list=_fm_index_names_${1//[!A-Za-z0-9]/_} prefix=$2 sep=$3 line task name names
+  names=${!list-}
+  # shellcheck disable=SC2086 # a list of validated variable names
+  [ -z "$names" ] || unset $names
+  names=''
+  while IFS= read -r line; do
+    case "$line" in *"$sep"*) ;; *) continue ;; esac
+    task=${line%%"$sep"*}
+    watcher_index_name name "$prefix" "$task" || continue
+    [ -z "${!name-}" ] || continue
+    printf -v "$name" '+%s' "${line#*"$sep"}"
+    names+=" $name"
+  done <<< "$4"
+  printf -v "$list" '%s' "$names"
+}
+
+# An empty deadline requires another observation on the next poll. Zero
+# means that only a file can invalidate the result. Positive values expire.
+watcher_scan_deadline() { # <epoch or empty> [optional dynamically scoped watch_scan_next]
+  [ -n "${watch_scan_next:-}" ] || return 0
+  if [ -z "$1" ] || { [ "$1" -gt 0 ] && { [ "$watch_scan_next" = 0 ] || [ "$1" -lt "$watch_scan_next" ]; }; }; then
+    watch_scan_next=$1
+  fi
+}
+
+watcher_scan_record() { # <scope> [input: watch_scan_completed]
+  local file="$STATE/.watch-scan-$1" previous=''
+  if [ -n "$watch_scan_completed" ]; then
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+      { IFS= read -r -d '' previous || :; } 2>/dev/null < "$file"
+    fi
+    [ "$previous" = "$watch_scan_completed" ] ||
+      watcher_write_memo "$file" "${watch_scan_completed%$'\n'}"
+  else
+    [ ! -e "$file" ] || rm -f -- "$file" 2>/dev/null || :
+  fi
+}
+# A changed backlog used to be asked again one task at a time: one tasks-axi
+# show and about fifteen forks of the watcher for each of some fifty tasks, on
+# every change (8 Dec: up to a thousand forks and half a minute per pass). One
+# listing of every current row, plus the archive's closed rows, answers them
+# all with the same codes as the per-task probe below. Anything the listing
+# cannot settle (an unreadable row, an id in neither file) is left to
+# the per-task read below. A listing whose row count disagrees with its own
+# header answers nothing.
+fm_watch_backlog_wait_prefill() { # <data-dir> -> task=code lines
+  (
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+    local abs list archive=''
+    abs=$(fm_backlog_data_absolute "$1") || exit 1
+    fm_backlog_source_present "$abs" "$1" || exit 1
+    list=$(fm_backlog_row_list "$abs" --limit 1000000 --fields held,blocked,hold_kind) || exit 1
+    if [ "$BACKLOG_WAIT_ARCHIVE" != - ] && [ -f "$BACKLOG_WAIT_ARCHIVE" ] && [ ! -L "$BACKLOG_WAIT_ARCHIVE" ]; then
+      archive=$(fm_backlog_archive_rows "$BACKLOG_WAIT_ARCHIVE" --list) || exit 1
+    fi
+    printf '%s\n#archive\n%s\n' "$list" "$archive" | LC_ALL=C awk -F, '
+      $0 == "#archive" { inarchive = 1; next }
+      !inarchive && /^count: [0-9]+$/ { expected = $0; sub(/^count: /, "", expected); next }
+      !inarchive && /^  [A-Za-z0-9_][A-Za-z0-9._-]*,/ {
+        id = $1; sub(/^ +/, "", id); rows++
+        hk = $NF; gsub(/"/, "", hk); blocked = $(NF - 1); held = $(NF - 2)
+        if ($2 == "done") code = 0
+        else if ($2 == "queued" || $2 == "in_flight") {
+          if (blocked == "yes" || (held == "yes" && hk == "future")) code = 5
+          else code = hk ~ /^(captain|parked|external)$/ ? 4 : 1
+        }
+        else { seen[id] = 1; next }
+        seen[id] = 1; print id "=" code; next
+      }
+      inarchive && /^- \[x\] [A-Za-z0-9_][A-Za-z0-9._-]*([[:space:]]|$)/ {
+        id = substr($0, 7); sub(/[[:space:]].*/, "", id)
+        if (!(id in seen)) { seen[id] = 1; print id "=6" }
+      }
+      inarchive && /^- \[.\] / { id = substr($0, 7); sub(/[[:space:]].*/, "", id); seen[id] = 1 }
+      END { if (expected == "" || rows != expected + 0) exit 1 }
+    '
+  ) 2>/dev/null
+}
+
+watcher_backlog_wait_load() {
+  local data=${FM_DATA_OVERRIDE:-$FM_HOME/data} sig head body='' store="$STATE/.backlog-wait-state"
+  [ "$WATCH_BACKLOG_PROBED" = 1 ] || watcher_backlog_probe
+  sig=$WATCH_BACKLOG_SIG
+  if [ -z "$sig" ]; then
+    [ -z "$BACKLOG_WAIT_STATE_SIG" ] || watcher_index_rows backlog-wait _fm_bwait_ = ''
+    BACKLOG_WAIT_STATE_SIG=''
+  elif [ "$sig" != "$BACKLOG_WAIT_STATE_SIG" ]; then
+    BACKLOG_WAIT_STATE_SIG=$sig
+    if [ -f "$store" ] && [ ! -L "$store" ] &&
+      { IFS= read -r head && { IFS= read -r -d '' body || :; }; } < "$store" 2>/dev/null &&
+      [ "$head" = "$sig" ]; then
+      :
+    elif [ "${FM_BACKLOG_WAIT_PREFILL:-1}" != 0 ] && body=$(fm_watch_backlog_wait_prefill "$data"); then
+      watcher_write_memo "$store" "$sig"$'\n'"$body"
+    else
+      body=''
+    fi
+    watcher_index_rows backlog-wait _fm_bwait_ = "$body"
+  fi
+}
+
+fm_watch_backlog_wait_state() { # <task> [obligation: 4 hold, 5 checkable prerequisite, 6 archived]
+  local task=$1 data=${FM_DATA_OVERRIDE:-$FM_HOME/data} sig rc name
+  watcher_backlog_wait_load
+  sig=$WATCH_BACKLOG_SIG
+  if [ -n "$BACKLOG_WAIT_STATE_SIG" ] && watcher_index_name name _fm_bwait_ "$task"; then
+    rc=${!name-}
+    case "$rc" in
+      +[0-9])
+        rc=${rc#+}
+        case "$rc:${2:-}" in *:obligation) ;; 4:*|5:*) rc=1 ;; 6:*) rc=0 ;; esac
+        return "$rc" ;;
+    esac
+  fi
+  rc=0
+  (
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+    local observed=0
+    fm_backlog_task_wait_state "$data" "$task" archive-distinct || observed=$?
+    if [ "$observed" = 1 ]; then
+      fm_backlog_open_prerequisite_code || exit "$?"
+    fi
+    exit "$observed"
+  ) >/dev/null 2>&1 || rc=$?
+  # Keep individual fallbacks local. Another watcher child can publish the
+  # complete view while this read runs, and a partial view must not replace it.
+  if [ -n "$sig" ] && [ "$rc" != 2 ] && [ "$rc" -le 6 ] && [ "$sig" = "$BACKLOG_WAIT_STATE_SIG" ] &&
+    watcher_index_name name _fm_bwait_ "$task" && [ -z "${!name-}" ]; then
+    printf -v "$name" '+%s' "$rc"
+    _fm_index_names_backlog_wait+=" $name"
+  fi
+  case "$rc:${2:-}" in *:obligation) ;; 4:*|5:*) rc=1 ;; 6:*) rc=0 ;; esac
+  return "$rc"
+}
+
+watch_obligation_task_waiting() { # <task> <obligation-id>
+  local state=0 parked=0
+  fm_watch_backlog_wait_state "$1" obligation || state=$?
+  if [ "$state" = 4 ] || [ "$state" = 5 ]; then
+    # A parked snapshot covers its original status. A later status can
+    # create an independent obligation while the board is still parked.
+    case "$2" in status-*) status_parked_unchanged "$1" || parked=$? ;; esac
+    [ "$parked" != 2 ]
+  else
+    [ "$state" = 2 ] && fm_wake_obligation_deferred "$2"
+  fi
+}
+
+# Every overdue primary action used to queue its own reminder, so a primary
+# that fell behind received one more row per open action each period, spent
+# its context reading them, relayed sooner and fell further behind. Due
+# reminders are posted as one digest row: the count, the oldest few, and the
+# command that lists them all. Each new action still wakes on its own once.
+primary_action_digest() {  # <rows: minutes TAB reason, one per line>
+  local rows count oldest line list='' shown=0 message published
+  rows=$(printf '%s' "$1" | sort -t "$(printf '\t')" -k1,1nr)
+  count=$(printf '%s\n' "$rows" | grep -c .)
+  oldest=${rows%%$'\t'*}
+  if [ "$count" -eq 1 ]; then
+    message="check: still unattended for $oldest min: ${rows#*$'\t'}. Settle it with verified evidence or assign its key through bin/fm-primary-action.sh reconcile."
+  else
+    while IFS= read -r line; do
+      [ "$shown" -lt 5 ] || break
+      line=${line#*$'\t'}; line=${line#action for the primary: }
+      [ "${#line}" -le 200 ] || line="${line:0:200}..."
+      list="${list:+$list; }$line"
+      shown=$((shown + 1))
+    done <<< "$rows"
+    [ "$count" -le "$shown" ] || list="$list; and $((count - shown)) more"
+    message="check: still unattended for $oldest min: $count actions for the primary, oldest first: $list. Use bin/fm-primary-action.sh pending, then settle all verified results or assign the remaining keys in one reconcile batch."
+  fi
+  # Rows from the per-action reminders this digest replaced are superseded.
+  fm_wake_queue_prune_checks "$STATE" obligation:action- || return 1
+  published=$(primary_action_digest_publish "$count" "$message") || return 1
+  primary_action_digest_commit || return 1
+  [ -z "$published" ] || fm_obligation_wake "$published"
+}
+
+primary_action_digest_publish() (  # <count> <message>, print the published reason
+  local count=$1 message=$2 path="$STATE/.obligation-primary-actions" saved tmp
+  fm_lock_acquire_wait_max "$FM_WAKE_QUEUE_LOCK" 5 || return 1
+  trap 'fm_lock_release "$FM_WAKE_QUEUE_LOCK"' EXIT
+  # The drain also records the receipt if the watcher stops after the append.
+  if [ -f "$path.pending" ] && IFS= read -r saved < "$path.pending" &&
+    fm_wake_queued_carries_locked check obligation:primary-actions "$saved"; then
+    fm_wake_commit_action_digest_locked "$saved" || return 1
+  fi
+  # Apply the recovered receipt before publishing another digest. It carries
+  # deadline updates for the exact actions covered by the recovered row.
+  [ ! -f "$path.received" ] || return 0
+  tmp=$(mktemp "$STATE/.action-digest.XXXXXX") || return 1
+  if ! { printf '%s\n' "$message" "${obligation_due[@]}" > "$tmp" && _fm_atomic_replace "$tmp" "$path.pending"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  printf '%s\n' "$count" > "$path" || return 1
+  fm_wake_append_locked check obligation:primary-actions "$message" || return 1
+  fm_wake_commit_action_digest_locked "$message" || return 1
+  printf '%s\n' "$message"
+)
+
+primary_action_digest_commit() {
+  local receipt="$STATE/.obligation-primary-actions.received" key first last now id deadline file opened prior identity
+  [ -f "$receipt" ] || return 0
+  {
+    IFS= read -r || return 1
+    while IFS=$'\t' read -r key first last now id deadline; do
+      file="$STATE/.obligation-$key"
+      [ -f "$file" ] || continue
+      { IFS= read -r opened; IFS= read -r prior; IFS= read -r identity; } < "$file" || continue
+      [ "$opened:$prior:$identity" = "$first:$last:$id" ] || continue
+      fm_obligation_write "$file" "$first" "$now" "$id" "$deadline" || return 1
+      _fm_obligation_overdue_event primary-action "$key" "$first" "$last" "$now"
+    done
+  } < "$receipt"
+  rm -f -- "$receipt"
+}
+
+# Open actions remain actionable after closure; only unobserved legacy archive
+# entries retain the old automatic cleanup behavior.
+primary_action_task_tick() { # <action-dir> <task>
+  local dir=$1 task=$2 file key id marker reason description='' opened deadline
+  local closed task_closed='' backlog_rc obligation_next_at='' archive_state
+  for file in "$dir"/*; do
+    [ -f "$file" ] && [ ! -L "$file" ] && [ ! -L "${file%/*}" ] || continue
+    watcher_poll_progress
+    key=${file##*/}
+    case "$task:$key" in *[!A-Za-z0-9._:-]*|:*|*:) continue ;; esac
+    closed=1
+    if [ -z "$task_closed" ]; then
+      task_closed=1
+      if primary_action_task_closed "$task"; then
+        task_closed=0
+      else
+        backlog_rc=0
+        fm_watch_backlog_wait_state "$task" || backlog_rc=$?
+        case "$backlog_rc" in
+          2) watcher_scan_deadline '' ;;
+          3) task_closed=3 ;;
+        esac
+      fi
+    fi
+    closed=$task_closed
+    # A completed task cannot still need dispatch to start it. These actions
+    # are generated by the dispatch-wait producer and become obsolete here.
+    if [ "$closed" = 0 ] && fm_dispatch_wait_action_key "$key"; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" \
+        resolve "$task" "$key" --evidence "Task closed; dispatch is no longer needed: $task" >/dev/null || return 1
+      continue
+    fi
+    archive_state=0
+    fm_watch_backlog_wait_state "$task" obligation || archive_state=$?
+    if [ "$archive_state" = 6 ] && [ ! -f "$dir/.live-$key" ] &&
+      [[ ! "$key" =~ ^admitted-[0-9]+-[0-9]+$ ]]; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" \
+        resolve "$task" "$key" --evidence "Verified closed in the task backlog or archive: $task" >/dev/null || return 1
+      continue
+    fi
+    # Record legacy actions while their owner is still visible. This survives
+    # later archival and applies equally to actions written before an upgrade.
+    [ -f "$dir/.live-$key" ] || : > "$dir/.live-$key" || return 1
+    if [ "$closed" = 0 ] && [ ! -f "$dir/.closure-notice-$key" ]; then
+      if fm_primary_action_description "$file" description; then
+        fm_wake_append check "primary-action:$task:$key" \
+          "check: action for the primary: $task ($key): $description" || return 1
+        : > "$dir/.closure-notice-$key" || return 1
+      fi
+    fi
+    # A dispatch wait owns a single checked notice for its recorded cause.
+    fm_dispatch_wait_action_key "$key" && continue
+    id="action-${#task}-$task-$key"
+    marker="$STATE/.obligation-$id"
+    if [ "$closed" = 3 ]; then
+      if [ ! -f "$dir/.orphan-$key" ]; then
+        FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" orphan "$task" "$key" || return 1
+        obligation_batch_reason="check: orphaned primary actions need adoption or retirement"
+      fi
+      continue
+    fi
+    [ ! -e "$dir/.orphan-$key" ] || rm -f -- "$dir/.orphan-$key"
+    if fm_primary_action_held "$task"; then
+      fm_obligation_defer "$id" || return 1
+      continue
+    fi
+    # Recover a checked producer that stopped before publishing the wake.
+    if [ -f "$dir/.check-pending-$key" ]; then
+      watcher_scan_deadline ''
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" fm_run_timed 10 "$SCRIPT_DIR/fm-primary-action.sh" \
+        open "$task" "$key" "$(cat "$dir/.check-pending-$key")" --require-check ||
+        triage_log "primary action check publication deferred: $task/$key"
+    fi
+    if ! fm_primary_action_description "$file" description; then
+      [ -f "$file" ] || continue
+      description='description unavailable'
+    fi
+    reason="action for the primary: $task ($key): $description"
+    if [ ! -f "$marker" ] && [ ! -f "$dir/.check-published-$key" ] && [ ! -f "$dir/.check-pending-$key" ]; then
+      if [ "$pending_loaded" -eq 0 ]; then
+        pending=$(fm_wake_queued_keys check) || return 1
+        pending_loaded=1
+      fi
+      if [[ $'\n'"$pending"$'\n' != *$'\n'"primary-action:$task:$key"$'\n'* ]]; then
+        fm_wake_append check "primary-action:$task:$key" "check: $reason" || return 1
+        obligation_batch_reason="check: $reason"
+      fi
+    fi
+    task_open=$((task_open + 1))
+    fm_obligation_observe "$id" primary-action "$task:$key" "$reason" "$file" "$task" '' \
+      "$((obligation_interval > 3600 ? 3600 : obligation_interval))" || return 1
+    watcher_scan_deadline "$obligation_next_at"
+    if [ -n "$obligation_now" ] && [ -f "$marker" ] &&
+      { IFS= read -r opened && IFS= read -r _ && IFS= read -r _ && IFS= read -r deadline; } < "$marker" &&
+      [[ "$opened:$deadline" =~ ^[0-9]{1,12}:[0-9]{1,12}$ ]] &&
+      [ "$obligation_now" -ge "$deadline" ]; then
+      task_overdue=$((task_overdue + 1))
+      if [ "$task_overdue" -eq 1 ] || [ "$opened" -lt "$task_oldest" ]; then
+        task_oldest=$opened
+      fi
+      if [ "$((obligation_now - opened))" -le 7200 ]; then
+        watcher_scan_deadline "$((opened + 7201))"
+      fi
+    fi
+  done
+}
+
+# A task's cached counts still participate in the fleet-wide digest alarm.
+primary_action_tick() {
+  local dir task pending='' old rest length old_task old_key pending_loaded=0
+  local obligation_collect='' open_actions=0 obligation_now obligation_interval
+  local overdue=0 oldest=0 alarm="$STATE/.primary-action-code-red"
+  local -a obligation_due=()
+  local fm_task_notice_paused_seen=' ' primary_action_hold_already_checked=1
+  local _FM_OBLIGATION_CAP=''
+  local watch_scan_rows watch_scan_completed='' watch_scan_next scan_sig scan_prior checked
+  local task_open task_overdue task_oldest
+  [ -d "$STATE/primary-actions" ] || { rm -f -- "$STATE/.obligation-primary-actions" "$alarm"; return 0; }
+  obligation_now=$(fm_platform_epoch) || return 1
+  obligation_interval=$(fm_obligation_interval) || return 1
+  primary_action_digest_commit || return 1
+  watcher_backlog_wait_load
+  watcher_scan_inputs actions "$obligation_now"
+  for dir in "$STATE"/primary-actions/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    task=${dir##*/}
+    case "$task" in *[!A-Za-z0-9._-]*) continue ;; esac
+    watcher_scan_lookup "$task"
+    if [ -n "$scan_prior" ]; then
+      IFS=$'\t' read -r scan_sig checked watch_scan_next task_open task_overdue task_oldest <<< "$scan_prior"
+    else
+      checked=$obligation_now watch_scan_next=0 task_open=0 task_overdue=0 task_oldest=0
+      primary_action_task_tick "$dir" "$task" || return 1
+    fi
+    open_actions=$((open_actions + task_open))
+    overdue=$((overdue + task_overdue))
+    if [ "$task_overdue" -gt 0 ] && [ "$((obligation_now - task_oldest))" -gt "$oldest" ]; then
+      oldest=$((obligation_now - task_oldest))
+    fi
+    if [ -n "$scan_sig" ] && [ -n "$watch_scan_next" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_sig"$'\t'"$checked"$'\t'"$watch_scan_next"$'\t'"$task_open"$'\t'"$task_overdue"$'\t'"$task_oldest"$'\n'
+    fi
+  done
+  if [ -n "$obligation_collect" ]; then
+    primary_action_digest "$obligation_collect" || return 1
+  elif [ "$open_actions" -eq 0 ]; then
+    rm -f -- "$STATE/.obligation-primary-actions" "$STATE/.obligation-primary-actions.pending"
+  fi
+  if [ "$overdue" -gt 10 ] || [ "$oldest" -gt 7200 ]; then
+    if [ ! -f "$alarm" ]; then
+      local alarm_reason="check: FIRSTMATE FAULT (code red): $overdue overdue primary actions, oldest $((oldest / 60)) min. Settle or assign the batch before ordinary work."
+      fm_wake_append check firstmate-fault:primary-action-queue "$alarm_reason" || return 1
+      : > "$alarm" || return 1
+      fm_obligation_wake "$alarm_reason"
+    fi
+  else
+    [ ! -e "$alarm" ] || rm -f -- "$alarm"
+  fi
+  for old in "$STATE"/.obligation-action-*; do
+    [ -f "$old" ] || continue
+    rest=${old##*/.obligation-action-}; length=${rest%%-*}; rest=${rest#*-}
+    case "$length" in ''|*[!0-9]*) continue ;; esac
+    old_task=${rest:0:length}; old_key=${rest:length+1}
+    [ -f "$STATE/primary-actions/$old_task/$old_key" ] || fm_obligation_clear "action-$length-$old_task-$old_key" || return 1
+  done
+  watcher_scan_record actions
+}
+
+task_waits_tick() {
+  local meta task orphan w declared_wait wait_scan_now wait_recheck_at
+  local verified_job_waits=''
+  local watch_scan_rows watch_scan_completed='' scan_sig scan_prior
+  fm_epoch_seconds_to wait_scan_now
+  watcher_scan_inputs waits "$wait_scan_now"
+  for meta in "$STATE"/*.meta "$STATE"/*.parked; do
+    [ -f "$meta" ] || continue
+    watcher_poll_progress
+    task=${meta##*/}
+    orphan=0
+    case "$task" in
+      *.parked) task=${task%.parked}; [ ! -f "$STATE/$task.meta" ] || continue; orphan=1 ;;
+      *) task=${task%.meta} ;;
+    esac
+    watcher_scan_lookup "$task"
+    if [ -n "$scan_prior" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_prior"$'\n'
+      continue
+    fi
+    task_lifecycle_busy "$task" && continue
+    wait_recheck_at=''
+    if [ "$orphan" = 1 ]; then
+      parked_orphan_tick "$task" || return 1
+    else
+      w=''
+      if [ -f "$STATE/$task.parked" ]; then
+        fm_meta_get "$STATE/$task.parked" window w
+      else
+        fm_backend_target_of_meta "$meta" w || :
+      fi
+      status_declared_wait_line "$STATE/$task.status" declared_wait
+      paused_until_resume "$w" "$task" "$declared_wait" || return 1
+    fi
+    if [ -n "$scan_sig" ] && [ -n "$wait_recheck_at" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_sig"$'\t'"$wait_scan_now"$'\t'"$wait_recheck_at"$'\t0\t0\t0\n'
+    fi
+  done
+  watcher_scan_record waits
 }
 
 # Collect rows from each due scan before wake() exits this watcher turn.
 ready_obligations_tick() {
-  local obligation_batch_reason=''
-  if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
-    future_hold_tick || triage_log "future hold check unavailable"
-    obligation_status_tick || return 1
-  fi
-  pause_resume_tick
-  ready_work_tick || return 1
+  local obligation_batch_reason='' pause_general_dispatched=0
+  # Stamped at the start, as the pane pass is: a pass a wake ends still counts.
+  touch "$STATE/.ready-observed"
+  watcher_phase_part resume-parked
+  pause_resume_tick || return 1
+  watcher_phase_part ready-work
+  ready_work_tick "$@" || return 1
   [ -z "$obligation_batch_reason" ] || wake "$obligation_batch_reason"
 }
 
@@ -4105,7 +7023,9 @@ watch_task_finished() {  # <task>
 task_lifecycle_busy() {  # <task>
   local lock owner
   for lock in "$STATE/.control-$1.lock" "$STATE/.spawn-$1.lock"; do
-    owner=$(cat "$lock/pid" 2>/dev/null) || continue
+    [ -f "$lock/pid" ] || continue
+    owner=
+    IFS= read -r owner 2>/dev/null < "$lock/pid" || [ -n "$owner" ] || continue
     fm_pid_alive "$owner" && return 0
   done
   return 1
@@ -4114,17 +7034,71 @@ task_lifecycle_busy() {  # <task>
 # Re-read decision state at delivery, not just at publication. A queue row is
 # notification history: a later answer can make it informational before we run.
 # Terminal results and unknown/unreadable events keep their immediate delivery.
+watch_queued_decision_actionable() {  # <task>
+  local task=$1 file="$STATE/$1.status" open last rc=0
+  [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ] || return 0
+  # Memoize only verified negative decisions. Every live question is
+  # evaluated in its original position with its original actor/hold checks.
+  if [ "${watch_queue_probe:-0}" = 1 ]; then
+    if [ -z "$watch_queue_now" ]; then
+      fm_epoch_seconds_to watch_queue_now
+      watcher_scan_inputs queue-status "$watch_queue_now"
+    fi
+    watcher_scan_lookup "$task"
+    if [ -n "$scan_prior" ]; then
+      watch_scan_completed+="$task"$'\t'"$scan_prior"$'\n'
+      return 1
+    fi
+  fi
+  status_open_decisions_incremental "$file" '' verified open || rc=$?
+  { [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; } && [ -z "$open" ] || return 0
+  _fm_status_latest_line_into '' "$file" last
+  status_is_captain_held "$last" && return 0
+  status_is_captain_relevant "$last" && return 0
+  if [ "${watch_queue_probe:-0}" = 1 ] && [ "$rc" -eq 0 ] &&
+    [ -n "$last" ] && [ -n "$scan_sig" ]; then
+    watch_scan_completed+="$task"$'\t'"$scan_sig"$'\t'"$watch_queue_now"$'\t0\t0\t0\t0\n'
+  fi
+  return 1
+}
+
 watch_queued_event_actionable() {  # <kind> <key> <payload>
-  local kind=$1 key=$2 payload=$3 task file open last pending alive meta excerpt wedge=0
+  local kind=$1 key=$2 payload=$3 task pending alive meta excerpt rest wedge=0
+  fm_wake_notice_presentable "$kind" "$key" "$payload" || return 1
+  [ "$FM_WAKE_ROW_STATE" != companion ] || return 1
   case "$payload" in
     "stale: $key (idle "*"s, possible wedge, escalation "*) wedge=1 ;;
   esac
   case "$kind" in
     check)
-      [[ ! "$key" =~ $FM_WAKE_RETIRED_CHECK_PATTERN ]] || return 1
+      # The queue can lead the check's receipt or registration retirement.
+      # While that transaction finishes, unrelated rows remain eligible.
+      if [ -z "${WATCHER_STAGE_NAME:-}" ] &&
+        { IFS= read -r pending < "$STATE/.watch-check-publishing"; } 2>/dev/null &&
+        [ "$pending" = "$key" ] && pause_operation_running "$STATE/.watch-stage-checks.lock"; then
+        return 1
+      fi
       case "$key" in
+        informational-summary) ! codex_primary_owner; return ;;
+        worker-idle:*)
+          task=${key#worker-idle:}
+          [[ $task =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 0
+          if [ -s "$STATE/.idle-reviewed-$task" ] && codex_primary_owner &&
+            ! compgen -G "$STATE/$task.inbox/*.msg" >/dev/null &&
+            rest=$(python3 "$SCRIPT_DIR/fm-worker-message.py" idle-revision "$STATE" "$task") &&
+            [ "$rest" = "$(cat "$STATE/.idle-reviewed-$task")" ]; then return 1; fi
+          return 0 ;;
+        idle-review:*)
+          task=${key#idle-review:}
+          [[ $task =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 1
+          watch_task_finished "$task" && return 1
+          # A newer revision supersedes the old notice. Missing evidence keeps
+          # the queued review eligible for recovery.
+          rest=$(python3 "$SCRIPT_DIR/fm-worker-message.py" idle-revision "$STATE" "$task") || return 0
+          [[ $payload == *" revision=$rest" ]]; return ;;
+        # Shared queue eligibility has already rechecked the exact attempt.
+        test-run-stall:*|worker-error:*) return 0 ;;
         procevent:*) procevent_queue_key_due "$key"; return ;;
-        obligation:*) [ -f "$STATE/.obligation-${key#obligation:}" ]; return ;;
         worker-message:*)
           task=${key#worker-message:}
           case "$task" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
@@ -4151,16 +7125,18 @@ watch_queued_event_actionable() {  # <kind> <key> <payload>
       # A rejected status transition is an immutable error, not a question
       # that a later answer can retire. Only the span classifier emits this type.
       case "$payload" in 'needs-decision: status-error: '*) return 0 ;; esac
-      task=${key%.status}; file="$STATE/$task.status"
-      [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ] || return 0
-      open=$(status_open_decisions_incremental "$file") || return 0
-      [ -n "$open" ] && return 0
-      last=$(last_status_line "$file")
-      status_is_captain_held "$last" && return 0
-      status_is_captain_relevant "$last" && return 0
-      return 1
+      watch_queued_decision_actionable "${key%.status}"
+      return
       ;;
-    stale) task=$(window_to_task "$key" "$STATE"); [ -n "$task" ] || return 0 ;;
+    stale)
+      case "$key" in
+        inbox-ack:*)
+          task=${key#inbox-ack:}; task=${task%:*}
+          case "$task" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+          fm_task_inbox_seq_of "${key##*:}" >/dev/null && [ -f "$STATE/$task.inbox/${key##*:}" ]
+          return ;;
+      esac
+      task=$(window_to_task "$key" "$STATE"); [ -n "$task" ] || return 0 ;;
     *) return 0 ;;
   esac
   if [ "$wedge" -eq 1 ] && watch_task_finished "$task"; then
@@ -4186,25 +7162,56 @@ watch_queued_event_actionable() {  # <kind> <key> <payload>
   return 1
 }
 
-main_has_eligible_queued_row() {
-  local queued epoch seq kind key payload
-  queued=$(fm_wake_actor_pending_count main) || return 1
-  [[ "$queued" =~ ^[0-9]+$ ]] && [ "$queued" -gt 0 ] || return 1
-  [ -r "$FM_WAKE_QUEUE" ] || return 0
+main_has_eligible_queued_row() {  # [status | check | first | latest [maximum row] | exact <row>]
+  local epoch seq kind key payload row pick=${1:-} limit=${2:-} grant=''
+  local watch_queue_probe=1 watch_queue_now='' watch_scan_rows watch_scan_completed='' scan_sig scan_prior
+  FM_PRIMARY_WAKE_ROW=
+  FM_WAKE_CLOCK_OBSERVATIONS=
+  [ -f "$FM_WAKE_QUEUE" ] || return 1
+  [ -r "$FM_WAKE_QUEUE" ] || { [ -z "$pick" ]; return; }
+  # The row predicate already checks holds. Counting first revisits unrelated
+  # rows even when the caller only needs the first eligible status or check.
+  if fm_wake_branch_grant_live "$STATE/.branch-eligible-rows" "$STATE/.branch-eligible-owner"; then
+    grant="$STATE/.branch-eligible-rows"
+  fi
+  # At the Codex weekly floor no row wakes a Codex primary: the queue waits for
+  # the reset or the captain's order. A drain presents the whole batch, so even
+  # one exempt notice cost a full turn of routine checks.
+  if declare -F fm_quota_floor_quiets_primary >/dev/null && fm_quota_floor_quiets_primary "$STATE"; then return 1; fi
   while IFS=$'\t' read -r epoch seq kind key payload; do
-    if fm_wake_branch_grant_live "$STATE/.branch-eligible-rows" "$STATE/.branch-eligible-owner" \
-      && grep -Fxq "$seq" "$STATE/.branch-eligible-rows"; then continue; fi
-    watch_queued_event_actionable "$kind" "$key" "$payload" || continue
-    return 0
-  done < "$FM_WAKE_QUEUE"
-  return 1
+    [ -n "$seq" ] || continue
+    case "$pick" in
+      status) [ "$kind" = signal ] && [[ "$key" = *.status ]] || continue ;;
+      check) [ "$kind" = check ] || continue ;;
+    esac
+    row="$epoch-$seq"
+    case "$pick" in
+      exact) [ "$row" = "$limit" ] || continue ;;
+      *) if [ -n "$limit" ]; then fm_primary_wake_row_covered "$row" "$limit" || continue; fi ;;
+    esac
+    FM_WAKE_ROW_STATE=''
+    if ! watch_queued_event_actionable "$kind" "$key" "$payload"; then
+      if [ "$FM_WAKE_ROW_STATE" = held ]; then
+        FM_WAKE_CLOCK_OBSERVATIONS+="$row held"$'\n'
+      fi
+      continue
+    fi
+    if [ "$FM_WAKE_ROW_STATE" = due ]; then
+      FM_WAKE_CLOCK_OBSERVATIONS+="$row due"$'\n'
+    fi
+    FM_PRIMARY_WAKE_ROW=$row
+    case "$pick" in latest) ;; *) break ;; esac
+  done < <(_fm_wake_filter_pending_rows main "$grant" '' < "$FM_WAKE_QUEUE")
+  [ -z "$watch_queue_now" ] || watcher_scan_record queue-status
+  [ -n "$FM_PRIMARY_WAKE_ROW" ]
 }
 
 # Capture only main-owned status rows represented by this delivery. Commit their
 # heartbeat position after output succeeds; a later append remains unread.
 queued_status_surface_snapshot() {
-  local epoch seq kind key payload file endpoint ident meta window
+  local epoch seq kind key payload file endpoint ident meta window meta_index
   [ -r "$FM_WAKE_QUEUE" ] || return 0
+  fm_backend_meta_window_index "$STATE" meta_index
   while IFS=$'\t' read -r epoch seq kind key payload; do
     if fm_wake_branch_grant_live "$STATE/.branch-eligible-rows" "$STATE/.branch-eligible-owner" \
       && grep -Fxq "$seq" "$STATE/.branch-eligible-rows"; then continue; fi
@@ -4220,7 +7227,7 @@ queued_status_surface_snapshot() {
         ;;
       stale|check)
         window=${key#native-transition:}
-        meta=$(fm_backend_meta_for_window "$window" "$STATE") || continue
+        fm_backend_meta_from_index "$meta_index" "$window" meta || continue
         [ -n "$meta" ] || continue
         file="${meta%.meta}.status"
         ;;
@@ -4233,6 +7240,127 @@ queued_status_surface_snapshot() {
     [ "$ident" = "$(_fm_open_decisions_file_ident "$file")" ] || continue
     printf '%s\t%s\t%s\n' "$file" "$endpoint" "$ident"
   done < "$FM_WAKE_QUEUE"
+}
+
+WATCHER_PROGRESS_AT=-5
+WATCHER_PHASE='' WATCHER_PHASE_STARTED=0 WATCHER_COMPLETE_POLLS=0
+
+# A replaced watcher stands down without touching the survivor's lock.
+watcher_require_owner() {
+  local owner
+  watcher_require_home
+  IFS= read -r owner < "$WATCH_LOCK/pid" || exit 1
+  [ "$owner" = "$WATCHER_PID" ] || exit 0
+}
+
+# Only the singleton's completed work units advance the liveness beacon.
+watcher_poll_progress() {
+  [ -n "${WATCHER_PID:-}" ] || return 0
+  [ "$((SECONDS - WATCHER_PROGRESS_AT))" -ge 5 ] || return 0
+  WATCHER_PROGRESS_AT=$SECONDS
+  watcher_require_owner
+  touch "$BEAT"
+  # Start completion and inspect declared waits before offering a wake. The
+  # worker-signals phase owns the initial offer and services a ready check
+  # before a status row in the same batch can end the cycle.
+  case "$WATCHER_PHASE" in
+    worker-completion|declared-waits|worker-signals) ;;
+    *) watcher_surface_priority_queue status ;;
+  esac
+}
+
+# Once the previous check has left the queue, give ready work a turn before
+# the next check ends this watcher. The ordinary drain still owns both rows.
+watcher_ready_after_check() {
+  local prior='' row marker="$STATE/.ready-work-after-check" present=0
+  main_has_eligible_queued_row check || return 0
+  row=$FM_PRIMARY_WAKE_ROW
+  [ ! -L "$marker" ] || return 1
+  if [ -f "$marker" ]; then
+    IFS= read -r prior < "$marker" || return 1
+    fm_primary_wake_row_valid "$prior" || return 1
+    [ "$prior" != "$row" ] || return 0
+    awk -F '\t' -v prior="$prior" '$1 "-" $2 == prior {found=1; exit} END {exit !found}' "$FM_WAKE_QUEUE" || present=$?
+    case "$present" in
+      0) ;;
+      1)
+        watcher_stage_start ready ready_obligations_tick rearm
+        [ "$WATCHER_STAGE_STARTED_NOW" = 1 ] || return 0
+        ;;
+      *) return 1 ;;
+    esac
+  fi
+  fm_primary_wake_record "$marker" "$row"
+}
+
+# Status publishers commit their classified span after queueing. Keep its
+# existing actor/urgency gate usable between units of the ordinary poll.
+watcher_surface_priority_queue() {
+  local mode=${1:-all} found
+  [ -s "$FM_WAKE_QUEUE" ] || return 0
+  found=$(awk -v mode="$mode" -F '\t' '
+      $3 == "signal" && $4 ~ /\.status$/ { status=1; exit }
+      mode == "all" && $3 == "check" { check=1 }
+      END { if (status) print "status"; else if (check) print "check" }' "$FM_WAKE_QUEUE")
+  if [ -n "$found" ]; then
+    [ "$mode" != status ] || main_has_eligible_queued_row status || return 0
+    if [ "$mode" = all ]; then
+      watcher_ready_after_check || triage_log "ready work could not be checked between queue reminders"
+    fi
+    resurface_after_downtime
+  fi
+}
+
+watcher_record_phase() {
+  local elapsed=$((SECONDS - WATCHER_PHASE_STARTED))
+  [ -n "$WATCHER_PHASE" ] && [ "$elapsed" -ge 5 ] || return 0
+  fm_diag_emit operation.stage operation=watcher-poll stage="$WATCHER_PHASE" \
+    run="$WATCHER_PID" ms="$((elapsed * 1000))" rc="$1"
+}
+
+# Name the slow part of a phase: a part that takes a second or more is
+# recorded as a stage of an operation named after the phase. Quick parts are
+# not recorded, so an idle poll adds nothing to the diagnostic log.
+WATCHER_PART='' WATCHER_PART_START=0
+watcher_phase_part() {  # <next part>|''
+  local now
+  fm_diag_now_ms
+  now=$FM_DIAG_MS
+  if [ -n "$WATCHER_PART" ] && [ "$((now - WATCHER_PART_START))" -ge 1000 ]; then
+    fm_diag_emit operation.stage operation="${WATCHER_PHASE:-watcher}" stage="$WATCHER_PART" \
+      run="${WATCHER_PID:-$$}" ms="$((now - WATCHER_PART_START))" rc=0
+  fi
+  WATCHER_PART=$1 WATCHER_PART_START=$now
+}
+
+watcher_poll_phase() {
+  [ -n "${WATCHER_PID:-}" ] || return 0
+  watcher_record_phase 0
+  WATCHER_PHASE=$1 WATCHER_PHASE_STARTED=$SECONDS
+  watcher_poll_progress
+}
+
+# Sets WATCHER_GONE_REASON and succeeds once this watcher's world is gone.
+watcher_gone_reason() {
+  if [ "$WATCH_HOME_EXISTED" -eq 1 ] && [ ! -d "$FM_HOME" ]; then
+    WATCHER_GONE_REASON="home no longer exists: $FM_HOME"
+  elif [ ! -d "$STATE" ]; then
+    WATCHER_GONE_REASON="state directory no longer exists: $STATE"
+  elif [ ! -e "$WATCH_LOCK/pid" ]; then
+    WATCHER_GONE_REASON="state directory was torn down (singleton lock removed): $STATE"
+  elif [ ! -d "$SCRIPT_DIR" ]; then
+    WATCHER_GONE_REASON="code root no longer exists: $SCRIPT_DIR"
+  else
+    return 1
+  fi
+}
+
+# A step can fail because the world vanished after the last check, such as a
+# read of the singleton lock just as the state directory goes. That exit gives
+# the same reason the check would have.
+watcher_exit_report() {  # <exit status>
+  [ "$1" -ne 0 ] && [ -z "${WATCHER_GONE_REPORTED:-}" ] && watcher_gone_reason || return 0
+  echo "watcher: exiting - $WATCHER_GONE_REASON" >&2
 }
 
 # --- Main entry: the runtime below runs only when this file is executed as a
@@ -4282,7 +7410,7 @@ EVICTED_BEAT_AGE=
 BEAT="$STATE/.last-watcher-beat"
 # A checkpoint can end while the watcher is still opening its recovery state.
 # Release early claims on that path before the full-cycle cleanup takes over.
-trap 'fm_lock_release "$WATCH_LOCK"' EXIT
+trap 'watcher_exit_report "$?"; fm_lock_release "$WATCH_LOCK"' EXIT
 watcher_stop_signals
 while ! fm_lock_try_acquire "$WATCH_LOCK"; do
   if [ -n "${FM_LOCK_HELD_PID:-}" ]; then
@@ -4336,32 +7464,43 @@ if [ "${FM_WATCH_HANDLING_SUCCESSOR:-0}" = 1 ]; then
 elif [ "$FM_RECOVERY_MARKER_ACTION" = recover ]; then
   WATCHER_RECOVERY_PENDING=1
 fi
-# Side-band ledger publication, detached from the poll loop.
-#
-# The poll loop owns the liveness beacon below, and fm-guard.sh reads that
-# beacon's freshness as proof that supervision is alive. Publication is a
-# side-band nicety bounded by FM_HOME_SUMMARY_TIMEOUT, but that bound is far
-# larger than one poll and, in a home whose publication keeps failing, it is
-# paid on every poll - so running it inline puts up to a full publication
-# deadline between two beacon touches and can starve the guard's grace. Nothing
-# in the poll depends on the ledger, so start it and move on: the beacon keeps
-# advancing no matter how slow the publication is.
-#
-# The trade the detachment makes: a reader can briefly see a ledger that
-# predates the event this poll just surfaced, where the inline call published
-# first. Publication is eventually consistent by design and every reader
-# re-derives current state from the owning home anyway, while beacon freshness
-# is what the whole supervision chain rests on.
+# The registered owner schedules publication independently of the wake beacon.
+# Retain pending changes while the builder is busy or cooling down. A restart
+# sees the same request and attempt files, so rearming does not reset spacing.
 HOME_SUMMARY_PID=
-home_summary_refresh_detached() {
+HOME_SUMMARY_REQUEST="$STATE/.home-summary-request"
+HOME_SUMMARY_ATTEMPT="$STATE/.home-summary-attempt"
+home_summary_changed() {
+  [ -f "$FM_HOME/.fm-secondmate-home" ] || return 0
+  touch "$HOME_SUMMARY_REQUEST" 2>/dev/null || return 0
+  home_summary_refresh_tick
+}
+home_summary_refresh_tick() {
+  local spacing=60 run_start run_end
+  [ -f "$FM_HOME/.fm-secondmate-home" ] || return 0
   if [ -n "$HOME_SUMMARY_PID" ]; then
-    if kill -0 "$HOME_SUMMARY_PID" 2>/dev/null; then
-      return 0
-    fi
+    kill -0 "$HOME_SUMMARY_PID" 2>/dev/null && return 0
     wait "$HOME_SUMMARY_PID" 2>/dev/null || true
     HOME_SUMMARY_PID=
   fi
-  FM_HOME_SUMMARY_IF_IDLE=1 \
+  if [ ! -f "$HOME_SUMMARY_REQUEST" ] && [ -f "$STATE/home-summary.json" ] &&
+    [ "$(age_of "$STATE/home-summary.json")" -lt "$HOME_SUMMARY_INTERVAL" ]; then
+    return 0
+  fi
+  [ "$HOME_SUMMARY_INTERVAL" -ge "$spacing" ] || spacing=$HOME_SUMMARY_INTERVAL
+  [ "$(age_of "$HOME_SUMMARY_ATTEMPT")" -ge "$spacing" ] || return 0
+  # On a loaded host, give the last builder's lock duration back as idle time.
+  if [ -f "$STATE/.home-summary-last-run" ] &&
+    read -r run_start run_end 2>/dev/null < "$STATE/.home-summary-last-run" &&
+    [[ "$run_start" =~ ^[0-9]+$ ]] && [[ "$run_end" =~ ^[0-9]+$ ]] &&
+    [ $((run_end - run_start)) -gt "$(age_of "$STATE/.home-summary-last-run")" ]; then
+    return 0
+  fi
+  touch "$HOME_SUMMARY_ATTEMPT" 2>/dev/null || return 0
+  rm -f -- "$HOME_SUMMARY_REQUEST" || return 0
+  # The writer retains its cross-process lock, publication deadline and log.
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    FM_HOME_SUMMARY_IF_IDLE=1 FM_HOME_SUMMARY_TIMEOUT=${FM_HOME_SUMMARY_TIMEOUT:-600} \
     "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort </dev/null >/dev/null 2>&1 &
   HOME_SUMMARY_PID=$!
 }
@@ -4433,7 +7572,21 @@ checkpoint_closed_quietly() {
 }
 
 watcher_cleanup() {
-  local cleanup_status=0 owns_lock=0 transition=release-lock
+  local poll_rc=$? cleanup_status=0 owns_lock=0 transition=release-lock stage_pid stage_parent
+  watcher_exit_report "$poll_rc"
+  watcher_record_phase "$poll_rc"
+  # Bash may enter EXIT on TERM with the interrupted command's status (even
+  # zero). Only a delivered wake or a completed checkpoint transfers the check.
+  if [ -z "${FM_WATCH_DELIVERED_REASON:-}" ] && ! checkpoint_closed_quietly; then
+    for stage_pid in "${WATCHER_STAGE_PID_checks:-}" "${WATCHER_STAGE_PID_panes:-}"; do
+      [ -n "$stage_pid" ] || continue
+      # The last producer may have already exited and its PID been reused.
+      read -r stage_parent < <(ps -o ppid= -p "$stage_pid" 2>/dev/null) || continue
+      [ "$stage_parent" = "$WATCHER_PID" ] || continue
+      kill -TERM "$stage_pid" 2>/dev/null || true
+      wait "$stage_pid" 2>/dev/null || true
+    done
+  fi
   pr_poll_publish_release || cleanup_status=1
   pr_poll_control_release || cleanup_status=1
   if [ "$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)" = "${WATCHER_PID:-}" ]; then
@@ -4470,16 +7623,6 @@ FM_WATCH_DELIVERY_IDENTITY=$(fm_pid_identity "$WATCHER_PID" 2>/dev/null || true)
 printf '%s\n' "$FM_WATCH_DELIVERY_IDENTITY" > "$WATCH_LOCK/pid-identity" 2>/dev/null || true
 
 [ -e "$STATE/.last-heartbeat" ] || touch "$STATE/.last-heartbeat"
-
-# A merged poll may have queued its terminal wake and then lost the process
-# between receipt publication and fixed-path removal.
-# Finish only identity-bound retirement receipts before any check can run.
-if ! fm_pr_poll_retirement_recover_all "$STATE" "$SCRIPT_DIR/fm-pr-poll.sh"; then
-  reason="check: rejected unauthenticated PR poll retirement receipts:$FM_PR_POLL_RETIREMENT_REJECTED"
-  watch_event_append check pr-poll-retirement "$reason" || exit 1
-  touch "$STATE/.last-check"
-  wake "$reason"
-fi
 
 # Shared by both the first-notification and already-notified paths below so
 # the retirement sequence (bin/fm-pr-lib.sh) is stated once.
@@ -4526,28 +7669,43 @@ watcher_require_home() {
   # with no holder at all is read as the same teardown: only a fresh watcher
   # ever recreates the lock, and that case is the self-eviction below.
   # Scoped to this process alone: no other watcher is signalled.
-  if [ "$WATCH_HOME_EXISTED" -eq 1 ] && [ ! -d "$FM_HOME" ]; then
-    echo "watcher: exiting - home no longer exists: $FM_HOME" >&2
-    exit 1
-  elif [ ! -d "$STATE" ]; then
-    echo "watcher: exiting - state directory no longer exists: $STATE" >&2
-    exit 1
-  elif [ ! -e "$WATCH_LOCK/pid" ]; then
-    echo "watcher: exiting - state directory was torn down (singleton lock removed): $STATE" >&2
-    exit 1
-  elif [ ! -d "$SCRIPT_DIR" ]; then
-    echo "watcher: exiting - code root no longer exists: $SCRIPT_DIR" >&2
-    exit 1
-  fi
+  watcher_gone_reason || return 0
+  echo "watcher: exiting - $WATCHER_GONE_REASON" >&2
+  WATCHER_GONE_REPORTED=1
+  exit 1
 }
 
+# An unreadable downtime marker refused every publication while it stood, so
+# no queue or record shows what that downtime lost: the primary reconciles it.
 recovery_needs_main() {
+  local rc=0
+  [ "${FM_RECOVERY_MARKER_UNREADABLE:-0}" != 1 ] || return 0
   main_has_eligible_queued_row && return 0
   away_record_present && return 1
-  ! fm_supervision_main_clear "$FM_HOME" "$STATE"
+  FM_BRANCH_OUTCOME_TRY_LOCK=1 fm_supervision_main_clear "$FM_HOME" "$STATE" || rc=$?
+  case "$rc" in 0) return 1 ;; 75) return 75 ;; *) return 0 ;; esac
 }
 
-resurface_after_downtime() {
+# Leave a busy recovery episode intact for the next poll.
+watcher_recovery_poll() {
+  local rc=0
+  fm_recovery_marker_arm_check "$WATCHER_DOWNTIME_MARKER" try || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    75) return 1 ;;
+    *)
+      watcher_require_home
+      echo "watcher: recovery state could not be consumed safely" >&2
+      exit 1 ;;
+  esac
+}
+
+resurface_after_downtime() {  # [priority: offer existing due rows only]
+  local rc=0 priority=${1:-}
+  if [ "$priority" = priority ] && ! main_has_eligible_queued_row; then
+    fm_wake_clock_observe "$FM_WAKE_CLOCK_OBSERVATIONS" || true
+    return 0
+  fi
   # A result can arrive after the poll's first adapter scan. Give its owner
   # another look after the locked recovery decision, before a generic wake.
   # Handling successors already have a predecessor-delivered wake on the way.
@@ -4556,28 +7714,44 @@ resurface_after_downtime() {
   # handoff after consuming the predecessor's rows, making any row left for
   # main a recoverable downtime episode.
   if [ "${FM_WATCH_HANDLING_SUCCESSOR:-0}" = 1 ]; then
-    if ! fm_recovery_marker_arm_check "$WATCHER_DOWNTIME_MARKER"; then
-      # Teardown can win after this poll checked its directories.
-      watcher_require_home
-      echo "watcher: recovery state could not be consumed safely" >&2
-      exit 1
+    if [ "$WATCHER_RECOVERY_PENDING" -ne 1 ]; then
+      watcher_recovery_poll || return 0
+      [ "$FM_RECOVERY_MARKER_ACTION" = recover ] || return 0
     fi
-    [ "$FM_RECOVERY_MARKER_ACTION" = recover ] || return 0
-    recovery_needs_main || return 0
-    procevent_surface_queued
+    recovery_needs_main || rc=$?
+    case "$rc" in
+      75) WATCHER_RECOVERY_PENDING=1; return 0 ;;
+      0) WATCHER_RECOVERY_PENDING=0 ;;
+      *) WATCHER_RECOVERY_PENDING=0; return 0 ;;
+    esac
+    [ "$priority" = priority ] || procevent_surface_queued
+    watcher_stage_results || exit 1
     wake "check: rearm-resurface"
+    return 0
   fi
   if [ "$WATCHER_RECOVERY_PENDING" -ne 1 ]; then
-    if ! fm_recovery_marker_arm_check "$WATCHER_DOWNTIME_MARKER"; then
-      # Teardown can win after this poll checked its directories.
-      watcher_require_home
-      echo "watcher: recovery state could not be consumed safely" >&2
-      exit 1
-    fi
+    watcher_recovery_poll || return 0
+    # An announced episode keeps its existing rows until acknowledgement.
+    # Only a new durable append makes those rows eligible for recovery again.
+    [ "$FM_RECOVERY_MARKER_ACTION" != wait ] || return 0
     [ "$FM_RECOVERY_MARKER_ACTION" = recover ] || main_has_eligible_queued_row || return 0
   fi
+  if main_has_eligible_queued_row; then
+    fm_wake_clock_observe "$FM_WAKE_CLOCK_OBSERVATIONS" || true
+    watcher_stage_results || exit 1
+    wake "check: rearm-resurface"
+    return 0
+  fi
+  fm_wake_clock_observe "$FM_WAKE_CLOCK_OBSERVATIONS" || true
+  [ "$priority" != priority ] || return 0
   procevent_surface_queued
-  if recovery_needs_main; then
+  recovery_needs_main || rc=$?
+  if [ "$rc" -eq 75 ]; then
+    WATCHER_RECOVERY_PENDING=1
+    return 0
+  fi
+  if [ "$rc" -eq 0 ]; then
+    watcher_stage_results || exit 1
     wake "check: rearm-resurface"
   fi
   if [ "$WATCHER_RECOVERY_PENDING" -eq 1 ] && [ -n "$(scan_open_decisions_incremental "$STATE")" ]; then
@@ -4586,35 +7760,27 @@ resurface_after_downtime() {
     wake "check: rearm-resurface"
   fi
   watch_info_record recovery "watcher rearmed; no immediate queued event delivered"
-  WATCHER_RECOVERY_PENDING=0
+  WATCHER_RECOVERY_PENDING=0 FM_RECOVERY_MARKER_UNREADABLE=0
 }
 
 process_signals() {
-  # On the first changed signal, linger one grace period and re-scan before
-  # classifying: a crewmate's final status write and the same turn's turn-end
-  # hook land seconds apart, and reporting them as separate actionable wakes
-  # costs a full firstmate turn each. The re-scan also picks up a newer
-  # signature for an already-pending file (last write wins below).
-  pending=$(scan_signals "${1:-}")
-  if [ -n "$pending" ]; then
-    signal_grace_wait "$pending"
-    pending=$(printf '%s\n%s' "$pending" "$(scan_signals "${1:-}")")
-    # The final coalesced signal set is the watcher-carried status-change
-    # trigger for this home's published summary. Start it before either
-    # surfacing or absorbing the signal, but never wait on it: see
-    # home_summary_refresh_detached for why publication stays off the beacon's
-    # path. Publication failure stays side-band.
-    home_summary_refresh_detached
+  local pending_signals rc
+  # Give a final status and its trailing turn-end one grace period to
+  # coalesce. Later writes join this batch without pushing its deadline out.
+  pending_signals=$(scan_signals)
+  signal_grace_pending "$pending_signals" SIGNAL_GRACE_DUE_AT && return 0
+  if [ -n "$pending_signals" ]; then
+    home_summary_changed
     files=""
-    while IFS=$(printf '\t') read -r sf sig f; do
+    while IFS=$'\t' read -r sf sig f; do
       [ -n "$sf" ] || continue
       case " $files " in *" $f "*) ;; *) files="$files $f" ;; esac
     done <<EOF
-$pending
+$pending_signals
 EOF
     reason="signal:$files"
-    # Classified status requests/results and undeclared messages enter the
-    # action queue. Routine progress and other turn ends remain informational.
+    # Classified status requests/results enter the action queue.
+    # Routine progress remains informational.
     FM_SIGNAL_SURFACE_ENDPOINTS=''
     FM_SIGNAL_NEEDS_DECISION_FILES=''
     # shellcheck disable=SC2086  # $files is a space-separated status-path list (ids carry no spaces)
@@ -4632,70 +7798,61 @@ EOF
     # bin/fm-supervise-daemon.sh).
     # shellcheck disable=SC2086  # same space-separated status-path list
     if [ "$signal_actionable" -eq 0 ]; then
+      # A busy publisher must not delay other work in this round. Advance
+      # only signatures whose publication was processed before contention.
+      fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || return 0
+      rc=0
       queued_signal_files=''
-      message_reason=''
-      while IFS=$(printf '\t') read -r sf sig f; do
+      while IFS=$'\t' read -r sf sig f; do
         [ -n "$sf" ] || continue
         case " $FM_SIGNAL_ACTIONABLE_FILES " in
           *" $f "*) ;;
           *) watch_info_record signal "$f"; continue ;;
         esac
         case " $queued_signal_files " in *" $f "*) continue ;; esac
-        queued_signal_files="$queued_signal_files $f"
         file_reason="$reason"
-        case "$f" in
-          *.turn-ended)
-            excerpt=$(worker_undeclared_message "$f") || continue
-            excerpt=$(printf '%s\n' "$excerpt" | python3 "$SCRIPT_DIR/fm-redact-log.py") || continue
-            task=${f##*/}; task=${task%.turn-ended}
-            file_reason="check: worker $task stopped without declared status; last message: $excerpt"
-            progress_pending=$(cat "$STATE/.progress-reconciliation" 2>/dev/null || true)
-            [ -z "$progress_pending" ] || file_reason="$file_reason; progress reconciliation: $progress_pending"
-            watch_event_append check "worker-message:$task" "$file_reason" || exit 1
-            message_reason='check: worker completed a message without declared status; inspect the queued message'
-            continue ;;
-        esac
         progress_pending=$(cat "$STATE/.progress-reconciliation" 2>/dev/null || true)
         case " $FM_SIGNAL_NEEDS_DECISION_FILES " in *" $f "*) file_reason="needs-decision:$files" ;; esac
         case " $FM_SIGNAL_ERROR_FILES " in *" $f "*) file_reason="needs-decision: status-error: $f" ;; esac
         [ -z "$progress_pending" ] || file_reason="$file_reason; progress reconciliation: $progress_pending"
-        watch_event_append signal "$(basename "$f")" "$file_reason" || exit 1
+        if watch_queued_event_actionable signal "${f##*/}" "$file_reason"; then
+          fm_wake_append_locked signal "${f##*/}" "$file_reason" try || rc=$?
+          [ "$rc" -ne 75 ] || break
+          if [ "$rc" -ne 0 ]; then
+            fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+            exit 1
+          fi
+        fi
+        queued_signal_files="$queued_signal_files $f"
       done <<EOF
-$pending
+$pending_signals
 EOF
+      fm_lock_release "$FM_WAKE_QUEUE_LOCK" || exit 1
+      if [ "$rc" -eq 75 ] && [ -z "$queued_signal_files" ]; then return 0; fi
       # The wake signature advances for every file in this batch, including one
       # whose span could not be classified: it has now been reported, and this is
       # what bounds an unreadable log to one report per distinct file state. Only
       # a SUCCESSFULLY classified log commits a classification position below, so
       # an unreadable log's content is still classified once it becomes readable.
-      while IFS=$(printf '\t') read -r sf sig f; do
+      while IFS=$'\t' read -r sf sig f; do
         [ -n "$sf" ] || continue
-        case "$f" in
-          *.status)
-            fm_wake_status_reported_commit "$STATE" "$f" "$sig" || true
-            mark_surface_reported "$f" "$sig" || true
-            ;;
-          *) printf '%s' "$sig" > "$sf" ;;
-        esac
+        case "$rc: $queued_signal_files " in 75:*" $f "*) ;; 75:*) continue ;; esac
+        fm_wake_status_reported_commit "$STATE" "$f" "$sig" || true
+        mark_surface_reported "$f" "$sig" || true
       done <<EOF
-$pending
+$pending_signals
 EOF
-      while IFS=$(printf '\t') read -r f surface_end surface_ident; do
+      while IFS=$'\t' read -r f surface_end surface_ident; do
         [ -n "$f" ] || continue
+        case "$rc: $queued_signal_files " in 75:*" $f "*) ;; 75:*) continue ;; esac
         fm_wake_status_seen_commit "$STATE" "$f" "$surface_end" "$surface_ident" || true
       done <<EOF
 $FM_SIGNAL_SURFACE_ENDPOINTS
 EOF
-      wake "${message_reason:-$reason}"
+      wake "$reason"
     else
-      while IFS=$(printf '\t') read -r sf sig f; do
-        [ -n "$sf" ] || continue
-        case "$f" in *.status) ;; *) printf '%s' "$sig" > "$sf" ;; esac
-      done <<EOF
-$pending
-EOF
       signal_commit_error=0
-      while IFS=$(printf '\t') read -r f surface_end surface_ident; do
+      while IFS=$'\t' read -r f surface_end surface_ident; do
         [ -n "$f" ] || continue
         fm_wake_status_seen_commit "$STATE" "$f" "$surface_end" "$surface_ident" \
           || signal_commit_error=1
@@ -4703,11 +7860,14 @@ EOF
 $FM_SIGNAL_SURFACE_ENDPOINTS
 EOF
       if [ "$signal_commit_error" -ne 0 ]; then
-        while IFS=$(printf '\t') read -r sf sig f; do
+        while IFS=$'\t' read -r sf sig f; do
           [ -n "$sf" ] || continue
-          watch_event_append check status-bookkeeping "check: status bookkeeping failed: $f" || exit 1
+          rc=0
+          watch_event_append_try check status-bookkeeping "check: status bookkeeping failed: $f" || rc=$?
+          [ "$rc" -ne 75 ] || return 0
+          [ "$rc" -eq 0 ] || exit 1
         done <<EOF
-$pending
+$pending_signals
 EOF
         wake "check: status bookkeeping failed"
       fi
@@ -4717,409 +7877,51 @@ EOF
 
 }
 
-while :; do
-  watcher_require_home
-
-  # Self-eviction: if the singleton lock no longer names this process, a second
-  # watcher has taken over (e.g. a transient duplicate from a racy arm). Stand
-  # down so the rightful singleton continues alone. The EXIT trap's release
-  # no-ops because the lock pid is not ours, so the survivor's lock is untouched.
-  # This makes any duplicate self-resolve within one poll instead of persisting
-  # and doubling every wake.
-  if [ "$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)" != "$WATCHER_PID" ]; then
-    exit 0
-  fi
-
-  # Liveness beacon for fm-guard.sh: a fresh mtime here means a watcher is
-  # alive. Supervision scripts warn when this goes stale with tasks in flight.
-  touch "$STATE/.last-watcher-beat"
-  FM_HEARTBEAT_ACTIONABLE=0
-
-  # Check every declared wait at the same point. Later actionable wakes can
-  # end this cycle before pane triage, so active workers must not wait for it.
-  PAUSE_HOLD_SCAN=; PAUSE_HOLD_IDS=
-  for meta in "$STATE"/*.meta "$STATE"/*.parked; do
-    [ -f "$meta" ] || continue
-    task=${meta##*/}
-    case "$task" in
-      *.parked) task=${task%.parked}; [ ! -f "$STATE/$task.meta" ] || continue ;;
-      *) task=${task%.meta} ;;
-    esac
-    task_lifecycle_busy "$task" && continue
-    if [ -f "$STATE/$task.parked" ]; then
-      w=$(fm_meta_get "$STATE/$task.parked" window)
-    else
-      w=$(fm_backend_target_of_meta "$meta")
-    fi
-    paused_until_resume "$w" "$task" "$(status_declared_wait_line "$STATE/$task.status")"
-  done
-
-  # Status publishers have already committed their span after queueing it, and
-  # a queued check row is already classified. Surface those rows before the
-  # poll's scanners, which can take minutes under load.
-  if [ -s "$FM_WAKE_QUEUE" ] && awk -F '\t' '
-      ($3 == "signal" && $4 ~ /\.status$/) || $3 == "check" { found=1; exit }
-      END { exit !found }' "$FM_WAKE_QUEUE"; then
-    home_summary_refresh_detached
-    resurface_after_downtime
-  fi
-  worker_wait_signal_tick
-  # Inspect turn-end markers before unrelated scanners can delay their wake.
-  process_signals turns
-  # The existing poll loop also owns the bounded inactive-outcome cadence.
-  # This is mechanical and silent unless a durable terminal-outcome obligation
-  # was created, so quiet cycles never wake firstmate or consume model tokens.
-  inactive_out=
-  if inactive_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
-    "$SCRIPT_DIR/fm-inactive-reconcile.sh" scan 2>/dev/null); then
-    if [ -n "$inactive_out" ]; then
-      wake "check: inactive-outcome"
-    fi
-  else
-    triage_log "inactive-outcome reconciliation unavailable"
-  fi
-
-  worker_completion_tick
-
-  cleanup_tick || exit 1
-
-  # Worker Stop publishes the safe point; lifecycle control must run outside
-  # the retiring worker's process scope (which reaps all of its descendants).
-  python3 "$SCRIPT_DIR/fm-task-job.py" --dispatch "$STATE"
-  python3 "$SCRIPT_DIR/fm-worker-relay.py" --dispatch "$FM_HOME" "$STATE"
-  for relay_result in "$STATE"/*.relay-result; do
-    [ -f "$relay_result" ] || continue
-    relay_message=$(cat "$relay_result")
-    if status_is_captain_relevant "$relay_message"; then
-      reason="check: $relay_message"
-      watch_event_append check "$relay_result" "$reason" || exit 1
-      rm -f -- "$relay_result"
-      wake "$reason"
-    fi
-    watch_info_record relay "$relay_message"
-    rm -f -- "$relay_result"
-  done
-
-  login_expiry_tick
-
-  # A delivery check is due independently of capacity to start another worker.
-  # Reuse the budget sampler and let its actionable result go first at return.
-  if [ "${FM_BUDGETS:-1}" != 0 ] \
-    && [ "$(age_of "$STATE/.budgets-tick")" -ge "${FM_DIAG_SAMPLE_SECS:-300}" ]; then
-    touch "$STATE/.budgets-tick" 2>/dev/null || true
-    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
-      python3 "$SCRIPT_DIR/fm-budgets.py" check </dev/null >/dev/null 2>&1 &
-  fi
-  operational_alarm="$STATE/budget-operational-progress.budget-alarm"
-  if [ -f "$operational_alarm" ]; then
-    reason=$(cat "$operational_alarm" 2>/dev/null) || reason=
-    if [ -n "$reason" ]; then
-      if ! awk -F '\t' '$4 == "budget:operational-progress" { found=1 } END { exit !found }' "$FM_WAKE_QUEUE" 2>/dev/null; then
-        watch_event_append check budget:operational-progress "$reason" || exit 1
-      fi
-      rm -f -- "$operational_alarm"
-      wake "$reason"
-    fi
-  fi
-  ready_obligations_tick || exit 1
-
-  # Opt-in fleet activity ledger (docs/fleet-ledger.md): pick up newly appended
-  # status lines before this cycle can exit on a wake. Off costs one file test.
-  [ ! -e "$CONFIG/fleet-ledger" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" capture || true
-  # Opt-in Herdr project groups (docs/herdr-backend.md "Project groups"):
-  # display-only tags and agents view, never a wake. Off costs one file test.
-  [ ! -e "$CONFIG/herdr-project-groups" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-herdr-groups.sh" sync || true
-
-  if [ "$(age_of "$STATE/home-summary.json")" -ge "$HOME_SUMMARY_INTERVAL" ]; then
-    home_summary_refresh_detached
-  fi
-  # Daily reminder of what waits for the captain (bin/fm-captain-notice.py):
-  # once per local day from FM_CAPTAIN_REMINDER_HOUR, only with a notification
-  # command configured. The day is recorded before the detached run starts.
-  if [ -f "${FM_NOTIFICATION_COMMAND_FILE:-$CONFIG/notification-command.json}" ] \
-    && [ "$(cat "$STATE/.captain-reminder-day" 2>/dev/null)" != "$(date +%Y-%m-%d)" ] \
-    && [ "$((10#$(date +%H)))" -ge "${FM_CAPTAIN_REMINDER_HOUR:-9}" ]; then
-    date +%Y-%m-%d > "$STATE/.captain-reminder-day" 2>/dev/null || true
-    python3 "$SCRIPT_DIR/fm-captain-notice.py" --home "$FM_HOME" --kind reminder </dev/null >/dev/null 2>&1 &
-  fi
-  # Opt-in lane capacity facts: off costs one file test.
-  if [ -e "$CONFIG/lane-capacity" ] && [ "$(age_of "$STATE/lane-capacity.json")" -ge 30 ]; then
-    lane_capacity_publish_detached
-  fi
-
-  # Diagnostic log (bin/fm-diag.sh): each worker's processes and unreaped
-  # zombies, sampled in the background on a fixed cadence.
-  if [ "${FM_DIAGNOSTICS:-1}" != 0 ] \
-    && [ "$(age_of "$STATE/.diag-worker-sample")" -ge "${FM_DIAG_SAMPLE_SECS:-300}" ]; then
-    touch "$STATE/.diag-worker-sample" 2>/dev/null || true
-    python3 "$SCRIPT_DIR/fm-worker-processes.py" sample "$STATE" </dev/null >/dev/null 2>&1 &
-  fi
-
-  for budget_alarm in "$STATE"/*.budget-alarm; do
-    [ -f "$budget_alarm" ] || continue
-    [ "$budget_alarm" != "$operational_alarm" ] || continue
-    reason=$(cat "$budget_alarm")
-    budget_key=${budget_alarm##*/budget-}
-    watch_event_append check "budget:${budget_key%.budget-alarm}" "$reason" || exit 1
-    rm -f -- "$budget_alarm"
-    wake "$reason"
-  done
-
-  # Bearings publishes reconcile asks as local one-shot request files and
-  # returns before any mate delivery. Supervision owns their later delivery;
-  # a skipped or failed request remains durable for another poll.
-  if reconcile_requests_pending; then
-    reconcile_requests_detached
-  fi
-
-  # Parent-owned secondmate pending-reply reconciliation: resolve correlated
-  # parent reports, observe backend busy/idle turn completion, send one recovery
-  # repost after grace, and escalate once if the recovery turn is also missed.
-  # No conversation scraping; unresolved records are never silently expired.
-  fm_pending_reply_tick "$STATE" || true
-
-  # Endpoint liveness runs before queue observation: a positively dead or
-  # missing secondmate endpoint is relaunched here on a bounded cadence, which
-  # is also what unsticks that mate's foreign wake queue. The tick's single
-  # wake exits the cycle like every other wake, so its marker is stamped before
-  # any relaunch and the restarted watcher will not re-probe early.
-  secondmate_liveness_tick || {
-    echo "watcher: secondmate liveness check failed" >&2
-    exit 1
-  }
-
-  # A live secondmate endpoint does not prove that its own wake loop is alive.
-  # Observe the foreign queue before the rest of this cycle so an aged row wakes
-  # the parent without consuming or rewriting the receiving home's record.
-  secondmate_wake_stall_tick || {
-    echo "watcher: secondmate wake-loop observation failed" >&2
-    exit 1
-  }
-
-  # Publication without registration is invisible to the generic runner.
-  # Discover only this home's boards, including those whose worker has gone,
-  # restore missing registrations and wake for missing coverage without acknowledging feedback.
-  if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-lavish-watch.sh" scan >/dev/null 2>&1; then
-    if [ "$(age_of "$STATE/.lavish-watch-error")" -ge 300 ]; then
-      if watch_event_append check "procevent:lavish-watch:unattended:unavailable-$(date +%s)-$RANDOM" \
-        "check: unattended Lavish board coverage unavailable; run bin/fm-lavish-watch.sh scan to inspect the failure"; then
-        touch "$STATE/.lavish-watch-error"
-      fi
-    fi
-  else
-    rm -f -- "$STATE/.lavish-watch-error"
-  fi
-  # Process-to-event liveness repair. This never discovers a result by polling:
-  # each registered source has its own child blocking on that source, and this
-  # only republishes results already captured durably and restarts a source
-  # whose owner is gone. It is a no-op with nothing registered.
-  if [ -d "$STATE/procevent" ]; then
-    # A reconcile that times out under load is recoverable and the next cycle
-    # retries it, so only the third consecutive failure wakes firstmate, once;
-    # any success clears the count.
-    if ! FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-procevent.sh" reconcile >/dev/null 2>&1; then
-      reconcile_failures=$(cat "$STATE/.procevent-reconcile-failures" 2>/dev/null)
-      case "$reconcile_failures" in ''|*[!0-9]*) reconcile_failures=0 ;; esac
-      reconcile_failures=$((reconcile_failures + 1))
-      printf '%s\n' "$reconcile_failures" > "$STATE/.procevent-reconcile-failures" 2>/dev/null || true
-      if [ "$reconcile_failures" -eq 3 ]; then
-        watch_event_append check "procevent:reconcile:unattended:failed-$(date +%s)-$$" \
-          "check: process-event coverage unavailable: reconciliation failed or exceeded its deadline on 3 consecutive cycles; the next cycle retries. Run bin/fm-procevent.sh reconcile to inspect the failure." || true
-      fi
-    else
-      rm -f -- "$STATE/.procevent-reconcile-failures"
-    fi
-  fi
-  # Then deliver any queued-but-unsurfaced result, including one a runner
-  # published while this watcher was between cycles.
-  procevent_surface_queued
-
-  # Slow per-task checks (firstmate writes these, e.g. a merged-PR poll).
-  # Time-based via .last-check mtime so the cadence survives watcher restarts.
-  # Evaluated BEFORE the signal scan: wake() exits the cycle, so a check placed
-  # after the signal scan would be starved whenever a chatty sibling crewmate
-  # keeps producing signals - the slow poll (e.g. merge detection) would then
-  # never run until the fleet went quiet. Checks are due only every
-  # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
-  if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
-    # Usage is eventual reporting. An expensive transcript read must not hold
-    # the beacon or delay classification of worker signals.
-    for usage_meta in "$STATE"/*.meta; do
-      [ -f "$usage_meta" ] || continue
-      fm_run_timed 120 "$WATCH_PATH" --refresh-usage </dev/null >/dev/null 2>&1 &
-      break
-    done
-    # Progress obligations use the slow mechanical cadence and are carried with
-    # the next captain-relevant status wake, without creating a separate turn.
-    progress_obligations=$(FM_HOME="$FM_HOME" FM_SIGNAL_GRACE="$SIGNAL_GRACE" \
-      "$SCRIPT_DIR/fm-tasks-axi.sh" progress-check 2>/dev/null) || progress_obligations=
-    if [ "$progress_obligations" != "$(cat "$STATE/.progress-reconciliation" 2>/dev/null || true)" ]; then
-      printf '%s' "$progress_obligations" > "$STATE/.progress-reconciliation" || exit 1
-    fi
-    rejected_checks=
-    contribution_check_output=
-    for c in "$STATE"/*.check.sh; do
-      [ -e "$c" ] || continue
-      is_pr_poll=0
-      if [ "$(basename "$c")" = x-watch.check.sh ]; then
-        if fmx_poll_shim_valid "$c" "$FM_HOME" "$FM_ROOT" \
-          && [ -f "$FM_ROOT/bin/fm-x-poll.sh" ] && [ ! -L "$FM_ROOT/bin/fm-x-poll.sh" ]; then
-          FM_HOME="$FM_HOME" run_check_capture "$FM_ROOT/bin/fm-x-poll.sh" || exit 1
-          out=$FM_CHECK_RESULT
-        else
-          rejected_checks="$rejected_checks $c"
-          continue
-        fi
-      else
-        id=$(basename "$c" .check.sh)
-        if fm_pr_poll_snapshot_capture "$STATE" "$id" "$SCRIPT_DIR/fm-pr-poll.sh" \
-          || { rerecord_device_shifted_pr_poll "$id" \
-            && fm_pr_poll_snapshot_capture "$STATE" "$id" "$SCRIPT_DIR/fm-pr-poll.sh"; }; then
-          is_pr_poll=1
-          provider=$FM_PR_POLL_SNAPSHOT_PROVIDER
-          url=$FM_PR_POLL_SNAPSHOT_URL
-          host=$FM_PR_POLL_SNAPSHOT_HOST
-          path=$FM_PR_POLL_SNAPSHOT_PATH
-          number=$FM_PR_POLL_SNAPSHOT_NUMBER
-          PR_POLL_CONTROL_LOCK="$STATE/.control-$id.lock"
-          fm_lock_acquire_wait "$PR_POLL_CONTROL_LOCK" || exit 1
-          if ! fm_pr_poll_snapshot_matches "$STATE" "$id" "$SCRIPT_DIR/fm-pr-poll.sh"; then
-            pr_poll_control_release || exit 1
-            triage_log "PR poll for $id changed before its validated check; skipping the stale snapshot"
-            continue
-          fi
-          run_check_capture "$SCRIPT_DIR/fm-pr-poll.sh" --validated \
-            "$provider" "$url" "$host" "$path" "$number" || exit 1
-          out=$FM_CHECK_RESULT
-        elif fm_custom_check_snapshot_prepare "$STATE" "$id"; then
-          custom_snapshot=$FM_CUSTOM_CHECK_SNAPSHOT
-          run_check_capture "$custom_snapshot" || exit 1
-          out=$FM_CHECK_RESULT
-          fm_custom_check_snapshot_cleanup
-        else
-          fm_custom_check_snapshot_cleanup
-          rejected_checks="$rejected_checks $c"
-          continue
-        fi
-      fi
-      if [ -n "$out" ]; then
-        if [ "$(basename "$c")" = contributions.check.sh ]; then
-          contribution_check_output=
-          contribution_check_diagnostics=
-          while IFS= read -r contribution_check_line; do
-            case "$contribution_check_line" in
-              'contribution-wake: check: contributions '*)
-                contribution_check_output="${contribution_check_output}${contribution_check_line#contribution-wake: }"$'\n'
-                ;;
-              *) contribution_check_diagnostics="${contribution_check_diagnostics}${contribution_check_line}"$'\n' ;;
-            esac
-          done <<EOF
-$out
-EOF
-          if [ -n "$contribution_check_diagnostics" ]; then
-            out=${contribution_check_diagnostics%$'\n'}
-          elif [ -n "$contribution_check_output" ]; then
-            continue
-          fi
-        fi
-        reason="check: $c: $out"
-        if [ "$is_pr_poll" -eq 1 ] && [ "$out" = merged ]; then
-          if [ "$(fm_meta_get "$STATE/$id.meta" kind)" = secondmate ]; then
-            # A merge poll armed on a secondmate is residue: the mate is a
-            # persistent worker, never landed work, and the merge it detected
-            # belongs to a task in the mate's own home. Retire the poll with no
-            # outcome and no wake; bin/fm-pr-check.sh refuses to arm another.
-            retire_merged_pr_poll "$id"
-            pr_poll_control_release || exit 1
-            touch "$STATE/.last-check"
-            triage_log "retired a merge poll armed on secondmate $id without reporting an outcome"
-            continue
-          fi
-          if ! fm_merge_authority_read "$STATE" "$id" \
-              "$provider" "$host" "$path" "$number"; then
-            triage_log "no matching persisted merge authority for $id; recording an external merge outcome"
-          fi
-          merge_authority=$FM_MERGE_AUTHORITY
-          merge_authority_record_identity=$FM_MERGE_AUTHORITY_RECORD_IDENTITY
-          merge_outcome_rc=0
-          fm_merge_outcome_report "$FM_HOME" "$STATE" "$id" "$url" poll \
-            "$merge_authority" || merge_outcome_rc=$?
-          if [ "$merge_outcome_rc" -ne 0 ]; then
-            triage_log "merge outcome for $id could not be recorded (rc=$merge_outcome_rc)"
-            exit 1
-          fi
-          if [ -n "$merge_authority_record_identity" ] \
-            && ! fm_merge_authority_remove_if_matches "$STATE" "$id" \
-              "$provider" "$host" "$path" "$number" "$merge_authority" \
-              "$merge_authority_record_identity"; then
-            triage_log "published merge outcome for $id but could not retire its authority record"
-            exit 1
-          fi
-          retire_merged_pr_poll "$id"
-          pr_poll_control_release || exit 1
-          touch "$STATE/.last-check"
-          if [ "$FM_MERGE_OUTCOME_ALREADY_RECORDED" = true ]; then
-            triage_log "absorbed duplicate merged PR poll result for $id"
-            continue
-          fi
-          wake "$reason"
-        fi
-        pr_poll_control_release || exit 1
-        watch_event_append check "$c" "$reason" || exit 1
-        touch "$STATE/.last-check"
-        wake "$reason"
-      fi
-      pr_poll_control_release || exit 1
-    done
-    if [ -n "$rejected_checks" ]; then
-      reason="check: rejected unauthenticated state checks:$rejected_checks"
-      watch_event_append check unauthenticated-state-checks "$reason" || exit 1
-      touch "$STATE/.last-check"
-      wake "$reason"
-    fi
-    touch "$STATE/.last-check"
-    if [ -n "$contribution_check_output" ]; then
-      wake "$contribution_check_output"
-    fi
-  fi
-
-  process_signals
-
-  # Pending results and status events carry their own durable wake. Fall back
-  # to the generic downtime reason only after those owners have classified them.
-  resurface_after_downtime
-
+pane_observation_pass() {
+  local pane_index pane_meta current_meta pane_backend current_gen observed_gen=''
+  # Stamped at the start: a pass a wake ends still counts, and the next one
+  # absorbs what this one reported and reaches the panes after it.
+  touch "$STATE/.pane-observed"
   # Layer 1 backbone: pane staleness. Two consecutive identical hashes with no busy
   # signature means the crewmate finished, is waiting, or is wedged. Each distinct
   # stale hash is surfaced, absorbed, or timed toward escalation once (.stale-*
   # remembers the hash already classified, or the declaration a busy pane's
   # crossed turn bound already handed to the away-mode daemon).
+  fm_backend_meta_window_index "$STATE" pane_index
   while IFS= read -r w; do
-    kind=$(window_kind "$w")
-    task=$(window_to_task "$w" "$STATE")
-    [ -n "$task" ] || continue
+    watcher_poll_progress
+    fm_backend_meta_from_index "$pane_index" "$w" pane_meta ||
+      fm_backend_meta_for_window "$w" "$STATE" pane_meta || continue
+    task=${pane_meta##*/}; task=${task%.meta}
+    fm_meta_get "$pane_meta" kind kind
+    kind=${kind:-ship}
+    fm_meta_get "$pane_meta" backend pane_backend
+    pane_backend=${pane_backend:-tmux}
     if task_lifecycle_busy "$task" || [ -f "$STATE/$task.parked" ]; then
       watch_info_record lifecycle "$task: endpoint observation deferred to its current lifecycle owner"
       continue
     fi
-    observed_gen=$(fm_meta_get "$STATE/$task.meta" busy_gen)
+    fm_meta_get "$pane_meta" busy_gen observed_gen
     agent_state=unknown
     if [ "$kind" != secondmate ]; then
-      agent_state=$(fm_backend_agent_state "$(window_backend "$w")" "$w" 2>/dev/null) || agent_state=unknown
+      agent_state=$(fm_backend_agent_state "$pane_backend" "$w" 2>/dev/null) || agent_state=unknown
     fi
     # Do not publish a probe spanning a launch/park/close. Re-read only the
     # endpoint's existing ownership/generation, not unrelated metadata fields.
-    if task_lifecycle_busy "$task" || [ -f "$STATE/$task.parked" ] \
-      || [ "$(window_to_task "$w" "$STATE")" != "$task" ] \
-      || [ "$(fm_meta_get "$STATE/$task.meta" busy_gen)" != "$observed_gen" ]; then
+    if task_lifecycle_busy "$task" || [ -f "$STATE/$task.parked" ] ||
+      ! fm_backend_meta_for_window "$w" "$STATE" current_meta ||
+      [ "$current_meta" != "$pane_meta" ] || {
+        fm_meta_get "$pane_meta" busy_gen current_gen
+        [ "$current_gen" != "$observed_gen" ]
+      }; then
       watch_info_record lifecycle "$task: endpoint changed while being observed"
       continue
     fi
     # Steering-inbox loss detection runs before the secondmate stale
     # exemption below, because a mate's steers land in an inbox too.
     [ -z "$task" ] || inbox_steer_check "$w" "$task"
-    key=$(window_key "$w")
-    last=$(status_declared_wait_line "$STATE/$task.status")
+    window_key "$w" key
+    status_declared_wait_line "$STATE/$task.status" last
     if ! status_is_paused_or_captain_held "$last" && [ -e "$STATE/.paused-$key" ]; then
       clear_pause_tracking "$key"
     fi
@@ -5157,7 +7959,7 @@ EOF
       handle_paused_stale "$w" "$task" "$h"
       continue
     fi
-    watcher_capture "$(window_backend "$w")" "$w" 40 "$(window_label "$w")" || continue
+    watcher_capture "$pane_backend" "$w" 40 "fm-$task" || continue
     tail40=$WATCHER_CAPTURE
     # The matcher is already defined in this shell. It reads the capture this
     # poll already takes, and a miss drops a name the away daemon saved.
@@ -5176,7 +7978,7 @@ EOF
     # harness renders its busy indicator) so busy-looking strings in displayed
     # content cannot suppress stale detection. Read once per window per poll and
     # reused below so a busy verdict is consistent within one cycle.
-    if window_is_busy "$w" "$tail40"; then
+    if window_is_busy "$w" "$tail40" "$task"; then
       busy_now=0
       # Execution starts a new interval even if its display bytes never change.
       rm -f "$sf"
@@ -5203,6 +8005,10 @@ EOF
           printf '%s' "$h" > "$sf"
           wedge_episode_end "$key"
           clear_write_tracking "$key"
+          continue
+        fi
+        if [ "$agent_state" = alive ] && [ -z "$dialog" ] && ! afk_present &&
+          codex_idle_review "$task" "$w"; then
           continue
         fi
         if afk_present; then
@@ -5323,7 +8129,7 @@ EOF
             esac
           else
             task=$(window_to_task "$w" "$STATE")
-            if [ -e "$pf" ] || status_is_paused_or_captain_held "$(status_declared_wait_line "$STATE/$task.status")"; then
+            if [ -e "$pf" ] || status_file_has_declared_wait "$STATE/$task.status"; then
               case "$(pause_state_class "$w" "$task")" in
                 paused)  handle_paused_stale "$w" "$task" "$h" ;;
                 working) clear_pause_state "$key"
@@ -5355,7 +8161,7 @@ EOF
         # is cleared - but not in the same poll the declared-pause cadence just
         # recorded it, or the re-surface throttle it depends on would be erased and
         # the pause would re-surface every poll instead of once per long cadence.
-        if [ "$paused_bound" -ne 0 ] && [ -e "$pf" ] && { [ "$n" -ge 2 ] || ! status_is_paused_or_captain_held "$(status_declared_wait_line "$STATE/$(window_to_task "$w" "$STATE").status")"; }; then
+        if [ "$paused_bound" -ne 0 ] && [ -e "$pf" ] && { [ "$n" -ge 2 ] || ! status_file_has_declared_wait "$STATE/$(window_to_task "$w" "$STATE").status"; }; then
           clear_pause_tracking "$key"
         fi
       fi
@@ -5370,7 +8176,7 @@ EOF
         clear_write_tracking "$key"
       fi
       task=$(window_to_task "$w" "$STATE")
-      if ! afk_present && status_is_paused_or_captain_held "$(status_declared_wait_line "$STATE/$task.status")" && [ "$busy_now" -ne 0 ]; then
+      if ! afk_present && status_file_has_declared_wait "$STATE/$task.status" && [ "$busy_now" -ne 0 ]; then
         case "$(pause_state_class "$w" "$task")" in
           paused) handle_paused_stale "$w" "$task" "$h" ;;
           # Inconclusive, but the declared wait itself still stands, so only the
@@ -5391,7 +8197,629 @@ EOF
       fi
     fi
   done < <(recorded_windows)
+}
 
+# Independent producers keep a recoverable per-home lock through wake-induced
+# turnover. Their existing durable queue and action records remain authoritative.
+watcher_stage_start() {  # <stage> <function> [<args>...]
+  local stage=$1 slot lock stage_pid
+  WATCHER_STAGE_STARTED_NOW=0
+  shift
+  lock="$STATE/.watch-stage-$stage.lock"
+  slot="WATCHER_STAGE_PID_$stage"
+  stage_pid=${!slot:-}
+  if [ -n "$stage_pid" ] && kill -0 "$stage_pid" 2>/dev/null; then return 0; fi
+  pause_operation_running "$lock" && return 0
+  # The child inherits this function's context. These bindings are private to
+  # the launch, so the parent keeps its watcher identity and beacon ownership.
+  local WATCHER_STAGE_OWNER=${WATCHER_STAGE_OWNER:-${WATCHER_PID:-}} WATCHER_STAGE_NAME=$stage
+  local WATCHER_PID='' started
+  (
+    fm_lock_try_acquire "$lock" || exit 0
+    WATCHER_PHASE=$stage
+    WATCHER_PART=''
+    fm_diag_now_ms
+    started=$FM_DIAG_MS
+    trap 'watcher_stage_cleanup "$started"' EXIT
+    "$@"
+  ) </dev/null >/dev/null 2>/dev/null &
+  printf -v "$slot" '%s' "$!"
+  WATCHER_STAGE_STARTED_NOW=1
+}
+
+watcher_stage_owner_current() {
+  local owner
+  { IFS= read -r owner < "$WATCH_LOCK/pid"; } 2>/dev/null && [ "$owner" = "$WATCHER_STAGE_OWNER" ]
+}
+
+watcher_stage_cleanup() {
+  local rc=$? started=$1 elapsed
+  pr_poll_publish_release || rc=1
+  pr_poll_control_release || rc=1
+  fm_active_check_stop || rc=1
+  fm_check_output_cleanup
+  fm_capture_output_cleanup
+  fm_custom_check_snapshot_cleanup
+  if [ "$WATCHER_STAGE_NAME" = checks ]; then
+    rm -f -- "$STATE/.watch-check-publishing" || rc=1
+  fi
+  fm_diag_now_ms
+  elapsed=$((FM_DIAG_MS - started))
+  if [ "$elapsed" -ge 1000 ] || [ "$rc" -ne 0 ]; then
+    fm_diag_emit operation.stage operation=watcher-stage stage="$WATCHER_STAGE_NAME" \
+      run="$WATCHER_STAGE_OWNER" ms="$elapsed" rc="$rc"
+  fi
+  if [ "$rc" -ne 0 ] && watcher_stage_owner_current; then
+    watcher_write_memo "$STATE/.watch-stage-$WATCHER_STAGE_NAME.failed" "$WATCHER_STAGE_OWNER"
+  fi
+  fm_lock_release "$STATE/.watch-stage-$WATCHER_STAGE_NAME.lock"
+}
+
+# This is a delivery hint tied to an existing queue row. Revalidate the
+# row in the foreground before using the producer's specific wake reason.
+watcher_stage_offer() {
+  local reason=$1 key=${2:-} payload row
+  [ -s "$FM_WAKE_QUEUE" ] || return 0
+  payload=$(printf '%s' "${3:-$reason}" | fm_wake_clean_field) || return 1
+  row=$(FM_STAGE_KEY="$key" FM_STAGE_PAYLOAD="$payload" awk -F '\t' '
+    (ENVIRON["FM_STAGE_KEY"] != "" ? ($3 == "check" && $4 == ENVIRON["FM_STAGE_KEY"]) : ($5 == ENVIRON["FM_STAGE_PAYLOAD"])) {
+      row=$1 "-" $2
+    }
+    END { print row }
+  ' "$FM_WAKE_QUEUE") || return 1
+  fm_primary_wake_row_valid "$row" || return 0
+  fm_primary_wake_record "$STATE/.watch-stage-$WATCHER_STAGE_NAME-$row.wake" "$reason" || return 1
+  if main_has_eligible_queued_row exact "$row"; then exit 0; fi
+}
+
+watcher_stage_results() {
+  local file row reason owner
+  for file in "$STATE"/.watch-stage-*.failed; do
+    [ -f "$file" ] || continue
+    IFS= read -r owner < "$file" || owner=''
+    rm -f -- "$file" || return 1
+    if [ "$owner" = "$WATCHER_PID" ]; then
+      echo "watcher: ${file##*/.watch-stage-} producer failed" >&2
+      return 1
+    fi
+  done
+  for file in "$STATE"/.watch-stage-*.wake; do
+    [ -f "$file" ] || continue
+    row=${file%.wake}
+    row=${row#"$STATE/.watch-stage-"}
+    if [[ "$row" = checks-* ]] && [ -s "$STATE/.watch-check-publishing" ] &&
+      pause_operation_running "$STATE/.watch-stage-checks.lock"; then
+      continue
+    fi
+    row=${row#*-}
+    reason=$(cat "$file") || reason=''
+    rm -f -- "$file" || return 1
+    if [ -n "$reason" ] && main_has_eligible_queued_row exact "$row"; then
+      wake "$reason"
+    fi
+  done
+}
+
+watcher_obligations() {
+  local -a dependency_remote_waits=()
+  local obligation_batch_reason='' deadline_scan
+  watcher_phase_part task-waits
+  task_waits_tick || exit 1
+  if [ -n "${dependency_remote_waits[0]:-}" ] &&
+    [ "$(age_of "$STATE/.watch-dependency-remote")" -ge 15 ]; then
+    touch "$STATE/.watch-dependency-remote"
+    watcher_stage_start dependencies fm_dependency_remote_tick "${dependency_remote_waits[@]}"
+  fi
+
+  # An unrelated wake can end every poll before the ordinary check sweep.
+  # Reconcile deadlines before that delivery and keep the worker scan's own
+  # checkpoint, so repeated re-arms do not redo an already completed scan.
+  deadline_scan="$STATE/.worker-obligations-scan"
+  [ -f "$deadline_scan" ] || deadline_scan="$STATE/.last-check"
+  if [ "$(age_of "$deadline_scan")" -ge "$CHECK_INTERVAL" ]; then
+    watcher_phase_part obligation-status
+    obligation_status_tick || exit 1
+    touch "$STATE/.worker-obligations-scan"
+  fi
+  watcher_phase_part primary-actions
+  primary_action_tick || exit 1
+  watcher_phase_part ''
+  [ -z "$obligation_batch_reason" ] || wake "$obligation_batch_reason"
+}
+
+watcher_inactive_reconcile() {
+  # The existing poll loop also owns the bounded inactive-outcome cadence.
+  # This is mechanical and silent unless a durable terminal-outcome obligation
+  # was created, so quiet cycles never wake firstmate or consume model tokens.
+  local inactive_out=
+  if inactive_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+    "$SCRIPT_DIR/fm-inactive-reconcile.sh" scan 2>/dev/null); then
+    inactive_out=${inactive_out%%$'\n'*}
+    case "$inactive_out" in
+      'actionable: '*) watcher_stage_offer "check: inactive-outcome" '' "${inactive_out#actionable: }" ;;
+    esac
+  else
+    triage_log "inactive-outcome reconciliation unavailable"
+  fi
+}
+
+watcher_secondmates() {
+  # Parent-owned secondmate pending-reply reconciliation: resolve correlated
+  # parent reports, observe backend busy/idle turn completion, send one recovery
+  # repost after grace, and escalate once if the recovery turn is also missed.
+  # No conversation scraping; unresolved records are never silently expired.
+  fm_pending_reply_tick "$STATE" || true
+
+  # Endpoint liveness runs before queue observation: a positively dead or
+  # missing secondmate endpoint is relaunched here on a bounded cadence, which
+  # is also what unsticks that mate's foreign wake queue. The tick's single
+  # wake exits the cycle like every other wake, so its marker is stamped before
+  # any relaunch and the restarted watcher will not re-probe early.
+  secondmate_liveness_tick || {
+    echo "watcher: secondmate liveness check failed" >&2
+    exit 1
+  }
+
+  # A live secondmate endpoint does not prove that its own wake loop is alive.
+  # Observe the foreign queue before the rest of this cycle so an aged row wakes
+  # the parent without consuming or rewriting the receiving home's record.
+  secondmate_wake_stall_tick || {
+    echo "watcher: secondmate wake-loop observation failed" >&2
+    exit 1
+  }
+}
+
+watcher_process_event_scan() {
+  watcher_events_mark
+  # Publication without registration is invisible to the generic runner.
+  # Discover only this home's boards, including those whose worker has gone,
+  # restore missing registrations and wake for missing coverage without acknowledging feedback.
+  if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-lavish-watch.sh" scan >/dev/null 2>&1; then
+    if [ "$(age_of "$STATE/.lavish-watch-error")" -ge 300 ]; then
+      if watch_event_append check "procevent:lavish-watch:unattended:unavailable-$(date +%s)-$RANDOM" \
+        "check: unattended Lavish board coverage unavailable; run bin/fm-lavish-watch.sh scan to inspect the failure"; then
+        touch "$STATE/.lavish-watch-error"
+      fi
+    fi
+  else
+    rm -f -- "$STATE/.lavish-watch-error"
+  fi
+  # Process-to-event liveness repair. This never discovers a result by polling:
+  # each registered source has its own child blocking on that source, and this
+  # only republishes results already captured durably and restarts a source
+  # whose owner is gone. It is a no-op with nothing registered.
+  if [ -d "$STATE/procevent" ]; then
+    # A reconcile that times out under load is recoverable and the next cycle
+    # retries it, so only the third consecutive failure wakes firstmate, once;
+    # any success clears the count.
+    if ! FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-procevent.sh" reconcile >/dev/null 2>&1; then
+      reconcile_failures=$(cat "$STATE/.procevent-reconcile-failures" 2>/dev/null)
+      case "$reconcile_failures" in ''|*[!0-9]*) reconcile_failures=0 ;; esac
+      reconcile_failures=$((reconcile_failures + 1))
+      printf '%s\n' "$reconcile_failures" > "$STATE/.procevent-reconcile-failures" 2>/dev/null || true
+      if [ "$reconcile_failures" -eq 3 ]; then
+        watch_event_append check "procevent:reconcile:unattended:failed-$(date +%s)-$$" \
+          "check: process-event coverage unavailable: reconciliation failed or exceeded its deadline on 3 consecutive cycles; the next cycle retries. Run bin/fm-procevent.sh reconcile to inspect the failure." || true
+      fi
+    else
+      rm -f -- "$STATE/.procevent-reconcile-failures"
+    fi
+  fi
+}
+
+watcher_checks() {
+  # Finish identity-bound merge retirements before their fixed paths can run.
+  if ! fm_pr_poll_retirement_recover_all "$STATE" "$SCRIPT_DIR/fm-pr-poll.sh"; then
+    local reason="check: rejected unauthenticated PR poll retirement receipts:$FM_PR_POLL_RETIREMENT_REJECTED"
+    fm_primary_wake_record "$STATE/.watch-check-publishing" pr-poll-retirement || return 1
+    watch_event_append check pr-poll-retirement "$reason" || return 1
+    touch "$STATE/.last-check"
+    wake "$reason"
+    return 0
+  fi
+  if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
+    # Usage is eventual reporting. An expensive transcript read must not hold
+    # the beacon or delay classification of worker signals.
+    for usage_meta in "$STATE"/*.meta; do
+      [ -f "$usage_meta" ] || continue
+      fm_run_timed 120 "$WATCH_PATH" --refresh-usage </dev/null >/dev/null 2>&1 &
+      break
+    done
+    # Progress obligations use the slow mechanical cadence and are carried with
+    # the next captain-relevant status wake, without creating a separate turn.
+    local progress_obligations rejected_checks contribution_check_output
+    progress_obligations=$(FM_HOME="$FM_HOME" FM_SIGNAL_GRACE="$SIGNAL_GRACE" \
+      "$SCRIPT_DIR/fm-tasks-axi.sh" progress-check 2>/dev/null) || progress_obligations=
+    if [ "$progress_obligations" != "$(cat "$STATE/.progress-reconciliation" 2>/dev/null || true)" ]; then
+      printf '%s' "$progress_obligations" > "$STATE/.progress-reconciliation" || exit 1
+    fi
+    rejected_checks=
+    contribution_check_output=
+    for c in "$STATE"/*.check.sh; do
+      [ -e "$c" ] || continue
+      # Finish the current check across a wake, then let its successor
+      # take the next one.
+      watcher_stage_owner_current || return 0
+      is_pr_poll=0
+      if [ "$(basename "$c")" = x-watch.check.sh ]; then
+        if fmx_poll_shim_valid "$c" "$FM_HOME" "$FM_ROOT" \
+          && [ -f "$FM_ROOT/bin/fm-x-poll.sh" ] && [ ! -L "$FM_ROOT/bin/fm-x-poll.sh" ]; then
+          FM_HOME="$FM_HOME" run_check_capture "$FM_ROOT/bin/fm-x-poll.sh" || exit 1
+          out=$FM_CHECK_RESULT
+        else
+          rejected_checks="$rejected_checks $c"
+          continue
+        fi
+      else
+        id=$(basename "$c" .check.sh)
+        if fm_pr_poll_snapshot_capture "$STATE" "$id" "$SCRIPT_DIR/fm-pr-poll.sh" \
+          || { rerecord_device_shifted_pr_poll "$id" \
+            && fm_pr_poll_snapshot_capture "$STATE" "$id" "$SCRIPT_DIR/fm-pr-poll.sh"; }; then
+          is_pr_poll=1
+          provider=$FM_PR_POLL_SNAPSHOT_PROVIDER
+          url=$FM_PR_POLL_SNAPSHOT_URL
+          host=$FM_PR_POLL_SNAPSHOT_HOST
+          path=$FM_PR_POLL_SNAPSHOT_PATH
+          number=$FM_PR_POLL_SNAPSHOT_NUMBER
+          PR_POLL_CONTROL_LOCK="$STATE/.control-$id.lock"
+          fm_lock_acquire_wait "$PR_POLL_CONTROL_LOCK" || exit 1
+          if ! fm_pr_poll_snapshot_matches "$STATE" "$id" "$SCRIPT_DIR/fm-pr-poll.sh"; then
+            pr_poll_control_release || exit 1
+            triage_log "PR poll for $id changed before its validated check; skipping the stale snapshot"
+            continue
+          fi
+          run_check_capture "$SCRIPT_DIR/fm-pr-poll.sh" --validated \
+            "$provider" "$url" "$host" "$path" "$number" || exit 1
+          out=$FM_CHECK_RESULT
+        elif fm_custom_check_snapshot_prepare "$STATE" "$id"; then
+          # shellcheck disable=SC2031 # The successful prepare above sets this in the checking shell.
+          custom_snapshot=$FM_CUSTOM_CHECK_SNAPSHOT
+          run_check_capture "$custom_snapshot" || exit 1
+          out=$FM_CHECK_RESULT
+          fm_custom_check_snapshot_cleanup
+        else
+          fm_custom_check_snapshot_cleanup
+          rejected_checks="$rejected_checks $c"
+          continue
+        fi
+      fi
+      if [ -n "$out" ]; then
+        if [ "$(basename "$c")" = contributions.check.sh ]; then
+          contribution_check_output=
+          contribution_check_diagnostics=
+          while IFS= read -r contribution_check_line; do
+            case "$contribution_check_line" in
+              'contribution-wake: check: contributions '*)
+                contribution_check_output="${contribution_check_output}${contribution_check_line#contribution-wake: }"$'\n'
+                ;;
+              *) contribution_check_diagnostics="${contribution_check_diagnostics}${contribution_check_line}"$'\n' ;;
+            esac
+          done <<EOF
+$out
+EOF
+          if [ -n "$contribution_check_diagnostics" ]; then
+            out=${contribution_check_diagnostics%$'\n'}
+          elif [ -n "$contribution_check_output" ]; then
+            continue
+          fi
+        fi
+        reason="check: $c: $out"
+        if [ "$is_pr_poll" -eq 1 ] && [ "$out" = merged ]; then
+          if [ "$(fm_meta_get "$STATE/$id.meta" kind)" = secondmate ]; then
+            # A merge poll armed on a secondmate is residue: the mate is a
+            # persistent worker, never landed work, and the merge it detected
+            # belongs to a task in the mate's own home. Retire the poll with no
+            # outcome and no wake; bin/fm-pr-check.sh refuses to arm another.
+            retire_merged_pr_poll "$id"
+            pr_poll_control_release || exit 1
+            touch "$STATE/.last-check"
+            triage_log "retired a merge poll armed on secondmate $id without reporting an outcome"
+            continue
+          fi
+          if ! fm_merge_authority_read "$STATE" "$id" \
+              "$provider" "$host" "$path" "$number"; then
+            triage_log "no matching persisted merge authority for $id; recording an external merge outcome"
+          fi
+          merge_authority=$FM_MERGE_AUTHORITY
+          merge_authority_record_identity=$FM_MERGE_AUTHORITY_RECORD_IDENTITY
+          merge_outcome_rc=0
+          fm_primary_wake_record "$STATE/.watch-check-publishing" "merged-$id-$url" || exit 1
+          fm_merge_outcome_report "$FM_HOME" "$STATE" "$id" "$url" poll \
+            "$merge_authority" || merge_outcome_rc=$?
+          if [ "$merge_outcome_rc" -ne 0 ]; then
+            triage_log "merge outcome for $id could not be recorded (rc=$merge_outcome_rc)"
+            exit 1
+          fi
+          if [ -n "$merge_authority_record_identity" ] \
+            && ! fm_merge_authority_remove_if_matches "$STATE" "$id" \
+              "$provider" "$host" "$path" "$number" "$merge_authority" \
+              "$merge_authority_record_identity"; then
+            triage_log "published merge outcome for $id but could not retire its authority record"
+            exit 1
+          fi
+          retire_merged_pr_poll "$id"
+          pr_poll_control_release || exit 1
+          touch "$STATE/.last-check"
+          if [ "$FM_MERGE_OUTCOME_ALREADY_RECORDED" = true ]; then
+            rm -f -- "$STATE/.watch-check-publishing" || exit 1
+            triage_log "absorbed duplicate merged PR poll result for $id"
+            continue
+          fi
+          wake "$reason" "merged-$id-$url"
+        fi
+        pr_poll_control_release || exit 1
+        fm_primary_wake_record "$STATE/.watch-check-publishing" "$c" || exit 1
+        watch_event_append check "$c" "$reason" || exit 1
+        touch "$STATE/.last-check"
+        wake "$reason"
+      fi
+      pr_poll_control_release || exit 1
+    done
+    if [ -n "$rejected_checks" ]; then
+      reason="check: rejected unauthenticated state checks:$rejected_checks"
+      fm_primary_wake_record "$STATE/.watch-check-publishing" unauthenticated-state-checks || exit 1
+      watch_event_append check unauthenticated-state-checks "$reason" || exit 1
+      touch "$STATE/.last-check"
+      wake "$reason"
+    fi
+    touch "$STATE/.last-check"
+    if [ -n "$contribution_check_output" ]; then
+      wake "${contribution_check_output%%$'\n'*}"
+    fi
+  fi
+}
+
+watcher_ready_observer() {
+  # Revalidate the backlog in its own stage, even when a notice ends the
+  # foreground poll. The fingerprint can involve an external backlog adapter.
+  [ "$WATCH_BACKLOG_PROBED" = 1 ] || watcher_backlog_probe
+  if watcher_ready_backlog_changed || [ "$(age_of "$STATE/.ready-observed")" -ge 300 ]; then
+    ready_obligations_tick poll
+  fi
+}
+
+watcher_start_producers() {
+  if watcher_ready_backlog_changed; then
+    watcher_stage_start ready ready_obligations_tick
+  fi
+  if watcher_inactive_due; then
+    watcher_stage_start inactive watcher_inactive_reconcile
+  fi
+  if [ "$WATCHER_COMPLETE_POLLS" -eq 0 ] || [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
+    watcher_stage_start checks watcher_checks
+  fi
+  if [ -s "${FM_DATA_OVERRIDE:-$FM_HOME/data}/secondmates.md" ] ||
+    compgen -G "$STATE/*.meta" >/dev/null; then
+    watcher_stage_start secondmates watcher_secondmates
+  fi
+  if [ -r "$STATE/.primary-turn" ]; then
+    watcher_stage_start primary watcher_primary_delivery
+  fi
+  if watcher_events_due; then
+    watcher_stage_start events watcher_process_event_scan
+  fi
+}
+
+watcher_primary_delivery() {
+  fm_primary_active_turn_tick
+  fm_primary_wake_tick
+}
+
+watcher_panes() {
+  local observer
+  pane_observation_pass
+  login_expiry_tick || return 1
+  fm_current_pid observer || return 1
+  fm_primary_wake_record "$STATE/.pane-observed" "$WATCHER_STAGE_OWNER:$observer"
+}
+
+watcher_maintenance() {
+  cleanup_tick || return 1
+  worktree_archive_tick || return 1
+  # Opt-in observers have their own durable inputs and can finish across wakes.
+  ! watcher_fleet_capture_due || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" capture --poll || true
+  [ ! -e "$CONFIG/herdr-project-groups" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-herdr-groups.sh" sync || true
+}
+
+while :; do
+  fm_diag_now_ms
+  poll_started=$FM_DIAG_MS
+  watcher_require_owner
+  touch "$BEAT"
+  # Bootstrap starts control at upgrade. The watcher can recover it even
+  # when all remaining holders predate that upgrade.
+  if [ "${FM_USAGE_PROFILE:-}" != off ] && [ ! -e "$FM_HOME/.fm-lab-home" ] &&
+    [ ! -L "$FM_HOME/.fm-lab-home" ]; then
+    governor_units=${FM_GOVERNOR_DIR:-${FM_TEST_LOCK_DIR:-/tmp}/firstmate-governor-$UID}/units
+    for governor_unit in "$governor_units"/{test,lint,lab,job}-*.json; do
+      [ -f "$governor_unit" ] || continue
+      env FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" \
+        python3 -B "$SCRIPT_DIR/fm-governor-controller.py" ||
+        triage_log "resource governor controller check failed; the next poll will retry"
+      break
+    done
+  fi
+  # A wake can end the poll and cleanup can fail. Give existing task jobs
+  # their ordinary dispatch pass under this owner before either can cut it short.
+  for job_directory in "$STATE"/*.jobs; do
+    [ -d "$job_directory" ] || continue
+    watcher_phase_part task-jobs
+    python3 "$SCRIPT_DIR/fm-task-job.py" --dispatch "$STATE" ||
+      triage_log "task job dispatch failed; the next poll will retry pending jobs"
+    watcher_phase_part ''
+    break
+  done
+  # Worker Stop publishes the safe point; lifecycle control must run outside
+  # the retiring worker's process scope (which reaps all of its descendants).
+  # Placed after the worker signals, it never ran while a queued reminder ended
+  # each cycle at its priority queue: on 10 Dec five ready relays waited up to
+  # 75 minutes, their workers idle and unclosable.
+  watcher_phase_part relay-dispatch
+  python3 "$SCRIPT_DIR/fm-worker-relay.py" --dispatch "$FM_HOME" "$STATE"
+  watcher_phase_part ''
+  # A stream of unrelated wakes can exit before the declared-wait scan.
+  if [ "$SECONDS" -ge "${OWNED_WAIT_NEXT_POLL:-0}" ]; then
+    OWNED_WAIT_NEXT_POLL=$((SECONDS + 30))
+    if [ -d "$STATE/owned-waits" ] ||
+      compgen -G "${FM_TEST_LOCK_DIR:-/tmp}/firstmate-testrun-*.root" >/dev/null ||
+      [ -n "${FM_GOVERNOR_DIR:-}" ] ||
+      compgen -G "${FM_TEST_LOCK_DIR:-/tmp}/firstmate-governor-*/units/*.json" >/dev/null; then
+      owned_wait_pages || triage_log 'owned wait page unavailable'
+    fi
+  fi
+  # A finished worker closes only after its relay result is read, so the
+  # results come before anything that can end the poll, like the dispatch.
+  for relay_result in "$STATE"/*.relay-result; do
+    [ -f "$relay_result" ] || continue
+    relay_message=$(cat "$relay_result")
+    if status_is_captain_relevant "$relay_message"; then
+      reason="check: $relay_message"
+      append_rc=0
+      watch_event_append_try check "$relay_result" "$reason" || append_rc=$?
+      [ "$append_rc" -ne 75 ] || break
+      [ "$append_rc" -eq 0 ] || exit 1
+      rm -f -- "$relay_result"
+      wake "$reason"
+    fi
+    watch_info_record relay "$relay_message"
+    rm -f -- "$relay_result"
+  done
+  FM_HEARTBEAT_ACTIONABLE=0
+  PAUSE_HOLD_SCAN=; PAUSE_HOLD_IDS=
+  # Start overdue independent observers without waiting for their scans. A
+  # steady stream of notices can end each cycle before its ordinary phases.
+  watcher_stage_start obligations watcher_obligations
+  [ -e "$STATE/.ready-observed" ] || touch "$STATE/.ready-observed"
+  watcher_poll_phase worker-completion
+  worker_completion_start
+  PANE_OBSERVED_FIRST=0
+  if [ ! -e "$STATE/.pane-observed" ]; then
+    touch "$STATE/.pane-observed"
+  elif [ "$(age_of "$STATE/.pane-observed")" -ge 300 ]; then
+    PANE_OBSERVED_FIRST=1
+    watcher_stage_start panes watcher_panes
+  fi
+  home_summary_refresh_tick
+  # A delivery check is due independently of capacity to start another worker.
+  # Reuse the budget sampler and let its actionable result go first at return.
+  if [ "${FM_BUDGETS:-1}" != 0 ] \
+    && [ "$(age_of "$STATE/.budgets-tick")" -ge "${FM_DIAG_SAMPLE_SECS:-300}" ]; then
+    touch "$STATE/.budgets-tick" 2>/dev/null || true
+    FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
+      python3 "$SCRIPT_DIR/fm-budgets.py" check </dev/null >/dev/null 2>&1 &
+  fi
+  if [ -s "$FM_WAKE_QUEUE" ]; then
+    watcher_ready_after_check || triage_log "ready work could not be checked between queue reminders"
+    watcher_stage_start ready watcher_ready_observer
+    resurface_after_downtime priority
+  fi
+  watcher_backlog_probe
+  watcher_start_producers
+  watcher_poll_phase declared-waits
+  collect_pause_wakes || exit 1
+
+  watcher_poll_phase worker-signals
+  # The phase holds several scanners; time each so a slow one is named.
+  watcher_phase_part test-run-progress
+  test_run_stall_tick || triage_log "test run progress probe unavailable"
+  watcher_phase_part priority-queue
+  watcher_surface_priority_queue status
+  watcher_stage_results || exit 1
+  watcher_surface_priority_queue
+  watcher_stage_start ready ready_obligations_tick
+  watcher_phase_part wait-signals
+  worker_wait_signal_tick
+  codex_turn_backstop_tick
+  # Inspect turn-end markers before unrelated scanners can delay their wake.
+  watcher_phase_part turn-ends
+  process_worker_turn_ends
+  watcher_phase_part ''
+
+  watcher_phase_part cleanup
+  if watcher_fleet_capture_due || [ -e "$CONFIG/herdr-project-groups" ] ||
+    [ "$(age_of "$STATE/.cleanup-probed")" -ge 60 ]; then
+    watcher_stage_start maintenance watcher_maintenance
+  fi
+
+  operational_alarm="$STATE/budget-operational-progress.budget-alarm"
+  if [ -f "$operational_alarm" ]; then
+    reason=$(cat "$operational_alarm" 2>/dev/null) || reason=
+    if [ -n "$reason" ] && ! fm_wake_pause_held check budget:operational-progress "$reason"; then
+      append_rc=0
+      if ! awk -F '\t' '$4 == "budget:operational-progress" { found=1 } END { exit !found }' "$FM_WAKE_QUEUE" 2>/dev/null; then
+        append_rc=0
+        watch_event_append_try check budget:operational-progress "$reason" || append_rc=$?
+      fi
+      case "$append_rc" in
+        0) rm -f -- "$operational_alarm"; wake "$reason" ;;
+        75) ;;
+        *) exit 1 ;;
+      esac
+    fi
+  fi
+  watcher_phase_part ''
+  watcher_poll_phase fleet-observation
+  # Daily reminder of what waits for the captain (bin/fm-captain-notice.py):
+  # once per local day from FM_CAPTAIN_REMINDER_HOUR, only with a notification
+  # command configured. The day is recorded before the detached run starts.
+  if [ -f "${FM_NOTIFICATION_COMMAND_FILE:-$CONFIG/notification-command.json}" ] \
+    && [ "$(cat "$STATE/.captain-reminder-day" 2>/dev/null)" != "$(date +%Y-%m-%d)" ] \
+    && [ "$((10#$(date +%H)))" -ge "${FM_CAPTAIN_REMINDER_HOUR:-9}" ]; then
+    date +%Y-%m-%d > "$STATE/.captain-reminder-day" 2>/dev/null || true
+    python3 "$SCRIPT_DIR/fm-captain-notice.py" --home "$FM_HOME" --kind reminder </dev/null >/dev/null 2>&1 &
+  fi
+  if watcher_has_lane_policy &&
+    [ "$(age_of "$STATE/lane-capacity.json")" -ge "$LANE_CAPACITY_PUBLISH_INTERVAL" ]; then
+    lane_capacity_publish_detached
+  fi
+
+  # Diagnostic log (bin/fm-diag.sh): each worker's processes and unreaped
+  # zombies, sampled in the background on a fixed cadence.
+  if [ "${FM_DIAGNOSTICS:-1}" != 0 ] \
+    && [ "$(age_of "$STATE/.diag-worker-sample")" -ge "${FM_DIAG_SAMPLE_SECS:-300}" ]; then
+    touch "$STATE/.diag-worker-sample" 2>/dev/null || true
+    python3 "$SCRIPT_DIR/fm-worker-processes.py" sample "$STATE" </dev/null >/dev/null 2>&1 &
+  fi
+
+  for budget_alarm in "$STATE"/*.budget-alarm; do
+    [ -f "$budget_alarm" ] || continue
+    [ "$budget_alarm" != "$operational_alarm" ] || continue
+    reason=$(cat "$budget_alarm")
+    budget_key=${budget_alarm##*/budget-}
+    append_rc=0
+    watch_event_append_try check "budget:${budget_key%.budget-alarm}" "$reason" || append_rc=$?
+    [ "$append_rc" -ne 75 ] || continue
+    [ "$append_rc" -eq 0 ] || exit 1
+    rm -f -- "$budget_alarm"
+    wake "$reason"
+  done
+
+  # Bearings publishes reconcile asks as local one-shot request files and
+  # returns before any mate delivery. Supervision owns their later delivery;
+  # a skipped or failed request remains durable for another poll.
+  if reconcile_requests_pending; then
+    reconcile_requests_detached
+  fi
+
+  watcher_poll_phase process-events
+  # Then deliver any queued-but-unsurfaced result, including one a runner
+  # published while this watcher was between cycles.
+  procevent_surface_queued
+
+  watcher_poll_phase signal-delivery
+  watcher_stage_results || exit 1
+  process_signals
+
+  # Pending results and status events carry their own durable wake. Fall back
+  # to the generic downtime reason only after those owners have classified them.
+  resurface_after_downtime
+
+  if [ "$PANE_OBSERVED_FIRST" = 0 ]; then
+    watcher_poll_phase pane-observation
+    watcher_stage_start panes watcher_panes
+  fi
+
+  watcher_poll_phase fleet-heartbeat
   # Heartbeat: the watcher runs a cheap fleet-scan at a regular cadence no matter
   # what. Time-based via .last-heartbeat mtime; interval doubles per consecutive
   # no-change heartbeat (idle fleet) up to HEARTBEAT_MAX, and resets on any
@@ -5410,14 +8838,22 @@ EOF
       # Backstop: a captain-relevant event the per-wake path absorbed by mistake.
       # Delivery commits only its captured snapshots after successful output;
       # actionable results and open questions are delivered immediately.
-      watch_event_append heartbeat heartbeat heartbeat || exit 1
-      touch "$STATE/.last-heartbeat"
-      wake "heartbeat"
+      append_rc=0
+      watch_event_append_try heartbeat heartbeat heartbeat || append_rc=$?
+      case "$append_rc" in
+        0) touch "$STATE/.last-heartbeat"; wake "heartbeat" ;;
+        75) ;;
+        *) exit 1 ;;
+      esac
     else
       if ! mark_all_captain_relevant_surfaced; then
-        watch_event_append heartbeat heartbeat heartbeat || exit 1
-        touch "$STATE/.last-heartbeat"
-        wake "heartbeat"
+        append_rc=0
+        watch_event_append_try heartbeat heartbeat heartbeat || append_rc=$?
+        case "$append_rc" in
+          0) touch "$STATE/.last-heartbeat"; wake "heartbeat" ;;
+          75) ;;
+          *) exit 1 ;;
+        esac
       fi
       touch "$STATE/.last-heartbeat"
       echo $(( $(cat "$STATE/.heartbeat-streak" 2>/dev/null || echo 0) + 1 )) > "$STATE/.heartbeat-streak"
@@ -5429,5 +8865,23 @@ EOF
 
   # Terminal wait: a bounded native-event wait for push-capable homes (herdr),
   # else the blind poll sleep. See event_wait_or_sleep.
-  event_wait_or_sleep
+  watcher_poll_phase wait
+  watcher_require_owner
+  fm_diag_now_ms
+  fm_diag_emit operation.stage operation=watcher-round stage=complete run="$WATCHER_PID" \
+    ms="$((FM_DIAG_MS - poll_started))" rc=0
+  WATCHER_COMPLETE_POLLS=$((WATCHER_COMPLETE_POLLS + 1))
+  printf '%s:%s\n' "$WATCHER_PID" "$WATCHER_COMPLETE_POLLS" > "$BEAT"
+  poll_wait=$POLL
+  case "$poll_wait" in
+    ''|*[!0-9]*) ;; # Fractional polls already revisit a grace deadline sooner.
+    *) for grace_due in "${SIGNAL_GRACE_DUE_AT:-0}" "${TURN_GRACE_DUE_AT:-0}"; do
+         [ "$grace_due" -gt 0 ] || continue
+         grace_left=$((grace_due - SECONDS))
+         [ "$grace_left" -gt 0 ] || grace_left=1
+         [ "$grace_left" -ge "$poll_wait" ] || poll_wait=$grace_left
+       done ;;
+  esac
+  event_wait_or_sleep "$poll_wait"
+  WATCHER_PHASE=
 done

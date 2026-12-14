@@ -16,6 +16,13 @@ set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+if [ "${FM_CLAUDE_WAKE_RECEIPT_LIVE:-0}" = 1 ]; then
+  fm_live_gate opt-in FM_CLAUDE_WAKE_RECEIPT_LIVE claude tmux python3 git
+  LAB=$(fm_test_tmproot fm-claude-wake-receipt)
+  python3 -B "$ROOT/tests/claude-wake-ack-live.py" "$ROOT" "$LAB"
+  exit $?
+fi
+
 fm_live_gate opt-in FM_CLAUDE_LIVE_E2E claude
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

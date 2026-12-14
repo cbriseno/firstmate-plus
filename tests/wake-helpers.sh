@@ -329,27 +329,19 @@ SH
 # machine a short fixed budget can reap a round before the cycle it asserts on
 # ever ran - and then every "no wake, no marker" assertion passes vacuously
 # while every "marker written" assertion fails spuriously.
-# The liveness beacon is touched at the TOP of every poll, so this drops any
-# beacon left by an earlier round, waits for THIS watcher to write a fresh one
-# (some poll's top), then waits for that one to advance (the next poll's top) -
-# and the whole cycle in between is what the caller's assertions describe.
+# Interleaved progress refreshes the beacon mtime during the poll. Wait for
+# the completion counter from this watcher to advance past the starting value.
 # 0 if the watcher is still alive after a completed cycle, 1 if it exited.
+# The default allows a first cycle of about two minutes: a loaded host took
+# more than the former 30 s, and a passing cycle returns as soon as it ends.
 wait_poll_cycle() {  # <state> <pid> [limit-ticks]
-  local state=$1 pid=$2 limit=${3:-300} beat first now i=0
+  local state=$1 pid=$2 limit=${3:-1200} beat first now i=0
   beat="$state/.last-watcher-beat"
-  rm -f "$beat"
-  first=""
+  { IFS= read -r first < "$beat"; } 2>/dev/null || first=
   while [ "$i" -lt "$limit" ]; do
     kill -0 "$pid" 2>/dev/null || return 1
-    first=$(file_mtime "$beat")
-    [ -n "$first" ] && break
-    sleep 0.1
-    i=$((i + 1))
-  done
-  while [ "$i" -lt "$limit" ]; do
-    kill -0 "$pid" 2>/dev/null || return 1
-    now=$(file_mtime "$beat")
-    if [ -n "$now" ] && [ "$now" != "$first" ]; then
+    { IFS= read -r now < "$beat"; } 2>/dev/null || now=
+    if [[ "$now" == "$pid:"[1-9]* ]] && [ "$now" != "$first" ]; then
       return 0
     fi
     sleep 0.1
@@ -394,8 +386,15 @@ wait_for_exit() {
 }
 
 is_live_non_zombie() {
-  local pid=$1 stat
+  local pid=$1 stat proc_state
   kill -0 "$pid" 2>/dev/null || return 1
+  if [ -r "/proc/$pid/stat" ]; then
+    IFS= read -r stat < "/proc/$pid/stat" || return 0
+    stat=${stat##*) }
+    proc_state=${stat%% *}
+    [ "$proc_state" != Z ]
+    return $?
+  fi
   stat=$(ps -p "$pid" -o stat= 2>/dev/null || true)
   case "$stat" in
     Z*) return 1 ;;

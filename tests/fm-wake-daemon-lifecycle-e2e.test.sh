@@ -65,7 +65,7 @@ run_watcher_once() {
 
 # --- Phase 1: routine progress absorbed; terminal caught after restart ---
 test_routine_then_terminal_after_restart() {
-  local dir state fakebin out drain_out drain_err status_file seen prior_seen routine_pid i
+  local dir state fakebin out drain_out drain_err status_file seen prior_seen routine_pid i limit
   dir=$(make_supercase wd-lifecycle)
   state="$dir/state"
   fakebin="$dir/fakebin"
@@ -83,7 +83,8 @@ test_routine_then_terminal_after_restart() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   routine_pid=$!
   i=0
-  while [ "$i" -lt 100 ] && [ ! -s "$seen" ] && is_live_non_zombie "$routine_pid"; do
+  limit=$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 20))
+  while [ "$i" -lt "$limit" ] && [ ! -s "$seen" ] && is_live_non_zombie "$routine_pid"; do
     sleep 0.1
     i=$((i + 1))
   done
