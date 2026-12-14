@@ -22,6 +22,7 @@ SH
   cat > "$fb/tmux" <<'SH'
 #!/usr/bin/env bash
 set -u
+[ -z "${FM_TEST_TMUX_CALLS:-}" ] || printf '%s\n' "$*" >> "$FM_TEST_TMUX_CALLS"
 target=""
 prev=""
 for arg in "$@"; do
@@ -130,6 +131,46 @@ EOF
     "harness=codex" \
     "kind=ship" \
     "mode=ship"
+}
+
+test_work_observation_matches_full_rows() {
+  local home fakebin full obs pick
+  home=$(make_home observation)
+  write_fixture "$home"
+  fm_write_meta "$home/state/paused-task.meta" \
+    "window=firstmate:fm-paused-task" \
+    "worktree=$home/projects/alpha-worktree" \
+    "project=alpha" \
+    "harness=claude" \
+    "kind=ship" \
+    "mode=ship"
+  printf 'paused: hasta 2026-12-31T10:00Z esperando el job\n' > "$home/state/paused-task.status"
+  # An idle worker that declared a dated wait reads as paused until that time.
+  record_claude_idle "$home/state" paused-task
+  fakebin=$(make_fakebin "$home")
+  full=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$SNAPSHOT" --json) || fail 'the full snapshot failed'
+  obs=$(PATH="$fakebin:$PATH" FM_HOME="$home" FM_TEST_TMUX_CALLS="$home/obs-tmux-calls" "$SNAPSHOT" --work-observation) ||
+    fail 'the work observation failed'
+  # Endpoint liveness is not part of a work observation: each tmux task's
+  # window list is read once, for its crew state, and no pane is probed for
+  # whether its agent is alive.
+  local tmux_tasks window_reads
+  tmux_tasks=$(grep -L '^backend=' "$home"/state/*.meta | xargs grep -l '^window=firstmate:' | grep -c .)
+  window_reads=$(grep -c '^list-windows' "$home/obs-tmux-calls" 2>/dev/null) || window_reads=0
+  if [ "$window_reads" -gt "$tmux_tasks" ] || grep -q '^display-message' "$home/obs-tmux-calls"; then
+    fail "the work observation probed task endpoints ($tmux_tasks tmux tasks): $(cat "$home/obs-tmux-calls")"
+  fi
+  # Observation times differ between the two reads; every other field must match.
+  pick='[.[] | {id,kind,wait_until,run_step,native_activity} | del(.native_activity.observed_at)]'
+  [ "$(printf '%s' "$obs" | jq -S ".tasks | $pick")" = "$(printf '%s' "$full" | jq -S ".tasks | $pick")" ] ||
+    fail "the work observation disagrees with the full rows: $obs"
+  [ "$(printf '%s' "$obs" | jq -S .main_inventory)" = "$(printf '%s' "$full" | jq -S .main_inventory)" ] ||
+    fail 'the work observation disagrees with the full inventory'
+  printf '%s' "$obs" | jq -e '.tasks | map(.id) == ["cmux-task","paused-task","scout-task","secondmate-task","ship-task"]' >/dev/null ||
+    fail "the work observation lost a task: $obs"
+  printf '%s' "$obs" | jq -e '.tasks[] | select(.id == "paused-task") | .wait_until == "2026-12-31T10:00:00Z"' >/dev/null ||
+    fail "the paused task lost its declared end: $obs"
+  pass 'the work observation reads only its fields and matches the full snapshot rows'
 }
 
 test_empty_fleet_json() {
@@ -1166,6 +1207,7 @@ test_parked_worker_survives_metadata_capture() {
 }
 
 test_parked_worker_survives_metadata_capture
+test_work_observation_matches_full_rows
 test_empty_fleet_json
 test_fixture_snapshot_json
 test_home_summary_excludes_secondmate_from_child_inventory

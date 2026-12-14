@@ -197,6 +197,30 @@ EOF
   return 1
 }
 
+# Split an explicit session and window selector without tmux's prefix rules.
+fm_backend_tmux_window_target() {  # <target> <session-var> <selector-var>
+  local _tw_target=$1 _tw_session _tw_selector
+  case "$_tw_target" in *:*:*) return 1 ;; *:*) ;; *) return 1 ;; esac
+  _tw_session=${_tw_target%%:*}
+  _tw_selector=${_tw_target#*:}
+  _tw_session=${_tw_session#=}
+  _tw_selector=${_tw_selector#=}
+  [ -n "$_tw_session" ] && [ -n "$_tw_selector" ] || return 1
+  printf -v "$2" '%s' "$_tw_session"
+  printf -v "$3" '%s' "$_tw_selector"
+}
+
+# A plain name needs only the named-window inventory. Index, ID and pane
+# selectors still need the ordinary endpoint probe.
+fm_backend_tmux_named_window_target() {  # <target> <session-var> <name-var>
+  local _tn_session _tn_name
+  case "$1" in *[![:print:]]*) return 1 ;; esac
+  fm_backend_tmux_window_target "$1" _tn_session _tn_name || return 1
+  case "$_tn_name" in @*|*.*) return 1 ;; *[!0-9]*) ;; *) return 1 ;; esac
+  printf -v "$2" '%s' "$_tn_session"
+  printf -v "$3" '%s' "$_tn_name"
+}
+
 # Adapter-owned tmux endpoint membership. Every comparison is literal and
 # session-scoped where the target names a session, so tmux never gets a chance
 # to satisfy the predicate through its prefix, pattern, or active-window
@@ -211,15 +235,8 @@ fm_backend_tmux_target_exists() {  # <target>
     @*)
       tmux list-windows -a -F '#{window_id}' 2>/dev/null | grep -Fqx -- "$target"
       ;;
-    *:*:*)
-      return 1
-      ;;
     *:*)
-      session=${target%%:*}
-      selector=${target#*:}
-      case "$session" in =*) session=${session#=} ;; esac
-      case "$selector" in =*) selector=${selector#=} ;; esac
-      [ -n "$session" ] && [ -n "$selector" ] || return 1
+      fm_backend_tmux_window_target "$target" session selector || return 1
 
       case "$selector" in
         @*) fm_backend_tmux_window_id "$session" "$selector" >/dev/null ; return ;;

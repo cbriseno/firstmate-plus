@@ -9,6 +9,8 @@
 set -eu
 # shellcheck source=tests/fixtures.sh
 . "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
+# shellcheck source=tests/herdr-test-safety.sh
+. "$ROOT/tests/herdr-test-safety.sh"
 fm_live_gate opt-in FM_WORKER_RELAY_LIVE herdr tmux python3 jq tasks-axi
 if [ "${FM_WORKER_RELAY_DROP_CALLBACK:-0}" = 1 ]; then
   [ "${FM_WORKER_RELAY_LIVE_PROFILES:-}" = codex ] || fail 'lost-callback pilot requires FM_WORKER_RELAY_LIVE_PROFILES=codex'
@@ -30,7 +32,7 @@ cleanup() {
   export PATH="$ORIGINAL_PATH"
   if [ -n "$LAB_TMUX_DIR" ]; then TMUX_TMPDIR="$LAB_TMUX_DIR" tmux kill-server || true; fi
   "$LAB_HOME_HELPER" teardown "$FM_HOME" || rc=1
-  "$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION" || rc=1
+  herdr_test_fleet "$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION" || rc=1
   fm_test_cleanup
   exit "$rc"
 }
@@ -81,7 +83,7 @@ if [ "${FM_WORKER_RELAY_GLOBAL_STOP:-0}" = 1 ]; then
     esac
   done
 fi
-PATH=$ORIGINAL_PATH exec "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "${args[@]}"
+PATH=$ORIGINAL_PATH HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" exec "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "${args[@]}"
 WRAP
 # Omit only the native safe-point callback; dispatch still runs the real adapter.
 python3 - "$FM_HOME/relay-callback.py" "$ROOT/bin/fm-worker-relay.py" <<'CALLBACK'
@@ -123,7 +125,7 @@ command = ' '.join(map(shlex.quote, (sys.argv[2], sys.argv[3])))
 Path(sys.argv[1]).write_text(json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': command, 'timeout': 10}]}]}}))
 HOOK
 fi
-tmux new-window -d -t primary -n watch "export FM_HOME='$FM_HOME' FM_ROOT_OVERRIDE='$ROOT' HERDR_SESSION='$HERDR_LAB_SESSION' HERDR_LAB_SESSION='$HERDR_LAB_SESSION' HERDR_LAB_HELPER='$HERDR_LAB_HELPER' ORIGINAL_PATH='$ORIGINAL_PATH' PATH='$PATH' CODEX_HOME='${CODEX_HOME:-$HOME/.codex}' FM_RELAY_CHECK='$CHECKER' FM_SPAWN_NO_GUARD=1; unset HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH; while true; do FM_POLL=1 FM_CHECK_INTERVAL=999999 bash '$ROOT/bin/fm-watch.sh'; sleep 1; done"
+tmux new-window -d -t primary -n watch "export FM_HOME='$FM_HOME' FM_ROOT_OVERRIDE='$ROOT' HERDR_SESSION='$HERDR_LAB_SESSION' HERDR_TEST_FLEET_SESSION='$HERDR_TEST_FLEET_SESSION' HERDR_LAB_SESSION='$HERDR_LAB_SESSION' HERDR_LAB_HELPER='$HERDR_LAB_HELPER' ORIGINAL_PATH='$ORIGINAL_PATH' PATH='$PATH' CODEX_HOME='${CODEX_HOME:-$HOME/.codex}' FM_RELAY_CHECK='$CHECKER' FM_SPAWN_NO_GUARD=1; unset HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH; while true; do FM_POLL=1 FM_CHECK_INTERVAL=999999 bash '$ROOT/bin/fm-watch.sh'; sleep 1; done"
 if [ "${FM_WORKER_RELAY_BACKGROUND:-0}" = 1 ]; then
   # A parent space lets the spawn project the task, as in the captain's fleet.
   bash -c '. "$1/bin/fm-backend.sh"; fm_backend_source herdr; fm_backend_herdr_container_ensure "$2" >/dev/null' _ "$ROOT" "$TMP_ROOT"
@@ -187,9 +189,9 @@ PY
   if [ "${FM_WORKER_RELAY_GLOBAL_STOP:-0}" = 1 ] && [ "$harness" = codex ]; then
     pane=$(sed -n 's/^herdr_pane_id=//p' "$FM_HOME/state/$id.meta")
     for _ in $(seq 1 90); do
-      screen=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane read "$pane" --source recent-unwrapped --lines 50)
+      screen=$(herdr_test_fleet "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane read "$pane" --source recent-unwrapped --lines 50)
       if [[ "$screen" == *'Trust all and continue'* ]]; then
-        "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane send-keys "$pane" down enter
+        herdr_test_fleet "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane send-keys "$pane" down enter
         break
       fi
       sleep 1

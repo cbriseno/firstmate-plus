@@ -19,7 +19,7 @@ cleanup() {
   trap - EXIT
   [ -z "$PID" ] || kill -CONT "$PID" 2>/dev/null || true
   if [ -n "$sender" ]; then kill "$sender" 2>/dev/null || true; wait "$sender" 2>/dev/null || true; fi
-  PATH="$ORIGINAL_PATH" "$HELPER" teardown "$SESSION" || rc=1
+  PATH="$ORIGINAL_PATH" herdr_test_fleet "$HELPER" teardown "$SESSION" || rc=1
   fm_test_remove_tree "$TMP_ROOT"
   exit "$rc"
 }
@@ -27,7 +27,7 @@ trap cleanup EXIT
 # shellcheck source=tests/reporter.sh
 . "$(dirname "${BASH_SOURCE[0]}")/reporter.sh"
 fail() { fm_test_fail "Codex delayed submit: $*"; }
-lab() { PATH="$ORIGINAL_PATH" "$HELPER" run "$SESSION" "$@"; }
+lab() { PATH="$ORIGINAL_PATH" herdr_test_fleet "$HELPER" run "$SESSION" "$@"; }
 mkdir -p "$TMP_ROOT/fakebin"
 cat > "$TMP_ROOT/fakebin/herdr" <<EOF2
 #!/usr/bin/env bash
@@ -37,10 +37,10 @@ n=\${#args[@]}
 [ "\$n" -ge 2 ] && [ "\${args[\$((n-2))]}" = --session ] && [ "\${args[\$((n-1))]}" = "$SESSION" ] || exit 97
 args=("\${args[@]:0:\$((n-2))}")
 printf '%s\n' "\${args[*]}" >> "$TMP_ROOT/transport"
-exec env PATH="$ORIGINAL_PATH" "$HELPER" run "$SESSION" "\${args[@]}"
+exec env HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" PATH="$ORIGINAL_PATH" "$HELPER" run "$SESSION" "\${args[@]}"
 EOF2
 chmod +x "$TMP_ROOT/fakebin/herdr"
-"$HELPER" provision "$SESSION" || fail 'provision failed'
+herdr_test_fleet "$HELPER" provision "$SESSION" || fail 'provision failed'
 ws=$(lab workspace create --cwd "$ROOT" --label delayed-codex --no-focus) || fail 'workspace failed'
 pane=$(printf '%s' "$ws" | jq -er '.result.root_pane.pane_id') || fail 'no pane'
 lab pane run "$pane" 'set +m; env -u FM_TASK_ID -u FM_TASK_INBOX -u CODEX_THREAD_ID codex --no-alt-screen -c hooks.enabled=false -c check_for_update_on_startup=false' >/dev/null || fail 'launch failed'

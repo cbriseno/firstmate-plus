@@ -83,11 +83,11 @@ case "$FM_FAKE_RELAUNCH_MODE" in
     effort=medium
     ;;
 esac
-printf 'relaunched %s harness=%s from=pi model=%s effort=%s backend=herdr endpoint=fm-remote:w1:p1 worktree=/srv/fm-home\n' \
+printf 'relaunched %s harness=%s from=pi model=%s effort=%s backend=herdr endpoint=fm-remote:w1:p2 worktree=/srv/fm-home\n' \
   "$id" "$harness" "$model" "$effort"
 printf 'schema=fm-remote-secondmate-control.v1\n'
 printf 'backend=herdr\n'
-printf 'target=fm-remote:w1:p1\n'
+printf 'target=fm-remote:w1:p2\n'
 printf 'herdr_session=fm-remote\n'
 printf 'harness=%s\n' "$harness"
 printf 'model=%s\n' "$model"
@@ -121,6 +121,8 @@ assert_grep 'remote_host=remote-mac' "$HOME_DIR/state/ios.meta" \
   "unrelated route fields must survive the update"
 assert_grep 'window=remote:ios' "$HOME_DIR/state/ios.meta" \
   "unrelated identity fields must survive the update"
+assert_grep 'remote_target=fm-remote:w1:p2' "$HOME_DIR/state/ios.meta" \
+  "the parent record did not pick up the endpoint confirmed by the host"
 pass "a successful remote relaunch republishes the parent's harness, model, and effort"
 
 # --- the parent records what the host confirmed, not what it was asked ------

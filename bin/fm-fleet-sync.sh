@@ -40,6 +40,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
+# shellcheck source=bin/fm-local-operation-lib.sh
+. "$SCRIPT_DIR/fm-local-operation-lib.sh"
 # shellcheck source=bin/fm-lock-lib.sh
 . "$SCRIPT_DIR/fm-lock-lib.sh"
 # Inert unless FM_TIMING_LOG names a file; only the deferred network stage sets it.
@@ -70,6 +72,10 @@ usage() {
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
   usage
+  exit 0
+fi
+if fm_local_operation "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"; then
+  echo "fleet sync deferred by config/local-operation"
   exit 0
 fi
 [ $# -le 1 ] || { usage; exit 1; }

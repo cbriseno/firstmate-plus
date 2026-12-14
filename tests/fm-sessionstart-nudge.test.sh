@@ -211,6 +211,26 @@ test_run_startup_runs_the_full_digest() {
   pass "run wrapper: startup runs the full digest and never also nudges"
 }
 
+test_run_relay_successor_defers_to_its_first_command() {
+  local root="$TMP_ROOT/run-relay-successor" out status=0 owner
+  make_run_primary "$root"
+  sleep 300 &
+  owner=$!
+  printf '%s\n' "$owner" > "$root/state/.lock"
+  out=$(export FM_RELAY_LITE=/relay; run_hook "$root" --source startup </dev/null) || status=$?
+  expect_code 0 "$status" "relay successor open"
+  assert_contains "$out" "SESSION START deferred: this is a relay successor" "the relay successor was not told to wait"
+  assert_not_contains "$out" "$FULL_BANNER" "the relay successor ran a read-only digest"
+  [ "$(cat "$root/state/.lock")" = "$owner" ] || fail "the relay successor's open touched the outgoing lock"
+  status=0
+  out=$(run_hook "$root" --source startup </dev/null) || status=$?
+  kill "$owner" 2>/dev/null
+  wait "$owner" 2>/dev/null
+  expect_code 0 "$status" "ordinary second session open"
+  assert_contains "$out" "$FULL_BANNER$root" "a second session without a relay lost its read-only digest"
+  pass "run wrapper: a relay successor skips the read-only digest while the outgoing primary owns the lock"
+}
+
 test_run_clear_and_compact_reemit() {
   local root out source status
   for source in clear compact; do
@@ -485,6 +505,22 @@ test_run_resume_delegates_to_the_nudge() {
   pass "run wrapper: resume delegates to the nudge instead of re-running the digest"
 }
 
+test_native_codex_resume_runs_startup_for_new_owner() {
+  local root="$TMP_ROOT/run-native-codex-resume" out jq_path status=0
+  make_run_primary "$root"
+  jq_path=$(command -v jq) || fail "native Codex initialization needs jq"
+  ln -s "$jq_path" "$root/bin/jq"
+  local RUN_PATH="$root/bin:$RUN_PATH"
+  printf '999999999\n' > "$root/state/.lock"
+  printf '999999999\n' > "$root/state/.session-start-complete"
+  out=$(printf '{"session_id":"11111111-1111-4111-8111-111111111111","hook_event_name":"SessionStart","source":"resume"}' |
+    FM_CODEX_NATIVE_ENDPOINT="unix://$root/native.sock" run_hook "$root") || status=$?
+  expect_code 0 "$status" "native Codex resume"
+  assert_contains "$out" "$FULL_BANNER$root" "native Codex resume did not start the new owner"
+  assert_not_contains "$out" "FIRSTMATE_OP" "native Codex resume left startup to a model nudge"
+  pass "run wrapper: native Codex resume takes the helm after an earlier owner's startup"
+}
+
 test_run_reads_source_from_the_hook_payload() {
   local root="$TMP_ROOT/run-payload" out status=0
   make_run_primary "$root"
@@ -611,10 +647,12 @@ test_missing_state_is_silent
 test_owned_lock_is_silent
 test_namespace_pid1_lock_holder_is_silent
 test_run_startup_runs_the_full_digest
+test_run_relay_successor_defers_to_its_first_command
 test_run_clear_and_compact_reemit
 test_run_clear_without_completion_finishes_startup
 test_run_clear_rejects_previous_owner_completion
 test_run_resume_delegates_to_the_nudge
+test_native_codex_resume_runs_startup_for_new_owner
 test_run_reads_source_from_the_hook_payload
 test_run_unknown_source_takes_the_helm
 test_run_gate_and_scope_are_silent

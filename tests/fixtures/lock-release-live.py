@@ -39,8 +39,10 @@ with (scratch / "server.log").open("w") as log:
         assert endpoint.exists(), version + ": private app-server did not listen"
         argv = (Path("/proc") / str(server.pid) / "cmdline").read_bytes().split(b"\0")
         assert b"app-server" in argv[1:], version + ": shared-runtime argv profile changed"
-        args = SimpleNamespace(remote="unix://" + str(endpoint), owner_pid=server.pid, home=str(home))
-        controller = release.DirectClient(args)
+        args = SimpleNamespace(remote="unix://" + str(endpoint), owner_pid=server.pid,
+                               home=str(home), executable=executable, wait_for_idle=0)
+        args.socket_owner = release.native.owner_proof(args)
+        controller = release.native.Client(args, {})
         controller.upgrade()
         controller.request("initialize", {"clientInfo": {"name": "firstmate_release_guard", "version": "1"},
                                           "capabilities": {"experimentalApi": True, "requestAttestation": False}})
@@ -51,7 +53,7 @@ with (scratch / "server.log").open("w") as log:
         args.thread = outgoing
 
         def probe():
-            client = release.DirectClient(args)
+            client = release.native.Client(args, {})
             try:
                 return release.exclusive_home(client, args)
             finally:

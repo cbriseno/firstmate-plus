@@ -125,7 +125,7 @@ drain_out() {  # <home>
 }
 
 test_captain_answer_wakes_owner_then_reaches_worker() {
-  local home fb log out show seq generation mode count checkpoint_pid i
+  local home fb log out show sequences seq generation mode count checkpoint_pid i
   command -v tasks-axi >/dev/null 2>&1 || { echo 'skip: tasks-axi not found'; return; }
   home=$(setup_home owner-answer)
   fb=$(make_stubs "$home"); log="$home/send.log"
@@ -186,10 +186,13 @@ test_captain_answer_wakes_owner_then_reaches_worker() {
     else
       assert_contains "$show" 'state: done' 'question-shaped answer did not close its call'
     fi
-    seq=$(printf '%s\n' "$out" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }')
+    sequences=$(printf '%s\n' "$out" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }')
+    [ -n "$sequences" ] || fail 'no owner wake to acknowledge'
     generation=$(cut -d: -f3 "$home/state/.watcher-down")
-    env FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$DRAIN" --ack "$seq" \
-      --recovery-generation "$generation" >/dev/null 2>&1 || fail 'handled owner wake could not be acknowledged'
+    for seq in $sequences; do
+      env FM_HOME="$home" FM_ROOT_OVERRIDE="$home" "$DRAIN" --ack "$seq" \
+        --recovery-generation "$generation" >/dev/null 2>&1 || fail 'handled owner wake could not be acknowledged'
+    done
     [ ! -s "$home/state/.wake-queue" ] || fail 'handled owner wake remained queued'
   done
   pass 'keyed main-home answers wake their owner, relay a concrete action, close the blocker, and acknowledge only after handling'
@@ -1016,6 +1019,31 @@ test_decision_answer_partition_relocates_under_the_record() {
   pass "fm-send --resolve-key: a decision answer refuses the attended branch before sending, a blocked: key stays steering, and the away-posture record relocates the answer"
 }
 
+test_action_delivery_closes_only_selected() {
+  local home fb log rc
+  home=$(setup_home action-delivery)
+  fb=$(make_stubs "$home"); log="$home/send.log"
+  fm_write_meta "$home/state/t1.meta" "window=sess:fm-t1" "kind=ship"
+  FM_HOME="$home" "$ROOT/bin/fm-primary-action.sh" open t1 interface 'share the interface' || fail 'open action'
+  FM_HOME="$home" "$ROOT/bin/fm-primary-action.sh" open t1 review 'review the result' || fail 'open second action'
+  run_send "$fb" "$home" "$log" t1 --resolve-key interface 'interface delivered'; rc=$?
+  expect_code 0 "$rc" 'delivery must close the selected action'
+  [ ! -e "$home/state/primary-actions/t1/interface" ] || fail 'delivered action remains open'
+  [ -e "$home/state/primary-actions/t1/review" ] || fail 'unrelated action was closed'
+  fm_write_meta "$home/state/t2.meta" "window=sess:fm-t2" "kind=ship"
+  FM_HOME="$home" "$ROOT/bin/fm-primary-action.sh" open t2 interface 'share the interface' || fail 'open action'
+  : > "$home/state/t2.inbox"
+  run_send "$fb" "$home" "$log" t2 --resolve-key interface 'interface delivered'; rc=$?
+  [ "$rc" -ne 0 ] || fail 'failed delivery succeeded'
+  [ -e "$home/state/primary-actions/t2/interface" ] || fail 'failed delivery closed the action'
+  pass 'delivery closes only the selected primary action'
+}
+
+if [ "${FM_TEST_ACTION_DELIVERY_ONLY:-0}" = 1 ]; then
+  test_action_delivery_closes_only_selected
+  exit 0
+fi
+test_action_delivery_closes_only_selected
 test_captain_answer_wakes_owner_then_reaches_worker
 test_answer_wake_failure_preserves_resolution_for_retry
 test_answer_send_closes_open_decision

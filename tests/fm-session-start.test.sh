@@ -30,9 +30,11 @@
 #     read-only session declares the checks it skipped, and the tasks-axi
 #     compatibility verdict is paid for once per session start
 # FM_SESSION_START_CASE=lock-concurrency runs only the session-lock fixture.
+# FM_SESSION_START_CASE=fleet-digest isolates the compact recovery projection.
 # FM_SESSION_START_CASE=network-auth runs only the deferred authentication cases.
 # FM_SESSION_START_CASE=fleet-ledger runs publication defaults and mutation boundaries.
 # FM_SESSION_START_CASE=inactive-reconcile-held|inactive-reconcile-wake isolates the deferred scan cases.
+# FM_TEST_ONLY runs one named scenario through the local or remote test runner.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -294,6 +296,13 @@ case "\${1:-}" in
     exit 1
     ;;
   list-windows)
+    if [ -n "\${FM_FAKE_TMUX_LIST_LOG:-}" ]; then
+      printf '%s\n' "\$*" >> "\$FM_FAKE_TMUX_LIST_LOG"
+      if [ "\${3:-}" != "=${live%:*}" ]; then
+        printf "can't find session: %s\n" "\${3:-}" >&2
+        exit 1
+      fi
+    fi
     printf '%s\n' "$live_window"
     exit 0
     ;;
@@ -717,27 +726,6 @@ hash_file_for_test() {
 
 # --- context digest: absent vs empty vs present -----------------------------
 
-test_overseer_start_on_locked_session() {
-  local rec root home fakebin out i
-  rec=$(new_world overseer-start)
-  IFS='|' read -r root home fakebin <<EOF
-$rec
-EOF
-  make_fake_toolchain "$fakebin"
-  ln -s "$(command -v jq)" "$fakebin/jq"
-  make_fake_ps_claude "$fakebin"
-  printf 'enabled=off\n' > "$home/config/overseer"
-  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
-  assert_contains "$out" 'OVERSEER: starting if enabled' 'locked startup did not invoke the configured overseer'
-  for i in $(seq 1 100); do
-    [ -s "$home/state/overseer-start.log" ] && break
-    sleep 0.1
-  done
-  assert_contains "$(cat "$home/state/overseer-start.log")" 'overseer is disabled' 'startup did not honor the opt-out'
-  [ ! -e "$home/state/overseer/session" ] || fail 'disabled startup created a session'
-  pass 'locked startup invokes the overseer and honors its opt-out'
-}
-
 test_fleet_ledger_enabled_on_locked_start() {
   local rec root home fakebin out
   rec=$(new_world fleet-ledger-default)
@@ -775,6 +763,33 @@ EOF
   pass 'locked startup enables event publication without manual configuration and preserves existing flags'
 }
 
+test_configuration_first_start_and_later_request() {
+  local rec root home fakebin out setting
+  rec=$(new_world configuration)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  mkdir -p "$root/defaults/config"
+  printf 'codex\n' > "$root/defaults/config/crew-harness"
+  printf 'es-MX\n' > "$home/config/language"
+
+  out=$(LC_ALL=C FM_LANGUAGE='' run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  assert_contains "$out" 'FIRST CONFIGURATION:' 'first start did not offer configuration'
+  assert_contains "$out" 'with the configuration skill' 'startup did not name the configuration skill'
+  assert_contains "$out" 'CHAT LANGUAGE: es-MX.' 'local language lost to the locale'
+  out=$(LC_ALL=C FM_LANGUAGE='' run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  assert_not_contains "$out" 'FIRST CONFIGURATION:' 'second start repeated the offer'
+  assert_contains "$out" 'CHAT LANGUAGE: es-MX.' 'second start lost the local language'
+
+  setting=$(FM_ROOT_OVERRIDE="$root" FM_HOME="$home" FM_LANGUAGE='' \
+    python3 -I "$ROOT/bin/fm-configuration.py" show) || fail 'on-demand configuration failed'
+  assert_contains "$setting" '"value": "es-MX"' 'on-demand configuration lost the local language'
+  assert_contains "$setting" '"value": "codex\n"' 'on-demand configuration lost the distributed harness'
+  pass 'startup invites once and on-demand inspection retains existing preferences'
+}
+
 test_context_digest_absent_empty_present() {
   local rec root home fakebin out
   rec=$(new_world context-digest)
@@ -793,12 +808,6 @@ EOF
 
   out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
 
-  jq -e --arg home "$home" '
-    .schema == "fm-secondmate-home-summary.v1"
-    and .home == $home
-    and (.generated_epoch | type) == "number"
-  ' "$home/state/home-summary.json" >/dev/null \
-    || fail "a locked session start did not publish the home summary ledger"
   assert_contains "$out" "data/projects.md" "digest did not label the projects.md section"
   assert_contains "$out" "- demo [no-mistakes] - a demo project (added 2026-07-01)" "digest did not print projects.md content"
   assert_contains "$out" "fm-role: user (default)" "digest did not report the home's firstmate-repository role"
@@ -820,6 +829,45 @@ EOF
   assert_contains "$cap_section" "(present, empty)" "empty-but-present captain.md was not distinguished from ABSENT"
 
   pass "context digest distinguishes ABSENT, empty-but-present, and populated files"
+}
+
+# The incoming primary of a context relay is refused the lock by design; the
+# banner names its relay invitation as the one command it must run.
+test_lock_refusal_names_the_pending_relay_handoff() {
+  local rec root home fakebin holder_pid out record mark
+  rec=$(new_world relay-handoff)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  cp "$ROOT/UPGRADING.md" "$root/UPGRADING.md"
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  sleep 300 &
+  holder_pid=$!
+  printf '%s\n' "$holder_pid" > "$home/state/.lock"
+  mark=$home/state/relay-start.Test01
+  : > "$mark"
+  record=$home/state/relay-launch.dzE6cDEAMAAxAFRlc3Q
+  printf 'w9:p9\n%s\nWed Dec  9 01:17:56 2026\ncommand=(cd %s)\n' "$mark" "$home" > "$record"
+  out=$(HERDR_PANE_ID=w9:p9 run_session_start "$home" "$root" "$fakebin:$BASE_PATH") || true
+  assert_contains "$out" "READ-ONLY SESSION" "the relay successor lost the read-only banner"
+  assert_contains "$out" "CONTEXT RELAY: this pane is the incoming primary of state/${record##*/}" "the banner did not name the pending relay"
+  assert_contains "$out" "Run the exact command of the relay invitation now, in the foreground" "the banner did not tell the successor to run the invitation"
+  out=$(HERDR_PANE_ID=w8:p8 run_session_start "$home" "$root" "$fakebin:$BASE_PATH") || true
+  assert_not_contains "$out" "CONTEXT RELAY" "another pane was told it is the relay successor"
+  touch -t 202611010000 "$record"
+  out=$(HERDR_PANE_ID=w9:p9 run_session_start "$home" "$root" "$fakebin:$BASE_PATH") || true
+  assert_not_contains "$out" "CONTEXT RELAY" "a record left by a long-finished relay was named"
+  touch "$record"
+  printf started > "$mark"
+  out=$(HERDR_PANE_ID=w9:p9 run_session_start "$home" "$root" "$fakebin:$BASE_PATH") || true
+  assert_not_contains "$out" "CONTEXT RELAY" "a relay whose command already ran was named again"
+  rm -f "$mark"
+  out=$(HERDR_PANE_ID=w9:p9 run_session_start "$home" "$root" "$fakebin:$BASE_PATH") || true
+  assert_not_contains "$out" "CONTEXT RELAY" "a relay with no start marker was named"
+  kill "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+  pass "a relay successor refused the lock is told to run its invitation command"
 }
 
 # --- lock refusal: read-only path --------------------------------------------
@@ -1219,14 +1267,18 @@ EOF
   make_fake_ps_claude "$fakebin"
   make_fake_tmux "$fakebin" "fm-sess:live"
 
-  printf 'window=fm-sess:live\nkind=ship\n' > "$home/state/task-a.meta"
+  printf 'window=fm-sess:live\nkind=ship\nworktree=%s\ntranscript=full-transcript-only\n' \
+    "$home/projects/app" > "$home/state/task-a.meta"
   printf 'working: step 1\nworking: step 2\nworking: step 3\nworking: step 4\nworking: step 5\nworking: step 6\nworking: step 7\n' \
     > "$home/state/task-a.status"
 
   out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  assert_not_contains "$out" "READ-ONLY SESSION" "fleet recovery projection did not take the lock"
   assert_contains "$out" "working: step 7" "default status tail missing the most recent line"
-  assert_contains "$out" "working: step 3" "default status tail (5 lines) missing an expected recent line"
-  assert_not_contains "$out" "working: step 1" "default status tail (5 lines) leaked an older line"
+  assert_not_contains "$out" "working: step 6" "locked digest repeated routine history"
+  assert_contains "$out" "worktree=$home/projects/app" "digest lost the recovery worktree"
+  assert_contains "$out" "full metadata: $home/state/task-a.meta" "digest lost the full recovery record path"
+  assert_not_contains "$out" "full-transcript-only" "digest printed incidental metadata inline"
   assert_contains "$out" "$home/state/task-a.status" "digest did not print the full status log path for a deeper read"
   assert_contains "$out" "a bounded tail of every state/*.status" "read-once contract does not distinguish bounded status tails"
 
@@ -1404,12 +1456,16 @@ EOF
 
   printf 'window=fm-sess:live-window\nkind=ship\n' > "$home/state/task-live.meta"
   printf 'window=fm-sess:dead-window\nkind=ship\n' > "$home/state/task-dead.meta"
+  printf 'window=other-sess:live-window\nkind=ship\n' > "$home/state/task-other.meta"
 
-  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  out=$(FM_FAKE_TMUX_LIST_LOG="$root/inventory" run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
   assert_contains "$out" "endpoint: alive (backend=tmux window=fm-sess:live-window)" "live tmux endpoint not reported alive"
   assert_contains "$out" "endpoint: dead (backend=tmux window=fm-sess:dead-window)" "dead tmux endpoint not reported dead"
+  assert_contains "$out" "endpoint: dead (backend=tmux window=other-sess:live-window)" "reused a window in another session"
+  assert_equals 1 "$(grep -Fxc 'list-windows -t =fm-sess -F #{window_name}' "$root/inventory")" \
+    "startup should read one inventory for both windows in the same session"
 
-  pass "tmux endpoint liveness is reported per task: alive for a live window, dead for a gone one"
+  pass "tmux endpoint liveness shares one exact inventory per session"
 }
 
 test_endpoint_liveness_herdr() {
@@ -1651,7 +1707,8 @@ EOF
   printf 'needs-decision: pick a library\n' > "$home/state/task-z.status"
   append_wake "$home/state" signal task-z.status "needs-decision: pick a library"
 
-  out=$(run_session_start "$home" "$root" "$fakebin:$(fm_test_base_path_sans "$BASE_PATH" node)")
+  out=$(FM_FAKE_HARNESS_PID="$SESSION_START_TEST_HARNESS_PID" \
+    run_session_start "$home" "$root" "$fakebin:$(fm_test_base_path_sans "$BASE_PATH" node)")
 
   # fm-lock.sh's own exact success text.
   assert_contains "$out" "lock acquired: harness pid" "fm-lock.sh's real output did not appear (composition, not reimplementation)"
@@ -1662,6 +1719,256 @@ EOF
   assert_contains "$out" "wake annotation: latest wake-EVENT observed at drain, not current state: task-z.status: needs-decision: pick a library" "fm-session-start.sh did not preserve the drain's separate annotation line"
 
   pass "fm-session-start.sh composes the real fm-lock.sh, fm-bootstrap.sh, and fm-wake-drain.sh output verbatim"
+}
+
+test_native_receiver_keeps_startup_wakes() {
+  local rec root home fakebin state out
+  rec=$(new_world native-wake-startup)
+  IFS='|' read -r root home fakebin <<< "$rec"
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  state="$home/state"
+  mkdir -p "$home/.claude"
+  cp "$ROOT/.claude/settings.json" "$home/.claude/settings.json"
+  ln -s "$(command -v jq)" "$fakebin/jq"
+  append_wake "$state" check startup-fixture 'complete wake body for the native turn'
+  cp "$state/.wake-queue" "$home/queue-before"
+
+  out=$(run_named_harness_session_start claude "$home" "$root" "$fakebin:$BASE_PATH") || fail 'startup failed'
+  assert_contains "$out" 'lock acquired: harness pid' 'startup did not reach the locked drain'
+  assert_contains "$out" 'Queued wakes remain pending for the primary native receiver.' 'startup did not defer the queue'
+  assert_not_contains "$out" 'complete wake body for the native turn' 'startup used tool output to deliver the notice'
+  assert_not_contains "$out" 'WAKE_ACK_REQUIRED:' 'startup offered to acknowledge a native wake'
+  cmp -s "$home/queue-before" "$state/.wake-queue" || fail 'startup changed the native queue'
+  assert_absent "$state/.main-eligible-rows" 'startup granted a manual claim'
+  pass 'startup leaves the whole wake for the installed native receiver'
+}
+
+test_local_operation_startup_holds_only_remote_replies() {
+  local rec root home fakebin state out seq generation transport tool
+  rec=$(new_world mixed-local-startup)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  ln -s "$(command -v jq)" "$fakebin/jq"
+  local -x PATH="$fakebin:$BASE_PATH" FM_FAKE_HARNESS_PID="$SESSION_START_TEST_HARNESS_PID"
+  local -x LAVISH_AXI_STATE_DIR="$TMP_ROOT/mixed-startup-lavish"
+  mkdir -p "$LAVISH_AXI_STATE_DIR"
+  printf '%s\n' '{"sessions":[]}' > "$LAVISH_AXI_STATE_DIR/state.json"
+  state="$home/state"
+  transport="$home/transport.log"
+  for tool in ssh scp rsync curl wget; do
+    cat > "$fakebin/$tool" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${0##*/}" >> "$FM_TEST_TRANSPORT_LOG"
+exit 91
+SH
+    chmod +x "$fakebin/$tool"
+  done
+  : > "$home/config/local-operation"
+  append_wake "$state" check fixture-local 'local notice for this turn'
+  append_wake "$state" check procevent:remote-reply-fixture:10 'deferred remote notice'
+  tail -n 1 "$state/.wake-queue" > "$home/deferred-row"
+  seq=$(awk -F '\t' '$4 == "fixture-local" {print $2}' "$state/.wake-queue")
+
+  # Local operation defers fleet traffic only: the startup drain presents the
+  # local row at once and leaves the remote reply queued, with no scoped review.
+  out=$(FM_TEST_TRANSPORT_LOG="$transport" run_session_start "$home" "$root" "$fakebin:$BASE_PATH") ||
+    fail 'session start failed'
+  printf '%s\n' "$out" > "$home/startup.out"
+  assert_contains "$out" 'lock acquired: harness pid' 'the fixture did not hold the startup lock'
+  assert_contains "$out" 'local notice for this turn' 'startup withheld the local row'
+  assert_not_contains "$out" 'deferred remote notice' 'startup presented the remote reply during local operation'
+  assert_not_contains "$out" 'WAKE QUEUE DEFERRED' 'startup still required scoped review'
+  generation=$(fm_test_wake_generation "$home/startup.out")
+  [ -n "$generation" ] || fail 'startup offered no acknowledgement for the local row'
+  FM_HOME="$home" FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-wake-drain.sh" \
+    --ack "$seq" --recovery-generation "$generation" >/dev/null || fail 'could not acknowledge the local row'
+  cmp -s "$home/deferred-row" "$state/.wake-queue" || fail 'the acknowledgement changed the remote reply'
+
+  rm -f -- "$home/config/local-operation"
+  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$state" bash "$ROOT/bin/fm-wake-drain.sh" 2>&1) ||
+    fail 'the drain after local operation failed'
+  assert_contains "$out" 'deferred remote notice' 'the remote reply stayed held after local operation ended'
+  [ ! -s "$transport" ] || fail 'startup attempted outbound transport'
+  pass 'local operation presents local rows at startup and holds only remote replies until it ends'
+}
+
+test_locked_startup_surfaces_open_primary_actions() {
+  local rec root home fakebin state out seq fingerprint generation
+  local key='primary-action:pending-install:verify-work'
+  local deferred_key='primary-action:saved-install:resume-check' lane work
+  rec=$(new_world pending-primary-actions)
+  IFS='|' read -r root home fakebin <<< "$rec"
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  ln -s "$(command -v jq)" "$fakebin/jq"
+  state="$home/state"
+  local -x FM_HOME="$home" FM_STATE_OVERRIDE="$state"
+  : > "$home/config/local-operation"
+  printf '%s\n' 'saved-install Verify the installed tree before continuing' > "$home/saved-handoff"
+  printf '123\nGeneral pause\npending-install\n' > "$state/.pause-general"
+  cp "$state/.pause-general" "$home/pause-before"
+  printf '18721\n' > "$state/.wake-queue.seq"
+  append_wake "$state" check procevent:remote-reply-fixture:deferred 'deferred remote reply'
+  cp "$state/.wake-queue" "$home/deferred-before"
+  bash "$ROOT/bin/fm-primary-action.sh" open pending-install verify-work 'Verify first work for the local installation' --require-check ||
+    fail 'could not open the eligible continuation action'
+  bash "$ROOT/bin/fm-primary-action.sh" open held-install keep-pin 'Wait for the reviewed pin and host admission' --require-check ||
+    fail 'could not open the held continuation action'
+  seq=$(awk -F '\t' -v key="$key" '$4 == key {print $2}' "$state/.wake-queue")
+  fingerprint=$(bash "$ROOT/bin/fm-wake-drain.sh" --fingerprint-row "$seq" check "$key") ||
+    fail 'could not fingerprint the continuation check'
+  bash "$ROOT/bin/fm-wake-drain.sh" --select "$seq" check "$key" --fingerprint "$fingerprint" \
+    > "$home/selected" 2> "$home/selected.err" || fail 'could not present the continuation check'
+  generation=$(fm_test_wake_generation "$home/selected.err")
+  [ -n "$generation" ] || fail 'continuation selection had no recovery generation'
+  bash "$ROOT/bin/fm-wake-drain.sh" --ack "$seq" --recovery-generation "$generation" --fingerprint "$fingerprint" ||
+    fail 'could not acknowledge the continuation check'
+  ! grep -Fq "$key" "$state/.wake-queue" || fail 'the check remained queued'
+  cp "$state/.wake-queue" "$home/queue-before"
+
+  out=$(run_codex_session_start "$home" "$root" "$fakebin:$BASE_PATH") || fail 'successor startup failed'
+  local -x PATH="$fakebin:$BASE_PATH" FM_FAKE_HARNESS=codex
+  local -x FM_FAKE_HARNESS_PID="$SESSION_START_TEST_HARNESS_PID"
+  assert_contains "$out" 'lock acquired: harness pid' 'startup never obtained the authority to act'
+  assert_contains "$out" 'OPEN PRIMARY ACTIONS' 'startup omitted the open primary work'
+  assert_contains "$out" 'resume eligible work from the open actions or the saved handoff in this first turn' \
+    'startup did not carry the first-turn continuation rule into the handoff'
+  assert_contains "$out" "$(
+    printf 'eligible\ttask=pending-install\tkey=verify-work\towner=primary\tVerify first work'
+  )" 'the acknowledged check hid work that still needed proof'
+  assert_contains "$out" "$(printf 'held\ttask=held-install\tkey=keep-pin\towner=primary')" \
+    'startup did not preserve the held lane and its owner'
+  assert_not_contains "$out" 'deferred remote reply' 'startup disclosed the deferred row'
+  assert_not_contains "$out" 'WAKE_ACK_REQUIRED:' 'startup offered to acknowledge the unselected queue'
+  [ -f "$state/primary-actions/pending-install/verify-work" ] &&
+    [ -f "$state/primary-actions/held-install/keep-pin" ] || fail 'startup closed a pending lane'
+  cmp -s "$home/queue-before" "$state/.wake-queue" || fail 'startup modified the mixed queue'
+  awk -F '\t' '$2 == 18722' "$state/.wake-queue" | cmp -s "$home/deferred-before" - || fail 'startup changed 18722'
+  cmp -s "$home/pause-before" "$state/.pause-general" || fail 'startup changed the general pause'
+
+  # The successor reads an additional lane from the saved handoff in this
+  # turn. It has no order or action yet, and the pause covers that lane.
+  read -r lane work < "$home/saved-handoff" || fail 'no remaining work in the handoff'
+  [ ! -e "$state/primary-actions/$lane" ] && [ ! -e "$state/$lane.inbox" ] ||
+    fail 'fixture created the handoff lane before the successor could decide'
+  if FM_TASK_ID=pending-install bash "$ROOT/bin/fm-primary-action.sh" defer-paused "$lane" resume-check "$work"; then
+    fail 'a worker recorded the primary continuation'
+  fi
+  bash "$ROOT/bin/fm-primary-action.sh" defer-paused "$lane" resume-check "$work" ||
+    fail 'the successor could not turn its saved work into a checked blocker'
+  assert_contains "$out" 'fm-primary-action.sh defer-paused TASK KEY DETAILS' 'startup omitted the native blocker entry'
+  assert_contains "$(cat "$state/primary-actions/$lane/resume-check")" \
+    "Blocked by task pause. Owner: primary. Trigger: task pause clears. $work" 'the blocker lost its owner or trigger'
+  [ ! -e "$state/$lane.inbox" ] || fail 'the blocked lane received an order'
+  seq=$(awk -F '\t' -v key="$deferred_key" '$4 == key {print $2}' "$state/.wake-queue")
+  case "$seq" in ''|*[!0-9]*) fail 'the saved work did not produce exactly one checked row' ;; esac
+  awk -F '\t' -v seq="$seq" '$2 == seq' "$state/.wake-queue" > "$home/saved-row"
+  cp "$state/.wake-queue" "$home/blocked-queue"
+  if out=$(bash "$ROOT/bin/fm-wake-drain.sh" --fingerprint-row "$seq" check "$deferred_key" 2>&1); then
+    fail 'the native selector admitted the held continuation'
+  fi
+  assert_contains "$out" 'paused or retired' 'the selector did not identify the active pause'
+  cmp -s "$home/pause-before" "$state/.pause-general" || fail 'registering the blocker changed the pause'
+  cmp -s "$home/blocked-queue" "$state/.wake-queue" || fail 'the refusal changed the queue'
+
+  # An explicit admission for only this fixture lane clears the exact guard.
+  bash "$ROOT/bin/fm-pause-general.sh" --home-only on --also "$lane" || fail 'the local admission could not clear the lane pause'
+  { cat "$home/pause-before"; printf '%s\n' "$lane"; } | cmp -s "$state/.pause-general" - ||
+    fail 'the admission changed the general pause or another exemption'
+  cmp -s "$home/blocked-queue" "$state/.wake-queue" || fail 'the new admission republished a wake'
+  bash "$ROOT/bin/fm-primary-action.sh" defer-paused "$lane" resume-check "$work" ||
+    fail 'the successor could not reconcile the exact blocker after its condition cleared'
+  cmp -s "$home/blocked-queue" "$state/.wake-queue" || fail 'the retry duplicated the wake'
+  fingerprint=$(bash "$ROOT/bin/fm-wake-drain.sh" --fingerprint-row "$seq" check "$deferred_key") ||
+    fail 'the original row stayed unavailable after the lane was admitted'
+  bash "$ROOT/bin/fm-wake-drain.sh" --select "$seq" check "$deferred_key" --fingerprint "$fingerprint" \
+    > "$home/resumed" 2> "$home/resumed.err" || fail 'the cleared trigger could not be presented'
+  [ "$(fm_test_single_wake_sequence "$home/resumed")" = "$seq" ] ||
+    fail 'the selector presented a different row or more than one row'
+  awk -F '\t' -v seq="$seq" '$2 == seq' "$home/resumed" | cmp -s "$home/saved-row" - ||
+    fail 'the resumed event was not the original scoped row'
+  generation=$(fm_test_wake_generation "$home/resumed.err")
+  [ -n "$generation" ] || fail 'resumed trigger had no recovery generation'
+  bash "$ROOT/bin/fm-wake-drain.sh" --ack "$seq" --recovery-generation "$generation" --fingerprint "$fingerprint" ||
+    fail 'could not acknowledge the resumed trigger'
+  cmp -s "$home/queue-before" "$state/.wake-queue" || fail 'the resumed action changed another row'
+  [ -f "$state/primary-actions/$lane/resume-check" ] && [ ! -e "$state/$lane.inbox" ] ||
+    fail 'presenting the restored trigger closed the obligation or invented a worker order'
+  pass 'the successor registers saved work as a checked blocker, and only the original row becomes presentable after its pause clears'
+}
+
+test_defer_paused_retries_interrupted_publication() {
+  local rec root home fakebin state folder pending wake_key seq fingerprint generation
+  local work='Verify the original installation after admission'
+  rec=$(new_world paused-publication-retry)
+  IFS='|' read -r root home fakebin <<< "$rec"
+  make_fake_ps_harness "$fakebin" codex
+  state="$home/state"
+  local -x FM_HOME="$home" FM_ROOT_OVERRIDE="$root" FM_STATE_OVERRIDE="$state"
+  local -x PATH="$fakebin:$BASE_PATH" FM_FAKE_HARNESS=codex
+  local -x FM_FAKE_HARNESS_PID="$SESSION_START_TEST_HARNESS_PID"
+  : > "$home/config/local-operation"
+  printf '123\nGeneral pause\n' > "$state/.pause-general"
+  printf '18721\n' > "$state/.wake-queue.seq"
+  append_wake "$state" check procevent:remote-reply-fixture:deferred 'deferred remote reply'
+  bash "$ROOT/bin/fm-lock.sh" || fail 'the simulated successor could not acquire the native lock'
+  bash "$ROOT/bin/fm-primary-action.sh" open held-install keep-pin 'Wait for the other lane' --require-check ||
+    fail 'could not seed the other held lane'
+
+  # Keep the mixed queue bytes apart while a directory at its path refuses
+  # the append. The native writer must have staged its own intent first.
+  mv -- "$state/.wake-queue" "$home/queue-before"
+  mkdir "$state/.wake-queue"
+  if bash "$ROOT/bin/fm-primary-action.sh" defer-paused pending-install retry-check "$work" > "$home/failure" 2>&1; then
+    fail 'the blocked append appeared successful'
+  fi
+  rmdir "$state/.wake-queue"
+  cp "$home/queue-before" "$state/.wake-queue"
+  folder="$state/primary-actions/pending-install"
+  pending="$folder/.check-pending-retry-check"
+  [ -s "$pending" ] || fail 'the interrupted writer did not save its intent'
+  cmp -s "$pending" "$folder/retry-check" || fail 'the interrupted writer changed the description'
+  [ ! -e "$folder/.check-published-retry-check" ] || fail 'the blocked append was recorded as published'
+  cp "$pending" "$home/description-before"
+
+  bash "$ROOT/bin/fm-pause-general.sh" --home-only on --also pending-install ||
+    fail 'the fixture could not clear only the pending lane'
+  printf '123\nGeneral pause\npending-install\n' | cmp -s "$state/.pause-general" - ||
+    fail 'the admission affected other lanes'
+  if bash "$ROOT/bin/fm-primary-action.sh" defer-paused pending-install new-check "$work"; then
+    fail 'a fresh deferral was accepted without a pause'
+  fi
+  if bash "$ROOT/bin/fm-primary-action.sh" defer-paused pending-install retry-check 'Different work'; then
+    fail 'the retry replaced the saved description'
+  fi
+  cmp -s "$home/description-before" "$pending" || fail 'a rejected retry changed the saved intent'
+  cmp -s "$home/queue-before" "$state/.wake-queue" || fail 'a rejected deferral touched the queue'
+  bash "$ROOT/bin/fm-primary-action.sh" defer-paused pending-install retry-check "$work" ||
+    fail 'the original intent could not be published after its pause cleared'
+  cmp -s "$home/description-before" "$folder/.check-published-retry-check" ||
+    fail 'the published proof differs from the intended description'
+  [ ! -e "$pending" ] || fail 'the published intent stayed pending'
+  wake_key='primary-action:pending-install:retry-check'
+  seq=$(awk -F '\t' -v key="$wake_key" '$4 == key {print $2}' "$state/.wake-queue")
+  case "$seq" in ''|*[!0-9]*) fail 'retry did not publish exactly one row' ;; esac
+  fingerprint=$(bash "$ROOT/bin/fm-wake-drain.sh" --fingerprint-row "$seq" check "$wake_key") ||
+    fail 'the recovered row was not presentable'
+  bash "$ROOT/bin/fm-wake-drain.sh" --select "$seq" check "$wake_key" --fingerprint "$fingerprint" \
+    > "$home/selected" 2> "$home/selected.err" || fail 'the recovered row could not be selected'
+  [ "$(fm_test_single_wake_sequence "$home/selected")" = "$seq" ] || fail 'selection included another row'
+  generation=$(fm_test_wake_generation "$home/selected.err")
+  [ -n "$generation" ] || fail 'the recovered row had no recovery generation'
+  bash "$ROOT/bin/fm-wake-drain.sh" --ack "$seq" --recovery-generation "$generation" --fingerprint "$fingerprint" ||
+    fail 'the recovered row could not be acknowledged'
+  bash "$ROOT/bin/fm-primary-action.sh" defer-paused pending-install retry-check "$work" ||
+    fail 'the acknowledged publication could not be reconciled'
+  cmp -s "$home/queue-before" "$state/.wake-queue" || fail 'a retry touched 18722, the other held row, or duplicated the check'
+  cmp -s "$home/description-before" "$folder/retry-check" || fail 'the obligation did not survive acknowledgement'
+  pass 'a paused intent interrupted before append can publish once after its pause clears'
 }
 
 test_session_start_seeds_the_outcome_display_tail_while_away() {
@@ -2399,7 +2706,7 @@ FIXTURE
 }
 
 test_reemit_skips_startup_sweeps_but_keeps_the_wake_drain() {
-  local rec root home fakebin network_report reemit sequence generation
+  local rec root home fakebin network_report reemit sequence generation queue before last_sequence expected remaining
   rec=$(new_world reemit)
   IFS='|' read -r root home fakebin <<EOF
 $rec
@@ -2430,14 +2737,23 @@ EOF
   assert_contains "$reemit" "SESSION START (CONTEXT RE-EMIT) - $home" "--reemit did not label itself"
   assert_not_contains "$reemit" "SECONDMATE_LIVENESS" "--reemit repeated a mutating sweep startup already ran"
   assert_contains "$reemit" "done: queued after the re-emit too" "--reemit did not drain the wake queue"
-  [ -s "$home/state/.wake-queue" ] || fail "--reemit removed the wake before its handling acknowledgement"
-  sequence=$(printf '%s\n' "$reemit" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }' | tail -1)
-  generation=$(printf '%s\n' "$reemit" | sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p' | tail -1)
-  [ -n "$sequence" ] && [ -n "$generation" ] \
-    || fail "--reemit omitted the generation-bound wake acknowledgement"
-  FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-wake-drain.sh" --ack "$sequence" \
+  queue="$home/state/.wake-queue"
+  [ -s "$queue" ] || fail "--reemit removed the wake before its handling acknowledgement"
+  sequence=$(awk -F '\t' '$3 == "signal" && $4 == "task-r" && $5 == "done: queued after the re-emit too" { print $2 }' <<< "$reemit")
+  case "$sequence" in ''|*[!0-9]*) fail "--reemit did not present the expected queued signal" ;; esac
+  generation=$(sed -n "s/^WAKE_ACK_REQUIRED:.*--ack $sequence --recovery-generation \([A-Za-z0-9._-]*\).*/\1/p" <<< "$reemit")
+  [ -n "$generation" ] || fail "--reemit omitted the generation-bound wake acknowledgement"
+  before=$(cat "$queue")
+  last_sequence=$(awk -F '\t' '$2 + 0 > last { last = $2 + 0 } END { print last }' <<< "$before")
+  expected=$(awk -F '\t' -v ack="$sequence" '$2 != ack' <<< "$before")
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_FAKE_HARNESS_PID="$$" PATH="$fakebin:$BASE_PATH" \
+    "$ROOT/bin/fm-wake-drain.sh" --ack "$sequence" \
     --recovery-generation "$generation" || fail "--reemit wake acknowledgement failed"
-  [ ! -s "$home/state/.wake-queue" ] || fail "--reemit acknowledgement left queued wakes behind"
+  remaining=''
+  if [ -f "$queue" ]; then
+    remaining=$(awk -F '\t' -v last="$last_sequence" '$2 + 0 <= last' "$queue")
+  fi
+  assert_equals "$expected" "$remaining" "--reemit acknowledgement did not remove exactly its queued signal"
   assert_contains "$reemit" "CONTEXT" "--reemit dropped the context digest"
   assert_contains "$reemit" "FLEET STATE" "--reemit dropped the fleet-state digest"
   assert_contains "$reemit" "NEXT STEP" "--reemit dropped the closing reminder"
@@ -2828,9 +3144,86 @@ SH
 ) || fail "watcher continuity during startup"
 }
 
+test_summary_scheduling_owned_by_watcher() {
+  local rec root home fakebin started out
+  rec=$(new_world slow-summary)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  cp -R "$ROOT/bin" "$root/bin"
+  make_fake_toolchain "$fakebin"
+  ln -s "$(command -v jq)" "$fakebin/jq"
+  printf 'mate\n' > "$home/.fm-secondmate-home"
+  make_fake_ps_claude "$fakebin"
+  printf 'manual\n' > "$home/config/backlog-backend"
+  started="$root/started"; out="$root/output"
+  # Exercise the digest in isolation from the watcher it normally arms.
+  fm_fake_exit0 "$root/bin" fm-watch-arm.sh
+  cat > "$root/bin/fm-home-summary-refresh.sh" <<'SH'
+#!/usr/bin/env bash
+: > "$FM_TEST_SUMMARY_STARTED"
+exit 1
+SH
+  chmod +x "$root/bin/fm-home-summary-refresh.sh"
+  FM_TEST_SUMMARY_STARTED="$started" \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$root" PATH="$fakebin:$BASE_PATH" \
+    FM_FAKE_HARNESS=codex FM_FAKE_HARNESS_PID="$SESSION_START_TEST_HARNESS_PID" \
+    "$root/bin/fm-session-start.sh" > "$out" 2>&1 || fail 'session start failed'
+  [ ! -e "$started" ] || fail 'the digest ran the owner publication command'
+  assert_contains "$(cat "$out")" 'NEXT STEP' 'the startup digest did not finish'
+  pass 'the context digest finishes without scheduling an owner publication'
+}
+
+test_cleanup_skips_unrelated_journals() {
+  local rec root home fakebin gate entered pid i completed=0
+  rec=$(new_world cleanup-unrelated)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  gate="$root/release"; entered="$root/entered"
+  printf 'version=1\ntask_id=other\nprojection_id=AbCdEfGhIjKlMnOpQrStUv\n' > "$home/state/other.herdr-presentation"
+  printf 'version=1\ntask_id=task\nprojection_id=AbCdEfGhIjKlMnOpQrStUv\n' > "$home/state/task.herdr-presentation"
+  cat > "$fakebin/herdr" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-} ${2:-}" = 'workspace list' ]; then
+  : > "$FM_TEST_CLEANUP_LISTED"
+  printf '%s\n' '{"result":{"workspaces":[{"workspace_id":"w2","label":"└ task · p:AbCdEfGhIjKlMnOpQrStUv"}]}}'
+else
+  exit 1
+fi
+SH
+  cat > "$fakebin/grep" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *other.herdr-presentation*)
+    : > "$FM_TEST_CLEANUP_ENTERED"
+    while [ ! -e "$FM_TEST_CLEANUP_GATE" ]; do sleep 0.1; done ;;
+esac
+exec /usr/bin/grep "$@"
+SH
+  chmod +x "$fakebin/herdr" "$fakebin/grep"
+  FM_HOME="$home" FM_BACKEND=herdr FM_HERDR_SESSION=test PATH="$fakebin:$BASE_PATH" \
+    FM_TEST_CLEANUP_GATE="$gate" FM_TEST_CLEANUP_ENTERED="$entered" FM_TEST_CLEANUP_LISTED="$root/listed" \
+    "$ROOT/bin/fm-herdr-session-cleanup.sh" >/dev/null 2>&1 &
+  pid=$!
+  for i in $(seq 1 150); do
+    if ! kill -0 "$pid" 2>/dev/null; then completed=1; break; fi
+    sleep 0.1
+  done
+  : > "$gate"
+  wait "$pid" || fail 'cleanup failed'
+  [ -e "$root/listed" ] || fail 'cleanup did not enumerate workspaces'
+  [ "$completed" -eq 1 ] || fail 'an unrelated journal blocked cleanup'
+  [ ! -e "$entered" ] || fail 'cleanup read the unrelated journal'
+  [ -e "$home/state/other.herdr-presentation" ] || fail 'cleanup removed an unrelated journal'
+  pass 'unrelated slow journals do not block cleanup'
+}
+
 case "${FM_SESSION_START_CASE:-}" in
+  fleet-digest) test_status_tail_bounding; exit 0 ;;
   pending-board) test_pending_board_results_reach_successor_digest; exit 0 ;;
   startup-lavish) test_startup_recovers_unregistered_lavish_board; exit $? ;;
+  configuration) test_configuration_first_start_and_later_request; exit 0 ;;
   context-digest) test_context_digest_absent_empty_present; exit 0 ;;
   fleet-ledger)
     test_fleet_ledger_enabled_on_locked_start
@@ -2853,11 +3246,14 @@ case "${FM_SESSION_START_CASE:-}" in
 esac
 
 session_cases=(
-  test_overseer_start_on_locked_session
+  test_summary_scheduling_owned_by_watcher
+  test_cleanup_skips_unrelated_journals
   test_fleet_ledger_enabled_on_locked_start
   test_watcher_continues_without_primary_turns
+  test_configuration_first_start_and_later_request
   test_context_digest_absent_empty_present
   test_lock_refusal_read_only_path
+  test_lock_refusal_names_the_pending_relay_handoff
   test_lock_write_failure_read_only_path
   test_trace_context_effective_state_is_frozen_after_lock
   test_session_lock_concurrent_single_winner
@@ -2887,6 +3283,10 @@ session_cases=(
   test_perl_timeout_fallback_reports_signal_death_nonzero
   test_abnormal_digest_death_banners_and_exits_zero
   test_composition_invokes_real_scripts
+  test_native_receiver_keeps_startup_wakes
+  test_local_operation_startup_holds_only_remote_replies
+  test_locked_startup_surfaces_open_primary_actions
+  test_defer_paused_retries_interrupted_publication
   test_session_start_seeds_the_outcome_display_tail_while_away
   test_backlog_compact_tasks_axi_omits_bodies_and_keeps_metadata
   test_backlog_queued_bound_discloses_its_remainder
@@ -2908,14 +3308,15 @@ session_cases=(
   test_agents_baseline_requires_sha256_and_successful_completion
   test_reemit_keeps_repair_ownership_with_the_lock_holder
 )
-if [ -n "${FM_SESSION_START_SINGLE_CASE:-}" ]; then
+selected_session_case=${FM_SESSION_START_SINGLE_CASE:-${FM_TEST_ONLY:-}}
+if [ -n "$selected_session_case" ]; then
   for test_case in "${session_cases[@]}"; do
-    if [ "$test_case" = "$FM_SESSION_START_SINGLE_CASE" ]; then
+    if [ "$test_case" = "$selected_session_case" ]; then
       "$test_case"
       exit 0
     fi
   done
-  fail "unknown session-start test: $FM_SESSION_START_SINGLE_CASE"
+  fail "unknown session-start test: $selected_session_case"
 fi
 
 session_pids=()

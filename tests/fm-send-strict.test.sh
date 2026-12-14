@@ -210,6 +210,12 @@ test_healthy_fm_id_send_still_works() {
   jq -e -s '[.[] | select(.e == "operation.stage" and .operation == "protected-send") | .stage] | index("delivery") != null and index("doorbell") != null' "$dir/diag/firstmate/events.jsonl" >/dev/null \
     || fail "inbox send did not record its delivery and doorbell stages"
   assert_contains "$(cat "$err")" "requested message WILL still be sent" "fm-send guard banner should keep send-specific continuation wording"
+  # The watcher's own sends skip the supervision warning and still deliver.
+  PATH="$fb:$PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$home" FM_TMUX_LOG="$log" FM_SEND_SETTLE=0 FM_DIAGNOSTICS_HOME="$dir/diag" \
+    FM_SEND_NO_GUARD=1 "$SEND" fm-lane-ok "second note" >/dev/null 2>"$err"; rc=$?
+  expect_code 0 "$rc" "an unguarded send should succeed"
+  grep -qF 'second note' "$home/state/lane-ok.inbox/002.msg" || fail "an unguarded send should record the steer"
+  ! grep -F 'supervision warning only' "$err" >/dev/null || fail "an unguarded send printed the supervision warning"
   pass "fm-send strict: healthy fm-<id> sends record the steer and ring once"
 }
 

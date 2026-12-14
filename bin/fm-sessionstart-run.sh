@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=bin/fm-hook-checkout-lib.sh # A conflicted task checkout stands down first.
+. "${BASH_SOURCE[0]%/*}/fm-hook-checkout-lib.sh" 2>/dev/null && fm_hook_conflicted_task_checkout && exit 0
 # Session-open entry point for harnesses that RUN the digest instead of asking
 # the agent to. It is the one command those harnesses' session-open adapters
 # invoke, and it decides, from the session-open source, whether this open needs
@@ -28,6 +30,8 @@
 #                           this process still holds the lock (the nudge stays
 #                           silent) and a plain instruction is enough when a new
 #                           process resumed an old session (the nudge fires).
+#                           A native Codex session without a completed startup
+#                           takes the helm so the Stop can bind before idling.
 #
 # Every ordinary transport path exits 0, exactly like the nudge wrapper: a
 # Claude SessionStart exit 2 blocks session initialization, so a failed session
@@ -193,6 +197,12 @@ if [ -z "$SOURCE" ] && [ ! -t 0 ]; then
     seen == 1 { seen = 0 }
     $0 == "source" { seen = 1 }
   ')
+  if [ -n "${FM_CODEX_NATIVE_ENDPOINT:-}" ]; then
+    FM_CODEX_NATIVE_START_SESSION=$(jq -er '
+      select(.hook_event_name == "SessionStart") | .session_id | strings
+    ' <<< "$PAYLOAD" 2>/dev/null) || FM_CODEX_NATIVE_START_SESSION=
+    export FM_CODEX_NATIVE_START_SESSION
+  fi
 fi
 
 run_session_start() {  # <fm-session-start.sh args...>
@@ -217,9 +227,26 @@ run_session_start() {  # <fm-session-start.sh args...>
   [ "$rc" = 0 ] || incomplete_notice "$rc"
 }
 
+# A relay successor (context-relay-lite exports FM_RELAY_LITE into its pane)
+# opens while the outgoing primary still owns the lock. Its first command
+# waits for that lock and then runs the full startup itself, so a digest here
+# could only be the read-only one, and it held the successor's first turn for
+# a minute. It gets one line instead.
+relay_successor_owner() {  # prints the outgoing owner's pid
+  local lock_pid
+  [ -n "${FM_RELAY_LITE:-}" ] || return 1
+  [ -f "$STATE/.lock" ] && [ ! -L "$STATE/.lock" ] || return 1
+  lock_pid=$(cat "$STATE/.lock" 2>/dev/null) || return 1
+  fm_session_pid_valid "$lock_pid" && kill -0 "$lock_pid" 2>/dev/null || return 1
+  fm_session_lock_owned_by_self "$STATE" && return 1
+  printf '%s\n' "$lock_pid"
+}
+
 case "$SOURCE" in
   resume|reload|fork)
-    exec "$SCRIPT_DIR/fm-sessionstart-nudge.sh"
+    if [ -z "${FM_CODEX_NATIVE_START_SESSION:-}" ] || session_start_completed; then
+      exec "$SCRIPT_DIR/fm-sessionstart-nudge.sh"
+    fi
     ;;
   clear|compact)
     if session_start_completed; then
@@ -227,9 +254,12 @@ case "$SOURCE" in
     else
       run_session_start --source "$SOURCE"
     fi
-    ;;
-  *)
-    run_session_start --source "$SOURCE"
+    exit 0
     ;;
 esac
+if RELAY_OWNER=$(relay_successor_owner); then
+  printf 'SESSION START deferred: this is a relay successor and the outgoing primary (pid %s) still owns the lock. Your first command waits for that lock and then runs bin/fm-session-start.sh.\n' "$RELAY_OWNER"
+else
+  run_session_start --source "$SOURCE"
+fi
 exit 0

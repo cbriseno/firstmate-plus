@@ -26,8 +26,14 @@
 # pasted back by anyone while its record exists, is treated as Firstmate's.
 #   Record:   <state>/operational-inbox/<name>.msg, <name> matching [0-9a-z-]+,
 #             exactly the encoded envelope bytes, published by atomic rename.
-#             Records are never re-rung or acknowledged; every write prunes
-#             records at about FM_OPERATIONAL_RECORD_RETENTION_DAYS (7) elapsed days.
+#             Every write prunes expired notices except launch briefs, whose
+#             delivery is not acknowledged and may still need replay.
+#   Launch:   A worker launch record can carry a launch-ref-v1 body naming the
+#             task and the key of its immutable launch brief. The .msg suffix
+#             -launch-ref.msg reserves this form. The doorbell and launch-brief
+#             kind stay the same. Only open dereferences it, using the reader's
+#             FM_TASK_ID and home state/data roots. The full body lives under
+#             data/<task>; fm-launch-brief.py owns the pinned bytes and key.
 #   Doorbell: FM_OPERATIONAL_DOORBELL_PREFIX <absolute physical record path>
 #             FM_OPERATIONAL_DOORBELL_SUFFIX, one printable-ASCII line whose
 #             leading ": " is the shell no-op, as for the steering doorbell.
@@ -42,12 +48,13 @@
 #   fm-operational-input.sh classify       # current or legacy input on stdin
 #   fm-operational-input.sh body           # current generic input on stdin
 #   fm-operational-input.sh record <kind>  # body on stdin, doorbell stdout
+#   fm-operational-input.sh launch-record <task> <key>  # reference, doorbell stdout
 #   fm-operational-input.sh doorbell-kind  # doorbell on stdin, record kind stdout
 #   fm-operational-input.sh open <path>    # this home's record body stdout
 #   fm-operational-input.sh --help
 #
-# `record` and `open` resolve this home's state as FM_STATE_OVERRIDE, else
-# ${FM_HOME:-${FM_ROOT_OVERRIDE:-<code root>}}/state. `classify` stays a pure text
+# The record commands resolve state and data from their respective overrides,
+# then FM_HOME, FM_ROOT_OVERRIDE or the code root. `classify` stays a pure text
 # classifier: a doorbell is recognized only through `doorbell-kind` or `open`.
 # All successful data commands print exactly one value and no diagnostics.
 # A non-match exits 1 silently. Invalid use exits 2. Bash 3.2 compatible.
@@ -220,6 +227,7 @@ FM_OPERATIONAL_RECORD_DIRNAME='operational-inbox'
 FM_OPERATIONAL_DOORBELL_PREFIX=": Firstmate operational input waiting: read '"
 FM_OPERATIONAL_DOORBELL_SUFFIX="' and handle its contents as Firstmate operational input."
 FM_OPERATIONAL_RECORD_RETENTION_DAYS=7
+FM_OPERATIONAL_LAUNCH_REF=launch-ref-v1
 
 # Whether operational input to <harness> must travel as a record plus doorbell.
 fm_operational_harness_needs_record() {  # <harness>
@@ -230,7 +238,7 @@ fm_operational_harness_needs_record() {  # <harness>
 }
 
 fm_operational_record_prune() {  # <record-dir>
-  local stat_cmd path mtime cutoff
+  local stat_cmd path mtime cutoff header prefix="${FM_OPERATIONAL_HEADER_PREFIX}launch-brief: "
   if [ "$(uname)" = Darwin ]; then
     stat_cmd=(/usr/bin/stat -f '%m %N')
   else
@@ -240,7 +248,16 @@ fm_operational_record_prune() {  # <record-dir>
   find "$1" -maxdepth 1 -type f \( -name '*.msg' -o -name '.record.*' \) \
     -exec "${stat_cmd[@]}" {} + 2>/dev/null | while read -r mtime path; do
     case "$mtime" in ''|*[!0-9]*) continue ;; esac
-    if [ "$mtime" -lt "$cutoff" ]; then printf '%s\0' "$path"; fi
+    [ "$mtime" -lt "$cutoff" ] || continue
+    case "$path" in
+      *-launch-ref.msg) continue ;;
+      *.msg)
+        header=
+        IFS= read -r -n "${#prefix}" header 2>/dev/null <"$path" || true
+        [ "$header" != "$prefix" ] || continue
+        ;;
+    esac
+    printf '%s\0' "$path"
   done | xargs -0 rm -f
   return 0
 }
@@ -248,12 +265,14 @@ fm_operational_record_prune() {  # <record-dir>
 # Write one generic-kind record under <state-dir> and return its doorbell line.
 # Exits 2 for invalid input and 1 when the record cannot be published or its
 # physical path cannot be carried by a printable-ASCII doorbell.
-fm_operational_record_write() {  # <state-dir> <kind> <body> <doorbell-var>
-  local state=${1-} kind=${2-} body=${3-} result_var=${4-} encoded dir abs nonce name tmp
+fm_operational_record_write() {  # <state-dir> <kind> <body> <doorbell-var> [launch-ref]
+  local state=${1-} kind=${2-} body=${3-} result_var=${4-} reference=${5-}
+  local encoded dir abs nonce name tmp owner
   local LC_ALL=C
   [ -n "$state" ] && [ -n "$result_var" ] || return 2
-  fm_operational_input_encode "$kind" "$body" encoded || return 2
+  fm_operational_kind_is_current "$kind" && [ -n "$body" ] || return 2
   dir="$state/$FM_OPERATIONAL_RECORD_DIRNAME"
+  [ ! -L "$dir" ] || return 1
   mkdir -p "$dir" 2>/dev/null || return 1
   abs=$(cd -P "$dir" 2>/dev/null && pwd -P) || return 1
   case "$abs" in
@@ -261,7 +280,15 @@ fm_operational_record_write() {  # <state-dir> <kind> <body> <doorbell-var>
   esac
   nonce=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
   case "$nonce" in ''|*[!0-9a-f]*) return 1 ;; esac
-  name="$(date +%s)-$nonce.msg"
+  name="$(date +%s)-$nonce${reference:+-launch-ref}.msg"
+  if [ -n "$reference" ]; then
+    owner=$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    owner="$owner/${BASH_SOURCE[0]##*/}"
+    body="$body"$'\n'
+    # shellcheck disable=SC2016 # Markdown code delimiters in the reader instruction.
+    body="$body$(printf 'Run `bash %q open %q` and handle the body it prints as the Firstmate launch brief.' "$owner" "$abs/$name")"
+  fi
+  fm_operational_input_encode "$kind" "$body" encoded || return 2
   tmp=$(mktemp "$dir/.record.XXXXXX" 2>/dev/null) || return 1
   if ! printf '%s' "$encoded" >"$tmp" || ! mv -f "$tmp" "$dir/$name"; then
     rm -f "$tmp"
@@ -319,25 +346,55 @@ fm_operational_doorbell_record_kind() {  # <message> <result-var>
   fm_operational_record_kind "$named_record" "${2-}"
 }
 
-# The same, bound to <state-dir>: the record must sit in that home's own inbox.
-fm_operational_doorbell_kind() {  # <message> <state-dir> <result-var>
-  local message=${1-} state=${2-} result_var=${3-} named_record want have
-  [ -n "$state" ] && [ -n "$result_var" ] || return 2
-  fm_operational_doorbell_path "$message" named_record || return 1
+# The record must sit in that home's own inbox.
+fm_operational_record_in_home() {  # <record-path> <state-dir>
+  local named_record=$1 state=$2 want have
+  [ -n "$state" ] || return 2
+  [ ! -L "$state/$FM_OPERATIONAL_RECORD_DIRNAME" ] || return 1
   want=$(cd -P "$state/$FM_OPERATIONAL_RECORD_DIRNAME" 2>/dev/null && pwd -P) || return 1
   have=$(cd -P "${named_record%/*}" 2>/dev/null && pwd -P) || return 1
-  [ "$want" = "$have" ] || return 1
-  fm_operational_record_kind "$named_record" "$result_var"
+  [ "$want" = "$have" ] && [ -f "$named_record" ] && [ ! -L "$named_record" ]
 }
 
-fm_operational_home_state() {
+fm_operational_doorbell_kind() {  # <message> <state-dir> <result-var>
+  local named_record
+  fm_operational_doorbell_path "${1-}" named_record || return 1
+  fm_operational_record_in_home "$named_record" "${2-}" || return 1
+  fm_operational_record_kind "$named_record" "${3-}"
+}
+
+fm_operational_open() {  # <record-path> <state-dir>
+  local record=$1 state=$2 named_record input kind body ref_line ref_task key data
+  fm_operational_doorbell_path "${FM_OPERATIONAL_DOORBELL_PREFIX}${record}${FM_OPERATIONAL_DOORBELL_SUFFIX}" named_record ||
+    return 1
+  fm_operational_record_in_home "$named_record" "$state" || return 1
+  input=$(cat "$named_record" 2>/dev/null && printf x) || return 1
+  fm_operational_generic_kind "${input%x}" kind || return 1
+  fm_operational_input_body "${input%x}" body || return 1
+  case "$named_record" in
+    *-launch-ref.msg)
+      [ "$kind" = launch-brief ] || return 1
+      ref_line=${body%%$'\n'*}
+      case "$ref_line" in "$FM_OPERATIONAL_LAUNCH_REF "*) ;; *) return 1 ;; esac
+      ref_line=${ref_line#* }
+      ref_task=${ref_line%% *}
+      key=${ref_line#* }
+      [ -n "${FM_TASK_ID:-}" ] && [ "$ref_task" = "$FM_TASK_ID" ] || return 1
+      data=$(fm_operational_home_path data) || return 1
+      python3 "${BASH_SOURCE[0]%/*}/fm-launch-brief.py" open "$state" "$data" "$ref_task" "$key"
+      ;;
+    *) printf '%s' "$body" ;;
+  esac
+}
+
+fm_operational_home_path() {  # state | data
   local root
-  if [ -n "${FM_STATE_OVERRIDE:-}" ]; then
-    printf '%s' "$FM_STATE_OVERRIDE"
-    return
-  fi
+  case "$1" in
+    state) if [ -n "${FM_STATE_OVERRIDE:-}" ]; then printf '%s' "$FM_STATE_OVERRIDE"; return; fi ;;
+    data) if [ -n "${FM_DATA_OVERRIDE:-}" ]; then printf '%s' "$FM_DATA_OVERRIDE"; return; fi ;;
+  esac
   root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || return 1
-  printf '%s/state' "${FM_HOME:-${FM_ROOT_OVERRIDE:-$root}}"
+  printf '%s/%s' "${FM_HOME:-${FM_ROOT_OVERRIDE:-$root}}" "$1"
 }
 
 fm_operational_read_stdin() {  # <result-var>
@@ -356,6 +413,7 @@ Usage:
   bin/fm-operational-input.sh classify       # current or legacy input on stdin
   bin/fm-operational-input.sh body           # current input on stdin
   bin/fm-operational-input.sh record <kind>  # body on stdin; prints the doorbell
+  bin/fm-operational-input.sh launch-record <task> <key>  # prints the reference doorbell
   bin/fm-operational-input.sh doorbell-kind  # doorbell on stdin; record's kind
   bin/fm-operational-input.sh open <path>    # this home's record; prints its body
 
@@ -366,12 +424,13 @@ Current construction kinds:
 The from-firstmate kind uses its established live-charter-compatible carrier.
 A record-backed doorbell counts as operational input only when the record it
 names holds a current generic envelope; `open` also requires that record to be
-in this home's own state/operational-inbox.
+in this home's own state/operational-inbox. A launch reference also requires
+the receiving FM_TASK_ID and the immutable brief under that task's data root.
 EOF
 }
 
 fm_operational_main() {
-  local command=${1-} argument=${2-} input output state
+  local command=${1-} argument=${2-} input output state key
   case "$command" in
     -h|--help|help)
       fm_operational_usage
@@ -403,8 +462,20 @@ fm_operational_main() {
     record)
       [ "$#" -eq 2 ] || return 2
       fm_operational_read_stdin input || return 2
-      state=$(fm_operational_home_state) || return 1
+      state=$(fm_operational_home_path state) || return 1
       fm_operational_record_write "$state" "$argument" "$input" output || return
+      printf '%s\n' "$output"
+      ;;
+    launch-record)
+      [ "$#" -eq 3 ] || return 2
+      key=$3
+      local LC_ALL=C
+      case "$argument" in ''|.*|*[!A-Za-z0-9._-]*) return 2 ;; esac
+      case "$key" in ''|*[!0-9a-f]*) return 2 ;; esac
+      [ "${#key}" -eq 64 ] || return 2
+      state=$(fm_operational_home_path state) || return 1
+      fm_operational_record_write "$state" launch-brief "$FM_OPERATIONAL_LAUNCH_REF $argument $key" output launch-ref ||
+        return
       printf '%s\n' "$output"
       ;;
     doorbell-kind)
@@ -415,12 +486,8 @@ fm_operational_main() {
       ;;
     open)
       [ "$#" -eq 2 ] || return 2
-      state=$(fm_operational_home_state) || return 1
-      fm_operational_doorbell_kind "${FM_OPERATIONAL_DOORBELL_PREFIX}${argument}${FM_OPERATIONAL_DOORBELL_SUFFIX}" \
-        "$state" output || return 1
-      input=$(cat "$argument" 2>/dev/null && printf x) || return 1
-      fm_operational_input_body "${input%x}" output || return 1
-      printf '%s' "$output"
+      state=$(fm_operational_home_path state) || return 1
+      fm_operational_open "$argument" "$state"
       ;;
     *)
       fm_operational_usage >&2

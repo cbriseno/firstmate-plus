@@ -111,7 +111,7 @@
 #     own observation is, never when a worker emitted the event.
 #     Each structured-home record carries active_children, decisions_open, holds,
 #     queued, landed, endpoints, counts, and omitted. provenance.summary_source
-#     distinguishes "local-ledger", "remote-ledger", and "remote-ledger-cache";
+#     distinguishes live "local-ledger"/"remote-ledger" and their "-cache" sources;
 #     freshness is "cached" only for the cache source, and observed_at/age_seconds
 #     come from the selected summary's generation. Every successfully sampled home also carries
 #     reconcile_inventory independently of projection trust.
@@ -261,16 +261,20 @@ usage() {
   cat <<'EOF'
 usage: fm-fleet-snapshot.sh --json
        fm-fleet-snapshot.sh --secondmate-home-summary
+       fm-fleet-snapshot.sh --home-summary-observation
        fm-fleet-snapshot.sh --work-observation
 
 Print a structured snapshot of the firstmate fleet.
 JSON is the stable machine-readable output contract. The default snapshot
-refreshes only its parent-side remote-summary cache as an observational side effect.
+refreshes only its parent-side summary cache as an observational side effect.
 
 --work-observation emits local inventory, task pause/validation and spawn-deferral observations without remote collection.
 
 --contribution-input emits the canonical local backlog/tasks ownership pair only,
 without worker observations or cross-home collection.
+
+--home-summary-observation reads the registered ledger routes and cached copies
+without backlog, worker or terminal observation.
 
 --secondmate-home-summary emits the bounded structured summary used after a
 validated registered-home handoff. It is local-only, skips nested secondmate
@@ -322,6 +326,7 @@ case "${1:---json}" in
   --secondmate-home-summary) OUTPUT_MODE=secondmate-home-summary ;;
   --contribution-input) OUTPUT_MODE=contribution-input ;;
   --work-observation) OUTPUT_MODE=work-observation ;;
+  --home-summary-observation) OUTPUT_MODE='home-summary-observation' ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -360,6 +365,7 @@ crew_state_json() {  # <id> [<captured-meta>] [<captured-status>]
       FM_STATE_OVERRIDE="$STATE" \
       FM_CREW_STATE_META_OVERRIDE="$captured_meta" \
       FM_CREW_STATE_STATUS_OVERRIDE="$captured_status" \
+      FM_STATUS_MEMO_STATE="${captured_status:+$STATE}" \
       FM_DATA_OVERRIDE="$DATA" \
       FM_PROJECTS_OVERRIDE="$PROJECTS" \
       FM_CONFIG_OVERRIDE="$CONFIG" \
@@ -697,9 +703,14 @@ prefetch_task_observations() {  # <meta> <id>
   elif [ "$generation_current" = 1 ]; then
     crew_state_json "$id" "$meta" "$status_capture" > "$current_file" &
     current_pid=$!
-    kind=$(meta_value "$meta" kind)
-    backend=$(fm_backend_of_meta "$meta")
-    target=$(fm_backend_target_of_meta "$meta")
+    # A work observation never reads endpoint liveness, and each probe asks
+    # the backend once per task (a herdr call plus a dozen local processes).
+    target=
+    if [ "$OUTPUT_MODE" != work-observation ]; then
+      kind=$(meta_value "$meta" kind)
+      backend=$(fm_backend_of_meta "$meta")
+      target=$(fm_backend_target_of_meta "$meta")
+    fi
     if [ -n "$target" ]; then
       if fm_backend_target_exists "$backend" "$target" "fm-$id" >/dev/null 2>&1; then
         endpoint_exists=true
@@ -792,6 +803,8 @@ task_json_lines() {
   local last_event_raw current_state current_source pending_decision blocked_event report_present=0 pr_from_status
   local declaration_line declaration_verb declaration_note declaration_wait_until
   local open_decisions_tsv open_decisions_json progress_json spawned_at status_start_bytes
+  # The logs read here are private copies; share the live logs' fold memos.
+  local FM_STATUS_MEMO_STATE=$STATE
 
   while [ "$index" -lt "$SNAPSHOT_TASK_META_COUNT" ]; do
     meta=${SNAPSHOT_TASK_METAS[index]}
@@ -1006,6 +1019,37 @@ task_json_lines() {
   done | jq -s 'sort_by(.id)'
 }
 
+# The work observation keeps five fields of each captured task, so it reads
+# only those: the full rows above fold decisions, progress, PRs and reports,
+# which took a minute on a loaded host and outran fm_work.py's 30-second bound.
+# Each field matches its task_json_lines value.
+task_observation_json() {
+  local meta id kind current_json state status_log declaration_line wait_until index=0
+  while [ "$index" -lt "$SNAPSHOT_TASK_META_COUNT" ]; do
+    meta=${SNAPSHOT_TASK_METAS[index]}
+    index=$((index + 1))
+    id=$(basename "$meta" .meta)
+    kind=$(meta_value "$meta" kind)
+    [ -n "$kind" ] || kind=ship
+    current_json=$(<"$SNAPSHOT_TASK_DIR/$id.json") || return 1
+    state=$(printf '%s' "$current_json" | jq -r '.state // ""') || return 1
+    wait_until=
+    if [ "$state" = paused ]; then
+      status_log="$SNAPSHOT_TASK_DIR/$id.status"
+      declaration_line=$(fm_card_time_latest_declaration "$status_log" "$status_log.ranges" \
+        "$(meta_value "$meta" status_start_bytes)")
+      wait_until=$(status_paused_until "$declaration_line") || wait_until=
+    fi
+    jq -cn --arg id "$id" --arg kind "$kind" --arg wait_until "$wait_until" \
+      --argjson current_state "$current_json" '{id:$id,kind:$kind,
+        wait_until:(if $current_state.state == "paused" and $wait_until != ""
+                    then ($wait_until | tonumber | todate) else null end),
+        run_step:($current_state.run_step // null),
+        native_activity:($current_state.native_activity
+          // {state:"unknown",verified:false,observed_at:null,source:null,identity:null})}' || return 1
+  done | jq -s 'sort_by(.id)'
+}
+
 # Main-home current-inventory validity: same orphan / unstructured-current checks
 # used by secondmate_home_summary_json, without inventing live task rows.
 # Meta inventory remains the sole source of live workers; this object only
@@ -1092,7 +1136,8 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
             pr_url:((.pr_url // null) | if . == null then null else trunc(500) end),
             report_path:((.report_path // null) | if . == null then null else trunc(500) end),
             local_note:((.local_note // null) | if . == null then null else trunc(120) end),completion,
-            card_time:.delivered_time} ]
+            card_time:.delivered_time}
+           + (scout_result as $result | if $result != null then {result:($result | trunc(500))} else {} end) ]
        | sort_by([(.completion.date // ""), .id]) | reverse) as $landed_all
     | ([ $tasks[] | select(.current_state.state == "unknown") ]) as $unknown_children
     | ([ $owned_in_flight[]
@@ -1370,7 +1415,6 @@ JQ
 SNAPSHOT_COLLECT_DIR=
 SNAPSHOT_SUMMARY_FILTER=
 SNAPSHOT_CACHE_AVAILABLE=0
-SNAPSHOT_COLLECTION_TIMED_OUT=0
 
 summary_file_read() {  # <file> <expected-home> <output-file>
   local file=$1 home=$2 output=$3 captured bytes rc
@@ -1403,7 +1447,7 @@ summary_file_read() {  # <file> <expected-home> <output-file>
 summary_file_oversized() {  # <file>
   local bytes
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  bytes=$(LC_ALL=C wc -c < "$1" | tr -d ' ')
+  bytes=$(LC_ALL=C head -c "$((FM_SNAPSHOT_SECONDMATE_MAX_BYTES + 1))" "$1" | LC_ALL=C wc -c | tr -d ' ')
   case "$bytes" in ''|*[!0-9]*) return 1 ;; esac
   [ "$bytes" -gt "$FM_SNAPSHOT_SECONDMATE_MAX_BYTES" ]
 }
@@ -1444,6 +1488,7 @@ snapshot_cache_store() {  # <summary-json-file> <destination>
   [ "$SNAPSHOT_CACHE_AVAILABLE" -eq 1 ] || return 1
   case "$destination" in "$FM_SNAPSHOT_CACHE_DIR"/*) ;; *) return 1 ;; esac
   [ ! -L "$destination" ] || return 1
+  cmp -s "$summary_file" "$destination" && return 0
   tmp=$(umask 077; mktemp "$FM_SNAPSHOT_CACHE_DIR/.summary.XXXXXX") || return 1
   if cp -- "$summary_file" "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$destination"; then
     return 0
@@ -1452,8 +1497,9 @@ snapshot_cache_store() {  # <summary-json-file> <destination>
   return 1
 }
 
-prepare_remote_summary_collection() {  # <sampled-row-json-lines>
-  local rows=$1 manifest collector row id home host cache_path remote_rows rc slot=0
+collect_home_summaries() {  # <sampled rows as JSON lines>
+  local rows=$1 row id home host root remote registered reason routes_key slot=0
+  local seen_routes=$'\n' cache_path ledger source outcome transfer generated read_epoch age
   SNAPSHOT_COLLECT_DIR=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/fm-fleet-ledgers.XXXXXX") || return 1
   SNAPSHOT_SUMMARY_FILTER="$SNAPSHOT_COLLECT_DIR/summary-filter.jq"
   cat > "$SNAPSHOT_SUMMARY_FILTER" <<'JQ'
@@ -1472,109 +1518,161 @@ length == 1 and (.[0] |
 )
 JQ
   snapshot_cache_prepare || true
-  manifest="$SNAPSHOT_COLLECT_DIR/manifest.jsonl"
-  : > "$manifest"
-  remote_rows=$(printf '%s\n' "$rows" | jq -c '
-    select(.registered == true and .remote == true and (.registry_error // "") == "")
-    | select((.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$")))
-    | select((.host | type) == "string" and (.host | length) > 0 and (.host | test("[[:cntrl:]]") | not))
-    | select((.home | type) == "string" and (.home | startswith("/")) and (.home | test("[[:cntrl:]]") | not))') || return 1
+  : > "$SNAPSHOT_COLLECT_DIR/routes.jsonl"
   while IFS= read -r row; do
     [ -n "$row" ] || continue
-    id=$(printf '%s' "$row" | jq -r '.id')
-    home=$(printf '%s' "$row" | jq -r '.home')
-    host=$(printf '%s' "$row" | jq -r '.host')
-    cache_path=$(snapshot_route_cache_path "$id" "$host" "$home" 2>/dev/null || true)
     slot=$((slot + 1))
-    jq -cn --arg id "$id" --arg home "$home" --arg cache "$cache_path" --argjson slot "$slot" \
-      '{id:$id,home:$home,cache:$cache,slot:$slot}' >> "$manifest" || return 1
-  done <<EOF
-$remote_rows
-EOF
-  [ -s "$manifest" ] || return 0
+    {
+      IFS= read -r id && IFS= read -r home && IFS= read -r host && IFS= read -r root &&
+      IFS= read -r remote && IFS= read -r registered && IFS= read -r reason
+    } < <(jq -r '.id, (.home // ""), (.host // ""), (.root // ""), (.remote // false), .registered,
+        (if ([.id, .home, .host, .root] | any(. != null and test("[[:cntrl:]]")))
+         then "invalid home: route contains control characters" else (.registry_error // "") end)
+        | if type == "string" then gsub("[[:cntrl:]]"; " ") else . end' <<< "$row") || return 1
+    if [ -z "$reason" ]; then
+      case "$home" in
+        '') reason="no recorded secondmate home" ;;
+        /*) ;;
+        *) reason="invalid home: registered path is not absolute" ;;
+      esac
+    fi
+    if [ -z "$reason" ]; then
+      if [ "$remote" = true ]; then
+        case "$host" in ''|-*|*[!A-Za-z0-9._-]*) reason="invalid remote route: missing or invalid SSH host" ;; esac
+        case "$root" in /*) ;; *) reason="invalid remote route: code root is not absolute" ;; esac
+      elif validate_secondmate_home "$id" "$home" 2>/dev/null; then
+        home=$VALIDATED_HOME
+      else
+        reason="invalid home: $VALIDATION_ERROR"
+      fi
+    fi
+    cache_path=
+    if [ -z "$reason" ]; then
+      routes_key="$host:$home"
+      case "$seen_routes" in
+        *$'\n'"$routes_key"$'\n'*)
+          if [ "$remote" = true ]; then reason="invalid home: duplicate resolved remote route"
+          else reason="invalid home: duplicate resolved home route"; fi ;;
+        *)
+          seen_routes="$seen_routes$routes_key"$'\n'
+          cache_path=$(snapshot_route_cache_path "$id" "$host" "$home" 2>/dev/null || true) ;;
+      esac
+    fi
+    jq -cn --argjson slot "$slot" --arg id "$id" --arg home "$home" --arg host "$host" --arg root "$root" \
+      --argjson remote "$remote" --argjson registered "$registered" --arg reason "$reason" --arg cache "$cache_path" \
+      '{slot:$slot,id:$id,home:$home,host:$host,root:$root,remote:$remote,registered:$registered,reason:$reason,cache:$cache}' \
+      >> "$SNAPSHOT_COLLECT_DIR/routes.jsonl" || return 1
+  done <<< "$rows"
 
-  collector="$SNAPSHOT_COLLECT_DIR/collect.sh"
+  jq -c 'select(.remote and .reason == "")' "$SNAPSHOT_COLLECT_DIR/routes.jsonl" \
+    > "$SNAPSHOT_COLLECT_DIR/remote.jsonl" || return 1
+  if [ -s "$SNAPSHOT_COLLECT_DIR/remote.jsonl" ]; then
+    collect_remote_ledgers
+  fi
+
+  : > "$SNAPSHOT_COLLECT_DIR/observation.jsonl"
+  while IFS= read -r row; do
+    {
+      IFS= read -r slot && IFS= read -r home && IFS= read -r remote &&
+      IFS= read -r reason && IFS= read -r cache_path
+    } < <(jq -r '.slot, .home, .remote, .reason, .cache' <<< "$row") || return 1
+    ledger="$SNAPSHOT_COLLECT_DIR/selected-summary-$slot.json"
+    source=
+    outcome=invalid-route
+    if [ -z "$reason" ]; then
+      if [ "$remote" = true ]; then
+        transfer=$(cat "$SNAPSHOT_COLLECT_DIR/$slot.status" 2>/dev/null) || transfer=timed-out
+        case "$transfer" in
+          0)
+            if summary_file_read "$SNAPSHOT_COLLECT_DIR/$slot.fetch" "$home" "$ledger"; then
+              source='remote-ledger'
+            else
+              outcome=invalid-ledger
+            fi ;;
+          3) outcome=missing-ledger ;;
+          4|75) outcome=oversized-ledger ;;
+          255) outcome=unreachable ;;
+          timed-out) outcome=timed-out ;;
+          *) outcome=unreadable ;;
+        esac
+      elif summary_file_read "$home/state/home-summary.json" "$home" "$ledger"; then
+        source='local-ledger'
+      elif summary_file_oversized "$home/state/home-summary.json"; then
+        outcome=oversized-ledger
+      elif [ ! -e "$home/state/home-summary.json" ] && [ ! -L "$home/state/home-summary.json" ]; then
+        outcome=missing-ledger
+      else
+        outcome=invalid-ledger
+      fi
+      if [ -n "$source" ]; then
+        outcome='read'
+        [ -z "$cache_path" ] || snapshot_cache_store "$ledger" "$cache_path" || true
+      elif [ -n "$cache_path" ] && summary_file_read "$cache_path" "$home" "$ledger"; then
+        if [ "$remote" = true ]; then source='remote-ledger-cache'; else source='local-ledger-cache'; fi
+      elif [ "$outcome" = oversized-ledger ]; then
+        reason="structured home ledger exceeded byte limit"
+      elif [ "$outcome" = timed-out ]; then
+        reason="structured home ledger collection timed out"
+      else
+        reason="structured home ledger is missing, unreadable, or invalid"
+      fi
+      if [ -n "$reason" ] && [ "$remote" = true ]; then
+        reason="$reason and no valid cached copy is available"
+      fi
+    fi
+    generated=null
+    age=null
+    read_epoch=$(summary_read_epoch)
+    if [ -n "$source" ]; then
+      generated=$(jq -r '.generated_epoch' "$ledger") || return 1
+      age=$(jq -cn --argjson read "$read_epoch" --argjson generation "$generated" '[0, $read - $generation] | max') || return 1
+    else
+      printf '{}\n' > "$ledger" || return 1
+    fi
+    jq -c --arg source "$source" --arg outcome "$outcome" --arg reason "$reason" \
+      --argjson generation "$generated" --argjson read "$read_epoch" --argjson age "$age" \
+      'del(.cache) | . + {source:(if $source == "" then null else $source end),
+         outcome:$outcome,reason:$reason,generated_epoch:$generation,read_epoch:$read,age_seconds:$age}' \
+      <<< "$row" >> "$SNAPSHOT_COLLECT_DIR/observation.jsonl" || return 1
+  done < "$SNAPSHOT_COLLECT_DIR/routes.jsonl"
+}
+
+collect_remote_ledgers() {
+  local collector="$SNAPSHOT_COLLECT_DIR/collect.sh"
   cat > "$collector" <<'BASH'
-#!/usr/bin/env bash
 set -u
 script_dir=$1
-manifest=$2
-out_dir=$3
-filter=$4
-max_bytes=$5
-now=$6
-
-valid_summary() {  # <file> <home>
-  local file=$1 home=$2 bytes
-  [ -f "$file" ] && [ ! -L "$file" ] || return 1
-  bytes=$(LC_ALL=C wc -c < "$file" | tr -d ' ')
-  case "$bytes" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$bytes" -le "$max_bytes" ] || return 1
-  jq -e -s --arg home "$home" -f "$filter" "$file" >/dev/null 2>&1
-}
-
-bounded_collect() {  # <output> <error> <command...>
-  local output=$1 error=$2 producer_rc bytes
-  shift 2
-  "$@" 2> "$error" | LC_ALL=C head -c "$((max_bytes + 1))" > "$output"
-  producer_rc=${PIPESTATUS[0]}
-  bytes=$(LC_ALL=C wc -c < "$output" | tr -d ' ')
-  case "$bytes" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$bytes" -le "$max_bytes" ] || return 75
-  return "$producer_rc"
-}
-
-collect_one() {  # <manifest-row>
-  local row=$1 id home cache slot fetch status generated
-  id=$(printf '%s' "$row" | jq -r '.id') || return
-  home=$(printf '%s' "$row" | jq -r '.home') || return
-  cache=$(printf '%s' "$row" | jq -r '.cache') || return
-  slot=$(printf '%s' "$row" | jq -r '.slot') || return
-  fetch="$out_dir/$slot.fetch"
-  status="$out_dir/$slot.status"
-  if bounded_collect "$fetch" "$out_dir/$slot.fetch.err" \
-      "$script_dir/fm-on.sh" "$id" fm-remote-file.sh get state/home-summary.json "$max_bytes" \
-      && valid_summary "$fetch" "$home"; then
-    # Keep the first copy available even if refresh exceeds the fleet deadline.
-    printf 'fresh\n' > "$status"
-    generated=$(jq -r '.generated_epoch // empty' "$fetch" 2>/dev/null || true)
-    case "$generated:$now" in
-      *[!0-9:]*|:*) ;;
-      *) if [ "$((now - generated))" -gt 900 ]; then
-           "$script_dir/fm-on.sh" "$id" fm-home-summary-refresh.sh >/dev/null 2>&1 || true
-           if bounded_collect "$out_dir/$slot.refreshed" "$out_dir/$slot.refresh.err" \
-               "$script_dir/fm-on.sh" "$id" fm-remote-file.sh get state/home-summary.json "$max_bytes" \
-             && valid_summary "$out_dir/$slot.refreshed" "$home"; then
-             mv -f -- "$out_dir/$slot.refreshed" "$fetch"
-           fi
-         fi ;;
-    esac
-    return
+out_dir=$2
+max_bytes=$3
+collect_one() {
+  local row=$1 id home host root slot rc bytes
+  local -a get
+  {
+    IFS= read -r id && IFS= read -r home && IFS= read -r host &&
+    IFS= read -r root && IFS= read -r slot
+  } < <(jq -r '.id, .home, .host, .root, .slot' <<< "$row") || return 1
+  get=("$script_dir/fm-on.sh" --expect-route "$host" "$root" "$home" "$id"
+    fm-remote-file.sh get state/home-summary.json "$max_bytes")
+  "${get[@]}" --distinguish-absent 2>/dev/null |
+    LC_ALL=C head -c "$((max_bytes + 1))" > "$out_dir/$slot.fetch"
+  rc=${PIPESTATUS[0]}
+  # Older owners reject the optional absence status with a usage exit.
+  # Keep their readable ledgers available during a rolling upgrade.
+  if [ "$rc" -eq 2 ]; then
+    "${get[@]}" 2>/dev/null | LC_ALL=C head -c "$((max_bytes + 1))" > "$out_dir/$slot.fetch"
+    rc=${PIPESTATUS[0]}
   fi
-  if [ -n "$cache" ] && valid_summary "$cache" "$home"; then
-    printf 'cached\n' > "$status"
-    return
-  fi
-  printf 'failed\n' > "$status"
+  bytes=$(LC_ALL=C wc -c < "$out_dir/$slot.fetch")
+  [ "$bytes" -le "$max_bytes" ] || rc=75
+  printf '%s\n' "$rc" > "$out_dir/$slot.status"
 }
-
 while IFS= read -r row; do
-  [ -n "$row" ] || continue
   collect_one "$row" &
-done < "$manifest"
+done < "$out_dir/remote.jsonl"
 wait
 BASH
-  chmod 700 "$collector"
-  SNAPSHOT_COLLECTION_TIMED_OUT=0
-  if fm_run_timed "$FM_SNAPSHOT_BUDGET" bash "$collector" \
-      "$SCRIPT_DIR" "$manifest" "$SNAPSHOT_COLLECT_DIR" "$SNAPSHOT_SUMMARY_FILTER" \
-      "$FM_SNAPSHOT_SECONDMATE_MAX_BYTES" "$SNAPSHOT_EPOCH"; then
-    :
-  else
-    rc=$?
-    [ "$rc" -eq 124 ] && SNAPSHOT_COLLECTION_TIMED_OUT=1
-  fi
-  return 0
+  fm_run_timed "$FM_SNAPSHOT_BUDGET" bash "$collector" \
+    "$SCRIPT_DIR" "$SNAPSHOT_COLLECT_DIR" "$FM_SNAPSHOT_SECONDMATE_MAX_BYTES" || true
 }
 
 summary_read_epoch() {
@@ -1585,14 +1683,19 @@ summary_read_epoch() {
   fi
 }
 
-snapshot_summary_age() {  # <summary-json-file>
-  local generated age now
-  generated=$(jq -r '.generated_epoch' "$1" 2>/dev/null || true)
-  case "$generated" in ''|*[!0-9]*) printf 'null\n'; return ;; esac
-  now=$(summary_read_epoch)
-  age=$((now - generated))
-  [ "$age" -lt 0 ] && age=0
-  printf '%s\n' "$age"
+home_summary_observation_json() {
+  local registry rows
+  registry=$(registry_secondmates_json) || return 1
+  rows=$(jq -c --argjson cap "$FM_SNAPSHOT_SECONDMATES" \
+    '(if $cap == 0 then .records else .records[:$cap] end)[]' <<< "$registry") || return 1
+  collect_home_summaries "$rows" || return 1
+  jq -s --slurpfile registry /dev/stdin --argjson observed "$(summary_read_epoch)" '
+    $registry[0] as $registry | {schema:"fm-home-summary-observation.v1", observed_epoch:$observed,
+     registry_complete:$registry.complete, registered_count:($registry.records | length),
+     complete:($registry.complete and length == ($registry.records | length) and all(.[]; .outcome == "read")),
+     routes:map(del(.slot,.registered) | .home |= (if . == "" then null else . end)
+       | .host |= (if . == "" then null else . end) | .root |= (if . == "" then null else . end))}' \
+    "$SNAPSHOT_COLLECT_DIR/observation.jsonl" <<< "$registry"
 }
 
 snapshot_collection_cleanup() {
@@ -1827,10 +1930,9 @@ parent_evidence_reconciliation_json() {  # <summary-json-file> <activities-json>
 
 secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
   local tasks_file=$1 output_file=$2 registry_file union_file records_file rows total_registered total shown truncated
-  local row id home host remote registered registry_error task sampled_spawn_gen status_file status_observation_file event_raw event_note event_age observed_epoch observed_age
+  local row id home host remote registered task sampled_spawn_gen status_file status_observation_file event_raw event_note event_age observed_epoch observed_age
   local activity_scan activities decisions reconciliation provenance freshness reason summary_file summary_sampled summary_valid summary_invalidity state terminal terminal_contradiction contradiction
-  local summary_source summary_age summary_observed summary_freshness cache_path collection_status collection_slot summary_index=0
-  local seen_homes='' read_age_max=-1 read_sample
+  local summary_source summary_age summary_observed summary_freshness summary_slot observation
   registry_file="$JSON_TRANSPORT_DIR/secondmate-registry.json"
   union_file="$JSON_TRANSPORT_DIR/secondmate-union.json"
   records_file="$JSON_TRANSPORT_DIR/secondmate-records.jsonl"
@@ -1860,18 +1962,14 @@ secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
   shown=$(printf '%s\n' "$rows" | grep -c . || true)
   truncated=$((total - shown))
   : > "$records_file"
-  if [ -n "$rows" ]; then
-    prepare_remote_summary_collection "$rows" || return 1
-  fi
+  collect_home_summaries "$rows" || return 1
 
-  while IFS= read -r row; do
-    [ -n "$row" ] || continue
+  while IFS= read -r row && IFS= read -r observation <&3; do
     id=$(printf '%s' "$row" | jq -r '.id')
-    home=$(printf '%s' "$row" | jq -r '.home // ""')
+    home=$(jq -r '.home' <<< "$observation")
     host=$(printf '%s' "$row" | jq -r '.host // ""')
     remote=$(printf '%s' "$row" | jq -r '.remote // false')
     registered=$(printf '%s' "$row" | jq -r '.registered')
-    registry_error=$(printf '%s' "$row" | jq -r '.registry_error // ""')
     task=$(printf '%s' "$row" | jq -c '.parent_task // {}')
     sampled_spawn_gen=$(printf '%s' "$task" | jq -r '.spawn_gen // ""')
     status_file=$(printf '%s' "$task" | jq -r '.paths.status_log.path // ""')
@@ -1890,89 +1988,16 @@ secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
       [ "$observed_age" -lt 0 ] && observed_age=0
     fi
 
-    reason=$registry_error
-    summary_index=$((summary_index + 1))
-    summary_file="$SNAPSHOT_COLLECT_DIR/selected-summary-$summary_index.json"
-    printf '{}\n' > "$summary_file" || return 1
+    {
+      IFS= read -r summary_slot && IFS= read -r reason &&
+      IFS= read -r summary_source && IFS= read -r summary_age
+    } < <(jq -r '.slot, .reason, (.source // ""), .age_seconds' <<< "$observation") || return 1
+    summary_file="$SNAPSHOT_COLLECT_DIR/selected-summary-$summary_slot.json"
     summary_sampled=false
     summary_valid=false
-    if [ -z "$reason" ] && [ -z "$home" ]; then reason="no recorded secondmate home"; fi
-    if [ -z "$reason" ]; then
-      case "$home" in
-        /*) : ;;
-        *) reason="invalid home: registered path is not absolute" ;;
-      esac
-    fi
-    if [ -z "$reason" ]; then
-      if [ "$remote" = true ]; then
-        [ -n "$host" ] || reason="invalid remote route: missing SSH host"
-        case " $seen_homes " in
-          *" $host:$home "*) reason="invalid home: duplicate resolved remote route" ;;
-          *) seen_homes="$seen_homes $host:$home" ;;
-        esac
-      elif ! validate_secondmate_home "$id" "$home" 2>/dev/null; then
-        reason="invalid home: $VALIDATION_ERROR"
-      else
-        home=$VALIDATED_HOME
-        case " $seen_homes " in
-          *" local:$home "*) reason="invalid home: duplicate resolved home route" ;;
-          *) seen_homes="$seen_homes local:$home" ;;
-        esac
-      fi
-    fi
-    summary_source=
-    summary_age=0
-    summary_observed=$SNAPSHOT_NOW
     summary_freshness=fresh
-    if [ -z "$reason" ]; then
-      if [ "$remote" = true ]; then
-        cache_path=$(snapshot_route_cache_path "$id" "$host" "$home" 2>/dev/null || true)
-        collection_slot=$(jq -r --arg id "$id" 'select(.id == $id) | .slot' "$SNAPSHOT_COLLECT_DIR/manifest.jsonl" 2>/dev/null | head -1)
-        collection_status=$(cat "$SNAPSHOT_COLLECT_DIR/$collection_slot.status" 2>/dev/null || true)
-        if summary_file_read "$SNAPSHOT_COLLECT_DIR/$collection_slot.fetch" "$home" "$summary_file"; then
-          summary_source='remote-ledger'
-          [ -z "$cache_path" ] || snapshot_cache_store "$summary_file" "$cache_path" || true
-        elif [ -n "$cache_path" ] && summary_file_read "$cache_path" "$home" "$summary_file"; then
-          summary_source='remote-ledger-cache'
-          summary_freshness=cached
-        elif summary_file_oversized "$SNAPSHOT_COLLECT_DIR/$collection_slot.fetch"; then
-          reason="structured home ledger exceeded byte limit and no valid cached copy is available"
-        elif [ "$SNAPSHOT_COLLECTION_TIMED_OUT" -eq 1 ] && [ -z "$collection_status" ]; then
-          reason="structured home ledger collection timed out and no valid cached copy is available"
-        else
-          reason="structured home ledger is missing, unreadable, or invalid and no valid cached copy is available"
-        fi
-      elif summary_file_read "$home/state/home-summary.json" "$home" "$summary_file"; then
-        summary_source='local-ledger'
-        if [ "$(snapshot_summary_age "$summary_file")" -gt 900 ]; then
-          FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-            FM_CONFIG_OVERRIDE="$home/config" FM_PROJECTS_OVERRIDE="$home/projects" \
-            "$SCRIPT_DIR/fm-home-summary-refresh.sh" >/dev/null 2>&1 || true
-          if summary_file_read "$home/state/home-summary.json" "$home" "$summary_file.refreshed"; then
-            mv -f -- "$summary_file.refreshed" "$summary_file"
-          fi
-        fi
-      elif summary_file_oversized "$home/state/home-summary.json"; then
-        reason="structured home ledger exceeded byte limit"
-      else
-        reason="structured home ledger is missing, unreadable, or invalid"
-      fi
-      if [ -z "$reason" ]; then
-        summary_age=$(snapshot_summary_age "$summary_file")
-        summary_observed=$(jq -r '.generated' "$summary_file")
-        if [ "$summary_age" -gt "$read_age_max" ]; then
-          read_age_max=$summary_age
-          read_sample=$(umask 077; mktemp "$STATE/.home-summary-read.XXXXXX") || read_sample=
-          if [ -n "$read_sample" ]; then
-            if jq -n --argjson age "$summary_age" --argjson observed "$(summary_read_epoch)" \
-              '{age_seconds:$age,observed_epoch:$observed}' > "$read_sample"; then
-              mv -f -- "$read_sample" "$STATE/.home-summary-read.json" || true
-            fi
-            rm -f -- "$read_sample"
-          fi
-        fi
-      fi
-    fi
+    case "$summary_source" in *-cache) summary_freshness=cached ;; esac
+    summary_observed=$(jq -r '.generated // empty' "$summary_file")
     if [ -z "$reason" ]; then
       summary_sampled=true
       summary_valid=$(jq -r '.valid' "$summary_file")
@@ -2053,9 +2078,7 @@ secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
          parent_event:{raw:$event_raw,note:$event_note,age_seconds:$event_age,open_activities:$activities,open_decisions:$decisions,activity_scan:$activity_scan},
          terminal_evidence:$terminal,contradiction:false}' >> "$records_file" || return 1
     fi
-  done <<EOF
-$rows
-EOF
+  done 3< "$SNAPSHOT_COLLECT_DIR/observation.jsonl" <<< "$rows"
   snapshot_collection_cleanup
   jq -s \
     --slurpfile registry "$registry_file" \
@@ -2097,23 +2120,43 @@ scout_report_lines() {
     | jq -Rn '[inputs | {id:(split("/") | .[-2]),path:.}] | sort_by(.id)'
 }
 
+if [ "$OUTPUT_MODE" = home-summary-observation ]; then
+  home_summary_observation_json
+  exit $?
+fi
+
 BACKLOG_JSON=$(backlog_json) || { echo "fm-fleet-snapshot: backlog read failed" >&2; exit 1; }
-BACKLOG_TIMES=$(printf '%s' "$BACKLOG_JSON" | FM_HOME="$FM_HOME" python3 "$SCRIPT_DIR/fm_delivery.py" enrich-times --data "$DATA") \
-  && BACKLOG_JSON=$BACKLOG_TIMES
-contribution_tasks_json() {
-  local meta id merge_authority
+# Work observation uses backlog states. Contribution ownership uses the
+# canonical task links and hold fields, which do not depend on delivery times,
+# presentation receipts or archived dependency display records.
+if [ "$OUTPUT_MODE" != work-observation ] && [ "$OUTPUT_MODE" != contribution-input ]; then
+  BACKLOG_TIMES=$(printf '%s' "$BACKLOG_JSON" | FM_HOME="$FM_HOME" python3 "$SCRIPT_DIR/fm_delivery.py" enrich-times --data "$DATA") \
+    && BACKLOG_JSON=$BACKLOG_TIMES
+fi
+contribution_tasks_json() (
+  set -o pipefail
+  local meta id contribution_kind url head merge_authority=''
+  # All rows use one observation of the same home's posture. NUL separates
+  # fields without treating tabs, backslashes or empty values as structure.
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] && [ ! -L "$meta" ] || continue
-    id=$(basename "$meta" .meta)
-    merge_authority=unknown
-    if fm_merge_authority_resolve "$FM_HOME" "$STATE" "$meta" "$id"; then
-      merge_authority=$FM_MERGE_AUTHORITY
+    id=${meta##*/}; id=${id%.meta}
+    if [ -z "$merge_authority" ]; then
+      if fm_merge_authority_resolve "$FM_HOME" "$STATE" "$meta" "$id"; then
+        merge_authority=$FM_MERGE_AUTHORITY
+      else
+        merge_authority=unknown
+      fi
     fi
-    jq -n --arg id "$id" --arg kind "$(meta_value "$meta" kind)" \
-      --arg url "$(meta_value "$meta" pr)" --arg head "$(meta_value "$meta" pr_head)" \
-      --arg merge_authority "$merge_authority" '{id:$id,kind:$kind,pr:{url:$url,head:$head},merge_authority:$merge_authority}'
-  done | jq -s .
-}
+    fm_meta_get "$meta" kind contribution_kind
+    fm_meta_get "$meta" pr url
+    fm_meta_get "$meta" pr_head head
+    printf '%s\0' "$id" "$contribution_kind" "$url" "$head" "$merge_authority" || exit 1
+  done | jq -Rs '
+    split("\u0000") as $fields
+    | [range(0; ($fields | length) - 1; 5) as $i
+       | {id:$fields[$i],kind:$fields[$i+1],pr:{url:$fields[$i+2],head:$fields[$i+3]},merge_authority:$fields[$i+4]}]'
+)
 
 if [ "$OUTPUT_MODE" = contribution-input ]; then
   # Reuse the canonical backlog parser, without observing workers or other homes.
@@ -2130,7 +2173,11 @@ if [ "$OUTPUT_MODE" = contribution-input ]; then
   exit 0
 fi
 prefetch_task_current_states || { echo "fm-fleet-snapshot: task observation failed" >&2; exit 1; }
-TASKS_JSON=$(task_json_lines) || { echo "fm-fleet-snapshot: task snapshot failed" >&2; exit 1; }
+if [ "$OUTPUT_MODE" = work-observation ]; then
+  TASKS_JSON=$(task_observation_json) || { snapshot_task_cleanup; echo "fm-fleet-snapshot: task snapshot failed" >&2; exit 1; }
+else
+  TASKS_JSON=$(task_json_lines) || { echo "fm-fleet-snapshot: task snapshot failed" >&2; exit 1; }
+fi
 
 fm_scratch_sweep "${TMPDIR:-/tmp}" fm-fleet-snapshot
 JSON_TRANSPORT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fm-fleet-snapshot.$$.XXXXXX") \

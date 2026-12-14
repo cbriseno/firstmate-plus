@@ -30,6 +30,8 @@ set -u
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/herdr-test-safety.sh
+. "$ROOT/tests/herdr-test-safety.sh"
 
 LAB_HELPER=${HERDR_LAB_HELPER:-$ROOT/bin/fm-herdr-lab.sh}
 
@@ -81,11 +83,11 @@ if [ -f "$FOCUS_SWITCH_CONTROL/refuse-close" ] && [ "${1:-} ${2:-}" = 'pane clos
 fi
 if [ -f "$FOCUS_SWITCH_CONTROL/trigger" ] && [ "$*" = "$(cat "$FOCUS_SWITCH_CONTROL/trigger")" ]; then
   rm -f "$FOCUS_SWITCH_CONTROL/trigger"
-  env PATH="$ORIGINAL_PATH" "$LAB_HELPER" run "$LAB_SESSION" \
+  env HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" PATH="$ORIGINAL_PATH" "$LAB_HELPER" run "$LAB_SESSION" \
     tab focus "$(cat "$FOCUS_SWITCH_CONTROL/tab")" >/dev/null 2>&1
   printf '%s\n' switched > "$FOCUS_SWITCH_CONTROL/done"
 fi
-exec env PATH="$ORIGINAL_PATH" "$LAB_HELPER" run "$LAB_SESSION" "$@"
+exec env HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" PATH="$ORIGINAL_PATH" "$LAB_HELPER" run "$LAB_SESSION" "$@"
 SH
 chmod +x "$FAKEBIN/herdr"
 

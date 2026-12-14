@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Behavior tests for bin/fm-herdr-lab.sh using a stateful fake Herdr client.
 set -u
+export HERDR_SESSION=default
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -31,19 +32,31 @@ done
 [ "${previous:-}" = --session ] || { echo "fake herdr: missing --session before any -- delimiter" >&2; exit 90; }
 session=$last
 default_socket=$(cat "$state/default-socket")
+fleet_extra=
+[ ! -f "$state/fleet" ] || fleet_extra=$(cat "$state/fleet")
+fleet_socket=/fleet.sock
+[ ! -f "$state/fleet-socket" ] || fleet_socket=$(cat "$state/fleet-socket")
 lab_state=absent
 [ ! -f "$state/$session" ] || lab_state=$(cat "$state/$session")
 
 case "$1 ${2:-}" in
   "session list")
-    if [ "$lab_state" = absent ] || [ "$lab_state" = deleted ]; then
-      jq -nc --arg socket "$default_socket" '{sessions:[{default:true,name:"default",running:true,socket_path:$socket}]}'
-    else
-      running=false
-      [ "$lab_state" = running ] && running=true
-      jq -nc --arg socket "$default_socket" --arg name "$session" --argjson running "$running" \
-        '{sessions:[{default:true,name:"default",running:true,socket_path:$socket},{default:false,name:$name,running:$running,socket_path:("/tmp/" + $name + ".sock")}]}'
-    fi
+    extra_sessions='[]'
+    [ ! -f "$state/extra-sessions.json" ] || extra_sessions=$(cat "$state/extra-sessions.json")
+    jq -nc --arg socket "$default_socket" --arg name "$session" --arg fleet "$fleet_extra" \
+      --arg fleet_socket "$fleet_socket" --argjson default_active "${FM_FAKE_HERDR_DEFAULT_ACTIVE:-false}" \
+      --arg state "$lab_state" --argjson extra "$extra_sessions" '
+        {sessions: [
+          {default:true, name:"default", running:($fleet == "" or $default_active), socket_path:$socket},
+          (if $fleet == "" then empty else
+             {default:false, name:$fleet, running:true, socket_path:$fleet_socket}
+           end),
+          (if $state == "absent" or $state == "deleted" then empty else
+             {default:false, name:$name, running:($state == "running"), socket_path:("/tmp/" + $name + ".sock")}
+           end),
+          $extra[]
+        ]}
+      '
     ;;
   "server --session")
     while [ -n "${FM_FAKE_HERDR_SERVER_RELEASE:-}" ] && [ ! -f "$FM_FAKE_HERDR_SERVER_RELEASE" ]; do
@@ -64,6 +77,12 @@ case "$1 ${2:-}" in
   "session stop")
     [ "$3" = "$session" ] || exit 91
     printf '%s\n' stopped > "$state/$session"
+    if [ -f "$state/fleet-after-stop" ]; then
+      cp "$state/fleet-after-stop" "$state/fleet"
+    fi
+    if [ -f "$state/fleet-socket-after-stop" ]; then
+      cp "$state/fleet-socket-after-stop" "$state/fleet-socket"
+    fi
     ;;
   "session delete")
     [ "$3" = "$session" ] || exit 92
@@ -98,6 +117,53 @@ run_with_fake() {
     FM_FAKE_HERDR_TITLE_FAIL="${FM_FAKE_HERDR_TITLE_FAIL:-}" \
     FM_HERDR_LAB_STATE_DIR="$TRIPWIRES" \
     "$@"
+}
+
+test_named_fleet() {
+  local name="fm-lab-named-fleet-$$" status=0
+  printf '%s\n' fm-remote > "$FAKE_STATE/fleet"
+  HERDR_SESSION=fm-remote run_with_fake fm_herdr_lab_provision "$name" || fail "named fleet with stopped default must permit provisioning"
+  HERDR_SESSION=fm-remote run_with_fake fm_herdr_lab_cli "$name" status --json >/dev/null || fail "named fleet lab command failed"
+  HERDR_SESSION=default run_with_fake "$ROOT/bin/fm-herdr-lab.sh" stop "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "the currently resolved fleet must be active even if the recorded fleet is unchanged"
+  status=0
+  HERDR_SESSION="$name" run_with_fake fm_herdr_lab_stop "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "current fleet must not be stopped even with an ownership record"
+  HERDR_SESSION=fm-remote run_with_fake fm_herdr_lab_teardown "$name" || fail "named fleet teardown failed"
+  status=0
+  HERDR_SESSION=fm-lab-protected run_with_fake fm_herdr_lab_prepare fm-lab-protected >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "fleet session must never be a lab"
+  rm -f "$FAKE_STATE/fleet"
+  pass "named fleet is protected with stopped default"
+}
+
+test_fleet_identity_changes_refuse_destruction() {
+  local name="fm-lab-changing-fleet-$$" status=0
+  local fleet=fm-test-fleet
+  printf '%s\n' "$fleet" > "$FAKE_STATE/fleet"
+  HERDR_SESSION="$fleet" run_with_fake fm_herdr_lab_provision "$name" || fail "fleet change fixture provision failed"
+
+  printf '%s\n' '[{"name":"fm-test-fleet","running":true,"default":false,"socket_path":"/duplicate.sock"}]' \
+    > "$FAKE_STATE/extra-sessions.json"
+  : > "$FAKE_LOG"
+  HERDR_SESSION="$fleet" run_with_fake fm_herdr_lab_stop "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "ambiguous fleet identity must refuse stop"
+  rm -f "$FAKE_STATE/extra-sessions.json"
+  if grep -q '^session stop ' "$FAKE_LOG"; then fail "stop reached Herdr with an ambiguous fleet"; fi
+
+  printf '%s\n' fm-renamed-fleet > "$FAKE_STATE/fleet-after-stop"
+  status=0
+  HERDR_SESSION="$fleet" run_with_fake fm_herdr_lab_teardown "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "renamed fleet between stop and delete must refuse deletion"
+  [ "$(cat "$FAKE_STATE/$name")" = stopped ] || fail "fleet rename fixture did not reach the lab stop"
+  if grep -q '^session delete ' "$FAKE_LOG"; then fail "delete reached Herdr after the fleet was renamed"; fi
+  assert_present "$TRIPWIRES/$name.fleet-state.json" "ambiguous teardown discarded the tripwire"
+
+  rm -f "$FAKE_STATE/fleet-after-stop"
+  printf '%s\n' "$fleet" > "$FAKE_STATE/fleet"
+  HERDR_SESSION="$fleet" run_with_fake fm_herdr_lab_teardown "$name" || fail "restored fleet should allow cleanup"
+  rm -f "$FAKE_STATE/fleet"
+  pass "fm-herdr-lab: ambiguous fleet refuses stop and a rename after stop refuses delete"
 }
 
 test_refuses_unsafe_names() {
@@ -222,11 +288,76 @@ test_changed_default_trips_after_teardown() {
   printf '%s\n' '/changed/default.sock' > "$FAKE_STATE/default-socket"
   run_with_fake fm_herdr_lab_teardown "$name" >/dev/null 2>&1 || status=$?
   expect_code 1 "$status" "changed default fleet state must fail teardown"
+  [ "$(cat "$FAKE_STATE/$name")" = running ] || fail "changed default allowed the lab to be stopped"
   assert_present "$TRIPWIRES/$name.fleet-state.json" "failed tripwire should retain evidence"
   printf '%s\n' '/srv/test/.config/herdr/herdr.sock' > "$FAKE_STATE/default-socket"
   rm -f "$TRIPWIRES/$name.fleet-state.json"
   pass "fm-herdr-lab: changed default fleet state is a hard failure"
 }
+
+test_existing_default_tripwire_can_be_cleaned_up() {
+  local name="fm-lab-existing-tripwire-$$"
+  mkdir -p "$TRIPWIRES"
+  printf '%s\n' '{"name":"default","default":true,"running":true,"socket_path":"/srv/test/.config/herdr/herdr.sock"}' \
+    > "$TRIPWIRES/$name.fleet-state.json"
+  printf '%s\n' running > "$FAKE_STATE/$name"
+  (unset HERDR_SESSION; run_with_fake fm_herdr_lab_teardown "$name") || fail "teardown failed with the old default tripwire"
+  [ "$(cat "$FAKE_STATE/$name")" = deleted ] || fail "teardown did not clean up the existing lab"
+  assert_absent "$TRIPWIRES/$name.fleet-state.json" "teardown retained the old default tripwire after cleanup"
+  pass "fm-herdr-lab: existing labs with default tripwires remain compatible"
+}
+
+test_cleanup_with_different_current_fleet() (
+  local name="fm-lab-fleet-upgrade-$$" helper="$ROOT/bin/fm-herdr-lab.sh"
+  local record="$TRIPWIRES/$name.fleet-state.json" original status=0
+  export FM_FAKE_HERDR_DEFAULT_ACTIVE=true
+  printf '%s\n' fm-remote > "$FAKE_STATE/fleet"
+  HERDR_SESSION=default run_with_fake "$helper" provision "$name" || fail "default fleet lab setup failed"
+  original=$(cat "$record")
+  printf '%s\n' "$original" | jq -e '.name == "default" and .default and .running' >/dev/null \
+    || fail "lab setup did not record the active default fleet"
+
+  printf '%s\n' '[{"name":"default","running":true,"default":true,"socket_path":"/duplicate.sock"}]' \
+    > "$FAKE_STATE/extra-sessions.json"
+  : > "$FAKE_LOG"
+  HERDR_SESSION=fm-remote run_with_fake "$helper" teardown "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "ambiguous recorded fleet must refuse teardown"
+  assert_no_grep 'session stop ' "$FAKE_LOG" "ambiguous recorded fleet reached stop"
+
+  printf '%s\n' '[{"name":"fm-remote","running":true,"default":false,"socket_path":"/duplicate.sock"}]' \
+    > "$FAKE_STATE/extra-sessions.json"
+  status=0
+  HERDR_SESSION=fm-remote run_with_fake "$helper" teardown "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "ambiguous current fleet must refuse teardown"
+  assert_no_grep 'session stop ' "$FAKE_LOG" "ambiguous current fleet reached stop"
+  rm -f "$FAKE_STATE/extra-sessions.json"
+
+  printf '%s\n' '/changed-default.sock' > "$FAKE_STATE/default-socket"
+  status=0
+  HERDR_SESSION=fm-remote run_with_fake "$helper" stop "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "changed recorded fleet must refuse stop under another current fleet"
+  assert_no_grep 'session stop ' "$FAKE_LOG" "changed recorded fleet reached stop"
+  printf '%s\n' '/srv/test/.config/herdr/herdr.sock' > "$FAKE_STATE/default-socket"
+
+  printf '%s\n' '/changed-current.sock' > "$FAKE_STATE/fleet-socket-after-stop"
+  status=0
+  HERDR_SESSION=fm-remote run_with_fake "$helper" teardown "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "current fleet socket change after stop must refuse delete"
+  [ "$(cat "$FAKE_STATE/$name")" = stopped ] || fail "the socket change fixture did not stop the lab"
+  assert_no_grep 'session delete ' "$FAKE_LOG" "changed current fleet reached delete"
+  [ "$(cat "$record")" = "$original" ] || fail "teardown replaced the original ownership record"
+  rm -f "$FAKE_STATE/fleet-socket-after-stop" "$FAKE_STATE/fleet-socket"
+
+  : > "$FAKE_LOG"
+  HERDR_SESSION=fm-remote run_with_fake "$helper" teardown "$name" || fail "two stable fleets must allow cleanup"
+  [ "$(cat "$FAKE_STATE/$name")" = deleted ] || fail "cleanup kept the upgraded lab"
+  assert_absent "$record" "successful cleanup kept the original ownership record"
+  [ "$(grep -E '^session (stop|delete) ' "$FAKE_LOG")" = \
+    "$(printf 'session stop %s --json --session %s\nsession delete %s --json --session %s' "$name" "$name" "$name" "$name")" ] \
+    || fail "cleanup must target the lab alone"
+  rm -f "$FAKE_STATE/fleet"
+  pass "fm-herdr-lab: upgraded ownership protects the recorded and current fleets"
+)
 
 test_stopped_owned_lab_can_reprovision() {
   local name="fm-lab-reprovision-$$"
@@ -558,11 +689,15 @@ test_explicit_recovery_of_lost_tripwire() {
 }
 
 test_refuses_unsafe_names
+test_named_fleet
+test_fleet_identity_changes_refuse_destruction
 test_explicit_recovery_of_lost_tripwire
 test_provision_run_and_guarded_teardown
 test_run_scopes_session_before_double_dash
 test_missing_tripwire_blocks_destruction
 test_changed_default_trips_after_teardown
+test_existing_default_tripwire_can_be_cleaned_up
+test_cleanup_with_different_current_fleet
 test_stopped_owned_lab_can_reprovision
 test_failed_delete_retains_tripwire
 test_timed_out_provision_cancels_late_launch

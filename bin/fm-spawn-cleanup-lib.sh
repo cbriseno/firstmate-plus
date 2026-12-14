@@ -18,8 +18,31 @@ spawn_fresh_commit_rollback() {
   return 1
 }
 
+# A pool return may reset its checkout. Retain any edits and detach the saved
+# ref first so a failed dispatch cannot reset the branch it just resumed.
+spawn_release_preserved_copy() {
+  local dirty branch
+  [ -n "${SAVED_BRANCH:-}" ] || return 0
+  dirty=$(git -C "$WT" status --porcelain --untracked-files=all) || return 1
+  [ -z "$dirty" ] || return 1
+  branch=$(git -C "$WT" symbolic-ref -q HEAD) || branch=
+  [ -n "$branch" ] || return 0
+  [ "$branch" = "refs/heads/$SAVED_BRANCH" ] &&
+    git -C "$WT" switch --quiet --detach --no-overwrite-ignore
+}
+
 spawn_abort_cleanup() {
   local status=$?
+  [ -z "${BRIEF_DRAFT:-}" ] || rm -f -- "$BRIEF_DRAFT"
+  [ -z "${BRIEF_SOURCE_DRAFT:-}" ] || rm -f -- "$BRIEF_SOURCE_DRAFT"
+  [ -z "${BRIEF_OVERLAY:-}" ] || rm -f -- "$BRIEF_OVERLAY"
+  if [ -n "${SPAWN_LAUNCH_ATTEMPT:-}" ] && [ -f "$SPAWN_LAUNCH_ATTEMPT" ]; then
+    SPAWN_LAUNCH_SENT=1
+    if grep -Fxq committed "$SPAWN_LAUNCH_ATTEMPT"; then
+      SPAWN_FRESH_COMMIT_PENDING=0
+    fi
+    rm -f -- "$SPAWN_LAUNCH_ATTEMPT"
+  fi
   if [ "$RELAUNCH_REPLACEMENT_PENDING" = 1 ] &&
     [ "$SPAWN_META_PUBLISH_STARTED" = 1 ] &&
     [ -n "$SPAWN_META_TMP" ] &&
@@ -94,12 +117,12 @@ spawn_abort_cleanup() {
   # must not leave a claim naming a task no record describes. The release is a
   # read-then-remove, so it runs only while the project lock that wrote the
   # claim is still held (aborts before metadata publication); a later abort has
-  # already released that lock and leaves the claim for the next spawn's
-  # atomic replacement rather than racing it. The release never removes
-  # another task's claim.
+  # already released that lock and leaves the claim for reconciliation.
+  # The release never removes another task's claim.
   if [ "$SPAWN_SLOT_LEASED" = 1 ] && [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ] &&
     [ "$SPAWN_ENDPOINT_CLOSED" = 1 ] && [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ]; then
-    if (cd "$PROJ_ABS" && treehouse return --force --if-lease-holder "firstmate:$ID" "$WT") >/dev/null; then
+    if spawn_release_preserved_copy &&
+      (cd "$PROJ_ABS" && treehouse return --force --if-lease-holder "firstmate:$ID" "$WT") >/dev/null; then
       SPAWN_SLOT_LEASED=0
     else
       echo "warning: could not release the failed spawn's reserved slot $WT" >&2
@@ -112,7 +135,7 @@ spawn_abort_cleanup() {
     if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
       fm_treehouse_slot_owner_release "$WT" "$ID" || true
     else
-      echo "warning: leaving task $ID's slot claim on $WT in place; the Treehouse project lock is no longer held, so the next spawn's claim replaces it" >&2
+      echo "warning: leaving task $ID's slot claim on $WT in place; reconcile the claim before reuse because the Treehouse project lock is no longer held" >&2
     fi
   fi
   if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
@@ -143,6 +166,10 @@ spawn_abort_cleanup() {
       rm -rf "$GIT_HOOKS_DIR" 2>/dev/null || true
     fi
     fm_lock_release "$SPAWN_TASK_LOCK" || true
+  fi
+  # Keep the refusal visible after endpoint cleanup.
+  if [ -n "${SPAWN_TREEHOUSE_REFUSAL:-}" ]; then
+    printf '%s\n' "$SPAWN_TREEHOUSE_REFUSAL" >&2
   fi
   return "$status"
 }

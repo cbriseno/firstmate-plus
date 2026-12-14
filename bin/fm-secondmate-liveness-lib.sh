@@ -35,11 +35,11 @@
 #
 # Modes:
 #   full - session-start sweep: remote routes run the full readiness repair
-#          sequence before probing, and an alive remote route is revalidated
-#          (route readable, backend herdr) so the sweep reports drift.
-#   poll - watcher tick: remote routes take one read-only state probe per
+#          sequence before probing.
+#   poll - watcher tick: remote routes take one state probe per
 #          check; repair still happens, but inside fm-spawn's launch gate only
 #          when a relaunch is actually authorized.
+# Both converge the parent's cache from the live route confirmed by the host.
 #
 # Concurrency: fm_secondmate_liveness_lock serializes probe+kill+relaunch per
 # task across the bootstrap sweep and the watcher tick, so a concurrent
@@ -53,14 +53,18 @@
 
 set -u
 
-FM_SM_LIVE_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+FM_SM_LIVE_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd -- "${d:-/}" && pwd -P)"
 
 # shellcheck source=bin/fm-backend.sh
 . "$FM_SM_LIVE_LIB_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-remote-readiness-lib.sh
 . "$FM_SM_LIVE_LIB_DIR/fm-remote-readiness-lib.sh"
+# shellcheck source=bin/fm-local-operation-lib.sh
+. "$FM_SM_LIVE_LIB_DIR/fm-local-operation-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$FM_SM_LIVE_LIB_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-remote-secondmate-route-lib.sh
+. "$FM_SM_LIVE_LIB_DIR/fm-remote-secondmate-route-lib.sh"
 
 # Per-task probe+kill+relaunch serialization. A busy lock means another
 # supervisor (the other sweep, or a racing tick) is mid-episode on this mate;
@@ -114,9 +118,26 @@ fm_secondmate_liveness_recent_attempts() {  # <id> <window-secs>
     "$ledger" 2>/dev/null
 }
 
+fm_sm_live_remote_cache() (  # <meta> <host> <root> <home> <prior-target> <confirmed-target>
+  local meta=$1 lock id
+  [ "$5" != "$6" ] || return 0
+  id=${meta##*/}; id=${id%.meta}
+  fm_sm_live_require_locks || return 1
+  lock=$(fm_meta_lock_path "$meta") || return 1
+  fm_lock_try_acquire "$lock" || return 1
+  trap 'fm_lock_release "$lock"' EXIT
+  [ "$(fm_meta_get "$meta" kind)" = secondmate ] &&
+    fm_remote_secondmate_route_matches "${FM_DATA_OVERRIDE:-$FM_HOME/data}/secondmates.md" "$id" "$2" "$3" "$4" &&
+    [ "$(fm_meta_get "$meta" remote_host)" = "$2" ] &&
+    [ "$(fm_meta_get "$meta" remote_root)" = "$3" ] &&
+    [ "$(fm_meta_get "$meta" home)" = "$4" ] &&
+    [ "$(fm_meta_get "$meta" remote_target)" = "$5" ] || return 1
+  fm_remote_secondmate_route_update "$meta" "remote_target=$6"
+)
+
 # fm_secondmate_liveness_probe <meta> <id> <full|poll>
 #
-# Read-only probe of one registered secondmate's recorded endpoint. Populates:
+# Probe one registered secondmate and converge its confirmed remote route. Populates:
 #
 #   FM_SM_LIVE_STATUS  silent | alive | relaunchable | skipped
 #   FM_SM_LIVE_STATE   the raw classifier/state word
@@ -134,19 +155,33 @@ fm_secondmate_liveness_recent_attempts() {  # <id> <window-secs>
 # relaunchable verdict could be acted on.
 fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
   local meta=$1 id=$2 mode=$3
-  FM_SM_LIVE_STATUS=skipped FM_SM_LIVE_STATE=unknown FM_SM_LIVE_KILL=0
+  FM_SM_LIVE_STATUS=skipped FM_SM_LIVE_STATE=unknown FM_SM_LIVE_KILL=0 FM_SM_LIVE_UNREACHABLE=0
   FM_SM_LIVE_CAUSE='' FM_SM_LIVE_WHERE='' FM_SM_LIVE_REASON='' FM_SM_LIVE_LINE=''
-  local window harness remote_host remote_rc out agent_state readiness_reason route_out remote_backend
+  local window harness remote_host remote_root remote_home prior_target confirmed_target
+  local remote_rc out agent_state readiness_reason route_out remote_backend
   window=$(fm_meta_get "$meta" window)
   [ -n "$window" ] || { FM_SM_LIVE_STATUS=silent; return 0; }
   harness=$(fm_meta_get "$meta" harness)
   remote_host=$(fm_meta_get "$meta" remote_host)
   if [ -n "$remote_host" ]; then
+    if fm_local_operation "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"; then
+      FM_SM_LIVE_REASON="remote liveness deferred by config/local-operation"
+      return 0
+    fi
+    remote_root=$(fm_meta_get "$meta" remote_root)
+    remote_home=$(fm_meta_get "$meta" home)
+    prior_target=$(fm_meta_get "$meta" remote_target)
+    if ! fm_remote_secondmate_route_matches "${FM_DATA_OVERRIDE:-$FM_HOME/data}/secondmates.md" \
+      "$id" "$remote_host" "$remote_root" "$remote_home"; then
+      FM_SM_LIVE_REASON="remote secondmate placement disagrees with the registry; route preserved"
+      return 0
+    fi
     if [ "$mode" = full ]; then
       remote_rc=0
       fm_remote_readiness_ensure "$FM_SM_LIVE_LIB_DIR" "$id" || remote_rc=$?
       if [ "$remote_rc" -eq 255 ]; then
         FM_SM_LIVE_REASON="remote host unavailable or endpoint state unknown; route preserved on $remote_host"
+        FM_SM_LIVE_UNREACHABLE=1
         return 0
       fi
       if [ "$remote_rc" -ne 0 ]; then
@@ -158,13 +193,19 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
         return 0
       fi
     fi
-    if out=$("$FM_SM_LIVE_LIB_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh state "$id" < /dev/null 2>/dev/null); then
+    if out=$("$FM_SM_LIVE_LIB_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh state "$id" --with-route < /dev/null 2>/dev/null); then
       remote_rc=0
     else
       remote_rc=$?
     fi
+    if [ "$remote_rc" -eq 2 ]; then
+      # An older host cannot distinguish a stale pane from a missing owner.
+      FM_SM_LIVE_REASON="remote host does not support owner-aware liveness; route preserved on $remote_host"
+      return 0
+    fi
     if [ "$remote_rc" -eq 255 ]; then
       FM_SM_LIVE_REASON="remote host unavailable or endpoint state unknown; route preserved on $remote_host"
+      FM_SM_LIVE_UNREACHABLE=1
       return 0
     fi
     if [ "$remote_rc" -ne 0 ]; then
@@ -175,7 +216,16 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
     FM_SM_LIVE_STATE=$agent_state
     case "$agent_state" in
       alive)
-        if [ "$mode" = full ]; then
+        if [ "$out" != alive ]; then
+          if ! confirmed_target=$(fm_remote_secondmate_route_target "$out"); then
+            FM_SM_LIVE_REASON="alive remote endpoint route is unreadable on $remote_host; inspect and migrate or retire it explicitly"
+            return 0
+          fi
+          if ! fm_sm_live_remote_cache "$meta" "$remote_host" "$remote_root" "$remote_home" "$prior_target" "$confirmed_target"; then
+            FM_SM_LIVE_REASON="alive remote endpoint route could not be published on this home; retry on the next probe"
+            return 0
+          fi
+        elif [ "$mode" = full ]; then
           if route_out=$("$FM_SM_LIVE_LIB_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh route "$id" < /dev/null 2>/dev/null); then
             remote_rc=0
           else
@@ -183,6 +233,7 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
           fi
           if [ "$remote_rc" -eq 255 ]; then
             FM_SM_LIVE_REASON="remote host unavailable or endpoint route unknown; route preserved on $remote_host"
+            FM_SM_LIVE_UNREACHABLE=1
             return 0
           fi
           if [ "$remote_rc" -ne 0 ]; then
@@ -272,6 +323,13 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
 fm_secondmate_liveness_relaunch() {  # <meta> <id> [timeout-secs]
   local meta=$1 id=$2 timeout=${3:-} relaunch_lock wait_seconds rc=0
   FM_SM_LIVE_OUT='' FM_SM_LIVE_RC=0
+  if fm_local_operation "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" &&
+    [ -n "$(fm_meta_get "$meta" remote_host)" ]; then
+    FM_SM_LIVE_STATUS=skipped
+    FM_SM_LIVE_REASON="remote relaunch deferred by config/local-operation"
+    FM_SM_LIVE_RC=75
+    return 75
+  fi
   if ! fm_secondmate_liveness_recent_attempts "$id" 0 >/dev/null; then
     FM_SM_LIVE_STATUS=skipped
     FM_SM_LIVE_REASON="relaunch ledger $STATE/.secondmate-relaunch-$id is unreadable; endpoint left $FM_SM_LIVE_STATE"

@@ -14,7 +14,7 @@ TMP_ROOT=$(fm_test_tmproot fm-codex-session-bind-live)
 cleanup() {
   local rc=$?
   trap - EXIT
-  "$HELPER" teardown "$SESSION" || rc=1
+  herdr_test_fleet "$HELPER" teardown "$SESSION" || rc=1
   fm_test_remove_tree "$TMP_ROOT"
   exit "$rc"
 }
@@ -22,7 +22,7 @@ trap cleanup EXIT
 mkdir -p "$TMP_ROOT/codex" "$TMP_ROOT/workspace" "$TMP_ROOT/state" "$TMP_ROOT/data/proof"
 install -m 600 "${CODEX_HOME:-$HOME/.codex}/auth.json" "$TMP_ROOT/codex/auth.json"
 GEN=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$TMP_ROOT/state" proof --state unknown)
-"$HELPER" provision "$SESSION"
+herdr_test_fleet "$HELPER" provision "$SESSION"
 FM_BIND_LAB="$TMP_ROOT" FM_BIND_ROOT="$ROOT" FM_BIND_HELPER="$HELPER" \
   FM_BIND_SESSION="$SESSION" FM_BIND_GEN="$GEN" python3 - <<'PY'
 import json, os, shlex, subprocess, sys, time

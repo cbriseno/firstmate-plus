@@ -76,7 +76,7 @@ cleanup_all() {
   exit "$status"
 }
 trap cleanup_all EXIT
-fm_herdr_lab_prepare "$SESSION" || fail "could not prepare isolated Herdr lab session"
+herdr_test_fleet fm_herdr_lab_prepare "$SESSION" || fail "could not prepare isolated Herdr lab session"
 LAB_PREPARED=1
 
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/fm-control-herdr.XXXXXX") || exit 1
@@ -99,7 +99,9 @@ mkdir -p "$PROJ"
 git -C "$PROJ" init -q
 printf '# proj\n' > "$PROJ/README.md"
 git -C "$PROJ" add README.md
-git -C "$PROJ" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' commit -qm initial
+git -C "$PROJ" config user.name 'Firstmate Tests'
+git -C "$PROJ" config user.email 'tests@example.invalid'
+git -C "$PROJ" commit -qm initial
 git -C "$PROJ" worktree add --quiet -b hsmoke "$WT"
 PROJ_REAL=$(cd "$PROJ" && pwd -P)
 WT_REAL=$(cd "$WT" && pwd -P)
@@ -143,6 +145,27 @@ run_control() {
     "$ROOT/bin/fm-control.sh" "$@" 2>&1
 }
 
+# The primary inventories a real recorded pane without depending on the AI
+# adapter or treating a registration as proof that the pane still exists.
+review_pane() (
+  export FM_HOME="$HOME_DIR" HERDR_SESSION="$SESSION"
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-watch.sh"
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-backlog-transition-lib.sh"
+  WATCH_LOCK="$SCRATCH/review-lock"
+  mkdir -p "$WATCH_LOCK"
+  fm_current_pid WORKER_COMPLETION_OWNER || return 1
+  # shellcheck disable=SC2034 # Read by the sourced watcher inside worker_review_herdr_pane.
+  WORKER_COMPLETION_OWNER_IDENTITY=$(fm_pid_identity "$WORKER_COMPLETION_OWNER") || return 1
+  printf '%s\n' "$WORKER_COMPLETION_OWNER" > "$WATCH_LOCK/pid"
+  local task_meta="$STATE/hsmoke.meta"
+  fm_backlog_meta_spawn_gen_optional "$task_meta" "$STATE" || return 1
+  worker_review_herdr_pane hsmoke "$task_meta" "$FM_BACKLOG_META_SPAWN_GEN" resolved || return 1
+  awk -F '\t' -v target="$SESSION:$PANE_ID" -v presence="$1"     '$3==target && $4==presence && $5=="resolved" {found=1} END {exit !found}' "$STATE/worker-inventory/hsmoke"
+)
+
+review_pane present || fail 'primary inventory did not prove the registered pane exists'
 # --- no registered agent: the endpoint exists but hosts no agent ------------
 
 OUT=$(run_control hsmoke exit) || fail "exit against an agent-free herdr pane should be idempotent success: $OUT"
@@ -367,3 +390,4 @@ esac
 pass "real herdr: exit refuses an unproven or pending composer without typing an exit command"
 
 fm_backend_herdr_kill "$SESSION:$PANE_ID" 2>/dev/null || true
+review_pane dead || fail 'primary inventory did not prove the final recorded pane is gone'

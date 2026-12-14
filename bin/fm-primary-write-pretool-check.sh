@@ -88,10 +88,13 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P) || exit 0
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+[ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ] || SCRIPT_DIR=.
+SCRIPT_DIR=$(CDPATH='' cd -- "${SCRIPT_DIR:-/}" 2>/dev/null && pwd -P) || exit 0
 
 if [ "$TOOL_SET" -eq 0 ]; then
-  PAYLOAD=$(cat 2>/dev/null || true)
+  PAYLOAD=''
+  IFS= read -r -d '' PAYLOAD || true
   [ -n "$PAYLOAD" ] || exit 0
   command -v jq >/dev/null 2>&1 || exit 0
   # shellcheck source=bin/fm-hook-host-lib.sh
@@ -158,73 +161,85 @@ command -v node >/dev/null 2>&1 || exit 0
 [ -n "$CWD" ] || CWD=$PWD
 DIRECT_OPS=host
 if [ -e "$CONFIG/primary-direct-ops" ]; then
-  DIRECT_OPS=$(tr -d '[:space:]' < "$CONFIG/primary-direct-ops" 2>/dev/null) || DIRECT_OPS=off
+  DIRECT_OPS=''
+  if [ -r "$CONFIG/primary-direct-ops" ] && [ ! -d "$CONFIG/primary-direct-ops" ]; then
+    IFS= read -r -d '' DIRECT_OPS < "$CONFIG/primary-direct-ops" 2>/dev/null || :
+    DIRECT_OPS=${DIRECT_OPS//[[:space:]]/}
+  else
+    DIRECT_OPS=off
+  fi
 fi
 [ "$DIRECT_OPS" = host ] || DIRECT_OPS=off
 if [ "$DIRECT_OPS" = off ] && [ "${FM_ALLOW_PRIMARY_WRITE:-}" = 1 ]; then exit 0; fi
-ARGS=(--host-mode "$DIRECT_OPS" --audit-log "$STATE/direct-ops.log" --tool "$TOOL" --cwd "$CWD" --projects "$PROJECTS"
-  --home-checkout "$FM_ROOT" --home-checkout "$FM_HOME" --stale-index-lock "$FM_HOME/.git/index.lock"
-  --protect "$STATE/primary-write-grants"
-  --allow "$STATE" --allow "$DATA" --allow "$CONFIG"
-  --allow-file "$FM_HOME/.env" --allow-file "$FM_ROOT/.env")
-# Registered clones live under projects/; protect their linked worktrees too.
-# shellcheck source=bin/fm-host-task-lib.sh
-. "$SCRIPT_DIR/fm-host-task-lib.sh"
-while IFS= read -r line; do ARGS+=(--project-root "$line"); done < <(fm_host_project_roots "$PROJECTS")
-for home in "$FM_HOME" "$FM_ROOT"; do
-  for dir in state data config .lavish; do
-    ARGS+=(--allow "$home/$dir")
-  done
-  ARGS+=(--allow-prefix "$home/scratchpad")
-done
-
-TEMP_DIRS=${FM_PRIMARY_WRITE_TEMP_DIRS-/tmp:/var/tmp:${TMPDIR:-}}
-IFS=: read -r -a TEMP_LIST <<< "$TEMP_DIRS"
-for dir in "${TEMP_LIST[@]}"; do
-  [ -n "$dir" ] && ARGS+=(--allow "$dir")
-done
-
-# Local secondmate homes registered here: the main home curates their memory
-# files and charters directly (secondmate-provisioning, stow).
-if [ -f "$DATA/secondmates.md" ]; then
-  # shellcheck source=bin/fm-secondmate-registry-lib.sh
-  . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
-  while IFS= read -r line; do
-    secondmate_registry_parse_line "$line" 2>/dev/null || continue
-    [ "${SECONDMATE_REGISTRY_REMOTE:-0}" = 0 ] || continue
-    case "${SECONDMATE_REGISTRY_HOME:-}" in /*) ;; *) continue ;; esac
-    ARGS+=(--home-checkout "$SECONDMATE_REGISTRY_HOME")
-    while IFS= read -r project_root; do ARGS+=(--project-root "$project_root"); done < <(fm_host_project_roots "$SECONDMATE_REGISTRY_HOME/projects")
-    for dir in state data config; do
-      ARGS+=(--allow "$SECONDMATE_REGISTRY_HOME/$dir")
-    done
-  done < "$DATA/secondmates.md"
-fi
-
-# A secondmate home reports judgement on its parent channel.
-if fm_root_is_secondmate_home "$FM_HOME" || fm_root_is_secondmate_home "$FM_ROOT"; then
-  # shellcheck source=bin/fm-parent-channel-lib.sh
-  . "$SCRIPT_DIR/fm-parent-channel-lib.sh"
-  CHANNEL=$(fm_parent_channel_destination "$FM_HOME" "$STATE" 2>/dev/null) && [ -n "$CHANNEL" ] \
-    && ARGS+=(--allow-file "$CHANNEL")
-fi
-
-if compgen -G "$STATE/primary-write-grants/*.grant" >/dev/null 2>&1; then
-  while IFS= read -r granted; do
-    [ -n "$granted" ] && ARGS+=(--grant "$granted")
-  done < <(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-write-grant.sh" active 2>/dev/null)
-fi
-
-if [ "$TOOL" = "Bash" ] || [ "$TOOL" = "apply_patch" ]; then
-  ARGS+=(--command "$CMD")
+# A Read is judged only for a recognized secret in host mode, which needs no
+# allowed-path set, so the policy gets only what that judgement reads.
+if [ "$TOOL" = Read ]; then
+  [ "$DIRECT_OPS" = host ] || exit 0
+  ARGS=(--host-mode host --tool Read --cwd "$CWD" --path "$FILE_PATH")
 else
-  ARGS+=(--path "$FILE_PATH")
+  ARGS=(--host-mode "$DIRECT_OPS" --audit-log "$STATE/direct-ops.log" --tool "$TOOL" --cwd "$CWD" --projects "$PROJECTS"
+    --home-checkout "$FM_ROOT" --home-checkout "$FM_HOME" --stale-index-lock "$FM_HOME/.git/index.lock"
+    --protect "$STATE/primary-write-grants"
+    --allow "$STATE" --allow "$DATA" --allow "$CONFIG"
+    --allow-file "$FM_HOME/.env" --allow-file "$FM_ROOT/.env")
+  # Registered clones live under projects/; the policy lists them and their
+  # linked worktrees only when a decision needs them.
+  ARGS+=(--projects-from "$PROJECTS")
+  for home in "$FM_HOME" "$FM_ROOT"; do
+    for dir in state data config .lavish; do
+      ARGS+=(--allow "$home/$dir")
+    done
+    ARGS+=(--allow-prefix "$home/scratchpad")
+  done
+
+  TEMP_DIRS=${FM_PRIMARY_WRITE_TEMP_DIRS-/tmp:/var/tmp:${TMPDIR:-}}
+  IFS=: read -r -a TEMP_LIST <<< "$TEMP_DIRS"
+  for dir in "${TEMP_LIST[@]}"; do
+    [ -n "$dir" ] && ARGS+=(--allow "$dir")
+  done
+
+  # Local secondmate homes registered here: the main home curates their memory
+  # files and charters directly (secondmate-provisioning, stow).
+  if [ -f "$DATA/secondmates.md" ]; then
+    # shellcheck source=bin/fm-secondmate-registry-lib.sh
+    . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
+    while IFS= read -r line; do
+      secondmate_registry_parse_line "$line" 2>/dev/null || continue
+      [ "${SECONDMATE_REGISTRY_REMOTE:-0}" = 0 ] || continue
+      case "${SECONDMATE_REGISTRY_HOME:-}" in /*) ;; *) continue ;; esac
+      ARGS+=(--home-checkout "$SECONDMATE_REGISTRY_HOME")
+      ARGS+=(--projects-from "$SECONDMATE_REGISTRY_HOME/projects")
+      for dir in state data config; do
+        ARGS+=(--allow "$SECONDMATE_REGISTRY_HOME/$dir")
+      done
+    done < "$DATA/secondmates.md"
+  fi
+
+  # A secondmate home reports judgement on its parent channel.
+  if fm_root_is_secondmate_home "$FM_HOME" || fm_root_is_secondmate_home "$FM_ROOT"; then
+    # shellcheck source=bin/fm-parent-channel-lib.sh
+    . "$SCRIPT_DIR/fm-parent-channel-lib.sh"
+    CHANNEL=$(fm_parent_channel_destination "$FM_HOME" "$STATE" 2>/dev/null) && [ -n "$CHANNEL" ] \
+      && ARGS+=(--allow-file "$CHANNEL")
+  fi
+
+  if compgen -G "$STATE/primary-write-grants/*.grant" >/dev/null 2>&1; then
+    while IFS= read -r granted; do
+      [ -n "$granted" ] && ARGS+=(--grant "$granted")
+    done < <(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-write-grant.sh" active 2>/dev/null)
+  fi
+
+  if [ "$TOOL" = "Bash" ] || [ "$TOOL" = "apply_patch" ]; then
+    ARGS+=(--command "$CMD")
+  else
+    ARGS+=(--path "$FILE_PATH")
+  fi
 fi
 
 POLICY_OUTPUT=$(node "$POLICY" "${ARGS[@]}" 2>/dev/null) || exit 0
 [ -n "$POLICY_OUTPUT" ] || exit 0
 
-TAB=$(printf '\t')
+TAB=$'\t'
 DECISION=${POLICY_OUTPUT%%"$TAB"*}
 [ "$DECISION" = "deny" ] || exit 0
 REST=${POLICY_OUTPUT#*"$TAB"}

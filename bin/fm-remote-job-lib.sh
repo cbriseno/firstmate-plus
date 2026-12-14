@@ -406,6 +406,7 @@ fm_remote_job_safe_child_dir() { # <canonical-parent> <single child basename>
   if [ -e "$candidate" ] || [ -L "$candidate" ]; then
     [ -d "$candidate" ] && [ ! -L "$candidate" ] || return 1
   else
+    [ "${FM_REMOTE_JOB_EXISTING_ONLY:-0}" != 1 ] || return 1
     (umask 077; mkdir "$candidate") || return 1
   fi
   chmod 700 "$candidate" 2>/dev/null || return 1
@@ -935,7 +936,10 @@ fm_remote_job_render_launchagent() { # <remote-root> <account-home>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
-	<true/>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
 	<key>StandardOutPath</key>
 	<string>$FM_REMOTE_JOB_LAUNCH_AGENT_LOG</string>
 	<key>StandardErrorPath</key>

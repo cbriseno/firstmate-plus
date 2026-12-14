@@ -81,7 +81,7 @@ fm_ps_ppid() {  # <pid> -> parent pid
 }
 
 # True when the process described by command name $1 and full argument string $2
-# is a verified harness. Sets FM_HARNESS_IS_CLAUDE for the ancestry walk.
+# is a verified harness. Sets FM_HARNESS_NAME for ancestry and lock inspection.
 #
 # Evidence, in order:
 #   1. the basename of the reported command name, against FM_HARNESS_RE.
@@ -91,29 +91,32 @@ fm_ps_ppid() {  # <pid> -> parent pid
 #      name and ignores argv[0] entirely, so a version-named Claude Code binary
 #      is identified by its install path on macOS and by argv[0] on Linux.
 #   3. a bare interpreter (node, python) running a harness script path.
-FM_HARNESS_IS_CLAUDE=0
+FM_HARNESS_NAME=
 fm_harness_process_matches() {  # <comm> <args>
   local comm=$1 args=$2 base argv0 name
-  FM_HARNESS_IS_CLAUDE=0
+  FM_HARNESS_NAME=
   base=${comm##*/}
   if [[ $base =~ $FM_HARNESS_RE ]]; then
-    case "$base" in *claude*) FM_HARNESS_IS_CLAUDE=1 ;; esac
+    case "$base" in *claude*) FM_HARNESS_NAME=claude ;; *) FM_HARNESS_NAME=codex ;; esac
     return 0
   fi
   # The opt-in controlled application is a session owner, not a tool shell.
   case "$base:$args" in
-    [pP]ython*:"${args%% *} ${BASH_SOURCE[0]%/*}/fm-claude-coordinator.py "*) return 0 ;;
+    [pP]ython*:"${args%% *} ${BASH_SOURCE[0]%/*}/fm-claude-coordinator.py "*)
+      FM_HARNESS_NAME=coordinator
+      return 0
+      ;;
   esac
   argv0=${args%% *}
   if name=$(fm_harness_path_name "$comm") || name=$(fm_harness_path_name "$argv0"); then
-    case "$name" in claude) FM_HARNESS_IS_CLAUDE=1 ;; esac
+    FM_HARNESS_NAME=$name
     return 0
   fi
   # Bare interpreter (e.g. node): match the harness name in its script path.
   case "$comm" in
     *node*|*python*)
       if [[ $args =~ $FM_HARNESS_RE ]]; then
-        case "$args" in *claude*) FM_HARNESS_IS_CLAUDE=1 ;; esac
+        case "$args" in *claude*) FM_HARNESS_NAME=claude ;; *) FM_HARNESS_NAME=codex ;; esac
         return 0
       fi
       ;;
@@ -264,6 +267,14 @@ fm_win_harness_ancestry_pids() {
 # command column may have been truncated, so read that specific name on demand.
 _fm_harness_ancestry_rows() {
   local heading
+  # Linux exposes the same fields in /proc: read them with builtins instead of
+  # listing the whole process table for every hook. A ps other than the
+  # system's own, such as one placed first on PATH, stays the source.
+  if [ -r "/proc/$$/stat" ] && [ -r "/proc/$$/cmdline" ] && hash ps 2>/dev/null; then
+    case "${BASH_CMDS[ps]-}" in
+      /bin/ps|/usr/bin/ps) _fm_harness_proc_rows; return ;;
+    esac
+  fi
   printf -v heading '%128s' ''
   LC_ALL=C ps -A -ww -o pid=PID -o ppid=PPID -o "comm=${heading// /C}" -o args=ARGS 2>/dev/null |
     LC_ALL=C awk -v pid="$$" '
@@ -281,6 +292,40 @@ _fm_harness_ancestry_rows() {
           pid = parent[pid]
         }
       }'
+}
+
+# The rows above from /proc, as procps reports them in the C locale: comm is
+# the kernel task name; args is the command line without trailing separators,
+# each separator or line break as a space, any other control byte as `.` and
+# any non-ASCII byte as `?`, or `[comm]` when the command line is empty.
+_fm_harness_proc_rows() {
+  local pid=$$ hops=0 line comm args part gap started LC_ALL=C
+  while [ "$hops" -lt 16 ] && [ "$pid" -gt 0 ]; do
+    line=''
+    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || [ -n "$line" ] || return 0
+    case "$line" in *') '*) ;; *) return 0 ;; esac
+    comm=''
+    IFS= read -r comm 2>/dev/null < "/proc/$pid/comm" || [ -n "$comm" ] || return 0
+    comm=${comm%"${comm##*[! ]}"}
+    args='' gap='' started=0
+    while IFS= read -r -d '' part || [ -n "$part" ]; do
+      [ "$started" = 0 ] || gap+=' '
+      started=1
+      [ -z "$part" ] || { args+=$gap$part; gap=''; }
+    done 2>/dev/null < "/proc/$pid/cmdline"
+    [ -n "$args" ] || args="[$comm]"
+    args=${args//$'\n'/ }
+    args=${args//[$'\001'-$'\037'$'\177']/.}
+    args=${args//[$'\200'-$'\377']/?}
+    comm=${comm//[$'\001'-$'\037'$'\177']/.}
+    comm=${comm//[$'\200'-$'\377']/?}
+    printf '%s\t%s\t%s\n' "$pid" "$comm" "$args"
+    line=${line##*') '}
+    line=${line#* }
+    pid=${line%% *}
+    case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+    hops=$((hops + 1))
+  done
 }
 
 # Walk the current process ancestry (up to 16 hops) and print this session's
@@ -325,7 +370,7 @@ fm_harness_ancestry_pids() {
     if fm_harness_process_matches "$comm" "$args"; then
       printf '%s\n' "$pid"
       printed=1
-      [ "$FM_HARNESS_IS_CLAUDE" -eq 1 ] || break
+      [ "$FM_HARNESS_NAME" = claude ] || break
       extending=1
     elif [ "$extending" -eq 1 ]; then
       break
@@ -480,7 +525,7 @@ fm_session_lock_trusted_session_id() {  # [<ancestry-pids>]
         ;;
       *) continue ;;
     esac
-    [ "$FM_HARNESS_IS_CLAUDE" -eq 1 ] || return 1
+    [ "$FM_HARNESS_NAME" = claude ] || return 1
     printf '%s\n' "$id"
     return 0
   done <<EOF
@@ -532,6 +577,110 @@ fm_session_lock_anchor_pid() {
   _fm_harness_outermost_pid "$pids"
 }
 
+# Keep the process birth time stable if a live harness changes its argv.
+fm_session_lock_retirement_identity() (
+  # The probe sources wake state only in this child. Lint the wake library separately.
+  # shellcheck source=/dev/null
+  . "${BASH_SOURCE[0]%/*}/fm-wake-lib.sh"
+  identity=$(TZ=UTC fm_pid_identity "$1") || return 1
+  case "$identity" in
+    *' cmdline-hex='*) printf '%s\n' "${identity%% cmdline-hex=*}" ;;
+    *) LC_ALL=C TZ=UTC ps -o lstart= -p "$1" ;;
+  esac
+)
+
+# During a release the old lock can already be archived while a bound
+# successor is still waiting to acquire it. A live, exact successor makes
+# that interval unsafe for endpoint recovery.
+fm_session_lock_live_successor() {  # <state>
+  local state=$1 record successor marker identity
+  for record in "$state"/.lock-retired.*; do
+    [ -f "$record" ] && [ ! -L "$record" ] || continue
+    { IFS= read -r _ && IFS= read -r successor && IFS= read -r marker && IFS= read -r identity; } < "$record" ||
+      continue
+    case "$marker" in "$state"/relay-start.*) ;; *) continue ;; esac
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat "$marker" 2>/dev/null)" = started ] || continue
+    case "$successor" in ''|*[!0-9]*|0|1) continue ;; esac
+    [ -n "$identity" ] && fm_harness_pid_alive "$successor" &&
+      [ "$(fm_session_lock_retirement_identity "$successor")" = "$identity" ] && return 0
+  done
+  return 1
+}
+
+# Signal zero checks existence without signalling the process. Bash reports
+# ESRCH explicitly in the C locale. Keep the targeted ps fallback for other
+# diagnostics or platforms where Bash reports the error in a different form.
+fm_session_lock_retired_pid_gone() {
+  local pid=$1 probe rc=0
+  case "$pid" in ''|0|*[!0-9]*) return 1 ;; esac
+  if [ "$pid" -gt 0 ] 2>/dev/null && [ "$pid" -le 2147483647 ] 2>/dev/null; then
+    probe=$(LC_ALL=C builtin kill -0 -- "$pid" 2>&1) && return 1
+    case "$probe" in *"($pid) - No such process") return 0 ;; esac
+  fi
+  probe=$(LC_ALL=C ps -o pid= -p "$pid" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] && [ -z "$probe" ]
+}
+
+fm_session_lock_retirement_identity_matches() {
+  local record=$1 pid=$2 recorded live
+  IFS= read -r recorded < "$record" || recorded=
+  live=$(fm_session_lock_retirement_identity "$pid") || live=
+  [ -z "$recorded" ] || [ -z "$live" ] || [ "$live" = "$recorded" ]
+}
+
+# A retirement record serves its outgoing session while that process lives and
+# its successor while that one lives (handoff acknowledgement and release
+# recovery read it through the successor). Once both are gone nothing reads it
+# again, yet every hook and drain still visits it, so remove it.
+fm_session_lock_retired_prune() {  # <state>
+  local state=$1 file name pid successor
+  for file in "$state"/.lock-retired.*; do
+    [ -f "$file" ] && [ ! -L "$file" ] || continue
+    name=${file##*/.lock-retired.}
+    pid=${name%%.*}
+    fm_session_lock_retired_pid_gone "$pid" || continue
+    successor=
+    { IFS= read -r _ && IFS= read -r successor; } < "$file" 2>/dev/null || :
+    case "$successor" in ''|0|*[!0-9]*) continue ;; esac
+    fm_session_lock_retired_pid_gone "$successor" || continue
+    rm -f -- "$file"
+  done
+}
+
+fm_session_lock_retired() {  # <state> [<ancestry-pids>] [<lock-pid>]
+  local state=$1 pids=${2:-} owner=${3:-} file name pid thread
+  for file in "$state"/.lock-retired.*; do
+    [ -f "$file" ] || continue
+    name=${file##*/.lock-retired.}
+    pid=${name%%.*}
+    if [ -n "$pids" ]; then
+      fm_harness_pid_listed "$pid" "$pids" || continue
+    elif fm_session_lock_retired_pid_gone "$pid"; then
+      continue
+    fi
+    # Shared-runtime retirement belongs only to the authenticated old thread.
+    if [ "$name" != "$pid" ]; then
+      thread=$(sed -n '7p' "$file")
+      [ -n "$thread" ] && [ "$thread" = "${CODEX_THREAD_ID:-}" ] || continue
+    fi
+    if [ -z "$pids" ]; then
+      # Ignore a reused PID before taking the expensive ancestry snapshot.
+      fm_session_lock_retirement_identity_matches "$file" "$pid" || continue
+      pids=$(fm_harness_ancestry_pids) || return 1
+      fm_harness_pid_listed "$pid" "$pids" || continue
+    fi
+    [ -n "$owner" ] || IFS= read -r owner < "$state/.lock" 2>/dev/null || true
+    # The record is prepared before the atomic lock replacement. A failed
+    # replacement leaves the outgoing owner active and able to retry.
+    [ "$pid" != "$owner" ] || continue
+    # The PID can have changed identity since the early check.
+    fm_session_lock_retirement_identity_matches "$file" "$pid" || continue
+    printf '%s\n' "$pid"
+    return 0
+  done
+  return 1
+}
+
 # True when state dir $1 holds a session lock that this process's session owns:
 # the recorded pid is ANY harness ancestor of the current process, or the lock
 # was recorded by this same trusted Claude session and its recorded pid is still
@@ -544,12 +693,65 @@ fm_session_lock_anchor_pid() {
 # silently owned with a dead anchor. A missing lock, a malformed lock, a lock
 # held by a harness outside this ancestry under another (or no) session id, or
 # an ancestry that cannot be resolved all fail closed.
-fm_session_lock_owned_by_self() {
+# A Codex primary started by bin/fm-codex-primary.sh runs under that launcher's
+# Python process, which alone owns the session's private app-server and
+# frontend. A relay transfers the lock to the successor pane's foreground
+# process, that launcher, while the session's tools anchor on the innermost
+# Codex process. On 10 Dec the remote host successor waited on its own launcher
+# and retired the relay. The launcher counts as this session when it continues
+# this session's contiguous harness run; acquisition then re-anchors the lock.
+fm_session_lock_own_launcher() {  # <lock-pid>
+  local args dir row pid comm seen=0 FM_HARNESS_NAME=
+  args=$(fm_ps_args "$1") || return 1
+  case "$args" in *python*' -B - '*) ;; *) return 1 ;; esac
+  read -r _ _ _ dir _ <<< "$args"
+  [ -f "$dir/fm-codex-primary.sh" ] || return 1
+  while IFS= read -r row; do
+    pid=${row%%$'\t'*}
+    row=${row#*$'\t'}
+    comm=${row%%$'\t'*}
+    args=${row#*$'\t'}
+    [ -n "$comm" ] || comm=$(fm_ps_comm "$pid") || return 1
+    if [ "$pid" = "$1" ]; then
+      [ "$seen" -eq 1 ]
+      return
+    fi
+    if fm_harness_process_matches "$comm" "$args"; then
+      seen=1
+    elif [ "$seen" -eq 1 ]; then
+      return 1
+    fi
+  done <<< "$(_fm_session_lock_chain)"
+  return 1
+}
+
+# This process's ancestry as pid<TAB>comm<TAB>args lines, innermost first.
+_fm_session_lock_chain() {
+  local rows pid=$$ comm _
+  rows=$(_fm_harness_ancestry_rows) || rows=
+  if [ -n "$rows" ]; then
+    printf '%s\n' "$rows"
+    return 0
+  fi
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    comm=$(fm_ps_comm "$pid") || return 0
+    printf '%s\t%s\t%s\n' "$pid" "$comm" "$(fm_ps_args "$pid")"
+    pid=$(fm_ps_ppid "$pid")
+    case "$pid" in '' | *[!0-9]* | 0) return 0 ;; esac
+  done
+}
+
+fm_session_lock_owned_by_self() {  # <state> [expected lock pid]
   local state=$1 lock_pid pids
-  lock_pid=$(cat "$state/.lock" 2>/dev/null || true)
+  lock_pid=''
+  IFS= read -r -d '' lock_pid 2>/dev/null < "$state/.lock" || :
+  lock_pid=${lock_pid%"${lock_pid##*[!$'\n']}"}
   fm_session_pid_valid "$lock_pid" || return 1
+  [ "$#" -eq 1 ] || [ "$lock_pid" = "$2" ] || return 1
   pids=$(fm_harness_ancestry_pids) || return 1
+  fm_session_lock_retired "$state" "$pids" "$lock_pid" >/dev/null && return 1
   fm_harness_pid_listed "$lock_pid" "$pids" && return 0
+  fm_session_lock_own_launcher "$lock_pid" && return 0
   fm_session_lock_same_session "$state" "$pids" || return 1
   fm_harness_pid_alive "$lock_pid"
 }
@@ -565,11 +767,14 @@ fm_session_lock_foreign_owner_live() {
   local state=$1 lock_pid pids
   FM_SESSION_LOCK_FOREIGN_OWNER_PID=
   [ -f "$state/.lock" ] && [ ! -L "$state/.lock" ] || return 1
-  lock_pid=$(cat "$state/.lock" 2>/dev/null || true)
+  lock_pid=''
+  IFS= read -r -d '' lock_pid 2>/dev/null < "$state/.lock" || :
+  lock_pid=${lock_pid%"${lock_pid##*[!$'\n']}"}
   fm_session_pid_valid "$lock_pid" || return 1
   pids=$(fm_harness_ancestry_pids) || return 1
   fm_harness_pid_listed "$lock_pid" "$pids" && return 1
   fm_harness_pid_alive "$lock_pid" || return 1
+  fm_session_lock_own_launcher "$lock_pid" && return 1
   fm_session_lock_same_session "$state" "$pids" && return 1
   # shellcheck disable=SC2034 # Output global, read by the sourcing guard caller.
   FM_SESSION_LOCK_FOREIGN_OWNER_PID=$lock_pid
@@ -584,6 +789,7 @@ fm_session_lock_foreign_owner_live() {
 #   FM_LOCK_INSPECT_STATE         free|held|stale|unreadable|unknown
 #   FM_LOCK_INSPECT_PID           recorded pid, or empty
 #   FM_LOCK_INSPECT_LIVE_HARNESS  true|false|unknown
+#   FM_HARNESS_NAME              verified holder's harness when held, or empty
 #
 # held: the recorded pid is a live verified harness.
 # stale: the recorded pid is gone.
@@ -596,6 +802,7 @@ FM_LOCK_INSPECT_PID=
 FM_LOCK_INSPECT_LIVE_HARNESS=unknown
 fm_session_lock_inspect() {  # <state>
   local state=$1 lock pid winpid win_rc
+  FM_HARNESS_NAME=
   # shellcheck disable=SC2034 # Output globals, read by lock status and inbox ready.
   FM_LOCK_INSPECT_STATE=unknown
   # shellcheck disable=SC2034 # Output globals, read by lock status and inbox ready.

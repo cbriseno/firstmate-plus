@@ -4,9 +4,22 @@
 set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-[ "$(uname -s)" = Linux ] || { echo 'skip: native shared-runtime lock release requires Linux'; exit 0; }
+# An isolated interpreter provides no script directory or PYTHONPATH.
+for module in fm-codex-native-rpc.py fm-lock-transfer.py fm-lock-release.py; do
+  python3 -IB -c 'import runpy, sys; runpy.run_path(sys.argv[1])' "$ROOT/bin/$module" \
+    || fail "$module can load by path without bin on sys.path"
+done
+echo 'ok - lock release modules load by path in isolated Python'
 scratch=$(fm_test_tmproot fm-lock-release)
+if [ "${FM_LOCK_RELEASE_CASE:-}" != qualified ]; then
+  python3 "$ROOT/tests/fixtures/lock-release-direct.py" "$ROOT" "$scratch" ||
+    fail 'voluntary direct lock transfer regression'
+fi
+case "$(uname -s)" in
+  Linux|Darwin) ;;
+  *) echo 'ok - native shared-runtime lock release requires Linux or Darwin'; exit 0 ;;
+esac
 mkdir -p "$scratch/bin"
 ln -s "$(command -v python3)" "$scratch/bin/codex"
-"$scratch/bin/codex" "$ROOT/tests/fixtures/lock-release-runtime.py" app-server "$ROOT" "$scratch" \
+"$scratch/bin/codex" -B "$ROOT/tests/fixtures/lock-release-runtime.py" app-server "$ROOT" "$scratch" \
   || fail 'supported lock release regression'

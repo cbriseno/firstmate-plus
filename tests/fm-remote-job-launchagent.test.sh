@@ -198,6 +198,15 @@ launch_count() { grep -c "^$1 " "$LAUNCH_LOG" 2>/dev/null || true; }
 
 fm_remote_job_prepare_state "$ACCOUNT_HOME" || fail 'could not prepare remote job state'
 fm_remote_job_write_launchagent "$REMOTE_ROOT" "$ACCOUNT_HOME" || fail 'could not write the LaunchAgent'
+python3 - "$FM_TEST_PLIST" <<'PYPLIST' || fail 'LaunchAgent restart policy does not preserve failure recovery and allow clean exit'
+import plistlib
+import sys
+with open(sys.argv[1], 'rb') as stream:
+    agent = plistlib.load(stream)
+assert agent['RunAtLoad'] is True
+assert agent['KeepAlive'] == {'SuccessfulExit': False}
+PYPLIST
+pass 'LaunchAgent restarts failures and respects successful worker exit'
 # Persisted crash leftovers are the public worker state contract. The old
 # process is gone, but its stale code identity and fresh heartbeat remain.
 printf 'stale-code\n' > "$STATE_ROOT/worker.identity"

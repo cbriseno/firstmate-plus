@@ -82,7 +82,10 @@ else
 fi
 SH
 chmod +x "$TMP_ROOT/scan-bin/ps"
-run_reaper() { PATH="$TMP_ROOT/scan-bin:$PATH" FM_ORPHAN_FIXTURE_ROOT="$TMP_ROOT" "$REAPER" "$@"; }
+run_reaper() {
+  PATH="$TMP_ROOT/scan-bin:$PATH" FM_ORPHAN_FIXTURE_ROOT="$TMP_ROOT" \
+    FM_TEST_HOME_SCOPE="${REAP_FIXTURE_SCOPE:-$TMP_ROOT}" "$REAPER" "$@"
+}
 
 # --- a real worker fixture, launched exactly the way fm-on's Linux start does -
 
@@ -110,7 +113,7 @@ pid_is_numeric() {
 start_worker() {
   local root=$1 account_home=$2 state_root=$3 pid deadline
   pid=$(
-    printf '%s\n' "$BASHPID" > "$TMP_ROOT/launcher.pid"
+    sh -c 'printf "%s\n" "$PPID"' > "$TMP_ROOT/launcher.pid"
     export FM_REMOTE_JOB_STATE_ROOT="$state_root"
     export FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux
     export FM_REMOTE_JOB_ORPHAN_GRACE_SECONDS=1
@@ -150,30 +153,63 @@ pass "the Linux start path puts the whole worker tree in its own process group"
 wait_orphaned "$WORKER" "$(cat "$TMP_ROOT/launcher.pid")" 5 ||
   fail "the fixture worker is not orphaned to init, so this case does not reproduce the leak"
 
-# The exact teardown shape that leaked in production: a fixture cleanup removes
-# the worker's state root and then stops only the single recorded worker pid -
-# which is the serving child, not the supervisor. KILL makes that obsolete
-# teardown reproduction independent of the graceful handler's missing-state
-# refusal. The supervisor respawns, so the tree survives a teardown that looks
-# complete.
-rm -rf "$CASE1/remote-jobs"
-kill -KILL "$SERVE" 2>/dev/null || true
-wait_gone "$SERVE" 10 || fail "the recorded serving child did not stop"
-alive "$WORKER" || fail "the fixture supervisor did not survive a lone child kill, so this case no longer covers the leak"
-SURVIVOR=$(wait_child "$WORKER" 15) || fail "the supervisor did not respawn after its recorded child pid was killed"
-pass "removing the state root and killing the recorded worker pid leaves the tree running, orphaned"
+# Removing only the isolated state must stop the serving child and supervisor
+# while the code root remains available.
+rm -rf -- "$CASE1/remote-jobs"
+wait_gone "$WORKER" 20 || fail "the supervisor survived its state root being removed"
+wait_gone "$SERVE" 20 || fail "the serving child survived its state root being removed"
+[ -d "$CASE1/remote-root" ] || fail "the code root disappeared during the state test"
+[ ! -e "$CASE1/remote-jobs" ] || fail "the worker recreated the removed state"
+pass "removing isolated state stops the worker tree without recreating it"
 
-# A worker whose code root is intact is never a reap candidate, which is what
-# keeps the account's healthy LaunchAgent worker out of scope.
+# An independently removed account queue has the same lifecycle boundary.
+CASE_QUEUE="$TMP_ROOT/case-queue"
+mkdir -p "$CASE_QUEUE/account"
+build_remote_root "$CASE_QUEUE/remote-root"
+QUEUE_WORKER=$(start_worker "$CASE_QUEUE/remote-root" "$CASE_QUEUE/account" "$CASE_QUEUE/remote-jobs") ||
+  fail "could not start the queue fixture worker"
+track "$QUEUE_WORKER"
+QUEUE_SERVE=$(wait_child "$QUEUE_WORKER" 10) || fail "the queue fixture has no serving child"
+rm -rf -- "$CASE_QUEUE/remote-jobs/jobs"
+wait_gone "$QUEUE_WORKER" 20 || fail "the supervisor survived its queue being removed"
+wait_gone "$QUEUE_SERVE" 20 || fail "the serving child survived its queue being removed"
+[ ! -e "$CASE_QUEUE/remote-jobs/jobs" ] || fail "the worker recreated the removed queue"
+pass "removing the account queue stops the worker tree"
+
+# Darwin runs the serving worker directly under launchd.
+CASE_DARWIN="$TMP_ROOT/case-darwin"
+mkdir -p "$CASE_DARWIN/account"
+build_remote_root "$CASE_DARWIN/remote-root"
+HOME="$CASE_DARWIN/account" FM_ROOT_OVERRIDE="$CASE_DARWIN/remote-root" \
+  FM_REMOTE_JOB_STATE_ROOT="$CASE_DARWIN/remote-jobs" FM_REMOTE_JOB_PLATFORM_OVERRIDE=Darwin \
+  FM_REMOTE_JOB_ORPHAN_GRACE_SECONDS=1 "$CASE_DARWIN/remote-root/bin/fm-remote-job-worker.sh" \
+  > "$CASE_DARWIN/worker.log" 2>&1 &
+DARWIN_WORKER=$!
+track "$DARWIN_WORKER"
+for ((i=0; i<200; i++)); do
+  [ -f "$CASE_DARWIN/remote-jobs/worker.ready" ] && break
+  sleep 0.1
+done
+[ -f "$CASE_DARWIN/remote-jobs/worker.ready" ] || fail "Darwin worker never became ready"
+rm -rf -- "$CASE_DARWIN/remote-jobs"
+wait_gone "$DARWIN_WORKER" 20 || fail "Darwin worker survived state removal"
+wait "$DARWIN_WORKER" || fail "Darwin worker did not exit successfully"
+[ ! -e "$CASE_DARWIN/remote-jobs" ] || fail "Darwin worker recreated the state"
+pass "Darwin serving worker exits successfully when its state is removed"
+
+# A removed code root remains an independent lifecycle boundary.
+CASE_CODE="$TMP_ROOT/case-code"
+mkdir -p "$CASE_CODE/account"
+build_remote_root "$CASE_CODE/remote-root"
+CODE_WORKER=$(start_worker "$CASE_CODE/remote-root" "$CASE_CODE/account" "$CASE_CODE/remote-jobs") ||
+  fail "could not start the code fixture worker"
+track "$CODE_WORKER"
+CODE_SERVE=$(wait_child "$CODE_WORKER" 10) || fail "the code fixture has no serving child"
 out=$(run_reaper 2>&1) || fail "the reaper failed against a live code root: $out"
-assert_not_contains "$out" "$WORKER" "the reaper reported a worker whose code root still exists"
-alive "$WORKER" || fail "the reaper stopped a worker whose code root still exists"
-pass "a worker whose code root still exists is never reaped"
-
-# Prune the code root the way a returned worktree does.
-rm -rf "$CASE1/remote-root"
-wait_gone "$WORKER" 60 || fail "the worker survived its code root being pruned"
-wait_gone "$SURVIVOR" 60 || fail "a serving child outlived the abandoned supervisor"
+assert_not_contains "$out" "$CODE_WORKER" "the reaper reported a worker whose code root still exists"
+rm -rf -- "$CASE_CODE/remote-root"
+wait_gone "$CODE_WORKER" 60 || fail "the worker survived its code root being pruned"
+wait_gone "$CODE_SERVE" 60 || fail "a serving child outlived the abandoned supervisor"
 pass "a worker stops its whole tree once its code root is pruned"
 
 # --- the belt-and-suspenders sweep over already-orphaned workers -------------
@@ -209,6 +245,11 @@ track "$STALE"
 STALE_SERVE=$(wait_child "$STALE" 10) || fail "the stand-in worker never started its serving child"
 
 rm -rf "$CASE2/remote-root"
+
+out=$(REAP_FIXTURE_SCOPE="$CASE1" run_reaper --dry-run 2>&1) || fail "the confined reaper failed: $out"
+assert_not_contains "$out" "$STALE" "the reaper selected an abandoned worker outside its fixture scope"
+alive "$STALE" || fail "a fixture reaper stopped an outside worker"
+pass "an abandoned worker outside a disposable scope is ineligible for reaping"
 
 out=$(run_reaper --dry-run 2>&1) || fail "the reaper dry run failed: $out"
 assert_contains "$out" "$STALE" "the dry run did not report the abandoned worker"

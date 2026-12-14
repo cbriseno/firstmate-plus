@@ -15,19 +15,19 @@ TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/fm-herdr-startup.XXXXXX") || exit 1
 cleanup() {
   local rc=$?
   trap - EXIT
-  PATH="$ORIGINAL_PATH" "$HELPER" teardown "$SESSION" || rc=1
+  PATH="$ORIGINAL_PATH" herdr_test_fleet "$HELPER" teardown "$SESSION" || rc=1
   fm_test_remove_tree "$TMP_ROOT"
   exit "$rc"
 }
 trap cleanup EXIT
-lab() { PATH="$ORIGINAL_PATH" "$HELPER" run "$SESSION" "$@"; }
+lab() { PATH="$ORIGINAL_PATH" herdr_test_fleet "$HELPER" run "$SESSION" "$@"; }
 mkdir -p "$TMP_ROOT/bin" "$TMP_ROOT/launch"
 cat > "$TMP_ROOT/bin/herdr" <<EOT
 #!/usr/bin/env bash
 args=("\$@")
 n=\${#args[@]}
 [ "\$n" -ge 2 ] && [ "\${args[\$((n-2))]}" = --session ] && [ "\${args[\$((n-1))]}" = "$SESSION" ] || exit 97
-exec env PATH="$ORIGINAL_PATH" "$HELPER" run "$SESSION" "\${args[@]:0:\$((n-2))}"
+exec env HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" PATH="$ORIGINAL_PATH" "$HELPER" run "$SESSION" "\${args[@]:0:\$((n-2))}"
 EOT
 chmod +x "$TMP_ROOT/bin/herdr"
 cat > "$TMP_ROOT/agent.sh" <<'EOT'
@@ -51,7 +51,7 @@ printf 'Working (esc to interrupt)\n'
 sleep 10
 EOT
 chmod +x "$TMP_ROOT/agent.sh"
-"$HELPER" provision "$SESSION" || fail 'Herdr lab provisioning or default-session tripwire failed'
+herdr_test_fleet "$HELPER" provision "$SESSION" || fail 'Herdr lab provisioning or default-session tripwire failed'
 workspace=$(lab workspace create --cwd "$TMP_ROOT/launch" --label startup-dialogs --no-focus) || fail 'workspace creation failed'
 pane=$(printf '%s' "$workspace" | jq -er '.result.root_pane.pane_id') || fail 'workspace returned no pane'
 launch=$(printf '%q ' bash "$TMP_ROOT/agent.sh" "$TMP_ROOT/launch" "$TMP_ROOT/keys")

@@ -124,6 +124,24 @@ assert_refused_before_launch() {
   [ ! -s "$CASE/launch.log" ] || fail "a refused spawn must not launch a worker: $(cat "$CASE/launch.log")"
 }
 
+test_codex_profile_follows_the_worker() {
+  local profile out rc=0 id=acct-codex-profile
+  new_case codex-profile codex
+  profile="$CASE/isolated Codex profile"
+  mkdir -p "$profile"
+  cat > "$FAKEBIN/codex" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = --version ]; then printf '%s\n' 'codex-cli fixture'; exit 0; fi
+printf '%s\n' "\${CODEX_HOME:-unset}" > '$CASE/observed-codex-profile'
+SH
+  chmod +x "$FAKEBIN/codex"
+  out=$(FM_TEST_CODEX_HOME="$profile" spawn_ship "$id" --harness codex) || rc=$?
+  [ "$rc" = 0 ] || fail "Codex profile fixture did not launch: $out"
+  run_pane
+  [ "$(cat "$CASE/observed-codex-profile")" = "$profile" ] || fail 'worker used the terminal daemon account'
+  pass 'an explicitly configured Codex profile reaches the launched worker'
+}
+
 test_absent_pin_keeps_the_launch_unchanged() {
   local out rc id=acct-absent
   new_case absent claude
@@ -404,6 +422,7 @@ test_remote_secondmate_account_override_refuses_locally() {
 test_secondmate_account_override
 test_secondmate_account_refusals
 test_remote_secondmate_account_override_refuses_locally
+test_codex_profile_follows_the_worker
 test_absent_pin_keeps_the_launch_unchanged
 test_claude_pin_selects_the_root_and_sheds_ambient_credentials
 test_claude_pin_refuses_a_signed_out_root_despite_an_ambient_login

@@ -389,6 +389,60 @@ test_e2e_zombie_lock_owner_does_not_block_a_successor() {
 # claude-named run from the hook ends at 720 and the live front-end 700 that
 # holds the lock is no longer an ancestor at all. FM_TEST_DAEMON_PRESENT=1 puts
 # the daemon (730) back between 720 and 700: the healthy topology.
+# A relay hands the lock to the successor pane's foreground process. For a
+# Codex primary started by bin/fm-codex-primary.sh that is the launcher's
+# Python process above the session's private app-server (10 Dec, remote host).
+test_codex_primary_launcher_owns_its_session_lock() {
+  local dir fakebin case_name middle middle_args
+  for case_name in own unmanaged gap; do
+    middle=codex middle_args='codex app-server --listen unix:///tmp/fm-cn.x/codex.sock'
+    [ "$case_name" != gap ] || { middle=bash middle_args='bash tests/run.sh'; }
+    dir="$TMP_ROOT/codex-launcher-$case_name"
+    fakebin=$(fm_fakebin "$dir")
+    mkdir -p "$dir/state" "$dir/home/bin"
+    [ "$case_name" = unmanaged ] || : > "$dir/home/bin/fm-codex-primary.sh"
+    cat > "$fakebin/ps" <<SH
+#!/usr/bin/env bash
+set -u
+field= pid=
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) field=\$2; shift 2 ;;
+    -p) pid=\$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "\$pid:\$field" in
+  800:comm=) printf '%s\n' codex-code-mode ;;
+  800:args=) printf '%s\n' '/opt/codex/bin/codex' ;;
+  800:ppid=) printf '%s\n' 805 ;;
+  805:comm=) printf '%s\n' $middle ;;
+  805:args=) printf '%s\n' '$middle_args' ;;
+  805:ppid=) printf '%s\n' 810 ;;
+  810:comm=) printf '%s\n' python3 ;;
+  810:args=) printf '%s\n' 'python3 -B - $dir/home/bin /opt/codex/bin/codex -c model_context_window=1' ;;
+  810:ppid=) printf '%s\n' 820 ;;
+  820:comm=) printf '%s\n' sh ;;
+  820:args=) printf '%s\n' '/bin/sh' ;;
+  820:ppid=) printf '%s\n' 1 ;;
+  *:comm=) printf '%s\n' bash ;;
+  *:args=) printf '%s\n' 'bash bin/fm-lock.sh wait-release' ;;
+  *:ppid=) printf '%s\n' 800 ;;
+esac
+SH
+    chmod +x "$fakebin/ps"
+    printf '810\n' > "$dir/state/.lock"
+    if [ "$case_name" = own ]; then
+      owned "$fakebin" "$dir/state" || fail "a Codex session did not recognize its own launcher as the lock owner"
+      [ -z "$(foreign_owner "$fakebin" "$dir/state")" ] || fail "a Codex session's own launcher read as a foreign owner"
+    else
+      ! owned "$fakebin" "$dir/state" || fail "a $case_name launcher was accepted as this session's lock owner"
+      [ "$(foreign_owner "$fakebin" "$dir/state")" = 810 ] || fail "a $case_name launcher did not read as a foreign owner"
+    fi
+  done
+  pass "session-lock: a Codex session owns the lock held by its own fm-codex-primary launcher, never across a gap"
+}
+
 write_background_session_ps() {  # <fakebin>
   cat > "$1/ps" <<'SH'
 #!/usr/bin/env bash
@@ -1672,10 +1726,124 @@ test_reanchor_keeps_autoarm_midturn_healthy() {
   pass "session-lock: a re-anchor during a rewake turn keeps the mid-turn auto-arm proof healthy"
 }
 
+# A successor taking over waits for the live owner recorded in state/.lock, not
+# for the pid it believes is the outgoing primary. The divergence is real: the
+# guessed predecessor is already gone while a different live harness holds the
+# lock, so a kill -0 wait on the guess returns at once and acquisition refuses.
+test_e2e_successor_waits_for_the_real_lock_owner() {
+  local dir owner guess successor i
+  dir="$TMP_ROOT/wait-release-e2e"
+  mkdir -p "$dir/state"
+  sleep 0 & guess=$!
+  wait "$guess" 2>/dev/null || true
+  "$NAMED_CLAUDE" -c 'sleep 60; :' &
+  owner=$!
+  BG_FIXTURE_PIDS+=("$owner")
+  printf '%s\n' "$owner" > "$dir/state/.lock"
+  [ "$guess" != "$owner" ] || fail "the guessed predecessor and the lock owner coincide, so this case proves nothing"
+  kill -0 "$guess" 2>/dev/null && fail "the guessed predecessor is still alive, so this case proves nothing"
+  bash -c '. "$0"; fm_harness_pid_alive "$1"' "$LIB" "$owner" \
+    || fail "the fixture lock owner is not a live harness, so this case proves nothing"
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" OWNER="$owner" \
+    "$NAMED_CLAUDE" -c '"$FM_LOCK" wait-release --timeout 120 > "$FM_HOME/state/wait.out" 2>&1; rc=$?
+      if kill -0 "$OWNER" 2>/dev/null; then echo alive; else echo gone; fi > "$FM_HOME/state/owner-after-wait"
+      printf "%s\n" "$rc" > "$FM_HOME/state/wait.rc"
+      "$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1; printf "%s\n" "$?" > "$FM_HOME/state/acquire.rc"; printf "%s\n" "$$" > "$FM_HOME/state/successor-pid"' &
+  successor=$!
+  BG_FIXTURE_PIDS+=("$successor")
+  # The owner exits only once the successor is visibly waiting for it, or the
+  # successor has already returned without waiting.
+  i=0
+  while [ "$i" -lt 1200 ] && [ ! -e "$dir/state/wait.rc" ] \
+    && ! grep -q "lock owner pid $owner" "$dir/state/wait.out" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -TERM "$owner" 2>/dev/null || true
+  wait "$successor" 2>/dev/null || true
+  expect_code 0 "$(tr -d '[:space:]' < "$dir/state/wait.rc")" \
+    "wait-release did not wait for the live lock owner: $(cat "$dir/state/wait.out")"
+  [ "$(cat "$dir/state/owner-after-wait")" = gone ] \
+    || fail "wait-release returned while the lock owner pid $owner was still alive"
+  grep -q "lock owner pid $owner" "$dir/state/wait.out" \
+    || fail "wait-release did not name the lock owner it waited for: $(cat "$dir/state/wait.out")"
+  expect_code 0 "$(tr -d '[:space:]' < "$dir/state/acquire.rc")" \
+    "the successor could not take the lock after the wait: $(cat "$dir/state/acquire.out")"
+  [ "$(tr -d '[:space:]' < "$dir/state/.lock")" = "$(tr -d '[:space:]' < "$dir/state/successor-pid")" ] \
+    || fail "the successor did not record its own pid after the wait"
+  pass "session-lock e2e: a successor waits for the real lock owner, then takes the lock"
+}
+
+# When the recorded owner stays live past the timeout, wait-release and the
+# refusal both name that owner and the safe recovery, and the lock is untouched.
+test_e2e_wait_release_names_a_live_owner_at_timeout() {
+  local dir owner rc
+  dir="$TMP_ROOT/wait-release-timeout"
+  mkdir -p "$dir/state"
+  "$NAMED_CLAUDE" -c 'sleep 30; :' &
+  owner=$!
+  BG_FIXTURE_PIDS+=("$owner")
+  printf '%s\n' "$owner" > "$dir/state/.lock"
+  rc=0
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
+    "$NAMED_CLAUDE" -c '"$FM_LOCK" wait-release --timeout 2 > "$FM_HOME/state/wait.out" 2>&1' || rc=$?
+  expect_code 1 "$rc" "wait-release did not fail while the owner stayed live: $(cat "$dir/state/wait.out")"
+  grep -q "lock owner: pid $owner (.*claude" "$dir/state/wait.out" \
+    || fail "the timeout did not name the owner pid and command: $(cat "$dir/state/wait.out")"
+  grep -q "safe recovery:" "$dir/state/wait.out" \
+    || fail "the timeout did not explain the safe recovery: $(cat "$dir/state/wait.out")"
+  rc=0
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID FM_HOME="$dir" FM_LOCK="$ROOT/bin/fm-lock.sh" \
+    "$NAMED_CLAUDE" -c '"$FM_LOCK" > "$FM_HOME/state/acquire.out" 2>&1' || rc=$?
+  expect_code 1 "$rc" "a successor took a lock a live owner holds"
+  grep -q "lock owner: pid $owner" "$dir/state/acquire.out" \
+    || fail "the refusal did not name the owner: $(cat "$dir/state/acquire.out")"
+  grep -q "safe recovery:" "$dir/state/acquire.out" \
+    || fail "the refusal did not explain the safe recovery: $(cat "$dir/state/acquire.out")"
+  [ "$(tr -d '[:space:]' < "$dir/state/.lock")" = "$owner" ] || fail "the live owner's lock was changed"
+  kill -TERM "$owner" 2>/dev/null || true
+  pass "session-lock e2e: a live owner at the timeout is named with the safe recovery"
+}
+
+# Linux reads the ancestry from /proc instead of listing every process with ps.
+# The rows must be exactly what the system ps reports for the same process,
+# including an argv[0] with spaces, line breaks, control and non-ASCII bytes.
+test_proc_rows_match_the_system_ps() {
+  local system_ps='' passthrough="$TMP_ROOT/passthrough-ps" odd="$TMP_ROOT/proc-rows" out
+  if [ ! -r /proc/self/cmdline ]; then
+    pass "session-lock ancestry from /proc: skipped, no /proc on this host"
+    return
+  fi
+  for system_ps in /bin/ps /usr/bin/ps; do [ -x "$system_ps" ] && break; done
+  [ -x "$system_ps" ] || { pass "session-lock ancestry from /proc: skipped, no system ps"; return; }
+  mkdir -p "$passthrough" "$odd"
+  printf '#!/bin/sh\nexec %s "$@"\n' "$system_ps" > "$passthrough/ps"
+  chmod +x "$passthrough/ps"
+  # The same process reads its rows twice: once from /proc, once through a ps
+  # that is not the system's own path and so stays the source.
+  out=$(exec -a $'odd \x01name\n\xe9 tail' bash -c '
+    . "$1"
+    PATH=$(dirname "$2"):$PATH
+    _fm_harness_ancestry_rows > "$3/proc"
+    hash ps && printf "%s\n" "${BASH_CMDS[ps]}" > "$3/source"
+    PATH=$4:$PATH
+    _fm_harness_ancestry_rows > "$3/ps"
+  ' _ "$LIB" "$system_ps" "$odd" "$passthrough" 2>&1) || fail "the ancestry rows could not be read: $out"
+  [ -s "$odd/proc" ] || fail "the /proc ancestry rows were empty"
+  case "$(cat "$odd/source" 2>/dev/null)" in
+    /bin/ps|/usr/bin/ps) ;;
+    *) fail "the first read did not resolve the system ps: $(cat "$odd/source" 2>/dev/null)" ;;
+  esac
+  cmp -s "$odd/proc" "$odd/ps" || fail "the /proc ancestry rows differ from ps: $(diff "$odd/proc" "$odd/ps" | head -5)"
+  pass "session-lock ancestry from /proc matches the system ps byte for byte"
+}
+
 test_version_named_session_is_identified_on_both_platforms
+test_proc_rows_match_the_system_ps
 test_harness_at_namespace_pid1_is_examined
 test_ordinary_paths_are_never_harness_processes
 test_harness_beyond_a_gap_never_owns_the_lock
+test_codex_primary_launcher_owns_its_session_lock
 test_competing_version_named_session_is_seen_as_live
 test_zombie_harness_is_not_a_live_lock_owner
 test_same_session_id_owns_a_recycled_background_chain
@@ -1702,3 +1870,5 @@ test_verified_reclaim_keeps_new_sidecar
 test_reanchor_keeps_task_leases_live
 test_reanchor_keeps_autoarm_midturn_healthy
 test_e2e_zombie_lock_owner_does_not_block_a_successor
+test_e2e_successor_waits_for_the_real_lock_owner
+test_e2e_wait_release_names_a_live_owner_at_timeout

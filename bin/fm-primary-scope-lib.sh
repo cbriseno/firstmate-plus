@@ -24,11 +24,26 @@ fm_root_is_secondmate_home() {
 # home. Otherwise only a plain checkout is primary, never a linked task
 # worktree.
 fm_primary_root_matches() {
-  local root=$1 git_dir git_common_dir
+  local root=$1 dirs line='' common=''
   if ! fm_root_is_secondmate_home "$root"; then
-    git_dir=$(git -C "$root" rev-parse --git-dir 2>/dev/null) || return 1
-    git_common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null) || return 1
-    [ "$git_dir" = "$git_common_dir" ] || return 1
+    # A linked worktree, the shape every task worker gets, names its own
+    # gitdir, whose commondir names the shared one two levels up: git would
+    # report two different directories, so it is not primary without starting
+    # git. Anything else, or a Git variable that could redirect discovery,
+    # asks git.
+    if [ -f "$root/.git" ] && [ ! -L "$root/.git" ] && [ -z "${GIT_DIR:-}${GIT_COMMON_DIR:-}" ] &&
+      IFS= read -r line < "$root/.git" 2>/dev/null; then
+      case "$line" in
+        'gitdir: '/*/worktrees/?*)
+          IFS= read -r common 2>/dev/null < "${line#gitdir: }/commondir" || :
+          [ "$common" != ../.. ] || return 1
+          ;;
+      esac
+    fi
+    # One git reports both directories, each on its own line.
+    dirs=$(git -C "$root" rev-parse --git-dir --git-common-dir 2>/dev/null) || return 1
+    case "$dirs" in *$'\n'*) ;; *) return 1 ;; esac
+    [ "${dirs%%$'\n'*}" = "${dirs#*$'\n'}" ] || return 1
   fi
   [ -f "$root/AGENTS.md" ] || return 1
   [ -d "$root/bin" ] || return 1

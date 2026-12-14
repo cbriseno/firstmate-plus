@@ -317,6 +317,19 @@ test_meta_get_and_backend_of_meta() {
   [ "$(fm_meta_get "$edge" token)" = "last=value" ] \
     || fail "fm_meta_get did not preserve last-value or no-final-newline semantics"
 
+  # Hot loops read into a variable instead of a subshell, with the same result.
+  local got=unset target=unset
+  fm_meta_get "$edge" token got
+  [ "$got" = "last=value" ] || fail "fm_meta_get did not assign its out-var: $got"
+  fm_meta_get "$TMP_ROOT/absent.meta" window got
+  [ -z "$got" ] || fail "fm_meta_get should assign an empty value for a missing record"
+  if ! fm_backend_target_of_meta "$meta" target || [ "$target" != "firstmate:fm-x1" ]; then
+    fail "fm_backend_target_of_meta did not assign the window: $target"
+  fi
+  if fm_backend_target_of_meta "$edge" target || [ -n "$target" ]; then
+    fail "fm_backend_target_of_meta should fail and assign nothing without a window"
+  fi
+
   pass "fm_meta_get / fm_backend_of_meta: read last key=value and default backend to tmux"
 }
 

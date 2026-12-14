@@ -4423,12 +4423,12 @@ test_send_text_submit_replays_literal_send_stderr() {
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" FM_BACKEND_HERDR_SUBMIT_POLLS=1 \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_send_text_submit default:w1:p2 "hello captain" 3 0.01 0.01' "$ROOT" 2>"$err" )
-  [ "$out" = send-failed ] || fail "a failed literal send should report send-failed, got '$out'"
+  [ "$out" = unknown ] || fail "a failed literal send should report unknown, got '$out'"
   grep -F 'Argument list too long' "$err" >/dev/null \
     || fail "the literal send's stderr was not replayed to the caller: $(cat "$err")"
   [ "$(grep -c $'\x1f''pane'$'\x1f''send-keys' "$log")" -eq 0 ] \
     || fail "no Enter may follow a failed literal send"
-  pass "fm_backend_herdr_send_text_submit: a failed literal send reports send-failed and replays the transport's stderr"
+  pass "fm_backend_herdr_send_text_submit: a failed literal send reports unknown and replays the transport's stderr"
 }
 
 # Regression coverage for the 2026-07-03 incident using the NEW mechanism: a
@@ -4572,7 +4572,7 @@ test_send_text_submit_preexisting_working_does_not_confirm_failed_enter() {
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_send_text_submit default:w1:p2 "hello captain" 1 0.01 0.01' "$ROOT" )
-  [ "$out" = send-failed ] || fail "a failed Enter must not be reported as queued delivery merely because native status is working, got '$out'"
+  [ "$out" = unknown ] || fail "a failed Enter must preserve uncertainty when native status is working, got '$out'"
   enter_count=$(grep -c $'\x1f''pane'$'\x1f''send-keys'$'\x1f''w1:p2'$'\x1f''enter' "$log")
   [ "$enter_count" -eq 1 ] || fail "send_text_submit should attempt the configured number of Enters, made $enter_count attempt(s)"
   pass "fm_backend_herdr_send_text_submit: a failed Enter cannot borrow preexisting working state as queued-delivery proof"
@@ -4588,7 +4588,7 @@ test_send_text_submit_idle_baseline_does_not_confirm_failed_enter() {
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" FM_BACKEND_HERDR_SUBMIT_POLLS=1 \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_send_text_submit default:w1:p2 "hello captain" 1 0.01 0.01' "$ROOT" )
-  [ "$out" = send-failed ] || fail "a failed Enter must not borrow a later native transition as delivery proof, got '$out'"
+  [ "$out" = unknown ] || fail "a failed Enter must preserve uncertainty even if native status changes later, got '$out'"
   enter_count=$(grep -c $'\x1f''pane'$'\x1f''send-keys'$'\x1f''w1:p2'$'\x1f''enter' "$log")
   [ "$enter_count" -eq 1 ] || fail "send_text_submit should attempt the configured number of Enters, made $enter_count attempt(s)"
   [ "$(grep -c $'\x1f''agent'$'\x1f''get' "$log")" -eq 2 ] || fail "a failed Enter must not run native delivery confirmation beyond the identity and baseline reads"
@@ -4806,8 +4806,8 @@ test_send_text_submit_send_failed() {
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" FM_BACKEND_HERDR_SUBMIT_POLLS=1 \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_send_text_submit default:w1:p2 "x" 2 0.01 0.01' "$ROOT" )
-  [ "$out" = send-failed ] || fail "send_text_submit should report send-failed when the literal send itself fails, got '$out'"
-  pass "fm_backend_herdr_send_text_submit: reports 'send-failed' when the literal send-text call itself errors"
+  [ "$out" = unknown ] || fail "send_text_submit should preserve uncertainty when the literal send RPC errors, got '$out'"
+  pass "fm_backend_herdr_send_text_submit: a failed literal send RPC cannot prove that the composer stayed untouched"
 }
 
 test_send_text_submit_unknown_on_capture_failure() {

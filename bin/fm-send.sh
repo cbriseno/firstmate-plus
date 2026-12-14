@@ -1,7 +1,23 @@
 #!/usr/bin/env bash
 # Steer a task by durable record: write the message into the task's steering
 # inbox and ring a constant doorbell line into its terminal, best-effort.
+# Return an authorized revision to a worker during a general pause with
+# fm-send.sh TASK --during-pause MESSAGE. See fm-pause-general.sh --help.
 # Usage: fm-send.sh <target> [--resolve-key <key>]... [--fire-and-forget <delivery-id>] [--correction <cause>] <text...>
+#        fm-send.sh <exact-task-id> --scope-change --authority <scope-change-decision-id> <exact text>
+#   Ordinary text can steer work inside its established scope and phase.
+#   Declare a new guarantee with --scope-change after updating the brief.
+#   It requires the decision ID from fm-brief.sh --authorize. That decision
+#   must still match the task and exact message when the inbox write is locked.
+#   --authority on its own also declares a scope change. fm-promote.sh owns phase changes.
+#        fm-send.sh <exact-task-id> --task-material <brief|diff|verdict|report|reproduction> [<text...>]
+#   --task-material delivers literal text through the home-local worker inbox.
+#   With no text arguments it reads a non-interactive stdin, so a report or
+#   diff can be redirected without putting its contents in the command line.
+#   It checks the recorded native harness and Firstmate project plus the
+#   current standing grant under the same metadata lock used for enqueue.
+#   It cannot be used with raw endpoints, remote mates, lifecycle keys or
+#   options that record message text outside the worker inbox.
 #   <target> may be an exact task id, a legacy fm-<id> task label resolved
 #   through this home's state/<id>.meta, or an explicit well-formed backend
 #   target. fm-send refuses unresolved guesses rather than falling back to a
@@ -63,12 +79,12 @@
 # text through the target backend's verified submit core: typed ONCE, then
 # Enter retried (never retyped) until the backend confirms a submit or reports
 # an inconclusive send. Typed-plane exit contract: 0 = submit confirmed;
-# 3 = the text was typed into the live endpoint and
-# Enter was sent, but the submit read-back stayed unconfirmed (verify the pane
-# before any resend, and never re-type blindly; a marked request's
-# pending-reply expectation stays armed because this outcome is not a proven
-# failure); any other nonzero = the send failed and nothing may be assumed
-# delivered. Submission dispatches through the target's recorded backend; the
+# 3 = the text may have reached the endpoint but submission is unconfirmed.
+# Verify the pane before any resend. A marked request's pending-reply expectation
+# stays armed. With FM_SEND_REQUIRE_EMPTY=1, require a proven empty composer
+# before typing and return 4 for a confirmed refusal or no remaining input at
+# the submit boundary. Other errors require inspection before retrying.
+# Submission dispatches through the target's recorded backend; the
 # tmux adapter shares its composer/submit core with the away-mode daemon via
 # bin/fm-tmux-lib.sh. Tune with FM_SEND_RETRIES (default 3) / FM_SEND_SLEEP (0.4). Slash
 # commands, and codex `$...` skill invocations resolved through harness meta,
@@ -147,6 +163,9 @@
 # FM_SEND_EXPECTED_REMOTE_HOST to require that sampled identity to still match
 # during the final locked remote-route validation; unset or empty guards do not
 # change ordinary sends.
+# Local inbox callers may pass FM_SEND_INBOX_STDIN=1 and provide the message
+# on stdin. For a legacy local target without spawn_gen, an expected generation
+# of '-' binds that absence through the same delivery lock.
 #
 # Correction record: --correction <cause> marks a steer that corrects or pushes
 # the worker. After a successful send it is recorded as a primary-level
@@ -154,9 +173,9 @@
 # ledger (bin/fm_nudge.py owns the ledger, root-task linking, and recurrence);
 # a ledger failure only warns, because the steer was already delivered.
 #
-# Decision closure (answerer-closes): pass --resolve-key <key> (repeatable,
-# before the message) when this send answers an open keyed needs-decision: or
-# blocked: record in the target task's state/<id>.status. fm-send itself
+# Decision and primary-action closure: pass --resolve-key <key> (repeatable,
+# before the message) when this send fulfills a primary action or answers a keyed
+# needs-decision: or blocked: record in the target task's state/<id>.status. fm-send itself
 # appends the closing resolved line to that status file, so the captain-facing
 # OPEN DECISIONS record closes at answer time and never depends on the busy
 # worker writing a matching resolved line. For ordinary keys the payload is
@@ -198,9 +217,9 @@
 # transferred from the live status log to its durable captain-held task, which
 # the status ledger alone can no longer close.
 #
-# Each named key must therefore currently be open in ONE of the two ledgers: open
-# in this home's status log per status_open_decisions (bin/fm-classify-lib.sh), or
-# a still-open captain-held task resolved as above. A key in neither is refused
+# Each named key must currently be an open decision in the status log, a
+# still-open captain-held task, or a primary action for the target task.
+# Decision keys take precedence when the same key also names an action. A key in neither is refused
 # before sending, so a mistyped key cannot deliver an answer while silently
 # orphaning the decision. A failed or unconfirmed send never closes a key; a
 # delivered answer whose closing append fails exits nonzero with the exact
@@ -275,25 +294,43 @@ fi
 }
 fm_diag_stage_begin protected-send guard
 fm_send_diag_exit() {
-  local rc=$?
+  local rc=$? correction_args=(--source fm-send)
   if declare -F fm_lease_guard_release >/dev/null; then fm_lease_guard_release; fi
   if [ "$rc" = 0 ] && [ -n "${CORRECTION_CAUSE:-}" ]; then
+    if [ -n "${FIRE_AND_FORGET_ID:-}" ]; then
+      correction_args+=(--event-id "delivery:$CORRECTION_TARGET:$FIRE_AND_FORGET_ID")
+    elif [ -n "${PENDING_REPLY_CORR:-}" ]; then
+      correction_args+=(--event-id "corr:$PENDING_REPLY_CORR")
+    fi
     python3 "$SCRIPT_DIR/fm_nudge.py" record --level primary --cause "$CORRECTION_CAUSE" \
-      --target "$CORRECTION_TARGET" --text "$CORRECTION_TEXT" >&2 ||
+      --target "$CORRECTION_TARGET" --text="$CORRECTION_TEXT" "${correction_args[@]}" >&2 ||
       echo "warning: the steer was delivered but its correction was not recorded; record it with bin/fm-nudge.sh record" >&2
   fi
   fm_diag_stage_end "$rc"
   return "$rc"
 }
 trap fm_send_diag_exit EXIT
-FM_GUARD_CONTINUE_LINE='This is a supervision warning only; the requested message WILL still be sent.' "$SCRIPT_DIR/fm-guard.sh" || true
+# The supervision warning is for an agent reading this command's output. The
+# watcher and its delivery helpers set FM_SEND_NO_GUARD=1: the watcher is the
+# supervision the warning checks, nobody reads that output, and the check costs
+# a backlog query on every send.
+[ "${FM_SEND_NO_GUARD:-0}" = 1 ] ||
+  FM_GUARD_CONTINUE_LINE='This is a supervision warning only; the requested message WILL still be sent.' "$SCRIPT_DIR/fm-guard.sh" || true
 
+# shellcheck source=bin/fm-local-operation-lib.sh
+. "$SCRIPT_DIR/fm-local-operation-lib.sh"
 # shellcheck source=bin/fm-send-target-lib.sh
 . "$SCRIPT_DIR/fm-send-target-lib.sh"
+# shellcheck source=bin/fm-autodispatch-pause-lib.sh
+. "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
 
 fm_diag_stage_next resolve
 RAW_TARGET=$1
 fm_send_resolve_target "$RAW_TARGET" || exit 1
+if [ "$TARGET_BACKEND" = remote ] && fm_local_operation "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"; then
+  echo "remote steer deferred by config/local-operation" >&2
+  exit 75
+fi
 T=$RESOLVED_TARGET
 shift
 
@@ -314,8 +351,43 @@ fi
 # must precede --key or the message text; everything after the last flag is the
 # message exactly as before, so ordinary sends are byte-identical.
 RESOLVE_KEYS=
+DURING_PAUSE=0
 FIRE_AND_FORGET_ID=
 CORRECTION_CAUSE=
+TASK_MATERIAL=
+SCOPE_CHANGE=0
+SCOPE_AUTHORITY=
+fm_send_resume_parked_worker() {
+  local _resume_poll resume_composer resume_rc=0
+  # Lifecycle control takes the same lease-command lock in its own process.
+  fm_lease_guard_release
+  "$SCRIPT_DIR/fm-control.sh" "$INBOX_TASK_ID" resume >&2 || resume_rc=$?
+  if [ "$resume_rc" = 75 ]; then
+    echo "deferred: $INBOX_TASK_ID will resume when capacity is available; response saved at $INBOX_RECORD" >&2
+    return 75
+  elif [ "$resume_rc" != 0 ]; then
+    echo "error: $INBOX_TASK_ID could not resume; response remains pending at $INBOX_RECORD; do not resend" >&2
+    return 1
+  fi
+  fm_lease_guard "$INBOX_TASK_ID" "steer after parked-worker resume"
+  T=$(fm_backend_target_of_meta "$TARGET_META")
+  TARGET_BACKEND=$(fm_backend_of_meta "$TARGET_META")
+  TARGET_HARNESS=$(fm_meta_get "$TARGET_META" harness)
+  # A live process can still be drawing its first composer. Use the
+  # existing classifier before typing the first post-resume doorbell.
+  resume_composer=unknown
+  for _resume_poll in $(seq 1 30); do
+    resume_composer=$(fm_backend_composer_state "$TARGET_BACKEND" "$T" "$EXPECTED_LABEL" 2>/dev/null) || resume_composer=unknown
+    [ "$resume_composer" != empty ] || break
+    [ "$resume_composer" != pending ] || break
+    sleep 1
+  done
+  if [ "$resume_composer" != empty ]; then
+    echo "error: $INBOX_TASK_ID resumed but its composer is $resume_composer; response remains pending at $INBOX_RECORD; do not resend" >&2
+    return 1
+  fi
+}
+
 fm_send_add_resolve_key() { # <key>
   local k=$1
   case "$k" in
@@ -334,6 +406,23 @@ fm_send_add_resolve_key() { # <key>
 }
 while :; do
   case "${1:-}" in
+  --during-pause) DURING_PAUSE=1; shift ;;
+  --scope-change) SCOPE_CHANGE=1; shift ;;
+  --authority)
+    if [ -n "$SCOPE_AUTHORITY" ] || ! printf '%s' "${2:-}" | grep -Eq '^[0-9a-f]{64}$'; then
+      echo 'error: --authority requires one scope-change decision ID' >&2
+      exit 2
+    fi
+    SCOPE_AUTHORITY=$2
+    shift 2
+    ;;
+  --task-material)
+    [ -z "$TASK_MATERIAL" ] || { echo 'error: duplicate --task-material' >&2; exit 2; }
+    case "${2:-}" in
+      brief|diff|verdict|report|reproduction) TASK_MATERIAL=$2; shift 2 ;;
+      *) echo 'error: --task-material requires brief, diff, verdict, report or reproduction' >&2; exit 2 ;;
+    esac
+    ;;
   --resolve-key)
     [ $# -ge 2 ] || {
       echo "error: --resolve-key requires a key" >&2
@@ -381,6 +470,48 @@ while :; do
   *) break ;;
   esac
 done
+if [ "$SCOPE_CHANGE" = 1 ] && [ -z "$SCOPE_AUTHORITY" ]; then
+  echo 'error: --scope-change requires --authority with a recorded scope-change decision' >&2
+  exit 2
+fi
+if [ -n "$SCOPE_AUTHORITY" ]; then
+  if [ -z "$TARGET_SELECTOR" ] || [ "$TARGET_BACKEND" = remote ] ||
+    [ "$RAW_TARGET" != "$(fm_send_id_from_meta "$TARGET_META")" ] ||
+    [ "${1:-}" = --key ] || [ -n "$TASK_MATERIAL$FIRE_AND_FORGET_ID" ]; then
+    echo 'error: --authority requires literal text to one exact home-local worker' >&2
+    exit 2
+  fi
+  case "$(fm_meta_get "$TARGET_META" kind)" in
+    ship|scout|host) ;;
+    *) echo 'error: --authority requires a ship, scout, or host worker' >&2; exit 2 ;;
+  esac
+fi
+if [ -n "$TASK_MATERIAL" ]; then
+  if [ -z "$TARGET_SELECTOR" ] || [ "$TARGET_BACKEND" = remote ] ||
+    [ "$RAW_TARGET" != "$(fm_send_id_from_meta "$TARGET_META")" ]; then
+    echo 'error: --task-material requires an exact home-local task ID' >&2
+    exit 2
+  fi
+  if [ "${1:-}" = --key ] || [ -n "$RESOLVE_KEYS$CORRECTION_CAUSE$FIRE_AND_FORGET_ID" ]; then
+    echo 'error: --task-material requires literal text and cannot close decisions or record corrections' >&2
+    exit 2
+  fi
+fi
+if [ "$DURING_PAUSE" = 1 ]; then
+  fm_general_pause_order_allowed || exit $?
+  order_pause_epoch=$(fm_general_pause_epoch "$STATE")
+  pause_native_input=0
+  if [ -z "$TASK_MATERIAL" ] &&
+    { [[ ${1:-} = /* ]] || { [ "$TARGET_HARNESS" = codex ] && [[ ${1:-} = '$'* ]]; }; }; then
+    pause_native_input=1
+  fi
+  if [ -z "$TARGET_SELECTOR" ] || [ "$RAW_TARGET" != "$(fm_send_id_from_meta "$TARGET_META")" ] ||
+      [ "$TARGET_BACKEND" = remote ] || [ "$(fm_meta_get "$TARGET_META" kind)" = secondmate ] ||
+      [ "${1:-}" = --key ] || [ "$pause_native_input" = 1 ]; then
+    echo 'error: --during-pause requires a text order to one exact home-local worker' >&2
+    exit 2
+  fi
+fi
 if [ -n "$CORRECTION_CAUSE" ]; then
   if [ "${1:-}" = "--key" ] || [ -z "$*" ] || [ -z "$TARGET_META" ]; then
     CORRECTION_CAUSE=
@@ -412,15 +543,50 @@ fm_send_known_undelivered_cleanup() {
     fm_pending_reply_reset_known_undelivered "$STATE" "$PENDING_REPLY_CORR"
   fi
 }
-if [ -n "$TARGET_SELECTOR" ] && [ -n "$TARGET_META" ] && [ "$(fm_meta_get "$TARGET_META" kind)" = secondmate ]; then
+# Called with the destination's metadata locked, after the existing endpoint
+# revalidation. The provider still controls whether the caller can execute this
+# command and whether the recipient can read the resulting inbox record.
+fm_send_authorize_task_material() {
+  local harness mode project grant_rc=0
+  case "$(fm_meta_get "$TARGET_META" kind)" in
+    ship|scout) ;;
+    *) echo 'error: --task-material requires a configured native ship or scout worker' >&2; return 1 ;;
+  esac
+  harness=$(fm_meta_get "$TARGET_META" harness)
+  mode=$(fm_meta_get "$TARGET_META" approval_mode)
+  case "$harness:$mode" in
+    codex:bypass|codex:approve-for-me|claude:bypass|claude:auto) ;;
+    *) echo 'error: --task-material requires a configured native worker (Codex or Claude)' >&2; return 1 ;;
+  esac
+  if [ "$harness" != "$TARGET_HARNESS" ]; then
+    echo 'error: the task changed harness during target resolution' >&2
+    return 1
+  fi
+  # shellcheck source=bin/fm-role-lib.sh
+  . "$SCRIPT_DIR/fm-role-lib.sh"
+  project=$(fm_meta_get "$TARGET_META" project)
+  if [ -z "$project" ] || ! fm_role_self_repo "$project" "$SCRIPT_DIR/.."; then
+    echo 'error: --task-material destination is outside the Firstmate project or its project cannot be verified' >&2
+    return 1
+  fi
+  python3 "$SCRIPT_DIR/fm-standing-grants.py" authorize-task-material \
+    "${FM_DATA_OVERRIDE:-$FM_HOME/data}/standing-grants.json" "$harness" "$TASK_MATERIAL" || grant_rc=$?
+  case "$grant_rc" in
+    0) return 0 ;;
+    1) echo "error: no current scoped standing grant for this Firstmate $harness task material" >&2 ;;
+    *) echo 'error: cannot verify the standing grant for Firstmate task material' >&2 ;;
+  esac
+  return 1
+}
+if [ -z "$TASK_MATERIAL" ] && [ -n "$TARGET_SELECTOR" ] && [ -n "$TARGET_META" ] &&
+  [ "$(fm_meta_get "$TARGET_META" kind)" = secondmate ]; then
   MARK_FROM_FIRSTMATE=1
   TARGET_TASK_ID=$(fm_send_id_from_meta "$TARGET_META")
 fi
 
 # Validate the answerer-closes request before any durable mutation or send: the
 # target must have a task ledger in THIS home, the send must carry an answer
-# message, and every named key must be open right now in that ledger per the
-# ONE authoritative fold (status_open_decisions). Refusing here, before the
+# message, and every named key must be open as a decision or primary action. Refusing here, before the
 # send, is what keeps a mistyped key loud instead of delivering an answer that
 # silently leaves its decision open.
 RESOLVE_STATUS_FILE=
@@ -432,6 +598,7 @@ RESOLVE_STATUS_FILE=
 # longer owns also keeps the common path free of any backlog read.
 RESOLVE_STATUS_KEYS=
 RESOLVE_HOLD_KEYS=
+RESOLVE_ACTION_KEYS=
 RESOLVE_CLOSE_MAX=$FM_LINE_CAP_DEFAULT
 
 # Resolve a --resolve-key key that the status log no longer owns to the
@@ -517,6 +684,10 @@ if [ -n "$RESOLVE_KEYS" ]; then
       RESOLVE_HOLD_KEYS="${RESOLVE_HOLD_KEYS}${RESOLVE_HOLD_KEYS:+ }$resolved_hold_id"
       continue
     fi
+    if [ -f "$STATE/primary-actions/$RESOLVE_TASK_ID/$k" ]; then
+      RESOLVE_ACTION_KEYS="${RESOLVE_ACTION_KEYS}${RESOLVE_ACTION_KEYS:+ }$k"
+      continue
+    fi
     echo "error: --resolve-key '$k': no open decision or blocker with that key in $RESOLVE_STATUS_FILE, and no captain-held task '$k' or '$RESOLVE_TASK_ID-decision-$k' still open (already closed or mistyped). Owner is task $RESOLVE_TASK_ID; firstmate owns steering. Next: inspect that task's OPEN DECISIONS listing before choosing a valid resolution key; nothing was sent." >&2
     exit 1
   done
@@ -600,10 +771,18 @@ fm_send_close_resolved_keys() { # <answer-text>
   done
 }
 
-# Feed the answered captain-held tasks to the ONE keyed-answer intake, as keyed
-# lines, exactly the way every other channel does. fm-send decides nothing here:
-# it does not build a decision record or choose a close path; the keys were
-# already resolved to task ids above, so the intake needs no legacy origin.
+# A delivered response also resolves any explicitly named primary action.
+fm_send_close_primary_actions() {
+  local k
+  for k in $RESOLVE_ACTION_KEYS; do
+    FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" resolve "$RESOLVE_TASK_ID" "$k" || {
+      echo "error: delivery succeeded but action $k could not be resolved; do not resend" >&2
+      return 1
+    }
+  done
+}
+
+# Feed answered captain-held tasks to the keyed-answer intake.
 fm_send_feed_resolved_holds() { # <answer-text>
   local note=$1 k lines=''
   [ -n "$RESOLVE_HOLD_KEYS" ] || return 0
@@ -629,6 +808,11 @@ fm_send_feed_resolved_holds() { # <answer-text>
 # target_ready path before sending. A failed backend send is surfaced below as a hard
 # error with the attempted resolution attached.
 
+if [ "${FM_SEND_INBOX_STDIN:-0}" = 1 ] &&
+  { [ "$#" -ne 0 ] || [ -z "$TARGET_SELECTOR" ] || [ "$TARGET_BACKEND" = remote ]; }; then
+  echo 'error: FM_SEND_INBOX_STDIN requires a local task selector and a message on stdin' >&2
+  exit 2
+fi
 if [ "${1:-}" = "--key" ]; then
   fm_diag_stage_next key
   [ -z "$FIRE_AND_FORGET_ID" ] ||
@@ -665,6 +849,14 @@ if [ "${1:-}" = "--key" ]; then
   fm_send_record_interrupt "$semantic_key" || exit 1
 else
   MESSAGE=$*
+  if [ "${FM_SEND_INBOX_STDIN:-0}" = 1 ] || { [ -n "$TASK_MATERIAL" ] && [ "$#" -eq 0 ] && [ ! -t 0 ]; }; then
+    # A successful read here found a NUL, which cannot round-trip as shell text.
+    # EOF is normal and leaves the body, including trailing newlines, in MESSAGE.
+    if IFS= read -r -d '' MESSAGE; then
+      echo "error: ${TASK_MATERIAL:+--task-material }input must be text without NUL bytes" >&2
+      exit 2
+    fi
+  fi
   if [ -z "${MESSAGE//[[:space:]]/}" ]; then
     echo "error: a text steer requires a nonempty message; nothing was sent (an empty marked request would deliver only marker and correlation bytes and leave the parent waiting on a reply to nothing)" >&2
     exit 1
@@ -758,7 +950,7 @@ else
   # command: the pre-existing marker-first wire bytes are retained in stage 1.
   INBOX_PLANE=0
   if [ -n "$TARGET_SELECTOR" ]; then
-    if [ -n "$FIRE_AND_FORGET_ID" ] || [ "$TARGET_BACKEND" = remote ]; then
+    if [ -n "$TASK_MATERIAL$FIRE_AND_FORGET_ID$SCOPE_AUTHORITY" ] || [ "$TARGET_BACKEND" = remote ]; then
       INBOX_PLANE=1
     else
       case "$RESOLVE_ANSWER_TEXT" in
@@ -767,6 +959,10 @@ else
       *) INBOX_PLANE=1 ;;
       esac
     fi
+  fi
+  if [ "${FM_SEND_INBOX_STDIN:-0}" = 1 ] && [ "$INBOX_PLANE" != 1 ]; then
+    echo 'error: stdin messages require the ordinary local inbox' >&2
+    exit 2
   fi
   fm_diag_stage_next delivery
   if [ "$INBOX_PLANE" = 1 ] && [ "$TARGET_BACKEND" = remote ]; then
@@ -880,6 +1076,7 @@ else
       fi
     fi
     if [ -n "$RESOLVE_KEYS" ]; then
+      fm_send_close_primary_actions || exit 1
       fm_send_close_resolved_keys "$RESOLVE_ANSWER_TEXT" || exit 1
       fm_send_feed_resolved_holds "$RESOLVE_ANSWER_TEXT" || exit 1
     fi
@@ -906,7 +1103,7 @@ else
     if [ "$CURRENT_INBOX_TARGET" != "$T" ] ||
       [ "$CURRENT_INBOX_BACKEND" != "$TARGET_BACKEND" ] ||
       { [ -n "${FM_SEND_EXPECTED_SPAWN_GEN:-}" ] &&
-        [ "$CURRENT_INBOX_SPAWN_GEN" != "$FM_SEND_EXPECTED_SPAWN_GEN" ]; } ||
+        [ "${CURRENT_INBOX_SPAWN_GEN:--}" != "$FM_SEND_EXPECTED_SPAWN_GEN" ]; } ||
       [ -n "$(fm_meta_get "$TARGET_META" remote_host)" ]; then
       fm_lock_release "$INBOX_META_LOCK"
       if [ "$PENDING_REPLY_CREATED" = 1 ] && [ -n "$PENDING_REPLY_CORR" ]; then
@@ -915,12 +1112,48 @@ else
       echo "error: steer not sent to $INBOX_TASK_ID: the task retired or changed endpoint during target resolution" >&2
       exit 1
     fi
-    if [ "${FM_SEND_IDEMPOTENT:-0}" = 1 ]; then
+    if [ -n "$TASK_MATERIAL" ] && ! fm_send_authorize_task_material; then
+      fm_lock_release "$INBOX_META_LOCK"
+      fm_send_known_undelivered_cleanup || true
+      exit 1
+    fi
+    INBOX_DATA=${FM_DATA_OVERRIDE:-$FM_HOME/data}
+    fm_meta_get "$TARGET_META" kind INBOX_KIND
+    INBOX_PROVENANCE=
+    PROMOTION_AUTHORITY=
+    case "$INBOX_KIND" in
+      ship|scout|host) printf -v INBOX_PROVENANCE 'sender=firstmate\ntask-kind=%s' "$INBOX_KIND" ;;
+    esac
+    if [ -n "$SCOPE_AUTHORITY" ]; then
+      if ! printf '%s' "$MESSAGE" | FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$INBOX_DATA" FM_STATE_OVERRIDE="$STATE" \
+        python3 -I "$SCRIPT_DIR/fm-task-authority.py" check "$INBOX_TASK_ID" scope-change "$SCOPE_AUTHORITY"; then
+        fm_lock_release "$INBOX_META_LOCK"
+        exit 1
+      fi
+      INBOX_PROVENANCE="$INBOX_PROVENANCE"$'\n'"scope-authority=$SCOPE_AUTHORITY"
+    elif [ "$INBOX_KIND" = ship ]; then
+      PROMOTION_AUTHORITY=$(fm_meta_get "$TARGET_META" promotion_authority)
+      INSTRUCTIONS="$INBOX_DATA/$INBOX_TASK_ID/ship-instructions.md"
+      if [ -n "$PROMOTION_AUTHORITY" ] && [ -f "$INSTRUCTIONS" ] && [ ! -L "$INSTRUCTIONS" ] &&
+        [ "$MESSAGE" = "$(cat "$INSTRUCTIONS")" ]; then
+        # shellcheck source=/dev/null
+        . "$SCRIPT_DIR/fm-pr-lib.sh"
+        if [ "$(fm_pr_sha256 "$INSTRUCTIONS")" != "$(fm_meta_get "$TARGET_META" promotion_instructions_hash)" ]; then
+          fm_lock_release "$INBOX_META_LOCK"
+          echo 'error: ship instructions differ from the recorded promotion' >&2
+          exit 1
+        fi
+        INBOX_PROVENANCE="$INBOX_PROVENANCE"$'\n'"promotion-authority=$PROMOTION_AUTHORITY"
+      else
+        PROMOTION_AUTHORITY=
+      fi
+    fi
+    if [ "${FM_SEND_IDEMPOTENT:-0}" = 1 ] && [ -z "$SCOPE_AUTHORITY$PROMOTION_AUTHORITY" ]; then
       INBOX_RECORD=$(fm_task_inbox_write_idempotent "$STATE" "$INBOX_TASK_ID" "$MESSAGE" \
-        "${FIRE_AND_FORGET_ID:+fire-and-forget}") || inbox_write_rc=$?
+        "${FIRE_AND_FORGET_ID:+fire-and-forget}" "${FM_SEND_DEPENDENCY_ORIGIN:-}" "${FM_SEND_DEPENDENCY_STATUS:-}" "$INBOX_PROVENANCE") || inbox_write_rc=$?
     else
       INBOX_RECORD=$(fm_task_inbox_write "$STATE" "$INBOX_TASK_ID" "$MESSAGE" \
-        "${FIRE_AND_FORGET_ID:+fire-and-forget}") || inbox_write_rc=$?
+        "${FIRE_AND_FORGET_ID:+fire-and-forget}" "$INBOX_PROVENANCE") || inbox_write_rc=$?
     fi
     if [ "${inbox_write_rc:-0}" -ne 0 ]; then
       fm_lock_release "$INBOX_META_LOCK"
@@ -931,37 +1164,39 @@ else
       exit 1
     fi
     fm_lock_release "$INBOX_META_LOCK"
+    if [ "$DURING_PAUSE" = 1 ]; then
+      # The worker may resume as soon as admission changes. Publish the order first.
+      if ! FM_ORDER_PAUSE_EPOCH="$order_pause_epoch" "$SCRIPT_DIR/fm-pause-general.sh" allow-task "$INBOX_TASK_ID"; then
+        echo "error: order saved at $INBOX_RECORD. Retry admission with fm-pause-general.sh allow-task $INBOX_TASK_ID. Do not resend the message." >&2
+        exit 1
+      fi
+    fi
+    # A directed status can leave a durable record without acting on a
+    # confirmed park. The resumed worker drains that same inbox.
+    if [ "${FM_SEND_DEFER_PARKED_STATUS:-0}" = 1 ] &&
+        fm_task_parking_confirmed "$STATE/$INBOX_TASK_ID.parked"; then
+      printf 'sent %s %s\n' "$INBOX_TASK_ID" "${INBOX_RECORD##*/}"
+      exit 0
+    fi
     # A .parked record only means the worker is away when its agent is gone. A
     # park that stalled (a rejected exit, a background shell, a failed close)
     # leaves the record behind a live idle agent; resume would refuse that
     # agent as a duplicate. Ring the live one instead, like any other steer.
-    if [ -f "$STATE/$INBOX_TASK_ID.parked" ] \
+    wait_for_capacity=0
+    park_cause=$(fm_meta_get "$STATE/$INBOX_TASK_ID.parked" park_cause)
+    if [ "$park_cause" = codex-weekly-quota ] ||
+        { [ "$park_cause" = general-pause ] && fm_task_parking_confirmed "$STATE/$INBOX_TASK_ID.parked"; }; then
+      wait_for_capacity=1
+    elif [ -f "$STATE/$INBOX_TASK_ID.parked" ] \
       && [ "$(fm_backend_agent_state "$TARGET_BACKEND" "$T" 2>/dev/null || true)" = alive ]; then
-      echo "fm-send: $INBOX_TASK_ID has a parked record but its agent is alive (park incomplete); ringing it without resume" >&2
+      if [ "$(fm_meta_get "$STATE/$INBOX_TASK_ID.parked" park_phase)" = stopping ] &&
+         [ -n "$(fm_meta_get "$STATE/$INBOX_TASK_ID.parked" spawn_gen)" ]; then
+        fm_send_resume_parked_worker || exit $?
+      else
+        echo "fm-send: $INBOX_TASK_ID has a parked record but its agent is alive (park incomplete); ringing it without resume" >&2
+      fi
     elif [ -f "$STATE/$INBOX_TASK_ID.parked" ]; then
-      # Lifecycle control takes the same lease-command lock in its own process.
-      fm_lease_guard_release
-      if ! "$SCRIPT_DIR/fm-control.sh" "$INBOX_TASK_ID" resume >&2; then
-        echo "error: $INBOX_TASK_ID could not resume; response remains pending at $INBOX_RECORD; do not resend" >&2
-        exit 1
-      fi
-      fm_lease_guard "$INBOX_TASK_ID" "steer after parked-worker resume"
-      T=$(fm_backend_target_of_meta "$TARGET_META")
-      TARGET_BACKEND=$(fm_backend_of_meta "$TARGET_META")
-      TARGET_HARNESS=$(fm_meta_get "$TARGET_META" harness)
-      # A live process can still be drawing its first composer. Use the
-      # existing classifier before typing the first post-resume doorbell.
-      resume_composer=unknown
-      for _resume_poll in $(seq 1 30); do
-        resume_composer=$(fm_backend_composer_state "$TARGET_BACKEND" "$T" "$EXPECTED_LABEL" 2>/dev/null) || resume_composer=unknown
-        [ "$resume_composer" != empty ] || break
-        [ "$resume_composer" != pending ] || break
-        sleep 1
-      done
-      if [ "$resume_composer" != empty ]; then
-        echo "error: $INBOX_TASK_ID resumed but its composer is $resume_composer; response remains pending at $INBOX_RECORD; do not resend" >&2
-        exit 1
-      fi
+      fm_send_resume_parked_worker || exit $?
     fi
     # Enqueue IS durable delivery to the task's record: mark the pending
     # expectation delivered now, without resolving it - only a correlated
@@ -989,8 +1224,21 @@ else
     # The answer is durably sent: close each answered decision at enqueue time
     # (answerer-closes; see the header contract).
     if [ -n "$RESOLVE_KEYS" ]; then
+      fm_send_close_primary_actions || exit 1
       fm_send_close_resolved_keys "$RESOLVE_ANSWER_TEXT" || exit 1
       fm_send_feed_resolved_holds "$RESOLVE_ANSWER_TEXT" || exit 1
+    fi
+    if [ "$wait_for_capacity" = 1 ]; then
+      if fm_general_pause_applies "$STATE" "$INBOX_TASK_ID"; then
+        printf 'queued %s %s during general pause. For an order to proceed now, use fm-pause-general.sh allow-task %s. Do not resend.\n' \
+          "$INBOX_TASK_ID" "${INBOX_RECORD##*/}" "$INBOX_TASK_ID"
+      elif [ "$park_cause" = codex-weekly-quota ]; then
+        printf 'queued %s %s for watcher resume when Codex weekly quota and capacity allow it\n' \
+          "$INBOX_TASK_ID" "${INBOX_RECORD##*/}"
+      else
+        printf 'queued %s %s for capacity-checked resume by watcher\n' "$INBOX_TASK_ID" "${INBOX_RECORD##*/}"
+      fi
+      exit 0
     fi
     # Ring the doorbell, best-effort: no ring outcome changes the exit status,
     # because the watcher owns loss detection from here, either through its
@@ -1062,6 +1310,7 @@ else
     fm_send_known_undelivered_cleanup ||
       echo "error: known-undelivered pending-reply state could not be reset for $TARGET_TASK_ID" >&2
     echo "error: text not sent to $T ($TARGET_BACKEND send failed; tried $RESOLUTION_TRIED)" >&2
+    [ "${FM_SEND_REQUIRE_EMPTY:-0}" != 1 ] || exit 4
     exit 1
     ;;
   pending)
@@ -1080,11 +1329,8 @@ else
     exit 3
     ;;
   *)
-    if [ "$PENDING_REPLY_CREATED" = 1 ] && [ -n "$PENDING_REPLY_CORR" ]; then
-      fm_pending_reply_discard_undelivered "$STATE" "$PENDING_REPLY_CORR" || true
-    fi
-    echo "error: text not submitted to $T (delivery unconfirmed; verdict=${verdict:-unknown}; tried $RESOLUTION_TRIED)" >&2
-    exit 1
+    echo "error: submission to $T is unconfirmed (verdict=${verdict:-unknown}; tried $RESOLUTION_TRIED); verify the endpoint, do not resend" >&2
+    exit 3
     ;;
   esac
   # Delivery confirmed. Mark the pending expectation delivered without resolving
@@ -1105,6 +1351,7 @@ else
   # Delivery is fully confirmed: close each answered decision in this home's
   # ledger (answerer-closes; see the header contract).
   if [ -n "$RESOLVE_KEYS" ]; then
+    fm_send_close_primary_actions || exit 1
     fm_send_close_resolved_keys "$RESOLVE_ANSWER_TEXT" || exit 1
     fm_send_feed_resolved_holds "$RESOLVE_ANSWER_TEXT" || exit 1
   fi

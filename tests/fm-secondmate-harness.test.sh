@@ -12,22 +12,9 @@
 #      this knob existed (full backward-compat). fm-spawn.sh resolves a secondmate
 #      launch through that mode, durably (every respawn re-resolves), while an
 #      explicit per-spawn harness arg still wins.
-#   B) Inheritance. The primary pushes a declared, extensible set of LOCAL
-#      (gitignored) config items - config/crew-dispatch.json, config/crew-harness,
-#      config/backlog-backend, config/backend, config/herdr-presentation-spaces,
-#      config/startup-memory-budget, config/trace-context, and
-#      config/supervision-host-off -
-#      down into each secondmate home's config/, so the secondmate's OWN crewmates,
-#      dispatch profiles, backlog backend, runtime-backend default, Herdr
-#      presentation choice, startup-memory budget, and trace context inherit the
-#      primary's settings. For config/herdr-presentation-spaces, an absent
-#      primary file and an absent destination file both mean the same
-#      unconfigured default, so the generic absence mirror converges that item
-#      without deciding its release-dependent floor.
-#      It is primary-authoritative
-#      (re-pushed at secondmate spawn, on the bootstrap secondmate sweep, and by
-#      config push).
-#      config/secondmate-harness is deliberately NOT inherited (secondmates do
+#   B) Inheritance. Shared preferences converge when the destination is managed.
+#      Spawn, bootstrap, and the live config push keep machine settings local.
+#      config/secondmate-harness is deliberately not inherited (secondmates do
 #      not spawn secondmates). After a successful push that changes allowlisted
 #      config under an already-running home, a literal-content reread instruction
 #      is written to the secondmate home and only its pointer is sent via the
@@ -367,7 +354,9 @@ test_propagate_lib() {
   dest="$home/config"
   mkdir -p "$src" "$dest" "$home/state"
 
-  # 1. present source is copied
+  local FM_ROOT_OVERRIDE="$d"
+
+  # 1. present shared settings are copied
   printf '{"default":{"harness":"codex"}}\n' > "$src/crew-dispatch.json"
   printf 'codex\n' > "$src/crew-harness"
   printf 'manual\n' > "$src/backlog-backend"
@@ -382,11 +371,11 @@ test_propagate_lib() {
   [ "$(cat "$dest/crew-dispatch.json")" = '{"default":{"harness":"codex"}}' ] || fail "crew-dispatch.json not propagated"
   [ "$(cat "$dest/crew-harness")" = codex ] || fail "crew-harness not propagated"
   [ "$(cat "$dest/backlog-backend")" = manual ] || fail "backlog-backend not propagated"
-  [ "$(cat "$dest/backend")" = tmux ] || fail "backend not propagated"
+  [ ! -e "$dest/backend" ] || fail "machine-local backend was propagated"
   [ -f "$dest/herdr-presentation-spaces" ] || fail "herdr-presentation-spaces not propagated"
   printf 'herdr\n' > "$dest/backend"
   propagate_inheritable_config "$src" "$dest"
-  [ "$(cat "$dest/backend")" = tmux ] || fail "primary backend did not overwrite a divergent destination"
+  [ "$(cat "$dest/backend")" = herdr ] || fail "primary changed the machine-local backend"
   [ -f "$dest/trace-context" ] || fail "trace-context not propagated by the default inheritable set"
 
   # 2. idempotent: an unchanged re-run does not churn the mtime
@@ -409,19 +398,23 @@ test_propagate_lib() {
   [ "$(cat "$dest/crew-dispatch.json")" = '{"default":{"harness":"claude"}}' ] || fail "changed dispatch profile did not converge"
   [ "$(cat "$dest/crew-harness")" = claude ] || fail "changed value did not converge"
   [ "$(cat "$dest/backlog-backend")" = tasks-axi ] || fail "changed backlog backend did not converge"
-  [ "$(cat "$dest/backend")" = herdr ] || fail "changed backend did not converge"
+  [ "$(cat "$dest/backend")" = herdr ] || fail "backend edit affected the destination"
 
   outside="$d/outside-target"
   rm -f "$dest/crew-harness" "$outside"
   printf 'outside\n' > "$outside"
   ln -s "$outside" "$dest/crew-harness"
   printf 'pi\n' > "$src/crew-harness"
-  propagate_inheritable_config "$src" "$dest"
-  [ ! -L "$dest/crew-harness" ] || fail "destination symlink was not replaced"
-  [ "$(cat "$dest/crew-harness")" = pi ] || fail "destination symlink replacement has wrong content"
+  if propagate_inheritable_config "$src" "$dest" 2>"$d/symlink.err"; then
+    fail "destination symlink should refuse a write"
+  fi
+  [ -L "$dest/crew-harness" ] || fail "destination symlink was replaced"
   [ "$(cat "$outside")" = outside ] || fail "destination symlink target was overwritten"
 
-  # 4. removing the source mirrors absence downstream (primary-authoritative)
+  rm -f "$dest/crew-harness"
+  propagate_inheritable_config "$src" "$dest" || fail "sync did not recover after removing the unsafe symlink"
+
+  # 4. removing the source removes managed downstream values
   printf 'herdr\n' > "$dest/backend"
   rm -f "$src/crew-dispatch.json" "$src/crew-harness" "$src/backlog-backend" \
     "$src/backend" "$src/herdr-presentation-spaces" "$src/trace-context"
@@ -429,26 +422,29 @@ test_propagate_lib() {
   [ -e "$dest/crew-dispatch.json" ] && fail "dispatch profile absence not mirrored downstream"
   [ -e "$dest/crew-harness" ] && fail "absence not mirrored downstream"
   [ -e "$dest/backlog-backend" ] && fail "backlog-backend absence not mirrored downstream"
-  [ -e "$dest/backend" ] && fail "backend absence not mirrored downstream"
+  [ "$(cat "$dest/backend")" = herdr ] || fail "primary absence changed the machine-local backend"
   [ -e "$dest/herdr-presentation-spaces" ] && fail "herdr-presentation-spaces absence not mirrored downstream"
   [ -e "$dest/trace-context" ] && fail "trace-context absence not mirrored downstream"
 
   rm -f "$dest/crew-harness"
   ln -s "$d/missing-target" "$dest/crew-harness"
-  propagate_inheritable_config "$src" "$dest"
-  [ -L "$dest/crew-harness" ] && fail "broken destination symlink not removed on absence mirror"
+  if propagate_inheritable_config "$src" "$dest" 2>"$d/dangling.err"; then
+    fail "destination symlink should refuse removal"
+  fi
+  [ -L "$dest/crew-harness" ] || fail "broken destination symlink was removed"
+  rm -f "$dest/crew-harness"
 
   mkdir -p "$dest/crew-harness"
   stderr="$d/remove-error.err"
   if propagate_inheritable_config "$src" "$dest" 2>"$stderr"; then
     fail "failed absence mirror returned success"
   fi
-  assert_contains "$(cat "$stderr")" "fm-config-inherit: error: failed to remove crew-harness" \
+  assert_contains "$(cat "$stderr")" "error: crew-harness: cannot read safe secondmate setting" \
     "remove error did not emit a stderr diagnostic"
   [ -d "$dest/crew-harness" ] || fail "failed absence mirror removed the wrong path"
   rm -rf "$dest/crew-harness"
 
-  # 5. secondmate-harness is never inherited; backend still is
+  # 5. launch pins and machine-local settings stay at their source
   printf 'grok\n' > "$src/secondmate-harness"
   printf '{"default":{"harness":"codex"}}\n' > "$src/crew-dispatch.json"
   printf 'codex\n' > "$src/crew-harness"
@@ -461,7 +457,7 @@ test_propagate_lib() {
   [ "$(cat "$d/home2/config/crew-dispatch.json")" = '{"default":{"harness":"codex"}}' ] || fail "crew-dispatch.json not propagated alongside"
   [ "$(cat "$d/home2/config/crew-harness")" = codex ] || fail "crew-harness not propagated alongside"
   [ "$(cat "$d/home2/config/backlog-backend")" = manual ] || fail "backlog-backend not propagated alongside"
-  [ "$(cat "$d/home2/config/backend")" = herdr ] || fail "backend not propagated alongside"
+  [ ! -e "$d/home2/config/backend" ] || fail "backend propagated alongside shared settings"
 
   # 5b. the supervision-host opt-out is inherited and primary-authoritative,
   # while each home's engine line stays its own: the primary's off reaches the
@@ -487,7 +483,7 @@ test_propagate_lib() {
   # 6. nothing to propagate -> destination dir is never created (a true no-op)
   rm -rf "$d/src3" "$d/dest3"
   mkdir -p "$d/src3"
-  # Keep backend out of the empty-source case by clearing it from src3 only.
+  mkdir -p "$d/dest3"
   propagate_inheritable_config "$d/src3" "$d/dest3/config"
   [ -e "$d/dest3/config" ] && fail "empty-source propagation created a destination dir"
 
@@ -616,8 +612,7 @@ test_spawn_split_and_inherit() {
     || fail "split: home crew-dispatch.json not inherited"
   [ "$(cat "$sm/config/backlog-backend" 2>/dev/null)" = manual ] \
     || fail "split: home backlog-backend not inherited as manual"
-  [ "$(cat "$sm/config/backend" 2>/dev/null)" = herdr ] \
-    || fail "split: home backend not inherited as herdr"
+  [ ! -e "$sm/config/backend" ] || fail "split: machine-local backend was inherited"
   [ -e "$sm/config/secondmate-harness" ] \
     && fail "split: secondmate-harness leaked into the secondmate home"
   [ -f "$sm/config/supervision-host-off" ] \
@@ -845,48 +840,50 @@ spawn_secondmate_capture() {
     "$ROOT/bin/fm-spawn.sh" "$id" "$home" "$@" --secondmate
 }
 
-test_spawn_backend_precedence_over_inherited_config() {
+test_spawn_backend_precedence_over_local_config() {
   local w sm meta launchlog out status
   w="$TMP_ROOT/spawn-backend-env-precedence"
   sm="$w/sm"
   launchlog="$w/launch.log"
   mkdir -p "$w/home/config"
-  printf 'herdr\n' > "$w/home/config/backend"
   make_seeded_home "$sm" sm
+  mkdir -p "$sm/config"
+  printf 'herdr\n' > "$sm/config/backend"
 
   out=$(FM_BACKEND=tmux spawn_secondmate_capture \
     "$w" sm "$sm" "$launchlog" 2>&1); status=$?
   expect_code 0 "$status" \
-    "FM_BACKEND=tmux should beat inherited config/backend=herdr"$'\n'"$out"
+    "FM_BACKEND=tmux should beat the local config/backend=herdr"$'\n'"$out"
 
   meta="$w/home/state/sm.meta"
   [ "$(cat "$sm/config/backend")" = herdr ] \
-    || fail "backend precedence fixture did not inherit config/backend=herdr"
+    || fail "backend precedence fixture changed config/backend=herdr"
   assert_no_grep '^backend=' "$meta" \
-    "FM_BACKEND=tmux did not beat inherited config/backend=herdr"
-  pass "B5b spawn: FM_BACKEND wins over inherited config/backend"
+    "FM_BACKEND=tmux did not beat the local config/backend=herdr"
+  pass "B5b spawn: FM_BACKEND wins over the local config/backend"
 }
 
-test_spawn_explicit_backend_precedence_over_env_and_inherited_config() {
+test_spawn_explicit_backend_precedence_over_env_and_local_config() {
   local w sm meta launchlog out status
   w="$TMP_ROOT/spawn-backend-flag-precedence"
   sm="$w/sm"
   launchlog="$w/launch.log"
   mkdir -p "$w/home/config"
-  printf 'herdr\n' > "$w/home/config/backend"
   make_seeded_home "$sm" sm
+  mkdir -p "$sm/config"
+  printf 'herdr\n' > "$sm/config/backend"
 
   out=$(FM_BACKEND=herdr spawn_secondmate_capture \
     "$w" sm "$sm" "$launchlog" --backend tmux 2>&1); status=$?
   expect_code 0 "$status" \
-    "explicit --backend tmux should beat FM_BACKEND=herdr and inherited config/backend=herdr"$'\n'"$out"
+    "explicit --backend tmux should beat FM_BACKEND=herdr and the local config/backend=herdr"$'\n'"$out"
 
   meta="$w/home/state/sm.meta"
   [ "$(cat "$sm/config/backend")" = herdr ] \
-    || fail "explicit backend precedence fixture did not inherit config/backend=herdr"
+    || fail "explicit backend precedence fixture changed config/backend=herdr"
   assert_no_grep '^backend=' "$meta" \
-    "explicit --backend tmux did not beat FM_BACKEND=herdr and inherited config/backend=herdr"
-  pass "B5c spawn: explicit --backend wins over FM_BACKEND and inherited config/backend"
+    "explicit --backend tmux did not beat FM_BACKEND=herdr and the local config/backend=herdr"
+  pass "B5c spawn: explicit --backend wins over FM_BACKEND and the local config/backend"
 }
 
 # A bare "<harness>" secondmate-harness file (today's format) must launch with
@@ -1082,15 +1079,19 @@ test_spawn_explicit_harness_does_not_inherit_secondmate_harness_tokens() {
 }
 
 test_spawn_explicit_harness_uses_explicit_profile_axes() {
-  local w sm meta launchlog launch
+  local w sm meta launchlog launch out
   w="$TMP_ROOT/spawn-explicit-harness-explicit-axes"
   sm="$w/sm"
   launchlog="$w/launch.log"
   mkdir -p "$w/home/config"
   printf 'claude opus high\n' > "$w/home/config/secondmate-harness"
   make_seeded_home "$sm" sm
+  mkdir -p "$sm/config"
+  printf '{"gpt-5.5":900000}\n' > "$w/home/config/codex-context-windows.json"
+  printf '{"gpt-5.5":600000}\n' > "$sm/config/codex-context-windows.json"
 
-  spawn_secondmate_capture "$w" sm "$sm" "$launchlog" --harness codex --model gpt-5.5 --effort xhigh >/dev/null 2>&1
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" --harness codex --model gpt-5.5 --effort xhigh 2>&1) ||
+    fail "explicit-harness-explicit-axes: secondmate spawn failed: $out"
 
   meta="$w/home/state/sm.meta"
   [ "$(meta_field "$meta" harness)" = codex ] || fail "explicit-harness-explicit-axes: meta harness not codex"
@@ -1105,7 +1106,13 @@ test_spawn_explicit_harness_uses_explicit_profile_axes() {
     "explicit-harness-explicit-axes: launch leaked the file's model token"
   assert_not_contains "$launch" "model_reasoning_effort=\"high\"" \
     "explicit-harness-explicit-axes: launch leaked the file's effort token"
-  pass "C8 spawn: an explicit --harness still honors explicit model/effort flags"
+  assert_contains "$out" "configuration divergence: config/codex-context-windows.json" \
+    "explicit-harness-explicit-axes: the secondmate window override did not warn"
+  assert_contains "$launch" "model_context_window=600000" \
+    "explicit-harness-explicit-axes: launch did not use the secondmate window"
+  assert_not_contains "$launch" "model_context_window=900000" \
+    "explicit-harness-explicit-axes: launch replaced the secondmate window with the primary window"
+  pass "C8 spawn: explicit harness axes and the secondmate's effective context window reach the launch"
 }
 
 test_spawned_secondmate_uses_its_harness_supervision_model() {
@@ -1223,7 +1230,7 @@ new_world() {
     printf 'projects/\nstate/\ndata/\n.no-mistakes/\n'
     [ "$dispatch_ignore" = no ] || printf 'config/crew-dispatch.json\n'
     printf 'config/crew-harness\nconfig/secondmate-harness\nconfig/backlog-backend\n'
-    printf 'config/backend\nconfig/herdr-presentation-spaces\nconfig/startup-memory-budget\n'
+    printf 'config/backend\nconfig/language\nconfig/herdr-presentation-spaces\nconfig/startup-memory-budget\n'
     printf 'config/claude-permission-mode\nconfig/codex-approval-mode\n'
   } > "$w/main/.gitignore"
   printf 'v1\n' > "$w/main/AGENTS.md"
@@ -1489,8 +1496,7 @@ test_bootstrap_sweep_propagates_and_reconverges() {
     || fail "sweep: crew-dispatch.json not pushed into the live home"
   [ "$(cat "$w/sm/config/backlog-backend" 2>/dev/null)" = manual ] \
     || fail "sweep: backlog-backend not pushed into the live home"
-  [ "$(cat "$w/sm/config/backend" 2>/dev/null)" = tmux ] \
-    || fail "sweep: backend not pushed into the live home"
+  [ ! -e "$w/sm/config/backend" ] || fail "sweep propagated the machine-local backend"
   [ ! -e "$w/sm/config/trace-context" ] \
     || fail "sweep: trace-context changed a legacy live home before relaunch"
   [ -e "$w/sm/config/secondmate-harness" ] \
@@ -1508,8 +1514,7 @@ test_bootstrap_sweep_propagates_and_reconverges() {
     || fail "sweep: home did not re-converge to the primary's new crew-dispatch.json"
   [ "$(cat "$w/sm/config/backlog-backend" 2>/dev/null)" = tasks-axi ] \
     || fail "sweep: home did not re-converge to the primary's new backlog-backend"
-  [ "$(cat "$w/sm/config/backend" 2>/dev/null)" = herdr ] \
-    || fail "sweep: home did not re-converge to the primary's new backend"
+  [ ! -e "$w/sm/config/backend" ] || fail "sweep propagated a machine-local backend edit"
 
   # Mirror absence: primary clears inherited config; the home's copies are removed.
   rm -f "$w/home/config/crew-dispatch.json" "$w/home/config/crew-harness" \
@@ -1521,8 +1526,7 @@ test_bootstrap_sweep_propagates_and_reconverges() {
     && fail "sweep: home crew-harness not removed after the primary cleared it"
   [ -e "$w/sm/config/backlog-backend" ] \
     && fail "sweep: home backlog-backend not removed after the primary cleared it"
-  [ -e "$w/sm/config/backend" ] \
-    && fail "sweep: home backend not removed after the primary cleared it"
+  [ ! -e "$w/sm/config/backend" ] || fail "sweep propagated the machine-local backend"
   pass "B7 bootstrap sweep pushes, re-converges, and mirrors absence; never inherits secondmate-harness"
 }
 
@@ -1545,8 +1549,7 @@ test_bootstrap_sweep_propagates_when_tracked_current() {
     || fail "config did not propagate to a tracked-current home"
   [ "$(cat "$w/sm/config/backlog-backend" 2>/dev/null)" = manual ] \
     || fail "backlog-backend did not propagate to a tracked-current home"
-  [ "$(cat "$w/sm/config/backend" 2>/dev/null)" = tmux ] \
-    || fail "backend did not propagate to a tracked-current home"
+  [ ! -e "$w/sm/config/backend" ] || fail "backend propagated to a tracked-current home"
   pass "B8 bootstrap sweep propagates config even when the home's tracked files are already current"
 }
 
@@ -1608,7 +1611,7 @@ test_bootstrap_sweep_materializes_and_inherits_memory_default() {
   pass "B10 bootstrap sweep materializes and inherits the startup-memory default while fast-forwarding"
 }
 
-# config/backend: present and absent primary state converges exactly.
+# A shared setting is published or removed with exact reread bytes.
 # config/claude-permission-mode=auto reaches a Claude SECONDMATE launch too: the
 # same template swap as a crewmate, with model/effort untouched.
 test_spawn_secondmate_claude_permission_mode_auto() {
@@ -1690,7 +1693,9 @@ test_approval_mode_inheritance_present_and_absent() {
     printf '%s\n' "$fallback" > "$w/sm/config/$setting"
     out=$(run_config_push "$w" 2>"$err"); status=$?
     expect_code 0 "$status" "$setting primary-absent push should succeed"
-    [ ! -e "$w/sm/config/$setting" ] || fail "$setting local fallback survived primary absence"
+    [ "$(cat "$w/sm/config/$setting")" = "$fallback" ] || fail "$setting local fallback was changed"
+    assert_grep "configuration divergence: config/$setting" "$err" "missing approval mode divergence warning"
+    rm -f "$w/sm/config/$setting"
 
     printf 'bypass\n' > "$w/home/config/$setting"
     out=$(run_config_push "$w" 2>"$err"); status=$?
@@ -1706,39 +1711,39 @@ test_approval_mode_inheritance_present_and_absent() {
   pass "B12c approval modes follow primary values and primary absence"
 }
 
-test_backend_inheritance_present_and_absent() {
+test_language_inheritance_present_and_absent() {
   local w head out err status instruction
-  w=$(new_world backend-inherit)
+  w=$(new_world language-inherit)
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" sm "$head"
 
-  printf 'tmux\n' > "$w/home/config/backend"
-  err="$w/backend-inherit.err"
+  printf 'es\n' > "$w/home/config/language"
+  err="$w/language-inherit.err"
   out=$(run_config_push "$w" 2>"$err"); status=$?
-  expect_code 0 "$status" "backend present push should succeed"
-  assert_contains "$out" "backend: pushed" "backend present value should report pushed"
-  [ "$(cat "$w/sm/config/backend")" = tmux ] || fail "backend present value not pushed"
-  instruction=$(reread_instruction_path "$w/sm") || fail "backend present reread instruction missing"
-  assert_contains "$(cat "$instruction")" $'-----BEGIN config/backend-----\ntmux\n-----END config/backend-----' \
-    "backend present reread must include exact bytes"
+  expect_code 0 "$status" "language present push should succeed"
+  assert_contains "$out" "language: pushed" "language present value should report pushed"
+  [ "$(cat "$w/sm/config/language")" = es ] || fail "language present value not pushed"
+  instruction=$(reread_instruction_path "$w/sm") || fail "language present reread instruction missing"
+  assert_contains "$(cat "$instruction")" $'-----BEGIN config/language-----\nes\n-----END config/language-----' \
+    "language present reread must include exact bytes"
 
-  printf 'tmux\n' > "$w/sm/config/backend"
-  printf 'herdr\n' > "$w/home/config/backend"
+  printf 'es\n' > "$w/sm/config/language"
+  printf 'en\n' > "$w/home/config/language"
   out=$(run_config_push "$w" 2>"$err"); status=$?
-  expect_code 0 "$status" "backend changed push should succeed"
-  assert_contains "$out" "backend: pushed" "backend changed value should report pushed"
-  [ "$(cat "$w/sm/config/backend")" = herdr ] \
-    || fail "primary backend did not overwrite the divergent destination"
+  expect_code 0 "$status" "language changed push should succeed"
+  assert_contains "$out" "language: pushed" "language changed value should report pushed"
+  [ "$(cat "$w/sm/config/language")" = en ] \
+    || fail "primary language did not update its managed destination"
 
-  rm -f "$w/home/config/backend"
+  rm -f "$w/home/config/language"
   out=$(run_config_push "$w" 2>"$err"); status=$?
-  expect_code 0 "$status" "backend absence push should succeed"
-  assert_contains "$out" "backend: pushed - mirrored primary absence" "backend should mirror primary absence"
-  [ -e "$w/sm/config/backend" ] && fail "backend not removed on primary absence"
-  instruction=$(reread_instruction_path "$w/sm") || fail "backend absence reread instruction missing"
-  assert_contains "$(cat "$instruction")" $'-----BEGIN config/backend-----\nABSENT\n-----END config/backend-----' \
-    "backend absence reread must use ABSENT token"
-  pass "B12b backend inheritance: present values and primary absence converge exactly"
+  expect_code 0 "$status" "language absence push should succeed"
+  assert_contains "$out" "language: pushed - mirrored primary absence" "language should mirror primary absence"
+  [ -e "$w/sm/config/language" ] && fail "language not removed on primary absence"
+  instruction=$(reread_instruction_path "$w/sm") || fail "language absence reread instruction missing"
+  assert_contains "$(cat "$instruction")" $'-----BEGIN config/language-----\nABSENT\n-----END config/language-----' \
+    "language absence reread must use ABSENT token"
+  pass "B12b language inheritance: present values and primary absence converge exactly"
 }
 
 # config/herdr-presentation-spaces has an unconfigured default, so this item's
@@ -1776,10 +1781,11 @@ test_presentation_inheritance_default_on_and_opt_out() {
   printf 'off\n' > "$w/sm/config/herdr-presentation-spaces"
   out=$(run_config_push "$w" 2>"$err"); status=$?
   expect_code 0 "$status" "presentation reconverge push should succeed"
-  assert_contains "$out" "herdr-presentation-spaces: pushed - mirrored primary absence" \
-    "a local secondmate opt-out should reconverge on the primary default"
+  assert_grep "configuration divergence: config/herdr-presentation-spaces" "$err" \
+    "a local secondmate opt-out should warn about divergence"
   verdict=$(sm_presentation_verdict "$w/sm/config")
-  [ "$verdict" = on ] || fail "primary default did not reconverge a locally opted-out secondmate ($verdict)"
+  [ "$verdict" = off ] || fail "primary default replaced the local opt-out ($verdict)"
+  rm -f "$w/sm/config/herdr-presentation-spaces"
 
   printf 'off\n' > "$w/home/config/herdr-presentation-spaces"
   out=$(run_config_push "$w" 2>"$err"); status=$?
@@ -1793,7 +1799,7 @@ test_presentation_inheritance_default_on_and_opt_out() {
   expect_code 0 "$status" "presentation legacy opt-in push should succeed"
   verdict=$(sm_presentation_verdict "$w/sm/config")
   [ "$verdict" = on ] || fail "a legacy primary opt-in file left the secondmate projection $verdict"
-  pass "B12c presentation inheritance: the primary default converges on, and only an explicit opt-out propagates off"
+  pass "B12c presentation inheritance: local opt-outs survive and shared settings still converge"
 }
 
 test_bootstrap_sweep_surfaces_config_propagation_failure() {
@@ -1852,7 +1858,7 @@ test_config_push_propagates_reports_without_ff_or_nudge() {
   printf '{"default":{"harness":"codex"}}\n' > "$w/home/config/crew-dispatch.json"
   printf 'codex\n' > "$w/home/config/crew-harness"
   printf 'manual\n' > "$w/home/config/backlog-backend"
-  printf 'tmux\n' > "$w/home/config/backend"
+  printf 'es\n' > "$w/home/config/language"
   record_live_watcher_fixture "$w/home"
   : > "$w/home/config/trace-context"
   err="$w/config-push-basic.err"
@@ -1870,8 +1876,8 @@ test_config_push_propagates_reports_without_ff_or_nudge() {
     "config push did not report crew-harness as pushed"
   assert_contains "$out" "backlog-backend: pushed" \
     "config push did not report backlog-backend as pushed"
-  assert_contains "$out" "backend: pushed" \
-    "config push did not report backend as pushed"
+  assert_contains "$out" "language: pushed" \
+    "config push did not report language as pushed"
   assert_contains "$out" "trace-context: unchanged" \
     "live config push must report trace-context as session-scoped and unchanged"
   [ ! -e "$w/sm/config/trace-context" ] \
@@ -1882,10 +1888,10 @@ test_config_push_propagates_reports_without_ff_or_nudge() {
     "config push must not use the AGENTS.md instruction-surface nudge channel"
   [ "$(git -C "$w/sm" rev-parse HEAD)" = "$old_head" ] \
     || fail "config push fast-forwarded tracked files"
-  [ "$(cat "$w/sm/config/backend")" = tmux ] || fail "config push did not write backend"
+  [ "$(cat "$w/sm/config/language")" = es ] || fail "config push did not write language"
   instruction=$(reread_instruction_path "$w/sm") || fail "config-push reread instruction missing"
-  assert_contains "$(cat "$instruction")" $'-----BEGIN config/backend-----\ntmux\n-----END config/backend-----' \
-    "config-push reread must include exact backend bytes"
+  assert_contains "$(cat "$instruction")" $'-----BEGIN config/language-----\nes\n-----END config/language-----' \
+    "config-push reread must include exact language bytes"
   [ ! -s "$err" ] || fail "clean config push wrote unexpected stderr: $(cat "$err")"
   assert_contains "$(inbox_stream "$w/home/state" sm)" "[fm-from-firstmate]" \
     "config reread must use the marked routed secondmate path"
@@ -1899,8 +1905,8 @@ test_config_push_propagates_reports_without_ff_or_nudge() {
     "idempotent config push did not report crew-harness as unchanged"
   assert_contains "$out2" "backlog-backend: unchanged" \
     "idempotent config push did not report backlog-backend as unchanged"
-  assert_contains "$out2" "backend: unchanged" \
-    "idempotent config push did not report backend as unchanged"
+  assert_contains "$out2" "language: unchanged" \
+    "idempotent config push did not report language as unchanged"
   assert_contains "$out2" "trace-context: unchanged" \
     "idempotent config push did not preserve session-scoped trace context"
   assert_not_contains "$out2" "config-reread: sent" \
@@ -1969,10 +1975,10 @@ test_config_push_exits_nonzero_on_copy_error() {
   expect_code 1 "$status" "copy-error config push should exit non-zero"
   assert_contains "$out" "secondmate sm ($sm_real):" \
     "config push error output missed the home"
-  assert_contains "$out" "crew-harness: error - failed to copy" \
+  assert_contains "$out" "crew-harness: error - cannot reconcile setting" \
     "config push did not report the per-item copy error"
   err_text=$(cat "$err")
-  assert_contains "$err_text" "fm-config-inherit: error: failed to copy crew-harness" \
+  assert_contains "$err_text" "error: crew-harness: cannot read safe secondmate setting" \
     "copy error did not emit a stderr diagnostic"
   pass "B14 config-push exits nonzero on real propagation errors"
 }
@@ -2022,6 +2028,15 @@ EOF
 # End-user-aligned reproduction of the pre-fix gap, then the fixed behavior:
 # two live homes start with different stale config subsets; after push each is
 # updated and each live agent receives only its own changed-content instruction.
+seed_inherited_setting() {
+  local world=$1 mate=$2 setting=$3 value=$4
+  mkdir -p "$world/previous-primary"
+  printf '%s' "$value" > "$world/previous-primary/$setting"
+  FM_ROOT_OVERRIDE="$world/main" FM_INHERITABLE_CONFIG="$setting" \
+    propagate_inheritable_config "$world/previous-primary" "$world/$mate/config" ||
+      fail "could not seed a managed $setting for $mate"
+}
+
 test_config_reread_per_home_changed_sets_and_exact_bytes() {
   local w head log out err status instr_a instr_b multiline_json pointer
   w=$(new_world config-reread-per-home)
@@ -2031,15 +2046,15 @@ test_config_reread_per_home_changed_sets_and_exact_bytes() {
   mkdir -p "$w/alpha/config" "$w/beta/config" "$w/alpha/state" "$w/beta/state"
 
   # alpha is stale on harness + backlog; beta is stale on multiline dispatch only.
-  printf 'pi\n' > "$w/alpha/config/crew-harness"
-  printf 'tasks-axi\n' > "$w/alpha/config/backlog-backend"
-  printf '{"default":{"harness":"old"}}\n' > "$w/beta/config/crew-dispatch.json"
+  seed_inherited_setting "$w" alpha crew-harness $'pi\n'
+  seed_inherited_setting "$w" alpha backlog-backend $'tasks-axi\n'
+  seed_inherited_setting "$w" beta crew-dispatch.json $'{"default":{"harness":"old"}}\n'
 
   multiline_json=$(printf '{\n  "default": {\n    "harness": "grok",\n    "model": "grok-4.5"\n  },\n  "rules": [\n    {"when": "news", "use": {"harness": "grok"}}\n  ]\n}\n')
   printf '%s' "$multiline_json" > "$w/home/config/crew-dispatch.json"
   printf 'codex\n' > "$w/home/config/crew-harness"
   printf 'manual\n' > "$w/home/config/backlog-backend"
-  printf 'tmux\n' > "$w/home/config/backend"
+  printf 'es\n' > "$w/home/config/language"
   {
     shared_captain_header_for_tests
     printf '%s\n' "shared secret preference body that must never appear in a config reread"
@@ -2059,7 +2074,7 @@ test_config_reread_per_home_changed_sets_and_exact_bytes() {
     || fail "beta did not receive multiline dispatch"
   [ "$(cat "$w/alpha/config/crew-harness")" = codex ] || fail "alpha harness not updated"
   [ "$(cat "$w/alpha/config/backlog-backend")" = manual ] || fail "alpha backlog-backend not updated"
-  [ "$(cat "$w/alpha/config/backend")" = tmux ] || fail "alpha backend not updated"
+  [ "$(cat "$w/alpha/config/language")" = es ] || fail "alpha language not updated"
 
   instr_a=$(reread_instruction_path "$w/alpha") || fail "alpha instruction missing after config push"
   instr_b=$(reread_instruction_path "$w/beta") || fail "beta instruction missing after config push"
@@ -2075,13 +2090,13 @@ test_config_reread_per_home_changed_sets_and_exact_bytes() {
   assert_contains "$(cat "$instr_a")" "config/crew-dispatch.json" "alpha missing dispatch path"
   assert_contains "$(cat "$instr_a")" "config/crew-harness" "alpha missing harness path"
   assert_contains "$(cat "$instr_a")" "config/backlog-backend" "alpha missing backlog path"
-  assert_contains "$(cat "$instr_a")" "config/backend" "alpha missing backend path"
+  assert_contains "$(cat "$instr_a")" "config/language" "alpha missing language path"
   # Path order follows FM_INHERITABLE_CONFIG.
   awk '
     /config\/crew-dispatch\.json/ { d=NR }
     /config\/crew-harness/ { h=NR }
     /config\/backlog-backend/ { b=NR }
-    /config\/backend/ && !/backlog-backend/ { k=NR }
+    /config\/language/ { k=NR }
     END {
       if (!(d && h && b && k && d < h && h < b && b < k)) exit 1
     }
@@ -2094,8 +2109,8 @@ test_config_reread_per_home_changed_sets_and_exact_bytes() {
     "alpha instruction must include exact harness scalar bytes"
   assert_contains "$(cat "$instr_a")" $'-----BEGIN config/backlog-backend-----\nmanual\n-----END config/backlog-backend-----' \
     "alpha instruction must include exact backlog-backend scalar bytes"
-  assert_contains "$(cat "$instr_a")" $'-----BEGIN config/backend-----\ntmux\n-----END config/backend-----' \
-    "alpha instruction must include exact backend scalar bytes"
+  assert_contains "$(cat "$instr_a")" $'-----BEGIN config/language-----\nes\n-----END config/language-----' \
+    "alpha instruction must include exact language scalar bytes"
 
   # No parsed/effective summary, no SHA, no captain-shared dump.
   assert_not_contains "$(cat "$instr_a")" "Default worker" "must not emit parsed worker summary"
@@ -2142,8 +2157,8 @@ test_config_reread_isolation_and_absent_and_send_failure() {
 
   # alpha: only harness will change (dispatch+backlog already match primary absence).
   # beta: only dispatch will change.
-  printf 'old-harness\n' > "$w/alpha/config/crew-harness"
-  printf '{"stale":true}\n' > "$w/beta/config/crew-dispatch.json"
+  seed_inherited_setting "$w" alpha crew-harness $'old-harness\n'
+  seed_inherited_setting "$w" beta crew-dispatch.json $'{"stale":true}\n'
   # Primary has only crew-harness set; dispatch and backlog absent.
   printf 'codex\n' > "$w/home/config/crew-harness"
   rm -f "$w/home/config/crew-dispatch.json" "$w/home/config/backlog-backend"
@@ -2263,7 +2278,7 @@ test_config_reread_publication_failure_retries_exact_generation() {
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" alpha "$head"
   mkdir -p "$w/alpha/config" "$w/alpha/state"
-  printf 'old\n' > "$w/alpha/config/crew-harness"
+  seed_inherited_setting "$w" alpha crew-harness $'old\n'
   printf 'codex\n' > "$w/home/config/crew-harness"
 
   fakebin=$(make_fake_toolchain "$w")
@@ -2313,7 +2328,7 @@ test_config_reread_write_failure_retains_exact_retry_generation() {
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" sm "$head"
   mkdir -p "$w/sm/config" "$w/sm/state"
-  printf 'old\n' > "$w/sm/config/crew-harness"
+  seed_inherited_setting "$w" sm crew-harness $'old\n'
   printf 'codex\n' > "$w/home/config/crew-harness"
   fakebin=$(make_fake_toolchain "$w")
   real_mv=$(command -v mv)
@@ -2372,7 +2387,7 @@ test_config_reread_exact_temp_survives_adoption_failure() {
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" sm "$head"
   mkdir -p "$w/sm/config" "$w/sm/state"
-  printf 'old\n' > "$w/sm/config/crew-harness"
+  seed_inherited_setting "$w" sm crew-harness $'old\n'
   printf 'codex\n' > "$w/home/config/crew-harness"
   fakebin=$(make_fake_toolchain "$w")
   real_mv=$(command -v mv)
@@ -2440,7 +2455,7 @@ test_config_reread_serializes_concurrent_pushes() {
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" sm "$head"
   mkdir -p "$w/sm/config" "$w/sm/state"
-  printf 'old\n' > "$w/sm/config/crew-harness"
+  seed_inherited_setting "$w" sm crew-harness $'old\n'
   printf 'one\n' > "$w/home/config/crew-harness"
 
   fakebin=$(make_fake_toolchain "$w")
@@ -2507,7 +2522,7 @@ test_config_reread_full_retry_queue_drains_before_new_push() {
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" sm "$head"
   mkdir -p "$w/sm/config" "$w/sm/state"
-  printf 'old\n' > "$w/sm/config/crew-harness"
+  seed_inherited_setting "$w" sm crew-harness $'old\n'
   printf 'new\n' > "$w/home/config/crew-harness"
   retry_dir="$w/home/state/.fm-inherited-config-reread-retry/sm"
   mkdir -p "$retry_dir"
@@ -2715,7 +2730,7 @@ test_config_reread_bootstrap_path_and_spawn_flexibility() {
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" sm "$head"
   mkdir -p "$w/sm/config" "$w/sm/state"
-  printf 'old\n' > "$w/sm/config/crew-harness"
+  seed_inherited_setting "$w" sm crew-harness $'old\n'
   printf 'codex\n' > "$w/home/config/crew-harness"
 
   fakebin=$(make_fake_toolchain "$w")
@@ -2765,7 +2780,7 @@ test_bootstrap_respawns_before_config_reread() {
   add_sm_worktree "$w" sm "$head"
   mkdir -p "$w/sm/config" "$w/sm/state"
   printf 'harness=codex\n' >> "$w/home/state/sm.meta"
-  printf '%s' old > "$w/sm/config/crew-harness"
+  seed_inherited_setting "$w" sm crew-harness old
   printf '%s' codex > "$w/home/config/crew-harness"
   report="$w/sm/state/stale-reread.report"
   printf '%s\n' $'crew-harness\tpushed\t' > "$report"
@@ -2904,8 +2919,8 @@ test_spawn_unverified_secondmate_harness_refused
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 3 ]; then
 test_spawn_claude_secondmate_launches_with_its_primary_contract
-test_spawn_backend_precedence_over_inherited_config
-test_spawn_explicit_backend_precedence_over_env_and_inherited_config
+test_spawn_backend_precedence_over_local_config
+test_spawn_explicit_backend_precedence_over_env_and_local_config
 test_spawn_bare_harness_no_model_effort_flag
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 4 ]; then
@@ -2929,7 +2944,7 @@ fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 7 ]; then
 test_bootstrap_sweep_defers_dispatch_on_stale_unignored_home
 test_bootstrap_sweep_materializes_and_inherits_memory_default
-test_backend_inheritance_present_and_absent
+test_language_inheritance_present_and_absent
 test_spawn_secondmate_claude_permission_mode_auto
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 8 ]; then

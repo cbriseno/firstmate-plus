@@ -28,9 +28,22 @@ TMUX_STATE="$TMP_ROOT/remote-tmux.state"
 # charter render assertions and the delivery checks below cannot drift apart.
 PARENT_ROUTE_INBOX="$REMOTE_HOME/state/parent-route/ios.inbox"
 CLAIMS="$TMP_ROOT/claims"
-mkdir -p "$PARENT/data" "$PARENT/state" "$PARENT/config" "$PARENT/projects" "$REMOTE_ROOT" "$CLAIMS"
+mkdir -p "$PARENT/data" "$PARENT/state" "$PARENT/config" "$PARENT/projects" "$REMOTE_ROOT" "$CLAIMS" "$TMP_ROOT/account"
+# The remote job PATH comes from the SSH account's profile directories and the
+# system ones, so a jq the runner installed for its own user is invisible to
+# the fixture account; expose that same jq through the account's profile.
+case "$(command -v jq)" in
+  /usr/bin/jq | /bin/jq) ;;
+  *) mkdir -p "$TMP_ROOT/account/.local/bin" && ln -s "$(command -v jq)" "$TMP_ROOT/account/.local/bin/jq" ;;
+esac
 cleanup() {
   local worker_pid='' worker_pgid='' worker_target='' worker_wait=0
+  local relay_pid
+  for relay_pid in "${relay_outgoing:-}" "${relay_successor:-}"; do
+    [ -n "$relay_pid" ] || continue
+    kill "$relay_pid" 2>/dev/null || true
+    wait "$relay_pid" 2>/dev/null || true
+  done
   touch "$TMP_ROOT/provision.release" "$TMP_ROOT/seed.release" "$TMP_ROOT/handoff.release" \
     "$TMP_ROOT/inherit.release" "$TMP_ROOT/launch.release" "$TMP_ROOT/race-clone.release" \
     "$TMP_ROOT/liveness.release" 2>/dev/null || true
@@ -154,6 +167,7 @@ cat > "$FAKEBIN/fake-ssh" <<'SH'
 #!/usr/bin/env bash
 count=$(cat "$FM_FAKE_SSH_COUNT" 2>/dev/null || echo 0)
 printf '%s\n' "$((count + 1))" > "$FM_FAKE_SSH_COUNT"
+printf '%s\n' "$*" >> "$FM_FAKE_SSH_COUNT.calls"
 while [ "$#" -gt 0 ]; do
   case "$1" in -o) shift 2 ;; --) shift; break ;; *) exit 90 ;; esac
 done
@@ -163,6 +177,17 @@ shift 2
 [ "$host" = remote-mac ] || exit 91
 [ "$entry" = fm-remote-entrypoint.sh ] || exit 92
 cd "$FM_FAKE_REMOTE_CWD" || exit 93
+# The entrypoint ignores the caller's HOME and resolves the SSH account's
+# login profile. Give that lookup the fixture account, not the test host's.
+cd() {
+  if [ "${0##*/}" = fm-remote-entrypoint.sh ] && [ -z "${HOME+x}" ] &&
+    [ "$#" -eq 1 ] && [ "$1" = ~ ]; then
+    builtin cd -- "$FM_FAKE_REMOTE_CWD/account"
+  else
+    builtin cd "$@"
+  fi
+}
+export -f cd
 argv_b64=$4
 command_fields=$(perl -MMIME::Base64=decode_base64 -e '
   my $data=decode_base64($ARGV[0]);
@@ -306,7 +331,7 @@ publish_healthy_watcher_identity() { # <state> <home> <watch-script>
 remote_env() {
   # The default-set behavior is covered by fm-secondmate-harness and the
   # remote trace-context test; keep this lifecycle focused on fields it uses.
-  FM_INHERITABLE_CONFIG='crew-dispatch.json dispatch-never-send crew-harness backend firstmate-role' \
+  FM_INHERITABLE_CONFIG='crew-dispatch.json dispatch-never-send crew-harness firstmate-role' \
   FM_SECONDMATE_CONVERGENCE_TIMEOUT="${FM_SECONDMATE_CONVERGENCE_TIMEOUT:-900}" \
   FM_SECONDMATE_LIVENESS_TIMEOUT="${FM_SECONDMATE_LIVENESS_TIMEOUT:-900}" \
   FM_HOME="$PARENT" \
@@ -1393,6 +1418,188 @@ fi
 
 if [ "${FM_TEST_SUITE_PART:-0}" = 16 ]; then
 publish_healthy_watcher_identity "$PARENT/state" "$PARENT" "$ROOT/bin/fm-watch.sh"
+# The actual wait-release/acquire entry switches the home's lock. Model the
+# two panes at the SSH fixture's Herdr boundary, including the successor
+# taking ownership while the parent's cache still names the outgoing pane.
+remote_route_meta="$REMOTE_HOME/state/parent-route/ios.meta"
+old_pane=$(sed -n 's/^herdr_pane_id=//p' "$remote_route_meta")
+new_pane="${old_pane%:*}:pRelay"
+mkdir "$TMP_ROOT/relay-runtime"
+ln -s "$BASH" "$TMP_ROOT/relay-runtime/codex"
+cat > "$TMP_ROOT/relay-runtime/primary" <<'SH'
+set -eu
+if [ "$2" = successor ]; then bash "$1" wait-release --timeout 120; fi
+bash "$1" acquire
+touch "$3.ready"
+while [ ! -f "$3.stop" ]; do sleep 0.1; done
+SH
+FM_HOME="$REMOTE_HOME" FM_STATE_OVERRIDE="$REMOTE_HOME/state" "$TMP_ROOT/relay-runtime/codex" \
+  "$TMP_ROOT/relay-runtime/primary" "$ROOT/bin/fm-lock.sh" outgoing "$TMP_ROOT/outgoing" > "$TMP_ROOT/outgoing.log" 2>&1 &
+relay_outgoing=$!
+for ((i=0;i<800;i++)); do
+  [ -f "$TMP_ROOT/outgoing.ready" ] && break
+  kill -0 "$relay_outgoing" 2>/dev/null || fail "outgoing fixture failed: $(cat "$TMP_ROOT/outgoing.log")"
+  sleep 0.1
+done
+[ "$(cat "$REMOTE_HOME/state/.lock")" = "$relay_outgoing" ] || fail "outgoing did not acquire the remote home lock"
+jq --arg p "$old_pane" --argjson pid "$relay_outgoing" '.shell_pids[$p] = $pid' "$HERDR_STATE" \
+  > "$TMP_ROOT/relay-herdr.json" && mv "$TMP_ROOT/relay-herdr.json" "$HERDR_STATE"
+
+probe_ios_parent_route() {
+  remote_env bash -s "$ROOT/bin/fm-secondmate-liveness-lib.sh" <<'PROBE'
+    STATE="$FM_HOME/state"
+    . "$1"
+    fm_secondmate_liveness_lock ios || exit 1
+    fm_secondmate_liveness_probe "$STATE/ios.meta" ios poll
+    fm_secondmate_liveness_unlock ios
+    printf "%s\n" "$FM_SM_LIVE_STATUS"
+PROBE
+}
+
+same_target_pattern="pane send-text $old_pane "
+# Older controllers wrote this same record without saving the doorbell result.
+# Reuse the mailbox writer to seed an unread record and a separate receipt.
+bash -s "$ROOT/bin/fm-task-inbox-lib.sh" "$REMOTE_HOME/state/parent-route" <<'LEGACY' || fail "could not populate the pre-upgrade inbox"
+set -eu
+source "$1"
+receipt=$(fm_task_inbox_write_idempotent "$2" ios 'Already acknowledged before the upgrade.')
+mv "$receipt" "${receipt%/*}/handled/"
+fm_task_inbox_write_idempotent "$2" ios 'Written before the upgrade and missed by the old doorbell.' >/dev/null
+LEGACY
+set -- "$PARENT_ROUTE_INBOX"/*.msg
+[ "$#" = 1 ] && [ -f "$1" ] || fail "expected one unread pre-upgrade instruction"
+legacy_pending=$1
+cp "$legacy_pending" "$TMP_ROOT/legacy-message"
+before_legacy=$(grep -Fc "$same_target_pattern" "$HERDR_LOG" || true)
+[ "$(probe_ios_parent_route)" = alive ] && [ "$(probe_ios_parent_route)" = alive ] ||
+  fail "the original pane did not verify after the upgrade"
+[ "$(grep -Fc "$same_target_pattern" "$HERDR_LOG" || true)" = "$((before_legacy + 1))" ] ||
+  fail "two healthy probes must announce the unread pre-upgrade record exactly once"
+cmp -s "$legacy_pending" "$TMP_ROOT/legacy-message" || fail "the upgrade changed the unread instruction"
+mv "$legacy_pending" "$PARENT_ROUTE_INBOX/handled/"
+remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh send ios \
+  'Already acknowledged before the upgrade.' > "$TMP_ROOT/send-old-ack.out" 2>&1 ||
+  fail "retrying an acknowledged pre-upgrade instruction failed"
+assert_grep 'already delivered and acknowledged' "$TMP_ROOT/send-old-ack.out" "the original acknowledgement was lost"
+[ "$(grep -Fc "$same_target_pattern" "$HERDR_LOG" || true)" = "$((before_legacy + 1))" ] ||
+  fail "retrying the acknowledged pre-upgrade instruction rang again"
+pass "the original pane recovers an unread pre-upgrade instruction and preserves its earlier acknowledgements"
+
+# Losing the proof temporarily can defer a send without moving either route.
+# The next healthy poll must ring once, even without a resend or a new pane.
+jq --arg p "$old_pane" '.shell_pids[$p] = 1' "$HERDR_STATE" \
+  > "$TMP_ROOT/relay-herdr.json" && mv "$TMP_ROOT/relay-herdr.json" "$HERDR_STATE"
+remote_env "$ROOT/bin/fm-send.sh" fm-ios 'Wait for verification of the same pane.' > "$TMP_ROOT/send-unverified.out" 2>&1 ||
+  fail "the unverified route did not durably accept the steer: $(cat "$TMP_ROOT/send-unverified.out")"
+assert_grep 'doorbell deferred while the primary endpoint is unverified' "$TMP_ROOT/send-unverified.out" "temporary identity loss was not reached"
+set -- "$PARENT_ROUTE_INBOX"/*.msg
+[ "$#" = 1 ] && [ -f "$1" ] || fail "the unverified send did not save exactly one instruction"
+same_target_pending=$1
+jq --arg p "$old_pane" --argjson pid "$relay_outgoing" '.shell_pids[$p] = $pid' "$HERDR_STATE" \
+  > "$TMP_ROOT/relay-herdr.json" && mv "$TMP_ROOT/relay-herdr.json" "$HERDR_STATE"
+before_same_target=$(grep -Fc "$same_target_pattern" "$HERDR_LOG" || true)
+[ "$(probe_ios_parent_route)" = alive ] && [ "$(probe_ios_parent_route)" = alive ] ||
+  fail "the same pane did not verify again"
+[ "$(grep -Fc "$same_target_pattern" "$HERDR_LOG" || true)" = "$((before_same_target + 1))" ] ||
+  fail "two healthy probes must ring the pending message only once"
+assert_grep "remote_target=fm-remote:$old_pane" "$PARENT/state/ios.meta" "same-pane verification changed the parent route"
+mv "$same_target_pending" "$PARENT_ROUTE_INBOX/handled/"
+pass "same-pane recovery finishes a deferred doorbell without a resend or a duplicate ring"
+
+touch "$TMP_ROOT/herdr-send-fail"
+remote_env "$ROOT/bin/fm-send.sh" fm-ios 'Keep this instruction through the relay.' > "$TMP_ROOT/send-before-relay.out" 2>&1 ||
+  fail "could not write the pending parent instruction: $(cat "$TMP_ROOT/send-before-relay.out")"
+rm -f -- "$TMP_ROOT/herdr-send-fail"
+set -- "$PARENT_ROUTE_INBOX"/*.msg
+[ "$#" = 1 ] && [ -f "$1" ] || fail "expected one pending instruction before relay"
+pending=$1
+cp "$pending" "$TMP_ROOT/pending-before-relay"
+
+FM_HOME="$REMOTE_HOME" FM_STATE_OVERRIDE="$REMOTE_HOME/state" "$TMP_ROOT/relay-runtime/codex" \
+  "$TMP_ROOT/relay-runtime/primary" "$ROOT/bin/fm-lock.sh" successor "$TMP_ROOT/successor" > "$TMP_ROOT/successor.log" 2>&1 &
+relay_successor=$!
+for ((i=0;i<800;i++)); do
+  grep -q 'waiting up to' "$TMP_ROOT/successor.log" && break
+  kill -0 "$relay_successor" 2>/dev/null || fail "relay successor failed before waiting: $(cat "$TMP_ROOT/successor.log")"
+  sleep 0.1
+done
+assert_grep "lock owner pid $relay_outgoing" "$TMP_ROOT/successor.log" "successor never waited for the outgoing lock"
+touch "$TMP_ROOT/outgoing.stop"
+wait "$relay_outgoing" || fail "outgoing fixture did not exit"
+relay_outgoing=''
+for ((i=0;i<800;i++)); do
+  [ -f "$TMP_ROOT/successor.ready" ] && break
+  kill -0 "$relay_successor" 2>/dev/null || fail "relay successor failed: $(cat "$TMP_ROOT/successor.log")"
+  sleep 0.1
+done
+[ "$(cat "$REMOTE_HOME/state/.lock")" = "$relay_successor" ] || fail "successor did not acquire the remote home lock"
+jq --arg old "$old_pane" --arg new "$new_pane" --argjson pid "$relay_successor" '
+  (.tabs[] | select(.pane_id == $old)).pane_id = $new |
+  .typed[$new] = true | .shell_pids = {($new):$pid}
+' "$HERDR_STATE" > "$TMP_ROOT/relay-herdr.json" && mv "$TMP_ROOT/relay-herdr.json" "$HERDR_STATE"
+tabs_during_relay=$(grep -c '^tab create' "$HERDR_LOG" || true)
+assert_grep "remote_target=fm-remote:$old_pane" "$PARENT/state/ios.meta" "parent baseline route"
+assert_grep "window=fm-remote:$old_pane" "$remote_route_meta" "host baseline route"
+[ "$(remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios)" = alive ] ||
+  fail "the actual lock successor must be alive even with an absent recorded pane"
+
+# A native release can leave its authorized successor live with the old lock
+# already archived. Hold that exact intermediate state long enough to probe.
+successor_identity=$(FM_HOME="$REMOTE_HOME" bash -c '
+  . "$1"
+  fm_session_lock_retirement_identity "$2"
+' _ "$ROOT/bin/fm-session-lock-lib.sh" "$relay_successor")
+relay_marker="$REMOTE_HOME/state/relay-start.fixture"
+printf 'started\n' > "$relay_marker"
+printf 'outgoing-fixture\n%s\n%s\n%s\n' "$relay_successor" "$relay_marker" "$successor_identity" \
+  > "$REMOTE_HOME/state/.lock-retired.fixture"
+mv "$REMOTE_HOME/state/.lock" "$TMP_ROOT/successor.lock"
+[ "$(remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios)" = unverified ] ||
+  fail "the native handoff gap was mistaken for an absent endpoint"
+mv "$TMP_ROOT/successor.lock" "$REMOTE_HOME/state/.lock"
+[ "$(remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios)" = alive ] ||
+  fail "the bound successor did not recover after the native handoff gap"
+printf -v ring_pattern 'pane send-(text|keys) %s ' "$new_pane"
+cut_rc=0
+touch "$TMP_ROOT/herdr-send-fail"
+FM_FAKE_SSH_MODE=ambiguous remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios --with-route \
+  > "$TMP_ROOT/cut.out" 2>&1 || cut_rc=$?
+expect_code 255 "$cut_rc" "transport cuts after the host repairs its route"
+rm -f -- "$TMP_ROOT/herdr-send-fail"
+assert_grep "window=fm-remote:$new_pane" "$remote_route_meta" "host route after a lost reply"
+assert_grep "herdr_pane_id=$new_pane" "$remote_route_meta" "host pane identity after a lost reply"
+assert_grep "remote_target=fm-remote:$old_pane" "$PARENT/state/ios.meta" "parent changed despite a lost reply"
+state_before_recovery=$(wc -l < "$HERDR_LOG")
+[ "$(probe_ios_parent_route)" = alive ] || fail "relay was mistaken for endpoint absence"
+assert_grep "remote_target=fm-remote:$new_pane" "$PARENT/state/ios.meta" "parent did not recover its route on the next sweep"
+tail -n "+$((state_before_recovery + 1))" "$HERDR_LOG" | grep -E "$ring_pattern" >/dev/null ||
+  fail "pending instruction failed to ring the successor after reconnecting"
+cmp -s "$pending" "$TMP_ROOT/pending-before-relay" || fail "relay changed or removed the unread instruction"
+mkdir -p "$PARENT_ROUTE_INBOX/handled"
+mv "$pending" "$PARENT_ROUTE_INBOX/handled/"
+state_before_recovery=$(wc -l < "$HERDR_LOG")
+remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios --with-route >/dev/null ||
+  fail "could not recheck a converged route"
+if tail -n "+$((state_before_recovery + 1))" "$HERDR_LOG" | grep -E "$ring_pattern"; then
+  fail "route recovery rang an already handled instruction"
+fi
+send_rc=0
+FM_SEND_REMOTE_BUDGET=180 FM_FAKE_SSH_MODE=ambiguous remote_env "$ROOT/bin/fm-send.sh" fm-ios \
+  'Process this after the relay.' > "$TMP_ROOT/send-after-relay.out" 2>&1 || send_rc=$?
+expect_code 1 "$send_rc" "lost reply-bearing send response"
+assert_grep 'transport lost twice' "$TMP_ROOT/send-after-relay.out" "post-relay send did not make both transport attempts"
+set -- "$PARENT_ROUTE_INBOX"/*.msg
+[ "$#" = 1 ] && [ -f "$1" ] || fail "the retried post-relay message created duplicate records"
+assert_grep 'Process this after the relay.' "$1" "post-relay message contents"
+[ "$(grep -c '^tab create' "$HERDR_LOG" || true)" = "$tabs_during_relay" ] ||
+  fail "a valid successor triggered a fresh launch"
+assert_absent "$PARENT/state/.secondmate-relaunch-ios" "valid succession recorded a false relaunch"
+touch "$TMP_ROOT/successor.stop"
+wait "$relay_successor" || fail "successor fixture did not exit"
+relay_successor=''
+jq 'del(.shell_pids)' "$HERDR_STATE" > "$TMP_ROOT/relay-herdr.json" && mv "$TMP_ROOT/relay-herdr.json" "$HERDR_STATE"
+pass "a live lock successor receives the pending doorbell and both routes converge after SSH loss"
+
 # --- ordinary-supervision recovery of a dead remote endpoint -----------------
 # The watcher's cadence-gated liveness tick (bin/fm-watch.sh
 # secondmate_liveness_tick) drives the same shared probe+relaunch library the
@@ -1412,15 +1619,14 @@ cp "$PARENT/state/ios.meta" "$WATCH_STATE/ios.meta"
 cp "$PARENT/state/.remote-inherit-ios.generation" "$WATCH_STATE/" 2>/dev/null || true
 touch "$WATCH_STATE/home-summary.json"
 
-# A graceful agent exit leaves the pane with no registered agent - the exact
-# incident this tick exists for.
+# Closing the successor as well leaves no viable owner and no recorded pane.
 ios_pane=$(sed -n 's/^herdr_pane_id=//p' "$remote_route_meta")
 [ -n "$ios_pane" ] || fail "the remote route meta did not record its Herdr pane"
 jq --arg p "$ios_pane" \
-  '.typed |= with_entries(select(.key != $p)) | .working |= with_entries(select(.key != $p))' \
+  '.tabs |= map(select(.pane_id != $p)) | del(.typed[$p], .working[$p])' \
   "$HERDR_STATE" > "$TMP_ROOT/herdr-dead.json" && mv "$TMP_ROOT/herdr-dead.json" "$HERDR_STATE"
-[ "$(remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios)" = dead ] \
-  || fail "the agent-free remote pane did not classify dead"
+[ "$(remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-secondmate-control.sh state ios)" = missing ] \
+  || fail "the absent remote endpoint did not classify missing"
 
 tabs_before=$(grep -c '^tab create' "$HERDR_LOG" || true)
 # exec keeps $! the watcher itself rather than the function's subshell, so a
@@ -1442,7 +1648,7 @@ fi
 wait "$watch_pid" \
   || fail "the liveness watcher leg exited non-zero: $(cat "$TMP_ROOT/watch-liveness.err")"
 watch_pid=''
-grep -F 'check: secondmate ios auto-relaunched after remote endpoint dead on its configured host (host=remote-mac)' \
+grep -F 'check: secondmate ios auto-relaunched after remote endpoint missing on its configured host (host=remote-mac)' \
   "$TMP_ROOT/watch-liveness.out" >/dev/null \
   || fail "the dead remote secondmate was not auto-relaunched: $(cat "$TMP_ROOT/watch-liveness.out")"
 [ "$(grep -c 'check: secondmate ios auto-relaunched' "$TMP_ROOT/watch-liveness.out")" -eq 1 ] \
@@ -1467,7 +1673,7 @@ assert_grep '- ios ' "$PARENT/data/secondmates.md" \
 # parent state out of scope, so fold both records back now.
 cp "$WATCH_STATE/ios.meta" "$PARENT/state/ios.meta"
 cp "$WATCH_STATE/.remote-inherit-ios.generation" "$PARENT/state/" 2>/dev/null || true
-pass "watch liveness: a dead remote secondmate is auto-relaunched on its own host with one wake"
+pass "watch liveness: an absent remote secondmate is auto-relaunched on its own host with one wake"
   echo "ALL TESTS PASSED"
   exit 0
 fi
@@ -1495,6 +1701,20 @@ while [ "$(cat "$SSH_COUNT" 2>/dev/null || printf '0')" -le "$ssh_before" ]; do
   [ "$probe_wait" -le 1200 ] || fail "the unreachable remote endpoint was never probed"
   sleep 0.1
 done
+# The probe cadence is one second here, but an unreachable host waits out its
+# longer interval, so once the probe records it a running watcher does not
+# probe it again.
+marker_wait=0
+until [ -e "$WATCH_STATE_UNREACHABLE/.secondmate-unreachable-ios" ]; do
+  marker_wait=$((marker_wait + 1))
+  [ "$marker_wait" -le 300 ] || fail "an unreachable probe did not record its longer interval: $(tail -n +"$((ssh_before + 1))" "$SSH_COUNT.calls")"
+  sleep 0.1
+done
+sleep 1
+ssh_marked=$(cat "$SSH_COUNT" 2>/dev/null || printf '0')
+sleep 3
+[ "$(cat "$SSH_COUNT" 2>/dev/null || printf '0')" -eq "$ssh_marked" ] \
+  || { sleep 1; fail "the watcher kept probing an unreachable host on the ordinary cadence ($ssh_marked -> $(cat "$SSH_COUNT")): $(tail -n +"$((ssh_before + 1))" "$SSH_COUNT.calls")"; }
 kill "$watch_pid" 2>/dev/null || true
 wait "$watch_pid" 2>/dev/null || true
 watch_pid=''
@@ -1517,7 +1737,32 @@ assert_grep 'remote_host=remote-mac' "$WATCH_STATE_UNREACHABLE/ios.meta" \
   "an unreachable remote probe changed the route metadata"
 assert_grep '- ios ' "$PARENT/data/secondmates.md" \
   "an unreachable remote probe changed the registry route"
-pass "watch liveness: an unreachable remote secondmate is probed, preserved, and never failed over"
+pass "watch liveness: an unreachable remote secondmate is probed, preserved, never failed over, and not probed again until its longer interval"
+
+# Once the longer interval has passed and the host answers again, the next
+# probe clears the record and queues one wake, so work held while the host was
+# away can resume without anyone asking.
+touch -t 202001010000 "$WATCH_STATE_UNREACHABLE/.secondmate-unreachable-ios"
+FM_STATE_OVERRIDE="$WATCH_STATE_UNREACHABLE" \
+  FM_SECONDMATE_LIVENESS_SECS=1 FM_POLL=1 FM_SIGNAL_GRACE=0 \
+  FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+  remote_env exec "$ROOT/bin/fm-watch.sh" \
+  > "$TMP_ROOT/watch-returned.out" 2> "$TMP_ROOT/watch-returned.err" &
+watch_pid=$!
+returned_wait=0
+while [ -e "$WATCH_STATE_UNREACHABLE/.secondmate-unreachable-ios" ] ||
+  ! grep -q 'host answers again' "$WATCH_STATE_UNREACHABLE/.wake-queue" 2>/dev/null; do
+  returned_wait=$((returned_wait + 1))
+  [ "$returned_wait" -le 1200 ] \
+    || fail "a returning remote host was not reported: $(cat "$TMP_ROOT/watch-returned.out" "$TMP_ROOT/watch-returned.err")"
+  sleep 0.1
+done
+kill "$watch_pid" 2>/dev/null || true
+wait "$watch_pid" 2>/dev/null || true
+watch_pid=''
+[ "$(grep -c 'host answers again' "$WATCH_STATE_UNREACHABLE/.wake-queue")" -eq 1 ] \
+  || fail "a returning remote host queued more than one wake: $(cat "$WATCH_STATE_UNREACHABLE/.wake-queue")"
+pass "watch liveness: a remote host that answers again after being unreachable is reported once"
 
 # --- a stale herdr client shadowing the one the server accepts --------------
 # The remote host's job PATH can resolve an older self-updated herdr ahead of

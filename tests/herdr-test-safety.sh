@@ -17,6 +17,15 @@ HERDR_TEST_SAFETY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 . "$HERDR_TEST_SAFETY_DIR/bin/fm-herdr-lab.sh"
 
+# Tests change HERDR_SESSION so the backend under test operates in the lab.
+# Invoke the isolation helper with the original fleet context. Its own
+# explicit --session option still selects the lab for every Herdr call.
+export HERDR_TEST_FLEET_SESSION=${HERDR_SESSION:-}
+
+herdr_test_fleet() { # <helper-or-function> <arguments...>
+  HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" "$@"
+}
+
 # herdr_forget_inherited_pane: drop the Herdr PANE identity this test process
 # inherited from whatever terminal it was started in.
 #
@@ -37,9 +46,9 @@ herdr_forget_inherited_pane() {
 }
 
 herdr_refuse_if_default() { # <session>
-  fm_herdr_lab_refuse_if_default "$1"
+  herdr_test_fleet fm_herdr_lab_refuse_if_default "$1"
 }
 
 herdr_safe_stop_and_delete() { # <session>
-  fm_herdr_lab_teardown "$1"
+  herdr_test_fleet fm_herdr_lab_teardown "$1"
 }

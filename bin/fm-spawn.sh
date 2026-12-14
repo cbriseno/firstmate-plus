@@ -9,16 +9,20 @@
 #   When the matrix declares diagnosis_scope, the brief also records Dispatch
 #   diagnosis scope: bounded|long|ambiguous|not-diagnostic; diagnostic scopes
 #   must match the configured category. An older matrix emits a warning.
-#   FM_MODEL_CATEGORY_OVERRIDE=1 skips this check.
+#   FM_MODEL_CATEGORY_OVERRIDE=1, or --category-override, skips this check; a
+#   saved dispatch keeps that bypass.
 # Fresh worker launches also require explicit supported model and effort when
 # no categorized profile selected them; the same override skips this check.
 # Relaunches inherit the recorded profile without revalidating categories.
+# For a single worker explicitly ordered during a general pause, prefix the
+# invocation with --during-pause. See fm-pause-general.sh --help.
 # Usage: fm-spawn.sh <task-id> <project-dir> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off> [--branch-prefix <prefix>] [--base-branch <branch>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--backend <name>] [--herdr-resume-lock-wait]
 #        fm-spawn.sh <task-id> --host [--path <path>...] [--harness <name>] [--model <name>] [--effort <level>] [--backend <name>]
 #          Uses data/<id>/work without Git; paths must match the brief manifest.
 #        fm-spawn.sh <task-id> --scout --installation [--harness <name>] [--backend <name>]
 #        fm-spawn.sh <task-id> <project-dir> --scout [--base-branch <branch>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--backend <name>] [--herdr-resume-lock-wait]
 #        fm-spawn.sh <task-id> [<firstmate-home>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--backend <name>] --secondmate
+#   Fresh local-only ships also accept --local-base-commit <full-sha> (see pooled-worktree base selection below).
 #   --mode and --yolo are this task's delivery contract, REQUIRED for every ship
 #   spawn and refused on --scout and --secondmate spawns. Firstmate resolves both
 #   per task at intake (SUPERVISOR.md section 7); data/projects.md holds the captain's
@@ -179,9 +183,11 @@
 #   Every single-task invocation holds one task-id-scoped lock across backend
 #   creation through metadata publication, so concurrent same-id spawns serialize
 #   even when they select different backends. A fresh spawn first takes the
-#   per-home task-set lock and refuses rather than waits when another operation
-#   owns it. Automatic dispatch defers a competing spawn to a managed retry;
-#   other refusals name forced teardown or another operation when known. --relaunch is exempt
+#   per-home task-set lock. Submit independent ready workers as separate
+#   fm-spawn.sh tool calls, which may run concurrently. An ordinary queued ship or scout
+#   contending with another spawn saves its dispatch and returns 75 for replay
+#   in work order by the watcher. Automatic dispatch keeps its managed retry.
+#   Forced teardown and unknown holders still refuse. --relaunch is exempt
 #   because the existing task's control lock covers it.
 #   A fresh Treehouse-backed spawn also takes the project-identity lock in the local
 #   root Firstmate home's state directory to reconcile existing reservations, then
@@ -218,17 +224,25 @@
 #   with the task brief under the home task-set lock before creating launch resources.
 #   With lane capacity configured, that lock stays held until launch submission
 #   and publication of its time for the next capacity check.
-#   That script owns the opt-in lane ceiling and live resource verdict; exit 75
+#   That script owns the optional lane ceiling and live resource verdict; exit 75
 #   keeps the item queued, while invalid configuration remains an error.
-#   Either deferral writes state/<id>.spawn-deferred: the absolute project path
-#   on line 1, then this invocation's arguments separated by NUL; its one-line
-#   cause, without paths, goes to state/<id>.spawn-deferred.reason and to the
-#   task.dispatch_wait reason, where task views show it. The watcher
+#   Fresh native Codex ships and scouts also defer while quota-axi reports
+#   the account-wide weekly window ahead of pace. The check uses one bounded
+#   Codex JSON read and tolerates absent or unmeasurable pace. It never changes
+#   the selected profile. The watcher retries paced work on the quota cadence.
+#   Capacity and explicit task-set deferrals write state/<id>.spawn-deferred:
+#   the absolute project path on line 1, then the invocation's arguments
+#   separated by NUL. A working-directory-relative project argument is made
+#   absolute for replay of a task-set deferral. The cause is stored beside it
+#   in state/<id>.spawn-deferred.reason. The watcher
 #   rechecks admission in the current work order, refreshes that cause while
 #   home admission stays closed, and, when both limits allow dispatch and the
 #   task is still ready with a brief, reruns this script with those arguments
 #   and queues one `check: capacity available:` wake naming the launch or its
-#   failure; another deferral rewrites the marker and its cause. It retires the
+#   failure; another deferral rewrites the marker and its cause. A replay whose
+#   profile the current matrix no longer lists under the brief's category takes
+#   the profile fm-autodispatch.sh --profile selects now and says so in that
+#   wake; a dispatch saved with the category bypass launches as saved. It retires the
 #   reminder and its cause when the task already has metadata;
 #   spawning still owns the locked admission verdict.
 #   Batch pairs run one at a time, rereading capacity after the previous spawn
@@ -293,7 +307,17 @@
 #   remote. When that local branch does not contain the fetched tip (it is behind
 #   or has diverged), spawn still starts from it and warns, naming both heads,
 #   that upstream commits are not included until the operator syncs the two.
-#   When none is detected, spawn skips that remote freshness check and launches from the
+#   For a fresh local-only ship, --local-base-commit starts from the full
+#   commit ID without fetching origin. It must match the existing task branch
+#   or, for a new branch, the local default branch. A deferred launch rechecks
+#   the pin; for a new branch it follows the default branch forward when the pin
+#   is an ancestor of its current tip. Only clean linked worktrees of the
+#   spawning project qualify.
+#   A conservative close records the saved branch and tip. A new dispatch
+#   binds its clean linked worktree to that exact local branch before starting
+#   the worker, skipping the ordinary base refresh. Missing or moved saved
+#   refs refuse the dispatch. A relaunch keeps its existing copy and edits.
+#   When no origin is detected and no pin was requested, spawn skips that remote freshness check and launches from the
 #   clean worktree's current HEAD. Relaunch reuses the recorded worktree without
 #   fetching or resetting its base. An unreachable detected origin, unresolved
 #   default branch, or non-clean worktree refuses a fresh spawn rather than
@@ -505,6 +529,8 @@ fi
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
 # shellcheck source=bin/fm-backlog-transition-lib.sh
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+# shellcheck source=bin/fm-preserved-branch-lib.sh
+. "$SCRIPT_DIR/fm-preserved-branch-lib.sh"
 
 resolve_directory_input() {
   local name=$1 path=$2 resolved raw_bytes
@@ -539,6 +565,8 @@ PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # shellcheck source=bin/fm-config-inherit-lib.sh
 . "$SCRIPT_DIR/fm-config-inherit-lib.sh"
+# shellcheck source=bin/fm-dispatch-matrix-lib.sh
+. "$SCRIPT_DIR/fm-dispatch-matrix-lib.sh"
 # shellcheck source=bin/fm-exclude-tools-lib.sh
 . "$SCRIPT_DIR/fm-exclude-tools-lib.sh"
 if ! LAUNCH_ENV_ENABLED=$(fm_config_source_present "$CONFIG/launch-env-allowlist"); then
@@ -686,323 +714,37 @@ fm_refuse_if_gate_agent
 [ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
 # shellcheck source=bin/fm-host-task-lib.sh
 . "$SCRIPT_DIR/fm-host-task-lib.sh"
-HOST_PATHS=()
-KIND=ship
-KIND_SET=0
-INSTALLATION=0
-HARNESS_ARG=
-MODEL=
-EFFORT=
-BACKEND_ARG=
-MODE=
-YOLO=
-BRANCH_PREFIX=fm/
-TRACEPARENT_ARG=
-HARNESS_SET=0
-MODEL_SET=0
-EFFORT_SET=0
-BACKEND_SET=0
-MODE_SET=0
-YOLO_SET=0
-BRANCH_PREFIX_SET=0
-BASE_BRANCH=
-BASE_BRANCH_SET=0
-UPSTREAM_CONSENT=
-UPSTREAM_CONSENT_SET=0
-TRACEPARENT_SET=0
-RELAUNCH=0
-# Opt-in only: exact-resume presentation-order lock waits instead of refusing.
-# Absent/unset keeps upstream refuse-on-contention. See header.
-HERDR_RESUME_LOCK_WAIT=0
-POS=()
-# The exact single-task invocation, replayed by the watcher after a deferral.
-SPAWN_ARGS=("$@")
-want_value=
-for a in "$@"; do
-  if [ -n "$want_value" ]; then
-    case "$a" in
-    --*)
-      echo "error: --$want_value requires a value" >&2
-      exit 1
-      ;;
-    esac
-    case "$want_value" in
-    path) HOST_PATHS+=("$a") ;;
-    harness)
-      HARNESS_ARG=$a
-      HARNESS_SET=1
-      ;;
-    model)
-      MODEL=$a
-      MODEL_SET=1
-      ;;
-    effort)
-      EFFORT=$a
-      EFFORT_SET=1
-      ;;
-    backend)
-      BACKEND_ARG=$a
-      BACKEND_SET=1
-      ;;
-    mode)
-      MODE=$a
-      MODE_SET=1
-      ;;
-    yolo)
-      YOLO=$a
-      YOLO_SET=1
-      ;;
-    branch-prefix)
-      BRANCH_PREFIX=$a
-      BRANCH_PREFIX_SET=1
-      ;;
-    base-branch)
-      BASE_BRANCH=$a
-      BASE_BRANCH_SET=1
-      ;;
-    upstream-consent)
-      UPSTREAM_CONSENT=$a
-      UPSTREAM_CONSENT_SET=1
-      ;;
-    traceparent)
-      TRACEPARENT_ARG=$a
-      TRACEPARENT_SET=1
-      ;;
-    *)
-      echo "error: internal parser state for --$want_value" >&2
-      exit 1
-      ;;
-    esac
-    want_value=
-    continue
-  fi
-  case "$a" in
-  --host) KIND=host; KIND_SET=1 ;;
-  --installation) INSTALLATION=1 ;;
-  --path) want_value=path ;;
-  --path=*) HOST_PATHS+=("${a#--path=}") ;;
-  --scout)
-    KIND=scout
-    KIND_SET=1
-    ;;
-  --secondmate)
-    KIND=secondmate
-    KIND_SET=1
-    ;;
-  --relaunch) RELAUNCH=1 ;;
-  --herdr-resume-lock-wait) HERDR_RESUME_LOCK_WAIT=1 ;;
-  --harness) want_value=harness ;;
-  --harness=*)
-    HARNESS_ARG=${a#--harness=}
-    HARNESS_SET=1
-    ;;
-  --model) want_value=model ;;
-  --model=*)
-    MODEL=${a#--model=}
-    MODEL_SET=1
-    ;;
-  --effort) want_value=effort ;;
-  --effort=*)
-    EFFORT=${a#--effort=}
-    EFFORT_SET=1
-    ;;
-  --backend) want_value=backend ;;
-  --backend=*)
-    BACKEND_ARG=${a#--backend=}
-    BACKEND_SET=1
-    ;;
-  --mode) want_value=mode ;;
-  --mode=*)
-    MODE=${a#--mode=}
-    MODE_SET=1
-    ;;
-  --yolo) want_value=yolo ;;
-  --yolo=*)
-    YOLO=${a#--yolo=}
-    YOLO_SET=1
-    ;;
-  --branch-prefix) want_value="branch-prefix" ;;
-  --branch-prefix=*)
-    BRANCH_PREFIX=${a#--branch-prefix=}
-    BRANCH_PREFIX_SET=1
-    ;;
-  --base-branch) want_value="base-branch" ;;
-  --base-branch=*)
-    BASE_BRANCH=${a#--base-branch=}
-    BASE_BRANCH_SET=1
-    ;;
-  --upstream-consent) want_value="upstream-consent" ;;
-  --upstream-consent=*)
-    UPSTREAM_CONSENT=${a#--upstream-consent=}
-    UPSTREAM_CONSENT_SET=1
-    ;;
-  --traceparent) want_value=traceparent ;;
-  --traceparent=*)
-    TRACEPARENT_ARG=${a#--traceparent=}
-    TRACEPARENT_SET=1
-    ;;
-  *) POS+=("$a") ;;
-  esac
-done
-[ -z "$want_value" ] || {
-  echo "error: --$want_value requires a value" >&2
-  exit 1
-}
-[ "$HARNESS_SET" -eq 0 ] || [ -n "$HARNESS_ARG" ] || {
-  echo "error: --harness requires a non-empty value" >&2
-  exit 1
-}
-[ "$MODEL_SET" -eq 0 ] || [ -n "$MODEL" ] || {
-  echo "error: --model requires a non-empty value" >&2
-  exit 1
-}
-[ "$EFFORT_SET" -eq 0 ] || [ -n "$EFFORT" ] || {
-  echo "error: --effort requires a non-empty value" >&2
-  exit 1
-}
-[ "$BACKEND_SET" -eq 0 ] || [ -n "$BACKEND_ARG" ] || {
-  echo "error: --backend requires a non-empty value" >&2
-  exit 1
-}
-[ "$MODE_SET" -eq 0 ] || [ -n "$MODE" ] || {
-  echo "error: --mode requires a non-empty value" >&2
-  exit 1
-}
-[ "$YOLO_SET" -eq 0 ] || [ -n "$YOLO" ] || {
-  echo "error: --yolo requires a non-empty value" >&2
-  exit 1
-}
-[ "$UPSTREAM_CONSENT_SET" -eq 0 ] || [ -n "$UPSTREAM_CONSENT" ] || {
-  echo "error: --upstream-consent requires a non-empty <host>/<owner>/<repo> value" >&2
-  exit 1
-}
-[ "$TRACEPARENT_SET" -eq 0 ] || [ -n "$TRACEPARENT_ARG" ] || {
-  echo "error: --traceparent requires a non-empty value" >&2
-  exit 1
-}
-# A parent-delivered carrier replaces this home's own resolution, so it is
-# refused unless it is a secondmate spawn carrying a strictly valid W3C value.
-# Nothing else may reach the pane's TRACEPARENT export.
-if [ "$TRACEPARENT_SET" -eq 1 ]; then
-  [ "$KIND" = secondmate ] || {
-    echo "error: --traceparent applies only to --secondmate spawns; every other spawn resolves its own carrier from this home's frozen trace-context decision" >&2
-    exit 1
-  }
-  fm_trace_context_valid "$TRACEPARENT_ARG" || {
-    echo "error: --traceparent is not a valid W3C traceparent" >&2
-    exit 1
-  }
-fi
-case "$EFFORT" in
-'' | default | low | medium | high | xhigh | max | ultra) ;;
-*)
-  echo "error: --effort must be one of default, low, medium, high, xhigh, max, ultra" >&2
-  exit 1
-  ;;
-esac
 
-if [ "$INSTALLATION" -eq 1 ] && { [ "$KIND" != scout ] || [ "$RELAUNCH" -eq 1 ] || [ "$BASE_BRANCH_SET" -eq 1 ]; }; then
-  echo 'error: --installation requires a fresh --scout without a base branch' >&2; exit 2
-fi
+# shellcheck source=bin/fm-dispatch-wait-lib.sh
+. "$SCRIPT_DIR/fm-dispatch-wait-lib.sh"
+# shellcheck source=bin/fm-quota-axi-lib.sh
+. "$SCRIPT_DIR/fm-quota-axi-lib.sh"
 
-# --relaunch reuses an existing task's endpoint, worktree, project, and kind,
-# so every axis this block resolves for a fresh spawn instead comes from that
-# task's own durable record below. Contradicting it on the command line is a
-# refusal rather than a silently-ignored flag.
-if [ "$RELAUNCH" -eq 1 ]; then
-  [ "$BACKEND_SET" -eq 0 ] || {
-    echo "error: --relaunch reuses the task's recorded backend; --backend cannot override it" >&2
-    exit 1
-  }
-  [ "$KIND_SET" -eq 0 ] || {
-    echo "error: --relaunch reuses the task's recorded kind; --scout/--secondmate cannot override it" >&2
-    exit 1
-  }
-  [ "$MODE_SET" -eq 0 ] || {
-    echo "error: --relaunch reuses the task's recorded delivery mode; --mode cannot override it" >&2
-    exit 1
-  }
-  [ "$YOLO_SET" -eq 0 ] || {
-    echo "error: --relaunch reuses the task's recorded yolo posture; --yolo cannot override it" >&2
-    exit 1
-  }
-  [ "$BRANCH_PREFIX_SET" -eq 0 ] || {
-    echo "error: --relaunch reuses the task's recorded ship branch; --branch-prefix cannot override it" >&2
-    exit 1
-  }
-  [ "$BASE_BRANCH_SET" -eq 0 ] || {
-    echo "error: --relaunch reuses the task's recorded base branch; --base-branch cannot override it" >&2
-    exit 1
-  }
-  [ "$UPSTREAM_CONSENT_SET" -eq 0 ] || {
-    echo "error: --relaunch reuses the task's recorded upstream consent; --upstream-consent cannot override it" >&2
-    exit 1
-  }
-else
-  # Delivery contract (SUPERVISOR.md section 7). A ship task's mode and yolo are
-  # firstmate's per-task decision, so they are required and closed-set validated
-  # here rather than resolved from the project registry. Scouts deliver a report
-  # and record no delivery posture; secondmate spawns hardcode theirs.
-  if [ "$KIND" = ship ]; then
-    [ "$MODE_SET" -eq 1 ] || {
-      echo "error: ship spawns require --mode <no-mistakes|direct-PR|local-only>; resolve it at intake from the captain's instruction and the project's registered posture in data/projects.md" >&2
-      exit 1
-    }
-    [ "$YOLO_SET" -eq 1 ] || {
-      echo "error: ship spawns require --yolo <on|off>; it is this task's merge authority, not a project lookup" >&2
-      exit 1
-    }
-    case "$MODE" in
-    no-mistakes | direct-PR | local-only) ;;
-    no-mistakes-prod-only)
-      echo "error: no-mistakes-prod-only is a registry policy, not a task mode; classify this task's surface and resolve it to no-mistakes or direct-PR at intake" >&2
-      exit 1
-      ;;
-    *)
-      echo "error: --mode must be one of no-mistakes, direct-PR, local-only (got '$MODE')" >&2
-      exit 1
-      ;;
-    esac
-    case "$YOLO" in
-    on | off) ;;
-    *)
-      echo "error: --yolo must be on or off (got '$YOLO')" >&2
-      exit 1
-      ;;
-    esac
-    if [ "$UPSTREAM_CONSENT_SET" -eq 1 ]; then
-      if [ "$MODE" = local-only ]; then
-        echo "error: --upstream-consent is meaningless on local-only, which publishes nothing; drop it" >&2
-        exit 1
-      fi
-      fm_role_scope_valid "$UPSTREAM_CONSENT" || {
-        echo "error: --upstream-consent must be <host>/<owner>/<repo> (got '$UPSTREAM_CONSENT')" >&2
-        exit 1
-      }
-      UPSTREAM_CONSENT=$(fm_role_scope_norm "$UPSTREAM_CONSENT")
-    fi
+fm_spawn_permission_wait() {  # <fact> <reason>
+  local marker="$STATE/$ID.spawn-deferred"
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ -f "$marker" ] && [ ! -L "$marker" ] &&
+      { printf '%s\n' "$PROJ_ABS"; printf '%s\0' "${SPAWN_ARGS[@]}"; } | cmp -s "$marker" - || return 0
+  elif [ "${FM_AUTODISPATCH:-0}" != 1 ]; then
+    return 0
   else
-    [ "$MODE_SET" -eq 0 ] || {
-      echo "error: --mode applies only to ship spawns; a scout delivers a report and a secondmate records its own fixed posture" >&2
-      exit 1
-    }
-    [ "$YOLO_SET" -eq 0 ] || {
-      echo "error: --yolo applies only to ship spawns; a scout delivers a report and a secondmate records its own fixed posture" >&2
-      exit 1
-    }
-    [ "$BRANCH_PREFIX_SET" -eq 0 ] || {
-      echo "error: --branch-prefix applies only to ship spawns; a scout makes no branch and a secondmate records no ship branch" >&2
-      exit 1
-    }
-    [ "$KIND" != secondmate ] || [ "$BASE_BRANCH_SET" -eq 0 ] || {
-      echo "error: --base-branch applies only to ship and scout spawns; a secondmate charter has no task base" >&2
-      exit 1
-    }
-    [ "$UPSTREAM_CONSENT_SET" -eq 0 ] || {
-      echo "error: --upstream-consent applies only to ship spawns; a scout publishes nothing and a secondmate records no delivery contract" >&2
-      exit 1
-    }
+    fm_dispatch_wait_save_request "$ID" "$PROJ_ABS" "${SPAWN_ARGS[@]}" || return 1
   fi
+  fm_dispatch_wait_record "$ID" permission "$1" "$2"
+}
+# shellcheck source=bin/fm-spawn-argv-lib.sh
+. "$SCRIPT_DIR/fm-spawn-argv-lib.sh"
+# The exact single-task invocation, replayed by the watcher after a deferral.
+DURING_PAUSE=0
+if [ "${1:-}" = --during-pause ]; then DURING_PAUSE=1; shift; fi
+SPAWN_ARGS=("$@")
+fm_spawn_parse_arguments "$@"
+# An explicit bypass of the dispatch matrix is part of the order, so it travels
+# with the arguments a deferral saves.
+if [ "$CATEGORY_OVERRIDE" = 1 ]; then
+  FM_MODEL_CATEGORY_OVERRIDE=1
+elif [ "${FM_MODEL_CATEGORY_OVERRIDE:-0}" = 1 ]; then
+  SPAWN_ARGS+=(--category-override)
 fi
 
 # shellcheck source=bin/fm-spawn-remote-lib.sh
@@ -1021,6 +763,10 @@ SPAWN_CONTROL_LOCK=
 SPAWN_CONTROL_LOCK_HELD=0
 SPAWN_CONTROL_PARENT=0
 SPAWN_META_TMP=
+BRIEF_DRAFT=
+BRIEF_SOURCE_DRAFT=
+BRIEF_OVERLAY=
+BRIEF_READ_SCOPE=
 SPAWN_META_LOCK=
 SPAWN_META_LOCK_HELD=0
 SPAWN_META_PUBLISH_STARTED=0
@@ -1029,6 +775,7 @@ SPAWN_TASK_SET_LOCK=
 SPAWN_TASK_SET_LOCK_HELD=0
 SPAWN_TREEHOUSE_PROJECT_LOCK=
 SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
+SPAWN_TREEHOUSE_REFUSAL=
 SPAWN_SLOT_CLAIMED=0
 SPAWN_SLOT_LEASED=0
 RELAUNCH_REPLACEMENT_PENDING=0
@@ -1040,6 +787,8 @@ CONFIG_INHERIT_LOCK=
 CONFIG_INHERIT_LOCK_HELD=0
 GIT_HOOKS_DIR=
 SPAWN_LAUNCH_SENT=0
+SPAWN_LAUNCH_ATTEMPT=
+SPAWN_WORK_COMMITTED=0
 SPAWN_ENDPOINT_CLOSED=0
 SPAWN_ENDPOINT_CREATED=0
 
@@ -1082,6 +831,33 @@ spawn_herdr_presentation_order_lock_acquire() {
     attempt=$((attempt + 1))
   done
   return 1
+}
+
+spawn_herdr_relaunch_uses_projection() {
+  if [ "$SPAWN_CONTROL_PARENT" = 1 ] && [ -n "${FM_CONTROL_RELAUNCH_PRESENTATION:-}" ]; then
+    # The control transaction committed to this placement before stopping
+    # the old agent. Use the same decision even if configuration just changed.
+    [ "$FM_CONTROL_RELAUNCH_PRESENTATION" != off ]
+  else
+    fm_backend_herdr_relaunch_uses_projection "$HERDR_SES" "$CONFIG" "$STATE" "$ID"
+  fi
+}
+
+spawn_herdr_relaunch_presentation_lock() {
+  local lock_path current
+  if [ "$SPAWN_CONTROL_PARENT" != 1 ] || [ -z "${FM_CONTROL_RELAUNCH_PRESENTATION:-}" ]; then
+    spawn_herdr_presentation_order_lock_acquire "$HERDR_SES"
+    return $?
+  fi
+  lock_path=$(fm_backend_herdr_presentation_session_lock_path "$HERDR_SES") || return 1
+  [ "$lock_path" = "$FM_CONTROL_RELAUNCH_PRESENTATION" ] || return 1
+  fm_current_pid current || return 1
+  # The immediate parent is waiting for this spawn and also owns the task's
+  # control lock. Take over the reservation so normal spawn cleanup releases
+  # it even on failure, at the same point as a directly acquired lock.
+  fm_lock_handoff "$lock_path" "$PPID" "$current" || return 1
+  HERDR_PRESENTATION_ORDER_LOCK=$lock_path
+  HERDR_PRESENTATION_ORDER_LOCK_HELD=1
 }
 
 clear_relaunch_harness_wiring() {
@@ -1136,6 +912,7 @@ if [ "$RELAUNCH" -eq 1 ] && [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart"
   exit 1
 fi
 if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in */*) false ;; *) true ;; esac then
+  [ "$DURING_PAUSE" = 0 ] || { echo 'error: --during-pause requires one exact worker' >&2; exit 2; }
   [ "$INSTALLATION" != 1 ] || { echo 'error: --installation does not support project batches' >&2; exit 2; }
   if [ "$KIND" != secondmate ] && [ -z "$HARNESS_ARG" ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
     echo "error: config/crew-dispatch.json is active - pass an explicit harness resolved from the dispatch rules (the consultation backstop, so the rules are never silently skipped)." >&2
@@ -1184,6 +961,24 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
   exit "$rc"
 fi
 ID=${POS[0]:-}
+# A saved dispatch can outlive the matrix it was selected from. When its
+# category no longer lists the saved profile in the effective matrix of the
+# brief's pilot arm, the automatic dispatcher's
+# selector picks the current one. The saved arguments stay as ordered, so every
+# later replay selects again. When the selector cannot decide, the saved
+# profile reaches the category check below and is refused there.
+if [ "${FM_AUTODISPATCH:-0}" = 1 ] && [ "${FM_SPAWN_DEFERRED_RETRY:-0}" = 1 ] && [ "${FM_MODEL_CATEGORY_OVERRIDE:-0}" != 1 ] &&
+  [ -n "$HARNESS_ARG" ] && [ -f "$CONFIG/crew-dispatch.json" ] && [ -f "$DATA/$ID/brief.md" ] &&
+  ! fm_dispatch_profile_listed <(fm_dispatch_matrix "$CONFIG" "$(fm_brief_dispatch_arm "$DATA/$ID/brief.md")") "$(sed -n 's/^Dispatch category: //p' "$DATA/$ID/brief.md" | head -n 1)" \
+    "$HARNESS_ARG" "$MODEL" "$EFFORT"; then
+  if replay_profile=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+    bash "$SCRIPT_DIR/fm-autodispatch.sh" --profile "$ID" "$EFFORT"); then
+    replay_saved="$HARNESS_ARG ${MODEL:-default} ${EFFORT:-default}"
+    { IFS= read -r HARNESS_ARG; IFS= read -r MODEL; IFS= read -r EFFORT; } <<< "$replay_profile"
+    MODEL_SET=1 EFFORT_SET=1
+    echo "note: re-resolved the saved dispatch of $ID: config/crew-dispatch.json no longer lists $replay_saved; launching with $HARNESS_ARG $MODEL $EFFORT" >&2
+  fi
+fi
 fm_task_id_creation_valid "$ID" || {
   echo "error: invalid task id" >&2
   exit 2
@@ -1203,6 +998,19 @@ if [ -e "$STATE" ] || [ -L "$STATE" ]; then
 elif [ "$RELAUNCH" -eq 1 ]; then
   echo "error: spawn refused: state directory does not exist at $STATE" >&2
   exit 1
+fi
+# shellcheck source=bin/fm-autodispatch-pause-lib.sh
+. "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
+if [ "$DURING_PAUSE" = 1 ]; then
+  fm_general_pause_order_allowed || exit $?
+  order_pause_epoch=$(fm_general_pause_epoch "$STATE")
+  pause_kind=$KIND
+  [ "$RELAUNCH" != 1 ] || pause_kind=$(fm_meta_get "$STATE/$ID.meta" kind)
+  [ "$pause_kind" != secondmate ] || { echo 'error: --during-pause requires a worker' >&2; exit 2; }
+elif [ "$RELAUNCH" = 1 ] || [ "$KIND" = host ]; then
+  pause_kind=$KIND
+  [ "$RELAUNCH" != 1 ] || pause_kind=$(fm_meta_get "$STATE/$ID.meta" kind)
+  [ "$pause_kind" = secondmate ] || fm_general_pause_admit "$STATE" "$ID" || exit $?
 fi
 # Role partition: spawning NEW work is MAIN-owned while attended. A relaunch of
 # an existing task is legitimate branch recovery (fm-control drives it through
@@ -1267,6 +1075,47 @@ spawn_require_relocated_queued_work() {
     exit 1
   fi
 }
+resolve_project_dir_arg() {
+  local path=$1
+  case "$path" in
+  projects/*) printf '%s/%s\n' "$PROJECTS" "${path#projects/}" ;;
+  *) printf '%s\n' "$path" ;;
+  esac
+}
+
+# The watcher owns ordered replay and performs the full admission again.
+# Save only work it can replay, without creating launch resources or replacing
+# an already saved dispatch for the same task.
+spawn_save_task_set_wait() {
+  local project project_arg reason_file="$STATE/$ID.spawn-deferred.reason"
+  case "$KIND" in ship|scout) ;; *) return 1 ;; esac
+  [ "$DURING_PAUSE" = 0 ] && [ -f "$DATA/$ID/brief.md" ] &&
+    fm_backlog_row_probe "$DATA" "$ID" && [ "$FM_BACKLOG_ROW_STATE" = "queued no no" ] || return 1
+  if [ "$INSTALLATION" = 1 ]; then
+    fm_installation_scout_brief_valid "$DATA/$ID" || return 1
+    project="$DATA/$ID/work"
+  else
+    project_arg=${POS[1]:-}
+    [ -n "$project_arg" ] || return 1
+    project=$(CDPATH='' cd -- "$(resolve_project_dir_arg "$project_arg")" && pwd) || return 1
+    case "$project_arg" in
+      /* | projects/*) ;;
+      *) SPAWN_ARGS[PROJECT_ARG_INDEX]=$project ;;
+    esac
+  fi
+  # Take only the per-task lock, without waiting or trying to retake the
+  # home lock. This serializes publication with another launch of this ID.
+  SPAWN_TASK_LOCK="$STATE/.spawn-$ID.lock"
+  fm_lock_try_acquire "$SPAWN_TASK_LOCK" || return 1
+  SPAWN_TASK_LOCK_HELD=1
+  [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ] || return 1
+  fm_dispatch_wait_save_request "$ID" "$project" "${SPAWN_ARGS[@]}" || return 1
+  if [ ! -e "$reason_file" ] && [ ! -L "$reason_file" ]; then
+    (set -C; printf '%s\n' "$FM_DISPATCH_TASK_SET_WAIT" > "$reason_file") ||
+      echo "warning: could not record contention reason for $ID" >&2
+  fi
+}
+
 if [ "$RELAUNCH" -eq 1 ]; then
   SPAWN_CONTROL_LOCK="$STATE/.control-$ID.lock"
   control_owner=$(cat "$SPAWN_CONTROL_LOCK/pid" 2>/dev/null || true)
@@ -1285,7 +1134,15 @@ if [ "$RELAUNCH" -eq 1 ]; then
     exit 1
   fi
 fi
-if [ "$RELAUNCH" -eq 0 ]; then
+quota_resume=0
+if [ "$RELAUNCH" -eq 1 ] && [ "$(fm_meta_get "$STATE/$ID.parked" park_cause)" = codex-weekly-quota ]; then
+  if [ "${FM_CONTROL_QUOTA_RESUME:-0}" != 1 ] || [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ]; then
+    echo "deferred: use fm-control.sh $ID resume to continue from the Codex weekly quota checkpoint" >&2
+    exit 75
+  fi
+  quota_resume=1
+fi
+if [ "$RELAUNCH" -eq 0 ] || [ "$quota_resume" = 1 ]; then
   mkdir -p "$STATE" || {
     echo "error: could not create parent state directory" >&2
     exit 1
@@ -1303,30 +1160,39 @@ if [ "$RELAUNCH" -eq 0 ]; then
   # through cleanup). Taken before this task's own locks, matching the
   # acquisition order documented there, and held through publication.
   #
-  # A relaunch is exempt: it republishes a task that already exists, so it is
-  # already covered by that task's control lock, which the teardown preflight
-  # tests.
+  # An ordinary relaunch keeps its lane. A quota-parked resume needs the
+  # same capacity reservation as a fresh launch.
   #
-  # Refusing rather than waiting is the fail-closed direction: the home may be
-  # moments from removal, so there is nothing worth waiting for.
+  # A home being removed cannot safely accept a launch or a retry.
+  # Only known spawn contention permits a fresh explicit deferral.
   SPAWN_TASK_SET_LOCK=$(fm_task_set_lock_path "$STATE") || {
     echo "error: could not resolve the task-set lock for $STATE" >&2
     exit 1
   }
-  if ! fm_lock_try_acquire "$SPAWN_TASK_SET_LOCK"; then
+  lock_role_deadline=$((SECONDS + 5))
+  while ! fm_lock_try_acquire "$SPAWN_TASK_SET_LOCK"; do
     lock_role=$(fm_lock_role "$SPAWN_TASK_SET_LOCK" 2>/dev/null || true)
-    if [ "${FM_AUTODISPATCH:-0}" = 1 ] && [ -z "$lock_role" ]; then
+    # The owner publishes its role after acquiring the lock. Recheck during
+    # that interval, also covering a holder that released before the read.
+    if [ -z "$lock_role" ] && [ "$SECONDS" -lt "$lock_role_deadline" ]; then
       sleep 0.1
-      lock_role=$(fm_lock_role "$SPAWN_TASK_SET_LOCK" 2>/dev/null || true)
+      continue
     fi
-    if [ "${FM_AUTODISPATCH:-0}" = 1 ] && { [ "$lock_role" = task-spawn ] ||
+    if [ "${FM_AUTODISPATCH:-0}" = 1 ] && { [ "${FM_SPAWN_DEFERRED_RETRY:-0}" = 1 ] || [ "$lock_role" = task-spawn ] ||
       { [ -z "$lock_role" ] && [ -n "${FM_LOCK_HELD_PID:-}" ] && [ ! -e "$SPAWN_TASK_SET_LOCK" ] && [ ! -L "$SPAWN_TASK_SET_LOCK" ]; }; }; then
       printf '%s\n' "$SPAWN_TASK_SET_LOCK" > "$STATE/.autodispatch-lock-$ID" || exit 1
+      if [ "${FM_SPAWN_DEFERRED_RETRY:-0}" = 1 ]; then
+        echo "deferred: another process holds this home's task-set lock" >&2
+      fi
       exit 76
     fi
     case "$lock_role" in
       task-spawn)
-        echo "error: this home's task set is locked by another spawn; refusing to create task $ID rather than racing it" >&2
+        if spawn_save_task_set_wait; then
+          echo "deferred: $FM_DISPATCH_TASK_SET_WAIT; saved the dispatch of $ID for the watcher" >&2
+          exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+        fi
+        echo "error: this home's task set is locked by another spawn; no new dispatch was saved for $ID" >&2
         ;;
       forced-teardown)
         echo "error: this home's task set is locked by a forced teardown; refusing to create task $ID rather than racing it" >&2
@@ -1336,15 +1202,17 @@ if [ "$RELAUNCH" -eq 0 ]; then
         ;;
     esac
     exit 1
-  fi
+  done
   if ! fm_lock_set_role "$SPAWN_TASK_SET_LOCK" task-spawn; then
     fm_lock_release "$SPAWN_TASK_SET_LOCK" || true
     echo "error: could not record task-set lock holder for spawn of $ID" >&2
     exit 1
   fi
   SPAWN_TASK_SET_LOCK_HELD=1
-  spawn_refuse_if_away_spend_cap
-  spawn_require_relocated_queued_work
+  if [ "$RELAUNCH" -eq 0 ]; then
+    spawn_refuse_if_away_spend_cap
+    spawn_require_relocated_queued_work
+  fi
 fi
 if [ "$KIND" = secondmate ]; then
   if spawn_remote_secondmate "$ID"; then
@@ -1377,6 +1245,14 @@ if ! fm_lock_try_acquire "$SPAWN_TASK_LOCK"; then
   exit 1
 fi
 SPAWN_TASK_LOCK_HELD=1
+# An automatic allocation waiter may already have derived a new invocation
+# when an explicit launch saves its order. Leave that order to the replay,
+# which rechecks the exact arguments under these same locks.
+if [ "$RELAUNCH" -eq 0 ] && [ "${FM_AUTODISPATCH:-0}" = 1 ] && [ "${FM_SPAWN_DEFERRED_RETRY:-0}" != 1 ] &&
+  fm_dispatch_wait_has_request "$STATE/$ID.spawn-deferred"; then
+  echo "deferred: the saved dispatch of $ID is waiting for the watcher" >&2
+  exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+fi
 PROJ=
 ARG3=
 FIRSTMATE_HOME=
@@ -1391,6 +1267,7 @@ RELAUNCH_PRIOR_HARNESS=
 # 1 when the recorded endpoint is authoritatively gone and this relaunch must
 # create a fresh one for the task rather than adopt its recorded address.
 RELAUNCH_REBIND=0
+RESUME_SCOPE_GEN=
 if [ "$RELAUNCH" -eq 1 ]; then
   [ "${#POS[@]}" -eq 1 ] || {
     echo "error: --relaunch takes the task id only; its project or home comes from the task's own record" >&2
@@ -1412,6 +1289,15 @@ if [ "$RELAUNCH" -eq 1 ]; then
     echo "error: --relaunch refused after locking: $FM_BACKLOG_TRANSITION_ERROR" >&2
     exit 1
   }
+  if [ "$SPAWN_CONTROL_PARENT" = 1 ] && [ "${FM_CONTROL_RELAUNCH_VERB:-}" = resume ] &&
+     fm_task_parking_confirmed "$STATE/$ID.parked"; then
+    fm_meta_get "$RELAUNCH_META" spawn_gen prior_spawn_gen
+    if [ -n "$prior_spawn_gen" ] && [ "$(fm_meta_get "$STATE/$ID.parked" spawn_gen)" = "$prior_spawn_gen" ]; then
+      # Carry scope authority only across a resume of the recorded launch.
+      fm_meta_get "$RELAUNCH_META" scope_authority_gen RESUME_SCOPE_GEN
+      RESUME_SCOPE_GEN=${RESUME_SCOPE_GEN:-$prior_spawn_gen}
+    fi
+  fi
   fm_backend_validate_task_endpoint "$RELAUNCH_META" "$ID" || exit 1
   BACKEND=$FM_BACKEND_VALIDATED_BACKEND
   RELAUNCH_TARGET=$FM_BACKEND_VALIDATED_TARGET
@@ -1538,7 +1424,9 @@ if [ "$RELAUNCH" -eq 1 ]; then
     echo "error: task $ID has no recorded harness; pass --harness to relaunch it" >&2
     exit 1
   }
-elif [ "$KIND" = host ] || [ "$INSTALLATION" = 1 ]; then
+elif [ "$INSTALLATION" = 1 ]; then
+  ARG3=$HARNESS_ARG
+elif [ "$KIND" = host ]; then
   [ "${#POS[@]}" -eq 1 ] || { echo 'error: --host takes no project; use --harness' >&2; exit 2; }
   [ "$BASE_BRANCH_SET" -eq 0 ] || { echo 'error: --host has no base branch' >&2; exit 2; }
   ARG3=$HARNESS_ARG
@@ -1655,29 +1543,46 @@ if [ "$RELAUNCH" -eq 1 ] && [ "$HARNESS" = "$RELAUNCH_PRIOR_HARNESS" ]; then
   [ "$MODEL_SET" -eq 1 ] || MODEL=$(fm_meta_get "$RELAUNCH_META" model)
   [ "$EFFORT_SET" -eq 1 ] || EFFORT=$(fm_meta_get "$RELAUNCH_META" effort)
 fi
+DISPATCH_ARM='' DISPATCH_MATRIX=''
+[ "$KIND" = secondmate ] || DISPATCH_ARM=$(fm_brief_dispatch_arm "$DATA/$ID/brief.md")
 if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -r "$DATA/$ID/brief.md" ] && [ "${FM_MODEL_CATEGORY_OVERRIDE:-0}" != 1 ]; then
   brief_harness=$(sed -n 's/^Dispatch harness: //p' "$DATA/$ID/brief.md" 2>/dev/null || true)
   [ -z "$brief_harness" ] || [ "$brief_harness" = "$HARNESS" ] || { echo 'error: pass the harness selected in the brief' >&2; exit 1; }
   if [ -f "$CONFIG/crew-dispatch.json" ]; then
     brief_category=$(sed -n 's/^Dispatch category: //p' "$DATA/$ID/brief.md" 2>/dev/null || true)
+    # The brief's pilot arm selects the effective matrix (bin/fm-pilot.py).
+    DISPATCH_MATRIX=$(fm_dispatch_matrix "$CONFIG" "$DISPATCH_ARM") || {
+      echo 'error: invalid dispatch matrix for this brief; fix config/crew-dispatch.json or skip with FM_MODEL_CATEGORY_OVERRIDE=1' >&2; exit 1
+    }
     if [ -z "$MODEL" ]; then
-      MODEL=$(jq -r --arg c "$brief_category" --arg h "$HARNESS" '
+      MODEL=$(printf '%s\n' "$DISPATCH_MATRIX" | jq -r --arg c "$brief_category" --arg h "$HARNESS" '
         (if $c == "default" and has("default") then [.default] else [.rules[]? | select(.category == $c) | .use] end)
         | map(if type == "array" then .[] else . end) | map(select(.harness == $h))
-        | if length == 1 then (.[0].model // "") else "" end' "$CONFIG/crew-dispatch.json" 2>/dev/null) || MODEL=
+        | if length == 1 then (.[0].model // "") else "" end' 2>/dev/null) || MODEL=
     fi
   fi
   [ -n "$MODEL" ] || MODEL=$(sed -n 's/^Dispatch model: //p' "$DATA/$ID/brief.md" 2>/dev/null || true)
-  if [ -z "$EFFORT" ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
-    EFFORT=$(jq -r --arg c "$brief_category" --arg h "$HARNESS" --arg m "$MODEL" '
+  if [ -z "$EFFORT" ] && [ -n "$DISPATCH_MATRIX" ]; then
+    EFFORT=$(printf '%s\n' "$DISPATCH_MATRIX" | jq -r --arg c "$brief_category" --arg h "$HARNESS" --arg m "$MODEL" '
       (if $c == "default" and has("default") then [.default] else [.rules[]? | select(.category == $c) | .use] end)
       | map(if type == "array" then .[] else . end)
       | map(select(.harness == $h and ((.model // "") == "" or .model == $m)))
-      | if length == 1 then (.[0].effort // "") else "" end' "$CONFIG/crew-dispatch.json" 2>/dev/null) || EFFORT=
+      | if length == 1 then (.[0].effort // "") else "" end' 2>/dev/null) || EFFORT=
   fi
   [ -n "$EFFORT" ] || EFFORT=$(sed -n 's/^Dispatch effort: //p' "$DATA/$ID/brief.md" 2>/dev/null || true)
 fi
-# No verified adapter supports ultra.
+codex_launch_flags() {
+  local values value
+  values=$(python3 -I "$SCRIPT_DIR/fm-codex-launch-config.py" "$1" "$2" "$MODEL") || return 1
+  while IFS= read -r value; do
+    printf -- '-c %s ' "$(shell_quote "$value")"
+  done <<< "$values"
+}
+
+CODEX_CONTEXT_FLAGS=
+if [ "$KIND" != secondmate ] && [ "$HARNESS" = codex ] && [ "$RAW_LAUNCH" = 0 ]; then
+  CODEX_CONTEXT_FLAGS=$(codex_launch_flags "$CONFIG" "$FM_ROOT") || exit 1
+fi
 # Validate the fully resolved profile before worktree or endpoint provisioning.
 if [ "$EFFORT" = ultra ]; then
   "$SCRIPT_DIR/fm-harness.sh" validate-native-effort "$HARNESS" "$MODEL" "$EFFORT" || exit 1
@@ -1799,14 +1704,6 @@ resolved_existing_dir() {
     return 1
   }
   cd "$path" && pwd -P
-}
-
-resolve_project_dir_arg() {
-  local path=$1
-  case "$path" in
-  projects/*) printf '%s/%s\n' "$PROJECTS" "${path#projects/}" ;;
-  *) printf '%s\n' "$path" ;;
-  esac
 }
 
 path_is_ancestor_of() {
@@ -1948,6 +1845,7 @@ if [ "$KIND" = secondmate ]; then
     :
   elif sm_primary_head=$(primary_head_commit "$FM_ROOT"); then
     sm_ff_out=$(ff_target "$PROJ_ABS" "secondmate $ID" "$sm_primary_head" yes yes "$ID" "$STATE" 2>&1 || true)
+    printf '%s\n' "$sm_ff_out" | sed -n '/^FACTORY_DEFAULTS:/p' >&2
     case "$sm_ff_out" in
     *': skipped:'*)
       sm_ff_line=$(first_line "$sm_ff_out")
@@ -1979,13 +1877,15 @@ if [ "$KIND" = secondmate ]; then
       propagate_secondmate_inheritance "$FM_HOME" "$PROJ_ABS" "$CONFIG" "$DATA" ||
       echo "warning: secondmate $ID inheritance failed for $PROJ_ABS" >&2
   fi
+  if [ "$HARNESS" = codex ] && [ "$RAW_LAUNCH" = 0 ]; then
+    CODEX_CONTEXT_FLAGS=$(codex_launch_flags "$PROJ_ABS/config" "$PROJ_ABS") || exit 1
+  fi
   if [ -f "$PROJ_ABS/data/charter.md" ]; then
     BRIEF="$PROJ_ABS/data/charter.md"
   else
     BRIEF="$DATA/$ID/brief.md"
   fi
 elif [ "$INSTALLATION" = 1 ]; then
-  [ "${#HOST_PATHS[@]}" -eq 0 ] || { echo 'error: installation audits do not take host paths' >&2; exit 2; }
   WT="$DATA/$ID/work"
   PROJ_ABS=$WT
   BRIEF="$DATA/$ID/brief.md"
@@ -2020,15 +1920,18 @@ fi
 # Category declarations are optional until the existing dispatch matrix opts in.
 # Validate fresh dispatches only; relaunches already have a resolved profile.
 if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -f "$CONFIG/crew-dispatch.json" ] && [ "${FM_MODEL_CATEGORY_OVERRIDE:-0}" != 1 ]; then
-  category_enabled=$(jq -r 'if ((.rules // []) | type) != "array" then error("invalid rules") else any((.rules // [])[]; has("category")) end' "$CONFIG/crew-dispatch.json" 2>/dev/null) || {
+  [ -n "$DISPATCH_MATRIX" ] || DISPATCH_MATRIX=$(fm_dispatch_matrix "$CONFIG" "$DISPATCH_ARM") || {
+    echo 'error: invalid dispatch matrix for this brief; fix config/crew-dispatch.json or skip with FM_MODEL_CATEGORY_OVERRIDE=1' >&2; exit 1
+  }
+  category_enabled=$(printf '%s\n' "$DISPATCH_MATRIX" | jq -r 'if ((.rules // []) | type) != "array" then error("invalid rules") else any((.rules // [])[]; has("category")) end' 2>/dev/null) || {
     echo 'error: invalid dispatch categories; fix config/crew-dispatch.json or skip with FM_MODEL_CATEGORY_OVERRIDE=1' >&2; exit 1;
   }
   if [ "$category_enabled" = true ]; then
     category=$(sed -n 's/^Dispatch category: //p' "$BRIEF" 2>/dev/null)
     rationale=$(sed -n 's/^Dispatch rationale: //p' "$BRIEF" 2>/dev/null)
-    if jq -e 'has("diagnosis_scope")' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+    if printf '%s\n' "$DISPATCH_MATRIX" | jq -e 'has("diagnosis_scope")' >/dev/null 2>&1; then
       diagnosis_scope=$(sed -n 's/^Dispatch diagnosis scope: //p' "$BRIEF" 2>/dev/null)
-      if ! jq -e --arg scope "$diagnosis_scope" --arg category "$category" '
+      if ! printf '%s\n' "$DISPATCH_MATRIX" | jq -e --arg scope "$diagnosis_scope" --arg category "$category" '
         . as $config |
         ([.rules[]?.category] + (if has("default") then ["default"] else [] end)) as $categories |
         ($config.diagnosis_scope | type == "object") and
@@ -2036,25 +1939,36 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -f "$CONFIG/crew-disp
           $config.diagnosis_scope[$s] as $c | ($c | type == "string") and ($categories | index($c) != null))) and
         ($scope == "not-diagnostic" or
           ((["bounded", "long", "ambiguous"] | index($scope)) != null and $config.diagnosis_scope[$scope] == $category))
-      ' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+      ' >/dev/null 2>&1; then
         echo 'error: invalid diagnosis_scope mapping or scope/category mismatch; record bounded, long, ambiguous, or not-diagnostic; skip with FM_MODEL_CATEGORY_OVERRIDE=1' >&2; exit 1
       fi
     fi
-    if ! jq -e --arg category "$category" --arg harness "$HARNESS" --arg model "$MODEL" --arg effort "$EFFORT" --arg rationale "$rationale" '
+    if ! printf '%s\n' "$DISPATCH_MATRIX" | jq -e --arg category "$category" --arg harness "$HARNESS" --arg model "$MODEL" --arg effort "$EFFORT" --arg rationale "$rationale" '
       (if $category == "default" and has("default") then [{use: .default}] else [.rules[] | select(.category == $category)] end) as $rules |
       ($category | test("^[a-z0-9-]+$")) and ($rules | length == 1) and
       (($rules[0].reason_required // false) != true or ($rationale | test("[^[:space:]]"))) and
       (($rules[0].use | if type == "array" then . else [.] end) |
         any(.[]; .harness == $harness and ((.model // "") == "" or .model == $model) and
           ((.effort // "") == "" or .effort == $effort)))
-    ' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+    ' >/dev/null 2>&1; then
+      fm_spawn_permission_wait dispatch-profile 'The configured dispatch profile refused the request.' || exit 1
       echo 'error: dispatch category, rationale or profile mismatch; correct the brief/profile or skip with FM_MODEL_CATEGORY_OVERRIDE=1' >&2
       exit 1
     fi
-    if ! jq -e 'has("diagnosis_scope")' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+    # A pilot unit launches in the arm the ledger assigned it, and a scoped
+    # unit only with its failing tests, files and done criterion.
+    if [ -n "$DISPATCH_ARM" ] && [ "$(FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA python3 -I "$SCRIPT_DIR/fm-pilot.py" arm-of "$ID" 2>/dev/null)" != "$DISPATCH_ARM" ]; then
+      echo "error: the brief's Dispatch arm '$DISPATCH_ARM' is not the arm the pilot ledger assigned to $ID; scaffold it with bin/fm-brief.sh --arm" >&2
+      exit 1
+    fi
+    if [ "$category" = scoped ] && ! FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA python3 -I "$SCRIPT_DIR/fm-pilot.py" check-unit "$BRIEF"; then
+      echo 'error: a scoped unit needs its plan'"'"'s failing tests, files and done criterion in the brief' >&2
+      exit 1
+    fi
+    if ! printf '%s\n' "$DISPATCH_MATRIX" | jq -e 'has("diagnosis_scope")' >/dev/null 2>&1; then
       echo 'warning: dispatch matrix has no diagnosis_scope mapping; diagnostic categories are not validated' >&2
     fi
-  elif jq -e 'has("diagnosis_scope")' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+  elif printf '%s\n' "$DISPATCH_MATRIX" | jq -e 'has("diagnosis_scope")' >/dev/null 2>&1; then
     echo 'error: diagnosis_scope requires categorized rules; skip with FM_MODEL_CATEGORY_OVERRIDE=1' >&2; exit 1
   else
     echo 'warning: dispatch matrix has no diagnosis_scope mapping; diagnostic categories are not validated' >&2
@@ -2070,32 +1984,122 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ -f "$BRIEF" ] && [ "$
   }
 fi
 unset FM_MODEL_CATEGORY_OVERRIDE
+if [ "$DURING_PAUSE" = 1 ]; then
+  FM_ORDER_PAUSE_EPOCH="$order_pause_epoch" FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+    "$SCRIPT_DIR/fm-pause-general.sh" allow-task "$ID" || exit $?
+fi
 # Line 1 is the project; the NUL-separated rest is this invocation's arguments.
 # The cause and the ledger wait carry the same one-line reason.
-spawn_defer_marker() {  # <reason> <project-limit|null>
+spawn_defer_marker() {  # <reason> <project-limit|null> [cause] [fact]
+  if [ "$spawn_replaying" -eq 1 ]; then
+    # This reservation already verified the saved invocation. Keep its bytes
+    # and only refresh the admission owner's diagnosis.
+    if [ "$(cat "$STATE/$ID.spawn-deferred.reason" 2>/dev/null)" != "$1" ]; then
+      printf '%s\n' "$1" > "$STATE/$ID.spawn-deferred.reason" ||
+        printf 'warning: could not refresh the saved deferral cause for %s\n' "$ID" >&2
+    fi
+    fm_dispatch_wait_record "$ID" "${3:-capacity}" "${4:-capacity}" "$1" || return $?
+    printf 'deferred: %s\n' "$1" >&2
+    return 0
+  fi
   { printf '%s\n' "$PROJ_ABS"; printf '%s\0' "${SPAWN_ARGS[@]}"; } > "$STATE/$ID.spawn-deferred" || return 1
   printf '%s\n' "$1" > "$STATE/$ID.spawn-deferred.reason" || return 1
+  fm_dispatch_wait_record "$ID" "${3:-capacity}" "${4:-capacity}" "$1" || return 1
   [ ! -e "$CONFIG/fleet-ledger" ] || jq -cn --arg reason "$1" --argjson limit "$2" \
     '{source:"spawn-deferred",project_limit:$limit,reason:$reason}' | FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG \
     "$SCRIPT_DIR/fm-fleet-ledger.sh" entity task.dispatch_wait "$ID" >/dev/null 2>&1 || true
 }
+spawn_replaying=0
+if [ "${FM_AUTODISPATCH:-0}" = 1 ] && [ "${FM_SPAWN_DEFERRED_RETRY:-0}" = 1 ]; then
+  # A cancelled or replaced invocation no longer gives this retry ownership.
+  if [ ! -f "$STATE/$ID.spawn-deferred" ] || [ -L "$STATE/$ID.spawn-deferred" ] ||
+     ! { printf '%s\n' "$PROJ_ABS"; printf '%s\0' "${SPAWN_ARGS[@]}"; } | cmp -s "$STATE/$ID.spawn-deferred" - ||
+     fm_autodispatch_paused "$STATE"; then
+    echo "deferred: the saved dispatch of $ID changed or is paused" >&2
+    exit 75
+  fi
+  spawn_replaying=1
+fi
 # Read live home capacity for each fresh worker, never the watcher's cached
-# document. Configured admission owns the task-set lock until launch submission.
+# document. Paced admission owns the task-set lock until launch submission.
 pace_lane_launch=0
+if [ "$quota_resume" = 1 ]; then
+  fm_codex_weekly_is "$STATE" available || {
+    echo "deferred: task $ID waits for a fresh Codex weekly balance above the floor" >&2
+    exit 75
+  }
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" FM_PROJECTS_OVERRIDE="$PROJECTS" \
+    FM_GOVERNOR_OWNER="$ID" bash "$SCRIPT_DIR/fm-capacity.sh" --admit --task-brief "$BRIEF" >/dev/null || exit $?
+fi
 if [ "$RELAUNCH" -eq 0 ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
   spawn_capacity_rc=0
+  spawn_capacity_command=(bash "$SCRIPT_DIR/fm-capacity.sh" --admit --task-brief "$BRIEF")
+  if [ "$spawn_replaying" -eq 1 ]; then
+    spawn_capacity_command=(fm_run_timed 90 "${spawn_capacity_command[@]}")
+  fi
   spawn_capacity_err=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-    FM_PROJECTS_OVERRIDE="$PROJECTS" bash "$SCRIPT_DIR/fm-capacity.sh" --admit --task-brief "$BRIEF" 2>&1 >/dev/null) || spawn_capacity_rc=$?
+    FM_PROJECTS_OVERRIDE="$PROJECTS" FM_GOVERNOR_OWNER="$ID" "${spawn_capacity_command[@]}" 2>&1 >/dev/null) || spawn_capacity_rc=$?
   [ -z "$spawn_capacity_err" ] || printf '%s\n' "$spawn_capacity_err" >&2
   if [ "$spawn_capacity_rc" -ne 0 ]; then
     if [ "$spawn_capacity_rc" -eq 75 ]; then
       spawn_defer_marker "$(printf '%s\n' "$spawn_capacity_err" | sed -n 's/^deferred: .* does not admit another lane: //p' | head -n 1)" null || exit 1
-      echo "deferred: task $ID was not launched and its backlog item stays queued; the watcher will wake dispatch when capacity is available; to skip this opt-in check, temporarily move $CONFIG/lane-capacity aside" >&2
+      if fm_general_pause_applies "$STATE" "$ID"; then
+        echo "deferred: general pause covers $ID. For an order to work during this pause, dispatch this task with --during-pause." >&2
+      fi
+      echo "deferred: task $ID was not launched and its backlog item stays queued; the watcher will wake dispatch when capacity is available" >&2
+    elif [ "$spawn_replaying" -eq 1 ]; then
+      spawn_defer_marker "capacity check unavailable (exit $spawn_capacity_rc)" null internal capacity-reader || exit 1
+      exit 75
     fi
     exit "$spawn_capacity_rc"
   fi
   [ ! -f "$CONFIG/lane-capacity" ] || pace_lane_launch=1
+  if [ "$HARNESS" = codex ] && [ "$RAW_LAUNCH" -eq 0 ] && command -v quota-axi >/dev/null 2>&1; then
+    if spawn_quota=$(fm_run_timed 5 quota-axi --json --provider codex --no-credential-refresh \
+      --max-age "${FM_DISPATCH_QUOTA_RECHECK_SECONDS}s" 2>/dev/null </dev/null) &&
+      fm_quota_codex_weekly_low <<< "$spawn_quota" &&
+      ! { fm_codex_weekly_read "$STATE" && [ "$FM_CODEX_WEEKLY_LAST" = low ] && fm_quota_floor_ordered "$STATE"; }; then
+      quota_reason="Codex weekly quota is at or below ${FM_QUOTA_WEEKLY_FLOOR:-6}% remaining"
+      spawn_defer_marker "$quota_reason" null capacity codex-weekly-quota || exit 1
+      printf 'deferred: %s; task %s stays queued with its selected profile\n' "$quota_reason" "$ID" >&2
+      exit 75
+    fi
+  fi
+  # Pilot units pass the per-provider pace governor (bin/fm-pilot.py pace):
+  # over pace it lowers the effort first, then defers self-repair before plan
+  # points; it gates only this fresh launch, never a running unit.
+  if [ -n "$DISPATCH_ARM" ]; then
+    pilot_work=$(sed -n 's/^Dispatch work: *//p' "$BRIEF" 2>/dev/null | head -n 1)
+    pilot_provider=$(fm_quota_provider_for_harness "$HARNESS" 2>/dev/null || printf '%s' "$HARNESS")
+    pilot_rc=0
+    pilot_pace=$(FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA python3 -I "$SCRIPT_DIR/fm-pilot.py" pace --provider "$pilot_provider" --arm "$DISPATCH_ARM" \
+      --work "${pilot_work:-plan}" --effort "$EFFORT" 2>&1) || pilot_rc=$?
+    pilot_verdict=$(printf '%s\n' "$pilot_pace" | sed -n 's/^verdict: //p' | head -n 1)
+    if [ "$pilot_rc" -eq 75 ]; then
+      pilot_reason="pace governor: $(printf '%s\n' "$pilot_pace" | sed -n 's/^reason: //p' | head -n 1) ($pilot_provider, $DISPATCH_ARM arm)"
+      spawn_defer_marker "$pilot_reason" null capacity pace-governor || exit 1
+      printf 'deferred: %s; task %s stays queued with its selected profile\n' "$pilot_reason" "$ID" >&2
+      exit 75
+    elif [ "$pilot_rc" -ne 0 ]; then
+      printf 'warning: pace governor unavailable (%s); launching as selected\n' "$(printf '%s' "$pilot_pace" | tail -n 1)" >&2
+    elif [ "$pilot_verdict" = lower-effort ]; then
+      pilot_effort=$(printf '%s\n' "$pilot_pace" | sed -n 's/^effort: //p' | head -n 1)
+      printf 'pace governor: %s over pace; effort %s -> %s\n' "$pilot_provider" "$EFFORT" "$pilot_effort" >&2
+      EFFORT=$pilot_effort
+    fi
+  fi
 fi
+
+spawn_project_capacity_unavailable() {  # <ordinary refusal>
+  if [ "$spawn_replaying" -eq 1 ]; then
+    spawn_defer_marker 'project capacity unavailable: cannot count workers under reservation' "$SPAWN_PROJECT_CAPACITY" internal capacity-reader || exit 1
+    printf 'deferred: project capacity cannot be verified (%s); the saved dispatch stays queued\n' "$FM_PROJECT_CAPACITY_ERROR" >&2
+    exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+  fi
+  printf 'error: %s (%s)\n' "$1" "$FM_PROJECT_CAPACITY_ERROR" >&2
+  exit 1
+}
+
 # Project capacity admission (bin/fm-project-capacity-lib.sh owns the
 # declaration, what holds a place, and why this is race-safe). A fresh worker
 # for a project whose declared capacity is already held is deferred here, before
@@ -2122,6 +2126,9 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$KIND" != host ] && 
   if ! fm_lock_try_acquire "$SPAWN_TREEHOUSE_PROJECT_LOCK"; then
     if [ "${FM_AUTODISPATCH:-0}" = 1 ] && { [ -d "$SPAWN_TREEHOUSE_PROJECT_LOCK" ] || [ -n "${FM_LOCK_HELD_PID:-}" ]; }; then
       printf '%s\n' "$SPAWN_TREEHOUSE_PROJECT_LOCK" > "$STATE/.autodispatch-lock-$ID" || exit 1
+      if [ "${FM_SPAWN_DEFERRED_RETRY:-0}" = 1 ]; then
+        echo "deferred: another Treehouse slot allocation or return is in progress for $ID" >&2
+      fi
       exit 76
     fi
     echo "error: another Treehouse slot allocation or return is in progress for $PROJ_ABS; refusing to race it" >&2
@@ -2129,112 +2136,124 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$KIND" != host ] && 
   fi
   SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=1
 fi
-# A process-owned Treehouse checkout becomes available as soon as its worker
-# exits. Reserve recorded copies before another acquisition, including tasks
-# parked by an older installation. The project lock also protects the owner
-# claims and serializes this reconciliation with allocation and return.
-spawn_reserve_slot() { # <worktree> <task-id> [fresh]
-  local worktree=$1 owner=$2 fresh=${3:-0} listing slot lease holder result
-  if ! treehouse lease --help 2>&1 | grep -q -- '--lease-holder' ||
-     ! treehouse status --help 2>&1 | grep -q -- '--json'; then
-    echo 'error: Treehouse must support lease and status --json to protect task copies; update Treehouse before spawning' >&2
-    return 1
+# shellcheck source=bin/fm-treehouse-reservations-lib.sh
+. "$SCRIPT_DIR/fm-treehouse-reservations-lib.sh"
+if [ -n "$SPAWN_PROJECT_CAPACITY" ]; then
+  if ! fm_project_capacity_occupants "$SPAWN_TREEHOUSE_PROJECT_LOCK" "$PROJ_ABS" "$STATE" "$ID"; then
+    spawn_project_capacity_unavailable "spawn refused: project $(basename "$PROJ_ABS") declares a capacity of $SPAWN_PROJECT_CAPACITY, but this machine's task records cannot all be read to count it"
   fi
-  listing=$(cd "$PROJ_ABS" && treehouse status --json) || return 1
-  slot=$(printf '%s' "$listing" | jq -er --arg path "$worktree" \
-    '[.[] | select(.path == $path)] | if length == 1 then .[0].name else error("slot not found") end') || return 1
-  lease=$(printf '%s' "$listing" | jq -er --arg path "$worktree" \
-    '.[] | select(.path == $path) | .lease_id // ""') || lease=
-  holder=$(printf '%s' "$listing" | jq -er --arg path "$worktree" \
-    '.[] | select(.path == $path) | .lease_holder // ""') || holder=
-  if [ -n "$lease" ]; then
-    [ "$holder" = "firstmate:$owner" ] || {
-      echo "error: Treehouse slot $worktree is already reserved by another holder; refusing to change it" >&2
-      return 1
-    }
-    return 0
-  fi
-  result=$(cd "$PROJ_ABS" && treehouse lease "$slot" --lease-holder "firstmate:$owner") || return 1
-  [ "$fresh" != 1 ] || SPAWN_SLOT_LEASED=1
-  [ "$result" = "$worktree" ] || {
-    echo "error: Treehouse reserved an unexpected slot for $owner; refusing to continue" >&2
-    return 1
-  }
-}
-
-spawn_reserve_existing_slots() {
-  local state meta id worktree other_state other field other_worktree owner_home
-  fm_local_firstmate_state_dirs "$STATE" || {
-    echo "error: cannot inspect existing task copies: $FM_LOCAL_FIRSTMATE_ERROR" >&2
-    return 1
-  }
-  for state in "${FM_LOCAL_FIRSTMATE_STATES[@]}"; do
-    if [ -e "$state" ] && { [ ! -d "$state" ] || [ ! -r "$state" ] || [ ! -x "$state" ]; }; then
-      echo "error: cannot read task records in $state" >&2
-      return 1
-    fi
-    for meta in "$state"/*.meta; do
-      [ -e "$meta" ] || [ -L "$meta" ] || continue
-      [ -f "$meta" ] && [ ! -L "$meta" ] && [ -r "$meta" ] || {
-        echo "error: cannot safely read task record $meta" >&2
-        return 1
-      }
-      case "$(fm_meta_get "$meta" kind)" in secondmate|host) continue ;; esac
-      id=${meta##*/}; id=${id%.meta}
-      worktree=$(fm_meta_get "$meta" worktree)
-      if [ -z "$worktree" ] || ! fm_treehouse_pool_slot "$PROJ_ABS" "$worktree"; then
-        continue
-      fi
-      worktree=$(CDPATH='' cd -- "$worktree" && pwd -P) || return 1
-      owner_home=${state%/state}
-      [ "$state" != "$STATE" ] && [ ! "$state" -ef "$STATE" ] || owner_home=$FM_HOME
-      fm_treehouse_slot_owner_state "$worktree" "$id" "$owner_home"
-      case "$FM_TREEHOUSE_SLOT_OWNER" in
-        other) continue ;; # A newer owner already holds this stale record's copy.
-        unsafe) echo "error: cannot prove the owner and home of $worktree" >&2; return 1 ;;
-        absent)
-          for other_state in "${FM_LOCAL_FIRSTMATE_STATES[@]}"; do
-            for other in "$other_state"/*.meta; do
-              [ -e "$other" ] || [ -L "$other" ] || continue
-              [ -f "$other" ] && [ ! -L "$other" ] && [ -r "$other" ] || return 1
-              [ "$other" != "$meta" ] || continue
-              for field in worktree home; do
-                other_worktree=$(fm_meta_get "$other" "$field")
-                [ -d "$other_worktree" ] || continue
-                other_worktree=$(CDPATH='' cd -- "$other_worktree" && pwd -P) || return 1
-                [ "$other_worktree" != "$worktree" ] || {
-                  echo "error: multiple tasks name unclaimed Treehouse slot $worktree; reconcile its owner before spawning" >&2
-                  return 1
-                }
-              done
-            done
-          done ;;
-      esac
-      spawn_reserve_slot "$worktree" "$id" || return 1
-    done
-  done
-}
+fi
+# A failed inventory can defer a verified replay without touching leases.
+# With a readable inventory, protect recorded copies even if every place is held.
 if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
-  spawn_reserve_existing_slots || {
+  fm_treehouse_reserve_existing_slots "$PROJ_ABS" "$STATE" || {
     echo "error: cannot reserve existing task copies for $PROJ_ABS; refusing to allocate another" >&2
     exit 1
   }
 fi
-if [ -n "$SPAWN_PROJECT_CAPACITY" ]; then
-  if ! fm_project_capacity_occupants "$SPAWN_TREEHOUSE_PROJECT_LOCK" "$PROJ_ABS" "$STATE" "$ID"; then
-    echo "error: spawn refused: project $(basename "$PROJ_ABS") declares a capacity of $SPAWN_PROJECT_CAPACITY, but this machine's task records cannot all be read to count it ($FM_PROJECT_CAPACITY_ERROR)" >&2
-    exit 1
-  fi
-  if [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -ge "$SPAWN_PROJECT_CAPACITY" ]; then
-    spawn_defer_marker "project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place" "$SPAWN_PROJECT_CAPACITY" || exit 1
-    echo "deferred: project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine ($FM_PROJECT_CAPACITY_FILE) and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place ($FM_PROJECT_CAPACITY_OCCUPANT_IDS); task $ID was not launched and its backlog item stays queued - the watcher will wake dispatch when capacity is available" >&2
-    exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
-  fi
+if [ -n "$SPAWN_PROJECT_CAPACITY" ] && [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -ge "$SPAWN_PROJECT_CAPACITY" ]; then
+  spawn_defer_marker "project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place" "$SPAWN_PROJECT_CAPACITY" || exit 1
+  echo "deferred: project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine ($FM_PROJECT_CAPACITY_FILE) and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place ($FM_PROJECT_CAPACITY_OCCUPANT_IDS); task $ID was not launched and its backlog item stays queued - the watcher will wake dispatch when capacity is available" >&2
+  exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
 fi
 [ -f "$BRIEF" ] || {
   echo "error: task $ID has no brief at inaccessible data path $BRIEF" >&2
   exit 1
 }
+# Backlog preflight (bin/fm-backlog-transition-lib.sh). This spawn is about to
+# become the sole owner of the row's In-flight transition, so prove the row is
+# transitionable BEFORE any endpoint, worktree, or record exists: a refusal here
+# costs nothing to unwind, while the same refusal after publication would strand
+# a live pane. The authoritative mutation still runs under the meta lock below.
+SAVED_BRANCH=
+SAVED_HEAD=
+saved_record="$DATA/$ID/preserved-branch.json"
+backlog_detail=
+SOURCE_BRIEF=$BRIEF
+# shellcheck disable=SC2016 # The launch template uses a literal substitution.
+inline_brief_template='"$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ "$INSTALLATION" != 1 ] &&
+   [ ! -e "$saved_record" ] && [ ! -L "$saved_record" ]; then
+  backlog_detail=--full
+fi
+FM_BACKLOG_CAPTURE_REVIEW=1 FM_BACKLOG_WAIT_ON_WORK_BUSY="$RELAUNCH" \
+  fm_backlog_dispatch_preflight "$CONFIG" "$DATA" "$STATE" "$KIND" "$ID" "$RELAUNCH" ${backlog_detail:+"$backlog_detail"} || {
+  backlog_preflight_rc=$?
+  [ "$backlog_preflight_rc" -ne 78 ] || exit 78
+  if [ "$spawn_replaying" -eq 1 ] || [ "${FM_AUTODISPATCH:-0}" = 1 ]; then
+    case "$FM_BACKLOG_DISPATCH_WAIT" in
+      dependency) dispatch_reason="Open dependency: $FM_BACKLOG_DISPATCH_FACT." ;;
+      permission) dispatch_reason="Dispatch is held by $FM_BACKLOG_DISPATCH_FACT." ;;
+      *) dispatch_reason='dispatch eligibility unavailable' ;;
+    esac
+    spawn_defer_marker "$dispatch_reason" null "$FM_BACKLOG_DISPATCH_WAIT" "$FM_BACKLOG_DISPATCH_FACT" || exit 1
+  fi
+  [ "$spawn_replaying" -ne 1 ] || exit 75
+  exit 1
+}
+if [ -n "$FM_BACKLOG_DISPATCH_DOCUMENTS" ]; then
+  case "$LAUNCH" in
+    *__BRIEFDOORBELL__*|*"$inline_brief_template"*) ;;
+    *) echo "error: reviewed dispatch for $ID requires a launch command that carries the pinned brief reference" >&2; exit 1 ;;
+  esac
+  BRIEF_SOURCE_DRAFT=$(mktemp "$DATA/$ID/.reviewed-source.XXXXXX") || exit 1
+  jq -ej '.brief | strings' <<< "$FM_BACKLOG_DISPATCH_DOCUMENTS" >"$BRIEF_SOURCE_DRAFT" || exit 1
+  BRIEF=$BRIEF_SOURCE_DRAFT
+fi
+if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ "$INSTALLATION" != 1 ]; then
+  if [ -e "$saved_record" ] || [ -L "$saved_record" ]; then
+    if ! fm_preserved_branch_read "$saved_record" "$PROJ_ABS"; then
+      echo "error: cannot verify the preserved branch record for $ID in $PROJ_ABS ($saved_record)" >&2
+      exit 1
+    fi
+  else
+    # Older closes left a backlog note and, for generated ship briefs,
+    # changed the Setup command. They did not record a SHA.
+    if [[ "$FM_BACKLOG_ROW_SHOWN_BODY" == *'Preserved work: preserved-branch:'* ]]; then
+      saved_body=$(fm_backlog_decode_body <<< "$FM_BACKLOG_ROW_SHOWN_BODY") || exit 1
+      SAVED_BRANCH=$(printf '%s\n' "$saved_body" |
+        sed -n 's/^Preserved work: preserved-branch://p' | sed 's/; remaining:.*$//' | sort -u)
+    elif [ "$KIND" = ship ]; then
+      printf -v setup_branch '%q' "$BRANCH"
+      if fm_brief_heading_body "$BRIEF" '# Setup' |
+        grep -Fq "1. First action: create your branch: \`git checkout $setup_branch --\`"; then
+        SAVED_BRANCH=$BRANCH
+      fi
+    fi
+    legacy_ship_branch=
+    if [ -n "$SAVED_BRANCH" ] && [ "$KIND" = ship ]; then
+      legacy_ship_branch=$(sed -n 's/^Ship branch: //p' "$BRIEF" | head -n 1)
+      legacy_ship_branch=${legacy_ship_branch:-$BRANCH}
+    fi
+    if [ -n "$SAVED_BRANCH" ] &&
+       { ! git check-ref-format "refs/heads/$SAVED_BRANCH" ||
+         { [ "$KIND" = ship ] && [ "$SAVED_BRANCH" != "$legacy_ship_branch" ]; }; }; then
+      echo "error: ambiguous legacy preserved branch for $ID; check its backlog and brief" >&2
+      exit 1
+    fi
+  fi
+  if [ -n "$SAVED_BRANCH" ]; then
+    if { [ "$BRANCH_PREFIX_SET" = 1 ] || [ "$RELAUNCH" = 1 ]; } &&
+       [ -n "${BRANCH:-}" ] && [ "$SAVED_BRANCH" != "$BRANCH" ]; then
+      echo "error: task $ID expects branch $BRANCH, but its saved branch is $SAVED_BRANCH" >&2
+      exit 1
+    fi
+    BRANCH=$SAVED_BRANCH
+    saved_tip=$(fm_preserved_branch_tip "$PROJ_ABS" "$SAVED_BRANCH") || {
+      echo "error: missing preserved local branch $SAVED_BRANCH for $ID in $PROJ_ABS" >&2
+      exit 1
+    }
+    if [ "$RELAUNCH" = 0 ] && [ -n "$SAVED_HEAD" ] && [ "$saved_tip" != "$SAVED_HEAD" ]; then
+      echo "error: preserved branch $SAVED_BRANCH was saved at $SAVED_HEAD but now points to $saved_tip" >&2
+      exit 1
+    fi
+    SAVED_HEAD=$saved_tip
+    if [ "$LOCAL_BASE_SET" = 1 ] && [ "$LOCAL_BASE_COMMIT" != "$SAVED_HEAD" ]; then
+      echo "error: local base pin $LOCAL_BASE_COMMIT disagrees with preserved branch $SAVED_BRANCH at $SAVED_HEAD" >&2
+      exit 1
+    fi
+  fi
+fi
 if [ "$KIND" = ship ] || [ "$KIND" = scout ] || [ "$KIND" = host ]; then
   HERDR_LIFECYCLE_BRIEF_GUARD=$(fm_config_source_present "$CONFIG/herdr-lifecycle-spawn-guard") || exit 1
   if [ "$HERDR_LIFECYCLE_BRIEF_GUARD" = 1 ] && [ "$KIND" = host ]; then
@@ -2251,9 +2270,10 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ] || [ "$KIND" = host ]; then
     exit 1
   fi
   if ! fm_brief_task_content_valid "$BRIEF"; then
-    echo "error: $BRIEF must contain nonempty ## Captain's intent and ## Firstmate spec subsections (or a nonempty legacy # Task body) before spawn" >&2
+    echo "error: $BRIEF must contain nonempty ## Captain's intent and ## Firstmate spec subsections (or an operational assignment or legacy # Task body) before spawn" >&2
     exit 1
   fi
+  fm_brief_source_validate "$BRIEF" || exit 1
   # Inspect the filled spec, not the scaffold's general pre-publication rule.
   if fm_brief_task_heading_present "$BRIEF" "## Firstmate spec"; then
     CHANGED_INSTRUCTIONS=$(fm_brief_task_heading_body "$BRIEF" "## Firstmate spec")
@@ -2278,6 +2298,9 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ] || [ "$KIND" = host ]; then
   if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ]; then
     if fm_brief_task_heading_present "$BRIEF" "## Captain's intent"; then
       CAPTAIN_INTENT=$(fm_brief_task_heading_body "$BRIEF" "## Captain's intent")
+    elif fm_brief_task_heading_present "$BRIEF" "## Assignment provenance"; then
+      echo "error: no-mistakes needs the captain's actual words for --intent; use the delivery path authorized for this Firstmate assignment" >&2
+      exit 1
     else
       LEGACY_TASK_BODY=$(fm_brief_heading_body "$BRIEF" "# Task")
       CAPTAIN_INTENT=$(fm_brief_marked_captain_words "$LEGACY_TASK_BODY")
@@ -2306,63 +2329,119 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ] || [ "$KIND" = host ]; then
   fi
   # Use the existing launch-brief overlay for every worker kind, including
   # pre-scope briefs and relaunches. Charters never enter this worker path.
-  SOURCE_BRIEF=$BRIEF
-  BRIEF="$DATA/$ID/launch-brief.md"
-  BRIEF_TMP="$DATA/$ID/.launch-brief.md.${BASHPID:-$$}"
+  BRIEF_DRAFT=$(mktemp "$DATA/$ID/.launch-brief.XXXXXX") || exit 1
+  BRIEF=$BRIEF_DRAFT
   # shellcheck source=bin/fm-herdr-contract-lib.sh
   . "$SCRIPT_DIR/fm-herdr-contract-lib.sh"
   render_source_brief() {
+    local replace_herdr=0 source=${BRIEF_SOURCE_DRAFT:-$SOURCE_BRIEF}
     # shellcheck disable=SC2016 # Match the literal helper variables in the brief.
-    if [ "$KIND" = host ] || fm_brief_heading_body "$SOURCE_BRIEF" '# Herdr isolation - HARD SAFETY CONTRACT' | grep -Fq '"$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION"'; then
-      cat "$SOURCE_BRIEF"
-    else
+    if [ "$KIND" != host ] && ! fm_brief_heading_body "$source" '# Herdr isolation - HARD SAFETY CONTRACT' | grep -Fq '"$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION"'; then
       fm_herdr_contract "$FM_ROOT" "$ID" || return
       printf '\n\n' || return
-      awk '
-        {
-          scan=$0
-          sub(/^   ? ?/, "", scan)
-          marker=substr(scan,1,1)
-          count=0
-          if (marker == "`" || marker == "~")
-            while (substr(scan,count+1,1) == marker) count++
-          was_fenced=fenced
-          if (count >= 3) {
-            rest=substr(scan,count+1)
-            if (!fenced) { fenced=1; fence_marker=marker; fence_len=count }
-            else if (marker == fence_marker && count >= fence_len && rest ~ /^[[:space:]]*$/) fenced=0
-          }
-          if (!was_fenced && $0 == "# Herdr lifecycle declaration - NOT ENABLED") { skip=1; next }
-          if (skip && !was_fenced && /^# /) skip=0
-          if (!skip) print
-        }
-      ' "$SOURCE_BRIEF"
+      replace_herdr=1
     fi
+    # Retained briefs keep their original words on disk. Replace only stock
+    # reporting instructions in the launch copy, outside task requirements
+    # and quoted examples.
+    python3 "$SCRIPT_DIR/fm-progress-note.py" "$source" "${FM_CONTROL_RELAUNCH_VERB:-}" |
+    awk -v replace_herdr="$replace_herdr" -v quote="'" -v saved_branch="$SAVED_BRANCH" '
+      {
+        scan=$0
+        sub(/^   ? ?/, "", scan)
+        marker=substr(scan,1,1)
+        count=0
+        if (marker == "`" || marker == "~")
+          while (substr(scan,count+1,1) == marker) count++
+        was_fenced=fenced
+        if (count >= 3) {
+          rest=substr(scan,count+1)
+          if (!fenced) { fenced=1; fence_marker=marker; fence_len=count }
+          else if (marker == fence_marker && count >= fence_len && rest ~ /^[[:space:]]*$/) fenced=0
+        }
+        if (!was_fenced && /^# /) {
+          skip=(replace_herdr && $0 == "# Herdr lifecycle declaration - NOT ENABLED")
+          section=$0
+          scaffold_tail=0
+        }
+        if (skip) next
+        if (was_fenced || fenced) { print; next }
+        if (section == "# Task" && /^## /) scaffold_tail=0
+        if (section == "# Task" && $0 == "Report language: use the language of the request above; if it is unspecified, use the installation language. Carry it into the report, actions, and checks.")
+          scaffold_tail=1
+        if (scaffold_tail && (/^Deck address for report links: https?:\/\/[^[:space:]]+$/ ||
+            $0 == "Deck address is not configured; use the manual report review path.")) next
+        if (section == "# Setup") {
+          if ($0 == "# Setup" && saved_branch != "") {
+            print $0 "\nThe task worktree is already on preserved branch `" saved_branch "`. Continue work there."
+            next
+          }
+          if (saved_branch != "" && /^1\. First action: create your branch: `git checkout /)
+            next
+          if ($0 == "This is a SCOUT task: deliver a written report, not a PR.")
+            $0="This is a SCOUT task: deliver findings in the task record."
+          if ($0 == "The task copy is disposable; teardown preserves local changes in a recoverable backup, but the report must stand alone.")
+            sub(/, but the report must stand alone\.$/, ".")
+        }
+        if (section == "# Task-specific rules and paths" || section == "# Rules") {
+          status_suffix=" --card-status " quote "{what is happening now}" quote "`"
+          if (/^(Status command: )?`FM_(DATA_OVERRIDE|HOME)=/ && substr($0,length($0)-length(status_suffix)+1) == status_suffix)
+            $0=substr($0,1,length($0)-length(status_suffix)) "`"
+          if (/^ *Keep only reports, logs, and captures under `[^`]+`; outside the worktree, also write the status, card, and steering-inbox records authorized below\.$/)
+            sub(/the status, card,/, "the status, progress,")
+          if (index($0, "   The status command" quote "s `--card-status` also refreshes the card the captain" quote "s board shows") == 1 ||
+              /^   Write `{what is happening now}` as one plain line of at most 120 characters/ ||
+              $0 == "   Exit 3 means the status line was recorded but the card was not: never repeat the status line.") next
+        }
+        if (section == "# Definition of done") {
+          if ($0 == "Cover the full requested scope, including the entire batch when one is assigned, before delivering the final report.")
+            $0="Cover the full requested scope, including the entire batch when one is assigned."
+          # Older scout scaffolds share these markers in the generated closing
+          # section. The current worker contract owns delivery and review.
+          if (/^Write findings to `[^`]+\/report\.md` with what you did, findings, evidence, recommendations and unresolved work\./)
+            next
+          if (/^Complete the requested host operation, verify its result, and write .+\/report\.md\.$/)
+            $0="Complete the requested host operation and record the verified result."
+          if ($0 == "Before writing the HTML, reread the Reports section of the worker contract, and before delivering it check the report yourself against that section" quote "s delivery list; no other reviewer is needed.") next
+          if (/^If your deliverable is a visual artifact the captain will review and iterate on, use the lavish-axi rule: .*bin\/fm-procevent-lavish\.sh arm / ||
+              $0 == "Lavish is unavailable (lavish-axi is missing or below its supported version floor); still deliver the required standalone HTML report, and ask firstmate to arrange any requested review.") next
+          if ($0 == "Before reporting done, load `captain-hold-lifecycle` and pass its shared completion gate for the report and any visual review.")
+            $0="Before reporting done, load `captain-hold-lifecycle` and record any outstanding decisions and follow-ups."
+          if (/^When the report is complete, append `done \[at=<epoch>\]: \{one-line conclusion\}` to the status file and stop\.$/)
+            $0="Report state done with the brief result and stop."
+        }
+        print
+      }
+    '
   }
   # shellcheck disable=SC2016 # Match the literal legacy scaffold text.
   {
-    fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" &&
+    fm_brief_worker_role "$STATE" "$ID" "$FM_ROOT" "$DATA" &&
       printf '\n' &&
       printf 'Report author at launch: model=%s; reasoning effort=%s. Use these for reports you author; if either is default or changes later, verify the actual value before naming it.\n\n' "${MODEL:-default}" "${EFFORT:-default}" &&
       printf '# Current progress reporting contract\nThis supersedes earlier progress reporting instructions, including in a retained brief.\n' &&
       FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" "$SCRIPT_DIR/fm-tasks-axi.sh" progress-contract "$ID" &&
       printf '\n' &&
       (set -o pipefail; render_source_brief | sed '/^After filling intent, replace the requirements placeholder with the output of `fm-brief.sh --requirements <this-brief>`; bin\/fm-dod-lib.sh owns acceptance\.$/d; /^For complex work, list the independent deliverables and how they integrate in this spec before dispatch\.$/d') &&
+      case "${FM_CONTROL_RELAUNCH_VERB:-}" in
+        resume|relaunch) cat "$STATE/$ID.control-relaunch.note" ;;
+      esac &&
+      if [ -n "$FM_BACKLOG_DISPATCH_PLAN" ]; then
+        printf '\n# Reviewed implementation plan\n%s\n' "$FM_BACKLOG_DISPATCH_PLAN"
+      fi &&
       if [ "$HARNESS" = codex ]; then
         printf '\n## Native loader evidence\nThis launch attempts native registration of additional repository skills. Unsupported registration is reported without restricting edits or changing configured approval. Continue the assigned work, including edits. Native activation evidence must come from the running worker, not this brief.\n'
       fi &&
       if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ]; then
         fm_brief_intent_overlay "$CAPTAIN_INTENT"
       fi
-  } >"$BRIEF_TMP" || {
-    rm -f -- "$BRIEF_TMP"
+  } >"$BRIEF" || {
     echo "error: could not render current launch contract for $SOURCE_BRIEF" >&2
     exit 1
   }
-  if ! mv "$BRIEF_TMP" "$BRIEF"; then
-    rm -f -- "$BRIEF_TMP"
-    echo "error: could not publish current launch contract for $SOURCE_BRIEF" >&2
-    exit 1
+  if [ -n "$BRIEF_SOURCE_DRAFT" ]; then
+    rm -f -- "$BRIEF_SOURCE_DRAFT" || exit 1
+    BRIEF_SOURCE_DRAFT=
   fi
 fi
 
@@ -2624,7 +2703,31 @@ spawn_worktree_isolated() { # <path>
   return 0
 }
 
-# Operator pointer for a pre-launch refusal.
+# The pane may wrap Treehouse's message across lines.
+spawn_treehouse_pool_full() {  # <treehouse output>
+  local joined
+  joined=$(printf '%s' "$1" | tr -d '\r\n')
+  case "$joined" in *"worktrees are in use"*) return 0 ;; *) return 1 ;; esac
+}
+
+spawn_treehouse_defer() {  # <treehouse output> <archive result>
+  local joined cap reason diagnosis summary
+  joined=$(printf '%s' "$1" | tr -d '\r\n')
+  cap=$(printf '%s' "$joined" | sed -n 's/.*(max_trees = \([0-9][0-9]*\)).*/\1/p')
+  reason='Treehouse pool is full'
+  if diagnosis=$(FM_HOME="$FM_HOME" bash "$SCRIPT_DIR/fm-treehouse-diagnose.sh" "$PROJ_ABS" "$STATE"); then
+    case "$diagnosis" in
+      *$'\n'*) printf '%s\n' "${diagnosis%$'\n'*}" >&2 ;;
+    esac
+    summary=${diagnosis##*$'\n'}
+    reason="$reason; ${summary#'error: Treehouse pool exhausted; '}"
+  fi
+  reason="$reason; project $(basename "$PROJ_ABS")${cap:+ (max_trees = $cap)} $2"
+  spawn_defer_marker "$reason" null capacity treehouse-pool || exit 1
+  SPAWN_TREEHOUSE_REFUSAL="deferred: $reason; task $ID stays queued"
+  exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+}
+
 spawn_endpoint_hint() { printf 'inspect window %s' "$T"; }
 
 validate_spawn_worktree() { # <source> <inspect-target>
@@ -2704,6 +2807,44 @@ freshen_spawn_worktree_base() { # <worktree> [<base-branch>] [<lands-locally>]
     fi
     return 1
   fi
+  if [ "$LOCAL_BASE_SET" -eq 1 ]; then
+    # Object lookup in a partial clone must also stay offline.
+    local project_common slot_common GIT_ALLOW_PROTOCOL=
+    export GIT_ALLOW_PROTOCOL
+    project_common=$(git -C "$PROJ_ABS" rev-parse --path-format=absolute --git-common-dir) || return 1
+    slot_common=$(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir) || return 1
+    if [[ ! "$project_common" -ef "$slot_common" ]]; then
+      echo "error: pinned local launch requires a linked worktree of the spawning project" >&2
+      return 1
+    fi
+    target="refs/heads/$BRANCH"
+    if ! git -C "$PROJ_ABS" show-ref --verify --quiet "$target"; then
+      default=$(default_branch "$PROJ_ABS") || return 1
+      target="refs/heads/$default"
+    fi
+    expected=$(git -C "$PROJ_ABS" rev-parse --verify "$target^{commit}") || return 1
+    if [ "$expected" != "$LOCAL_BASE_COMMIT" ] && [ "${spawn_replaying:-0}" = 1 ] &&
+      [ "$target" != "refs/heads/$BRANCH" ] &&
+      git -C "$PROJ_ABS" merge-base --is-ancestor "$LOCAL_BASE_COMMIT" "$expected" 2>/dev/null; then
+      # A deferred new task waited while the default branch moved forward:
+      # it starts from the branch it was meant to start from, not a stale tip.
+      echo "note: deferred launch moves its pinned base $LOCAL_BASE_COMMIT forward to $expected"
+      LOCAL_BASE_COMMIT=$expected
+    fi
+    if [ "$expected" != "$LOCAL_BASE_COMMIT" ]; then
+      echo "error: local $target is at $expected; requested $LOCAL_BASE_COMMIT; refusing stale launch" >&2
+      return 1
+    fi
+    # Leave every named branch in place, even when the slot was attached.
+    git -C "$worktree" checkout --quiet --detach "$expected" || return 1
+    actual=$(git -C "$worktree" rev-parse --verify HEAD) || return 1
+    if [ "$actual" != "$expected" ] || [ "$actual" != "$(git -C "$PROJ_ABS" rev-parse --verify "$target")" ]; then
+      echo "error: pinned worktree or local ref changed during launch" >&2
+      return 1
+    fi
+    echo "verified local base $target at $expected for $ID"
+    return 0
+  fi
   if ! spawn_worktree_has_origin_config "$worktree"; then
     [ -z "$base" ] || {
       echo "error: pooled worktree '$worktree' has no origin, so it cannot start from base branch '$base'" >&2
@@ -2754,6 +2895,49 @@ freshen_spawn_worktree_base() { # <worktree> [<base-branch>] [<lands-locally>]
     echo "error: pooled worktree '$worktree' is at '${actual:-unknown}', not current '$target' ('$expected'); refusing to launch" >&2
     return 1
   fi
+}
+
+spawn_verify_preserved_branch() {
+  local actual_ref actual_head shared_head
+  actual_ref=$(git -C "$WT" symbolic-ref -q HEAD) &&
+    actual_head=$(git -C "$WT" rev-parse --verify HEAD) &&
+    shared_head=$(fm_preserved_branch_tip "$PROJ_ABS" "$SAVED_BRANCH") &&
+    [ "$actual_ref" = "refs/heads/$SAVED_BRANCH" ] &&
+    [ "$actual_head" = "$SAVED_HEAD" ] && [ "$shared_head" = "$SAVED_HEAD" ] || {
+    echo "error: $WT is not on preserved branch $SAVED_BRANCH at $SAVED_HEAD; refusing to start $ID" >&2
+    return 1
+  }
+}
+
+spawn_check_preserved_copy() {
+  local project_common slot_common dirty current_ref
+  project_common=$(git -C "$PROJ_ABS" rev-parse --path-format=absolute --git-common-dir) &&
+    slot_common=$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir) &&
+    [[ "$project_common" -ef "$slot_common" ]] || {
+    echo "error: resuming preserved branch $SAVED_BRANCH requires a linked worktree of $PROJ_ABS" >&2
+    return 1
+  }
+  [ "$RELAUNCH" = 0 ] || return 0
+  dirty=$(git -C "$WT" status --porcelain --untracked-files=all) || return 1
+  current_ref=$(git -C "$WT" symbolic-ref -q HEAD) || current_ref=
+  if [ -n "$dirty" ] || { [ -n "$current_ref" ] && [ "$current_ref" != "refs/heads/$SAVED_BRANCH" ]; }; then
+    echo "error: $WT is dirty or holds another branch; refusing to check out preserved branch $SAVED_BRANCH" >&2
+    return 1
+  fi
+}
+
+spawn_bind_preserved_branch() {
+  spawn_check_preserved_copy || return 1
+  if [ "$RELAUNCH" = 0 ] && ! git -C "$WT" symbolic-ref -q HEAD >/dev/null; then
+    if [ "$(fm_preserved_branch_tip "$PROJ_ABS" "$SAVED_BRANCH")" != "$SAVED_HEAD" ]; then
+      echo "error: preserved branch $SAVED_BRANCH changed during allocation" >&2
+      return 1
+    fi
+    git -C "$WT" switch --quiet --no-guess --no-overwrite-ignore -- "$SAVED_BRANCH" || return 1
+  fi
+  # A replacement worker must inherit the index and working files exactly as
+  # its predecessor left them. In particular, never switch a relaunch's copy.
+  spawn_verify_preserved_branch
 }
 
 herdr_projection_meta_field_exact() { # <meta> <key>
@@ -2837,12 +3021,12 @@ herdr_projection_existing_meta_allows_flat() { # <meta>
   esac
 }
 
-# Backlog preflight (bin/fm-backlog-transition-lib.sh). This spawn is about to
-# become the sole owner of the row's In-flight transition, so prove the row is
-# transitionable BEFORE any endpoint, worktree, or record exists: a refusal here
-# costs nothing to unwind, while the same refusal after publication would strand
-# a live pane. The authoritative mutation still runs under the meta lock below.
-fm_backlog_dispatch_preflight "$CONFIG" "$DATA" "$STATE" "$KIND" "$ID" "$RELAUNCH" || exit 1
+if [ "$INSTALLATION" = 1 ] && [[ "$HARNESS" == claude* ]]; then
+  fm_installation_scout_brief_valid "$DATA/$ID" ||
+    { echo 'error: Claude installation audit requires a regular read-only scout brief and no host path manifest' >&2; exit 1; }
+  [ "$BACKLOG_TRANSITION" != 1 ] || [ "$FM_BACKLOG_ROW_KIND" = scout ] ||
+    { echo 'error: Claude installation audit requires a scout backlog item' >&2; exit 1; }
+fi
 if [ "$BACKLOG_TRANSITION" = 1 ]; then
   spawn_preflight_actor=$(fm_lease_actor) || exit "$FM_LEASE_REFUSE_EXIT"
   if [ "$RELAUNCH" -ne 1 ] && [ "$spawn_preflight_actor" = branch ] && fm_lease_away_relocated \
@@ -2900,11 +3084,10 @@ if [ "$RELAUNCH" -eq 1 ]; then
   # here. Restore presentation before adopting/rebinding the endpoint, rather
   # than sending a lost projected task through the ordinary flat container.
   if [ "$BACKEND" = herdr ] && [ "$KIND" != secondmate ] &&
-    { [ -e "$STATE/$ID.herdr-presentation" ] || [ -L "$STATE/$ID.herdr-presentation" ]; } &&
-    HERDR_SESSION="$HERDR_SES" fm_backend_herdr_presentation_enabled "$CONFIG" "$STATE"; then
+    spawn_herdr_relaunch_uses_projection; then
     HERDR_PROJECTED=1
     HERDR_PRESENTATION_JOURNAL="$STATE/$ID.herdr-presentation"
-    spawn_herdr_presentation_order_lock_acquire "$HERDR_SES" || {
+    spawn_herdr_relaunch_presentation_lock || {
       echo "error: herdr relaunch could not acquire its presentation lock" >&2
       exit 1
     }
@@ -3106,7 +3289,14 @@ else
     fi
     HERDR_PRESENTATION_JOURNAL=$(fm_backend_herdr_projection_journal_path "$STATE" "$ID")
     HERDR_PROJECTED=0
-    if [ "$KIND" != secondmate ] && fm_backend_herdr_presentation_enabled "$CONFIG" "$STATE"; then
+    HERDR_FRESH_PROJECTION=0
+    # Why a task lands as a tab of the launcher's workspace, kept in its meta.
+    HERDR_FLAT_REASON=
+    if [ "$KIND" != secondmate ] && ! fm_backend_herdr_presentation_enabled "$CONFIG" "$STATE"; then
+      # A home configured off is flat by choice; only a fallback names a reason.
+      [ "${FM_BACKEND_HERDR_PRESENTATION_PREFERENCE:-}" = off ] ||
+        HERDR_FLAT_REASON="release floor not verified (${FM_BACKEND_HERDR_PRESENTATION_RELEASE:-unknown})"
+    elif [ "$KIND" != secondmate ]; then
       HERDR_SES=$(fm_backend_herdr_session)
       HERDR_PARENT_LABEL=$(FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_workspace_label)
       if [ -e "$HERDR_PRESENTATION_JOURNAL" ] || [ -L "$HERDR_PRESENTATION_JOURNAL" ]; then
@@ -3159,15 +3349,28 @@ else
           esac
         else
           spawn_herdr_presentation_order_lock_release
+          # A new launch of a task whose earlier one ended keeps only that
+          # launch's journal. With no duplicate agent proven above, retire it
+          # and give this launch its own space instead of the launcher's.
+          if [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ] && mkdir -p "$DATA/$ID" &&
+            mv -f -- "$HERDR_PRESENTATION_JOURNAL" "$DATA/$ID/herdr-presentation.superseded.$(date +%s)"; then
+            HERDR_FRESH_PROJECTION=1
+          else
+            HERDR_FLAT_REASON="an earlier presentation journal could not be reclaimed or retired"
+          fi
         fi
       elif [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ]; then
+        HERDR_FRESH_PROJECTION=1
+      fi
+      if [ "$HERDR_FRESH_PROJECTION" = 1 ]; then
         # Session lock path resolution and exact parent binding both need a
         # live named-session socket before journal publication.
         if ! fm_backend_herdr_server_ensure "$HERDR_SES"; then
           echo "warning: herdr presentation could not ensure its session server; using the ordinary flat layout without projection" >&2
+          HERDR_FLAT_REASON="session server unavailable"
         elif [ "${FM_BACKEND_HERDR_PRESENTATION_PREFERENCE:-default}" = default ] &&
           ! fm_backend_herdr_presentation_default_supported "$STATE" "$HERDR_SES"; then
-          :
+          HERDR_FLAT_REASON="release floor not verified (${FM_BACKEND_HERDR_PRESENTATION_RELEASE:-unknown})"
         elif spawn_herdr_presentation_order_lock_acquire "$HERDR_SES"; then
           # The projected child is placed and bound UNDER this launcher's exact
           # parent workspace. Its own herdr pane identity names that workspace
@@ -3189,6 +3392,7 @@ else
           esac
           if [ -z "$HERDR_PARENT_WORKSPACE_ID" ]; then
             echo "warning: herdr presentation parent is absent or ambiguous; using the ordinary flat layout without projection" >&2
+            HERDR_FLAT_REASON="parent workspace absent or ambiguous"
             spawn_herdr_presentation_order_lock_release
           else
             HERDR_PROJECTION_ID=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || exit 1
@@ -3237,6 +3441,7 @@ else
           fi
         else
           echo "warning: herdr presentation focus lock unavailable; using the ordinary flat layout without projection" >&2
+          HERDR_FLAT_REASON="presentation lock held by another launch"
         fi
       fi
     fi
@@ -3354,6 +3559,70 @@ spawn_endpoint_cleanup() {
   fm_backend_kill "$BACKEND" "$T" "" "fm-$ID" 2>/dev/null && SPAWN_ENDPOINT_CLOSED=1 || true
 }
 
+spawn_treehouse_get() { # <attempt>, sets WT and treehouse_output
+  local treehouse_marker="FM_TREEHOUSE_RESULT_${$}${1}:" treehouse_get='treehouse get'
+  local candidate='' last_seen='' last_reason='the pane reported no path'
+  local previous_candidate p p_real treehouse_result waited=0
+  if [ "$LOCAL_BASE_SET" -eq 1 ] || [ -n "$SAVED_BRANCH" ]; then
+    treehouse_get='treehouse get --no-fetch'
+  fi
+  spawn_send_text_line "$WT_TARGET" "$treehouse_get; printf '\\n%s%s\\n' '$treehouse_marker' \"\$?\"" || return 1
+  if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
+    SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
+    fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK"
+  fi
+
+  # The pane's cwd reports Treehouse's process cwd while it is preparing a
+  # worktree. Only two reads of the same isolated path prove the handoff.
+  # A running Treehouse foreground can legitimately outlast the first minute.
+  while :; do
+    treehouse_output=$(fm_backend_capture "$BACKEND" "$WT_TARGET" 200 2>/dev/null || true)
+    treehouse_result=$(printf '%s\n' "$treehouse_output" | tr -d '\r' | sed -n "s/^${treehouse_marker}\\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
+    if [ -n "$treehouse_result" ]; then
+      treehouse_output=$(awk -v current="$treehouse_marker" '
+        index($0, current) == 1 { print block $0; exit }
+        /^FM_TREEHOUSE_RESULT_[0-9]+:/ { block = ""; next }
+        { block = block $0 "\n" }
+      ' <<< "$treehouse_output")
+      if spawn_treehouse_pool_full "$treehouse_output"; then
+        printf 'Treehouse get finished with status %s; output follows:\n%s\n' "$treehouse_result" "$treehouse_output" >&2
+        return "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+      fi
+      printf 'error: treehouse get finished with status %s; output follows:\n%s\n' "$treehouse_result" "$treehouse_output" >&2
+      return 1
+    fi
+    previous_candidate=$candidate
+    p=$(spawn_current_path "$WT_TARGET" || true)
+    [ -z "$p" ] || last_seen="$p"
+    if [ -n "$p" ] && spawn_worktree_isolated "$p"; then
+      p_real=$(real_path_or_raw "$p")
+      last_reason="it is an isolated worktree, but no second read agreed with it"
+      if [ -n "$candidate" ] && [ "$p_real" = "$candidate" ]; then
+        WT="$p"
+        return 0
+      fi
+      candidate="$p_real"
+    else
+      candidate=""
+      [ -z "$p" ] || last_reason=$SPAWN_WT_REASON
+    fi
+    waited=$((waited + 1))
+    if [ "$waited" -ge 60 ] && ! spawn_treehouse_running "$WT_TARGET"; then
+      # The subshell can take the foreground just as its isolated cwd first
+      # appears. Give that new candidate its existing second-read check.
+      if [ -z "$candidate" ] || [ -n "$previous_candidate" ]; then
+        break
+      fi
+    fi
+    if [ $((waited % 15)) -eq 0 ]; then
+      echo "task $ID: waiting for Treehouse to enter the isolated worktree ($waited polls); $(spawn_endpoint_hint)" >&2
+    fi
+    sleep 1
+  done
+  echo "error: treehouse get did not enter an isolated worktree after $waited polls and no foreground Treehouse was observed (last seen '${last_seen:-none}': $last_reason; spawning project '$PROJ_ABS'); $(spawn_endpoint_hint)" >&2
+  return 1
+}
+
 if [ "$RELAUNCH" -eq 1 ]; then
   # No worktree is acquired: the recorded one is reused as-is. What must be
   # proven instead is that the adopted endpoint's shell is actually sitting in
@@ -3388,96 +3657,27 @@ if [ "$RELAUNCH" -eq 1 ]; then
   fi
   [ "$KIND" = secondmate ] || validate_spawn_worktree "relaunch" "$T"
 elif [ "$KIND" != secondmate ] && [ "$KIND" != host ] && [ "$INSTALLATION" != 1 ]; then
-  treehouse_marker="FM_TREEHOUSE_RESULT_${$}:"
-  spawn_send_text_line "$WT_TARGET" "treehouse get; printf '\\n%s%s\\n' '$treehouse_marker' \"\$?\"" || exit 1
-  SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
-  fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK"
-
-  # Wait for the treehouse subshell: the pane's cwd moves from the project to the worktree.
-  # Target the stable window id, not the name: if the name is ever lost (e.g. an
-  # automatic-rename slips through), display-message -t <bad-name> falls back to the
-  # active client's window, which would misread firstmate's OWN pane path as the
-  # worktree and tangle a hook into the primary checkout. The window id never lies.
-  # The project comparison is physical: spawn_worktree_isolated screens each
-  # read against PROJ_ABS_REAL, not PROJ_ABS, because a symlinked project prefix
-  # would otherwise make the pane's OS-level cwd read differ from PROJ_ABS on
-  # the very first poll, before the pane has actually moved.
-  #
-  # A single read that already looks isolated is not proof the pane settled
-  # there: on some tmux/WSL setups a brand-new window's pane_current_path
-  # transiently reports an unrelated stale path (seen live as another real git
-  # checkout entirely) before the shell catches up with treehouse get's cd. That
-  # stale path passes spawn_worktree_isolated too (it resolves to a real,
-  # distinct worktree top-level), so accepting it on one read alone silently
-  # records the wrong worktree= in state/<id>.meta. Require two consecutive
-  # reads to agree on the same isolated path before accepting it; a mismatch
-  # just becomes the new candidate rather than resetting the wait, so a pane
-  # that is already settled by the first real read only costs the one existing
-  # inter-poll sleep as confirmation, not a whole extra cycle on top.
-  #
-  # Every candidate is screened with the isolation guard's own predicate, so a
-  # read of the project itself or of the repository primary checkout is treated
-  # as the transient it is and the wait continues, instead of being adopted and
-  # then refused by the guard.
-  # A large checkout can outlast the initial window. Keep waiting while the
-  # actual foreground Treehouse process is present, rather than guessing a
-  # larger deadline from repository size. Once it is absent, refuse with the
-  # last rejected path and reason instead of waiting indefinitely on a shell.
-  candidate=""
-  last_seen=""
-  last_reason="the pane reported no path"
-  waited=0
-  while :; do
-    treehouse_output=$(fm_backend_capture "$BACKEND" "$WT_TARGET" 200 2>/dev/null || true)
-    treehouse_result=$(printf '%s\n' "$treehouse_output" | tr -d '\r' | sed -n "s/^${treehouse_marker}\\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
-    if [ -n "$treehouse_result" ]; then
-      printf 'error: treehouse get finished with status %s; output follows:\n%s\n' "$treehouse_result" "$treehouse_output" >&2
-      case "$treehouse_output" in
-        *"worktrees are in use or dirty"*) bash "$SCRIPT_DIR/fm-treehouse-diagnose.sh" "$PROJ_ABS" >&2 ;;
-      esac
-      exit 1
+  treehouse_rc=0
+  spawn_treehouse_get 0 || treehouse_rc=$?
+  if [ "$treehouse_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ]; then
+    treehouse_wait_cause='has no eligible archive'
+    if FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+      bash "$SCRIPT_DIR/fm-worktree-archive.sh" reclaim "$PROJ_ABS" "$ID" >&2; then
+      treehouse_wait_cause='is still full after releasing its oldest eligible copy'
+      treehouse_rc=0
+      spawn_treehouse_get 1 || treehouse_rc=$?
     fi
-    previous_candidate=$candidate
-    p=$(spawn_current_path "$WT_TARGET" || true)
-    [ -z "$p" ] || last_seen="$p"
-    if [ -n "$p" ] && spawn_worktree_isolated "$p"; then
-      p_real=$(real_path_or_raw "$p")
-      last_reason="it is an isolated worktree, but no second read agreed with it"
-      if [ -n "$candidate" ] && [ "$p_real" = "$candidate" ]; then
-        WT="$p"
-        break
-      fi
-      candidate="$p_real"
-    else
-      candidate=""
-      [ -z "$p" ] || last_reason=$SPAWN_WT_REASON
-    fi
-    waited=$((waited + 1))
-    if [ "$waited" -ge 60 ] && ! spawn_treehouse_running "$WT_TARGET"; then
-      # The subshell can take the foreground just as its isolated cwd first
-      # appears. Give that new candidate its existing second-read check.
-      if [ -z "$candidate" ] || [ -n "$previous_candidate" ]; then
-        break
-      fi
-    fi
-    if [ $((waited % 15)) -eq 0 ]; then
-      echo "task $ID: waiting for Treehouse to enter the isolated worktree ($waited polls); $(spawn_endpoint_hint)" >&2
-    fi
-    sleep 1
-  done
-  if [ -z "$WT" ]; then
-    echo "error: treehouse get did not enter an isolated worktree after $waited polls and no foreground Treehouse was observed (last seen '${last_seen:-none}': $last_reason; spawning project '$PROJ_ABS'); $(spawn_endpoint_hint)" >&2
-    treehouse_output=$(fm_backend_capture "$BACKEND" "$WT_TARGET" 50 2>/dev/null || true)
-    case "$treehouse_output" in
-      *"worktrees are in use or dirty"*)
-        bash "$SCRIPT_DIR/fm-treehouse-diagnose.sh" "$PROJ_ABS" >&2 ;;
-    esac
-    exit 1
+    [ "$treehouse_rc" -ne "$FM_PROJECT_CAPACITY_DEFER_EXIT" ] ||
+      spawn_treehouse_defer "$treehouse_output" "$treehouse_wait_cause"
   fi
+  [ "$treehouse_rc" -eq 0 ] || exit "$treehouse_rc"
 
   if ! fm_lock_try_acquire "$SPAWN_TREEHOUSE_PROJECT_LOCK"; then
     if [ "${FM_AUTODISPATCH:-0}" = 1 ] && { [ -d "$SPAWN_TREEHOUSE_PROJECT_LOCK" ] || [ -n "${FM_LOCK_HELD_PID:-}" ]; }; then
       printf '%s\n' "$SPAWN_TREEHOUSE_PROJECT_LOCK" > "$STATE/.autodispatch-lock-$ID" || exit 1
+      if [ "${FM_SPAWN_DEFERRED_RETRY:-0}" = 1 ]; then
+        echo "deferred: another Treehouse slot allocation or return is in progress for $ID" >&2
+      fi
       exit 76
     fi
     echo "error: another Treehouse slot allocation or return is in progress; cannot safely claim $WT" >&2
@@ -3486,8 +3686,7 @@ elif [ "$KIND" != secondmate ] && [ "$KIND" != host ] && [ "$INSTALLATION" != 1 
   SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=1
   if [ -n "$SPAWN_PROJECT_CAPACITY" ]; then
     if ! fm_project_capacity_occupants "$SPAWN_TREEHOUSE_PROJECT_LOCK" "$PROJ_ABS" "$STATE" "$ID"; then
-      echo "error: cannot recheck project capacity after Treehouse acquisition ($FM_PROJECT_CAPACITY_ERROR)" >&2
-      exit 1
+      spawn_project_capacity_unavailable 'cannot recheck project capacity after Treehouse acquisition'
     fi
     if [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -ge "$SPAWN_PROJECT_CAPACITY" ]; then
       spawn_defer_marker "project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place" "$SPAWN_PROJECT_CAPACITY" || exit 1
@@ -3496,23 +3695,34 @@ elif [ "$KIND" != secondmate ] && [ "$KIND" != host ] && [ "$INSTALLATION" != 1 
     fi
   fi
   validate_spawn_worktree "treehouse get" "$T"
+  [ -z "$SAVED_BRANCH" ] || spawn_check_preserved_copy || exit 1
 
   # The claim protects old reassigned records; the durable lease prevents this
   # new task's copy from being handed out after its worker stops. Both are
   # written under the project lock before metadata publication.
   if fm_treehouse_pool_slot "$PROJ_ABS" "$WT"; then
-    if ! fm_treehouse_slot_owner_claim "$WT" "$ID" "$FM_HOME"; then
-      echo "error: could not claim Treehouse pool slot $WT for task $ID; refusing to launch a worker whose slot cannot later be proved to be its own; $(spawn_endpoint_hint)" >&2
+    fm_treehouse_slot_owner_state "$WT" ''
+    if [ "$FM_TREEHOUSE_SLOT_OWNER" = other ]; then
+      SPAWN_TREEHOUSE_REFUSAL="error: Firstmate owner $FM_TREEHOUSE_SLOT_OWNER_ID still claims the slot yielded by Treehouse: $WT; reconcile that task's copy before dispatching into it"
+      exit 1
+    fi
+    if [ "$FM_TREEHOUSE_SLOT_OWNER" != absent ] || ! fm_treehouse_slot_owner_claim "$WT" "$ID" "$FM_HOME"; then
+      SPAWN_TREEHOUSE_REFUSAL="error: could not claim Treehouse pool slot $WT for task $ID; refusing to launch a worker whose slot cannot later be proved to be its own; $(spawn_endpoint_hint)"
       exit 1
     fi
     SPAWN_SLOT_CLAIMED=1
-    spawn_reserve_slot "$WT" "$ID" 1 || {
+    reserve_rc=0
+    fm_treehouse_reserve_slot "$PROJ_ABS" "$WT" "$ID" || reserve_rc=$?
+    [ "$FM_TREEHOUSE_CREATED_LEASE" != 1 ] || SPAWN_SLOT_LEASED=1
+    [ "$reserve_rc" = 0 ] || {
       echo "error: could not reserve Treehouse slot $WT for task $ID" >&2
       exit 1
     }
   fi
 fi
-if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$KIND" != host ] && [ "$INSTALLATION" != 1 ]; then
+if [ -n "$SAVED_BRANCH" ]; then
+  spawn_bind_preserved_branch || exit 1
+elif [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$KIND" != host ] && [ "$INSTALLATION" != 1 ]; then
   LANDS_LOCALLY=0
   if [ "$KIND" = ship ]; then
     [ "$MODE" != local-only ] || LANDS_LOCALLY=1
@@ -3528,6 +3738,10 @@ fi
 # tab's original project directory.
 spawn_enter_recorded_worktree
 spawn_assert_agent_worktree
+
+if [ "$KIND" = secondmate ] && [ -x "$WT/bin/fm-primary-effort.sh" ]; then
+  FM_CONFIG_OVERRIDE="$WT/config" "$WT/bin/fm-primary-effort.sh" "$WT" "$WT" --settings-only || exit 1
+fi
 
 if [ "$KIND" != host ] && [ "$INSTALLATION" != 1 ]; then
   "$FM_ROOT/bin/fm-git-identity.sh" "$WT" "$PROJ_ABS" "$FM_HOME" || exit 1
@@ -3551,14 +3765,18 @@ fi
 # behind.
 case "$HARNESS" in
 claude*)
-  if [ "$KIND" = host ] || [ "$INSTALLATION" = 1 ]; then
+  if [ "$INSTALLATION" = 1 ]; then
+    spawn_trust_args=(--installation-scout "$WT" "$ID")
+  elif [ "$KIND" = host ]; then
     spawn_trust_args=(--host-task "$WT" "$DATA/$ID")
   elif [ "$KIND" = secondmate ]; then
     spawn_trust_args=(--secondmate-home "$PROJ_ABS" "$ID")
   else
     spawn_trust_args=("$WT" "$PROJ_ABS")
   fi
-  if ! "$FM_ROOT/bin/fm-claude-trust.sh" "${spawn_trust_args[@]}" >/dev/null; then
+  if ! FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" \
+    "$FM_ROOT/bin/fm-claude-trust.sh" "${spawn_trust_args[@]}" >/dev/null; then
+    fm_spawn_permission_wait claude-trust 'Claude workspace trust refused the requested scope.' || exit 1
     echo "error: could not pre-register Claude workspace trust for $WT; refusing to launch a claude worker that would wedge on the trust dialog; $(spawn_endpoint_hint)" >&2
     exit 1
   fi
@@ -3566,9 +3784,9 @@ claude*)
 esac
 
 # Per-task temp root: ${TMPDIR:-/tmp}/fm-<id>/ with Go's build temp at gotmp/. Go won't
-# create GOTMPDIR, so mkdir before it is used; fm-teardown removes the whole root.
+# create GOTMPDIR, so mkdir before it is used; fm-cleanup owns scratch removal.
 # Nested so other per-task temp can live alongside
-# later, and teardown cleans one deterministic path. GOTMPDIR (not TMPDIR) is the
+# later, and cleanup checks that same deterministic path. GOTMPDIR (not TMPDIR) is the
 # targeted knob: TMPDIR is too broad (affects every program's temp, not just Go's).
 # The root is private (0700) because its path is predictable under a shared
 # temporary root: a root that already exists is reused only as a real directory owned by
@@ -3576,8 +3794,8 @@ esac
 # can plant or swap a file in it. The staged launch command lives in a sibling
 # directory namespaced by home identity, not in this shared per-id root.
 TASK_TMP="${TMPDIR:-/tmp}/fm-$ID"
-# A relaunch keeps its existing namespace so later teardown can still remove
-# all of its task and launch files even if the caller changed TMPDIR.
+# A relaunch keeps its existing namespace if present so its scratch and launch
+# files remain addressable even if the caller changed TMPDIR.
 if [ "$RELAUNCH" -eq 1 ]; then
   prior_task_tmp=$(fm_meta_get "$RELAUNCH_META" tasktmp)
   if [ -n "$prior_task_tmp" ] && { [ -e "$prior_task_tmp" ] || [ -L "$prior_task_tmp" ]; }; then
@@ -3593,6 +3811,14 @@ if ! (umask 077 && mkdir "$TASK_TMP") 2>/dev/null; then
   fi
 fi
 mkdir -p "$TASK_TMP/gotmp"
+# Per-task persistent work root: data/<id>/work survives reboots, unlike the
+# temp root above, so labs and copies a later step or a resume needs live there.
+# bin/fm-cleanup.sh deletes it once the task is closed.
+TASK_WORK="$DATA/$ID/work"
+(umask 077 && mkdir -p "$TASK_WORK") || {
+  echo "error: could not create the task work root $TASK_WORK" >&2
+  exit 1
+}
 
 # Per-harness turn-end hook where enabled: a file that touches
 # state/<id>.turn-ended when the agent finishes a turn. Worktree-resident hooks
@@ -3701,10 +3927,10 @@ BUSY_GEN=
     python3 "$FM_ROOT/bin/fm-worker-relay.py" --retire "$STATE_REAL" "$ID" "$BUSY_GEN" || exit 1
   fi
   worker_relay_cmd=:
+  relay_checker=
   if [ "$KIND" != secondmate ] && { [ "$HARNESS" = codex ] || [ "$HARNESS" = claude ]; }; then
-    relay_checker=${FM_RELAY_CHECK:-$(command -v relay-check || true)}
-    relay_checker=${relay_checker:-${XDG_DATA_HOME:-$HOME/.local/share}/firstmate-extensions/runtime/context-relay-lite/relay-check}
-    worker_relay_cmd="python3 $(shell_quote "$FM_ROOT/bin/fm-worker-relay.py") $(shell_quote "$FM_HOME") $(shell_quote "$STATE_REAL") $(shell_quote "$ID") $(shell_quote "$BUSY_GEN") $(shell_quote "$relay_checker")"
+    relay_checker=$(python3 "$FM_ROOT/bin/fm-worker-relay.py" --checker "$FM_HOME" 2>/dev/null) || relay_checker=
+    worker_relay_cmd="FM_CONFIG_OVERRIDE=$(shell_quote "$CONFIG") python3 $(shell_quote "$FM_ROOT/bin/fm-worker-relay.py") $(shell_quote "$FM_HOME") $(shell_quote "$STATE_REAL") $(shell_quote "$ID") $(shell_quote "$BUSY_GEN") $(shell_quote "${relay_checker:-${FM_RELAY_CHECK:-}}")"
   fi
   case "$WIRING_HARNESS" in
   claude*)
@@ -3763,7 +3989,7 @@ BUSY_GEN=
       stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"},$perm_clear_hook]}],"
     fi
     hooks_json="\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_submit\"},$perm_clear_hook]}],${stop_entry}${perm_entries}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
-    session_keys='"feedbackDrafts":"off",'
+    session_keys='"feedbackDrafts":"off","autoCompactEnabled":false,'
     if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
       # Native @AGENTS.md imports are deduplicated when both files load.
       session_keys="$session_keys\"pluginConfigs\":{\"cc-plugin-agents-md@builtin\":{\"options\":{\"instructionFiles\":\"claude-md-and-agents-md\"}}},"
@@ -3772,7 +3998,7 @@ BUSY_GEN=
       session_keys="$session_keys\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false},"
     fi
     printf '{%s%s}\n' "$session_keys" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
-    if [ "$KIND" != secondmate ] && [ -f "$CONFIG/relay-lite.json" ]; then
+    if [ -n "${relay_checker:-}" ]; then
       python3 "$FM_ROOT/bin/fm-claude-context.py" setup "$STATE_REAL/$ID.claude-settings.json" \
         "$WT" "${WORKER_ACCOUNT_ROOT:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}" \
         "$STATE_REAL/$ID.$BUSY_GEN.claude-context.json" || exit 1
@@ -3886,10 +4112,10 @@ SPAWN_META_PATH=$SPAWN_META_TMP
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
-      split("window endpoint_task_id worktree project installation_audit harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort opencode_version account account_provider busy_gen spawn_gen process_scope spawned_at sessions_file status_start_bytes approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
+      split("window endpoint_task_id worktree project installation_audit harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort opencode_version account account_provider busy_gen spawn_gen scope_authority_gen process_scope spawned_at sessions_file status_start_bytes approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
       for (i in keys) owned[keys[i]] = 1
     }
-    !($1 in owned)
+    !($1 in owned) && $1 != "ledger_origin_gen"
   ' "$RELAUNCH_META"
 }
 {
@@ -3927,12 +4153,24 @@ preserve_relaunch_meta() {
   [ -z "$WORKER_ACCOUNT_PROVIDER" ] || echo "account_provider=$WORKER_ACCOUNT_PROVIDER"
   [ -z "${BUSY_GEN:-}" ] || echo "busy_gen=$BUSY_GEN"
   echo "spawn_gen=$SPAWN_GEN"
+  [ -z "$RESUME_SCOPE_GEN" ] || [ "$KIND" = secondmate ] || echo "scope_authority_gen=$RESUME_SCOPE_GEN"
   [ "$KIND" = secondmate ] || echo "process_scope=$STATE_REAL/$ID:$SPAWN_GEN"
   # Original attempt boundary, never reconstructed from the incarnation token.
   printf 'spawned_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   # Same-second relaunches must not inherit a declaration already in this log.
   if [ -f "$STATE/$ID.status" ]; then
     printf 'status_start_bytes=%s\n' "$(wc -c < "$STATE/$ID.status" | tr -d '[:space:]')"
+    if [ "$RELAUNCH" -eq 1 ] && [ "$KIND" != secondmate ]; then
+      previous_event=$(last_status_line "$STATE/$ID.status")
+      case "$(status_line_verb "$previous_event")" in
+        done|failed)
+          previous_generation=''
+          fm_meta_get "$RELAUNCH_META" spawn_gen previous_generation
+          event_owner=$(fm_terminal_event_owner "$RELAUNCH_META" "$STATE/$ID.status" \
+            "$previous_event" "$previous_generation")
+          [ -z "$event_owner" ] || printf 'ledger_origin_gen=%s\n' "$event_owner" ;;
+      esac
+    fi
   else
     printf 'status_start_bytes=0\n'
   fi
@@ -3946,6 +4184,7 @@ preserve_relaunch_meta() {
     echo "herdr_workspace_id=$HERDR_WORKSPACE_ID"
     echo "herdr_tab_id=$HERDR_TAB_ID"
     echo "herdr_pane_id=$HERDR_PANE_ID"
+    [ "${HERDR_PROJECTED:-0}" = 1 ] || [ -z "${HERDR_FLAT_REASON:-}" ] || echo "herdr_flat_reason=$HERDR_FLAT_REASON"
   fi
   if [ "$KIND" = secondmate ]; then
     echo "home=$PROJ_ABS"
@@ -3976,7 +4215,8 @@ fi
 # point below so every earlier launch-delivery failure remains unwindable.
 spawn_commit_backlog_transition() {
   [ "$BACKLOG_TRANSITION" = 1 ] || return 0
-  fm_backlog_atomic_transition dispatch "$STATE/$ID.meta" "$DATA" "$ID" "$STATE"
+  [ "$SPAWN_WORK_COMMITTED" = 0 ] || return 0
+  fm_backlog_atomic_transition dispatch "$STATE/$ID.meta" "$DATA" "$ID" "$STATE" "$RELAUNCH"
 }
 
 # The deferred-signal exit path's preservation report. A claim about preserved
@@ -4000,7 +4240,8 @@ spawn_report_preserved_state() {
     fi
     return 1
   fi
-  if [ "$FM_BACKLOG_ROW_STATE" = "in_flight no no" ]; then
+  if { [ "$SPAWN_WORK_COMMITTED" = 1 ] && [ "${FM_BACKLOG_ROW_STATE%% *}" = in_flight ]; } ||
+    fm_backlog_row_already_started "$FM_BACKLOG_ROW_STATE" "$RELAUNCH" "$FM_BACKLOG_ROW_HOLD_KIND"; then
     SPAWN_PRESERVED_CLAIM="verified preserved: its paired task record is present and its backlog item is In flight"
     return 0
   fi
@@ -4009,7 +4250,7 @@ spawn_report_preserved_state() {
   fm_backlog_start "$DATA" "$ID" || repair_error=$FM_BACKLOG_TRANSITION_ERROR
   if [ -z "$repair_error" ] &&
     fm_backlog_row_probe "$DATA" "$ID" &&
-    [ "$FM_BACKLOG_ROW_STATE" = "in_flight no no" ]; then
+    fm_backlog_row_already_started "$FM_BACKLOG_ROW_STATE" "$RELAUNCH" "$FM_BACKLOG_ROW_HOLD_KIND"; then
     SPAWN_PRESERVED_CLAIM="its backlog item did not read back In flight after the commit; it was moved to In flight now and verified, together with its paired task record"
     return 0
   fi
@@ -4035,7 +4276,7 @@ fi
 # still being delivered, cannot observe or complete a fresh provisional record
 # between its state check and `tasks-axi start`, and a delivery failure cannot
 # follow a committed In-flight transition.
-if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
+if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ] && [ -z "$SAVED_BRANCH" ]; then
   SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
   fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK"
 fi
@@ -4045,9 +4286,8 @@ if [ "$SPAWN_TASK_SET_LOCK_HELD" = 1 ] && [ "$pace_lane_launch" -eq 0 ]; then
   fm_lock_release "$SPAWN_TASK_SET_LOCK"
 fi
 python3 "$SCRIPT_DIR/fm_task_sessions.py" start "$STATE" "$ID" || echo "warning: session launch record failed for $ID" >&2
-"$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
+"$SCRIPT_DIR/fm-home-summary-refresh.sh" --request || true
 
-sq_brief=$(shell_quote "$BRIEF")
 sq_turnend=$(shell_quote "$TURNEND")
 sq_opinput=$(shell_quote "$FM_ROOT/bin/fm-operational-input.sh")
 sq_worktree=$(shell_quote "$WT")
@@ -4078,12 +4318,12 @@ case "$LAUNCH" in
   ;;
 esac
 LAUNCH=${LAUNCH//__CODEXAPPROVALFLAG__/$CODEX_APPROVAL_FLAG}
+LAUNCH=${LAUNCH//__CODEXCONTEXTFLAGS__/$CODEX_CONTEXT_FLAGS}
 if [ "$KEEP_AI_TRAILERS" = 1 ]; then
   LAUNCH=${LAUNCH//__CLAUDEATTRIBUTION__/}
 else
   LAUNCH=${LAUNCH//__CLAUDEATTRIBUTION__/,'"attribution":{"commit":"","pr":"","sessionUrl":false}'}
 fi
-LAUNCH=${LAUNCH//__BRIEF__/$sq_brief}
 LAUNCH=${LAUNCH//__WORKERCONTRACT__/$(shell_quote "$FM_ROOT/worker/AGENTS.md")}
 LAUNCH=${LAUNCH//__TURNEND__/$sq_turnend}
 # Codex notify proves a normal turn completion only. Its classifier continues to
@@ -4112,27 +4352,79 @@ if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -d "$WT" ]; then
     if [ "$KIND" != ship ] || [ "$MODE" != no-mistakes ] || [ -z "$intent_at" ]; then
       intent_at=$(($(wc -l <"$BRIEF") + 2))
     fi
+    BRIEF_OVERLAY=$(mktemp "$DATA/$ID/.launch-overlay.XXXXXX") || exit 1
     if ! { {
       head -n "$((intent_at - 2))" "$BRIEF" && printf '\n%s\n' "$repo_skills" && tail -n "+$((intent_at - 1))" "$BRIEF"
-    } >"$BRIEF_TMP" && mv "$BRIEF_TMP" "$BRIEF"; }; then
-      rm -f -- "$BRIEF_TMP"
+    } >"$BRIEF_OVERLAY" && mv "$BRIEF_OVERLAY" "$BRIEF"; }; then
       echo "error: could not add repository skills to $BRIEF" >&2
       exit 1
     fi
+    BRIEF_OVERLAY=
   fi
 fi
+# One launch argument cannot exceed 128 KiB on Linux (MAX_ARG_STRLEN), and
+# macOS bounds the whole command line near 1 MiB. A brief that grew past that
+# through relays left its pane at a shell with "Argument list too long", so an
+# inline brief over 96 KiB rides the record-backed doorbell below instead.
+inline_brief=${inline_brief_template//__OPINPUT__/$sq_opinput}
+if [ -n "${FM_BACKLOG_DISPATCH_DOCUMENTS:-}" ]; then
+  # Add the evidence after parsing launch controls. The final check must
+  # match the revision whose documents travel in the pinned launch record.
+  {
+    printf '\n# Reviewed implementation documents\n\nFollow the task brief for authorization and use these copies as supporting evidence.\n' &&
+    jq -r '
+      "\n## Plan document\n", (.plan | split("\n")[] | "> " + .),
+      "\n## Review report\n", (.report | split("\n")[] | "> " + .)
+    ' <<< "$FM_BACKLOG_DISPATCH_DOCUMENTS"
+  } >>"$BRIEF" || exit 1
+  FM_BACKLOG_DISPATCH_DOCUMENTS=
+  LAUNCH=${LAUNCH//"$inline_brief"/__BRIEFDOORBELL__}
+fi
+case "$LAUNCH" in
+*"$inline_brief"*)
+  if [ "$(wc -c <"$BRIEF" | tr -d ' ')" -gt 98304 ]; then
+    LAUNCH=${LAUNCH//"$inline_brief"/__BRIEFDOORBELL__}
+  fi
+  ;;
+esac
+if [ "$KIND" != secondmate ]; then
+  BRIEF="$DATA/$ID/launch-brief.md"
+  case "$LAUNCH" in
+    *__BRIEFDOORBELL__*)
+      brief_key=$(python3 "$SCRIPT_DIR/fm-launch-brief.py" pin "$STATE" "$DATA" "$ID" "${BRIEF_DRAFT##*/}") || {
+        echo "error: could not pin the launch brief for $ID under $DATA" >&2
+        exit 1
+      }
+      ;;
+    *)
+      mv -f -- "$BRIEF_DRAFT" "$BRIEF" || {
+        echo "error: could not publish current launch contract for $SOURCE_BRIEF" >&2
+        exit 1
+      }
+      ;;
+  esac
+  BRIEF_DRAFT=
+fi
+LAUNCH=${LAUNCH//__BRIEF__/$(shell_quote "$BRIEF")}
 # A record-backed launch brief is published into the state dir of the pane
 # receiving it, which for a secondmate is its own home, not this primary's.
 case "$LAUNCH" in
 *__BRIEFDOORBELL__*)
-  case "$KIND" in
-    secondmate) brief_opstate="$PROJ_ABS/state" ;;
-    *) brief_opstate=$STATE ;;
-  esac
-  brief_doorbell=$(FM_STATE_OVERRIDE="$brief_opstate" "$FM_ROOT/bin/fm-operational-input.sh" record launch-brief <"$BRIEF") || {
+  if ! brief_doorbell=$(
+    if [ "$KIND" = secondmate ]; then
+      FM_STATE_OVERRIDE="$PROJ_ABS/state" "$FM_ROOT/bin/fm-operational-input.sh" record launch-brief <"$BRIEF"
+    else
+      FM_STATE_OVERRIDE="$STATE" "$FM_ROOT/bin/fm-operational-input.sh" launch-record "$ID" "$brief_key"
+    fi
+  ); then
+    brief_opstate=$STATE
+    [ "$KIND" != secondmate ] || brief_opstate="$PROJ_ABS/state"
     echo "error: could not publish the launch brief for $ID as an operational-inbox record under $brief_opstate; $HARNESS strips the typed operational marker, so the worker was not launched" >&2
     exit 1
-  }
+  fi
+  if [ "$KIND" != secondmate ]; then
+    BRIEF_READ_SCOPE="export FM_STATE_OVERRIDE=$(shell_quote "$STATE") FM_DATA_OVERRIDE=$(shell_quote "$DATA") FM_TASK_ID=$(shell_quote "$ID"); "
+  fi
   LAUNCH=${LAUNCH//__BRIEFDOORBELL__/"$(shell_quote "$brief_doorbell")"}
   ;;
 esac
@@ -4189,6 +4481,11 @@ if [ -n "$WORKER_ACCOUNT" ]; then
   esac
 elif [ "$HARNESS" = claude ] && [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
   LAUNCH="CLAUDE_CONFIG_DIR=$(shell_quote "$CLAUDE_CONFIG_DIR") $LAUNCH"
+elif [ "$HARNESS" = codex ] && [ -n "${CODEX_HOME:-}" ]; then
+  # A persistent terminal daemon must not substitute a different profile on
+  # launch or resume. Forward only the configured directory, never its contents.
+  codex_profile=$(cd -P -- "$CODEX_HOME" && pwd -P) || exit 1
+  LAUNCH="CODEX_HOME=$(shell_quote "$codex_profile") $LAUNCH"
 fi
 if [ "$KIND" = secondmate ]; then
   sq_home=$(shell_quote "$PROJ_ABS")
@@ -4272,7 +4569,8 @@ fi
 # kill switch below it is an export statement, so it survives a compound raw
 # launch and the launch-env-allowlist `env -i` wrapper.
 LAUNCH="export FM_TASK_INBOX=$(shell_quote "$STATE_REAL/$ID.inbox"); $LAUNCH"
-if [ "$KIND" != secondmate ] && [ -f "$CONFIG/relay-lite.json" ] && [ -f "${relay_checker:-/nonexistent}" ]; then
+LAUNCH="$BRIEF_READ_SCOPE$LAUNCH"
+if [ -n "${relay_checker:-}" ]; then
   LAUNCH="export FM_WORKER_RELAY_AUTOMATIC=1; $LAUNCH"
 else
   LAUNCH="unset FM_WORKER_RELAY_AUTOMATIC; $LAUNCH"
@@ -4319,11 +4617,12 @@ spawn_record_traceparent() {
   return "$status"
 }
 
-# Export GOTMPDIR into the crewmate's pane shell so the agent and every child
+# Export GOTMPDIR and FM_TASK_WORK into the crewmate's pane shell so the agent and every child
 # process (go build, go test, ...) inherit it. Sent before the launch command so
 # the env is set when the agent starts; the brief sleep lets the export land.
 spawn_send_text_line "$T" "unset FM_SNAPSHOT_NOW FM_SNAPSHOT_NOW_EPOCH FM_CREW_STATE_META_OVERRIDE FM_CREW_STATE_STATUS_OVERRIDE"
 spawn_send_text_line "$T" "export GOTMPDIR=$TASK_TMP/gotmp"
+spawn_send_text_line "$T" "export FM_TASK_WORK=$(shell_quote "$TASK_WORK")"
 # Export the compact-adviser kill switch into the pane shell through the same
 # pre-launch channel, so later commands in that shell inherit it too. The launch
 # command independently establishes the value for the agent process itself.
@@ -4406,6 +4705,7 @@ LAUNCH="unset FM_SNAPSHOT_NOW FM_SNAPSHOT_NOW_EPOCH FM_CREW_STATE_META_OVERRIDE 
 if [ "$KIND" != secondmate ]; then
   liveness_config=$CONFIG
   case "$liveness_config" in /*) ;; *) liveness_config=$PWD/$liveness_config ;; esac
+  fm_general_pause_admit "$STATE" "$ID" || exit $?
   LAUNCH="env FM_WORKER_PROCESS_SCOPE=$(shell_quote "$STATE_REAL/$ID:$SPAWN_GEN") python3 $(shell_quote "$FM_ROOT/bin/fm-worker-processes.py") run $(shell_quote "$STATE_REAL/$ID:$SPAWN_GEN") $(shell_quote "$LAUNCH") $(shell_quote "$FM_HOME") $(shell_quote "$liveness_config")"
 fi
 if ! (umask 077 && mkdir "$LAUNCH_DIR") 2>/dev/null; then
@@ -4429,18 +4729,114 @@ if ! (umask 077 && printf '%s\n' "$LAUNCH" >"$LAUNCH_STAGE" &&
   exit 1
 fi
 sleep 0.3
-SPAWN_LAUNCH_SENT=1
+[ -z "$SAVED_BRANCH" ] || spawn_verify_preserved_branch || exit 1
+if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
+  SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
+  fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK"
+fi
 LAUNCH_SOURCE_TEXT=". $(shell_quote "$LAUNCH_FILE")"
-if ! spawn_send_literal "$T" "$LAUNCH_SOURCE_TEXT"; then
-  exit 1
+if [ "$BACKLOG_TRANSITION" = 1 ] &&
+  { [ -n "$FM_BACKLOG_DISPATCH_PLAN" ] || fm_backlog_has_dispatch_plan "$DATA" "$ID" ||
+    [ -n "${FM_WORK_DISPATCH_ORDER:-}" ] || [ -e "$DATA/work-structure.json" ] || [ -L "$DATA/work-structure.json" ]; }; then
+  # Serialize the final recheck, delivery, and In-flight transition with
+  # work controls. A pause that acquires the lock later sees an admitted worker.
+  SPAWN_LAUNCH_ATTEMPT="$LAUNCH_DIR/attempt.$SPAWN_GEN"
+  # 79 names a refusal before the locked command runs. Fresh automatic
+  # dispatch can defer to its queue. Replacement has no such queue and
+  # must keep trying while this is the only reason delivery cannot start.
+  work_busy_secs=${FM_SPAWN_WORK_BUSY_SECS:-180}
+  case "$work_busy_secs" in ''|*[!0-9]*) work_busy_secs=180 ;; esac
+  work_busy_deadline=$(($(date +%s) + work_busy_secs))
+  work_busy_err="$LAUNCH_DIR/work-busy.$SPAWN_GEN"
+  work_busy_noticed=0
+  while :; do
+  delivery_rc=0
+  (
+    export BACKEND
+    export -f spawn_send_literal spawn_send_key
+    # shellcheck disable=SC2016 # The command takes all data as child arguments.
+    FM_HOME="$FM_HOME" python3 "$SCRIPT_DIR/fm_work_lock.py" --busy-exit 79 "$DATA" bash -c '
+      set -u
+      SCRIPT_DIR=$1
+      . "$SCRIPT_DIR/fm-backend.sh"
+      fm_backend_source "$BACKEND" || exit 1
+      . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+      . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+      . "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
+      FM_BACKLOG_DISPATCH_WAIT=internal
+      if fm_backlog_dispatch_check_work "$2" "$3" "$4" "$5" "$6"; then
+        if [ "$FM_BACKLOG_DISPATCH_PLAN" != "${10}" ]; then
+          echo "error: the reviewed implementation plan changed while staging $5" >&2
+          if [ "${FM_AUTODISPATCH:-0}" = 1 ]; then exit 78; fi
+          exit 1
+        fi
+      else
+        rc=$?
+        if [ "${FM_AUTODISPATCH:-0}" = 1 ]; then
+          case "$FM_BACKLOG_DISPATCH_WAIT" in permission|dependency) exit 78 ;; esac
+        fi
+        exit "$rc"
+      fi
+      fm_general_pause_admit "$4" "$5" || exit "$?"
+      (umask 077 && : > "$9") || exit 1
+      spawn_send_literal "$7" "$8" || exit 1
+      sleep 0.3
+      spawn_send_key "$7" Enter || exit 1
+      FM_TASKS_AXI_TIMEOUT=${FM_TASKS_AXI_TIMEOUT:-30}
+      if ! fm_backlog_atomic_transition dispatch "$4/$5.meta" "$3" "$5" "$4" "$6" &&
+        ! fm_backlog_atomic_transition dispatch "$4/$5.meta" "$3" "$5" "$4" "$6"; then
+        echo "error: the launched worker could not be marked In flight ($FM_BACKLOG_TRANSITION_ERROR)" >&2
+        exit 1
+      fi
+      printf "committed\n" > "$9"
+    ' _ "$SCRIPT_DIR" "$CONFIG" "$DATA" "$STATE" "$ID" "$RELAUNCH" "$T" "$LAUNCH_SOURCE_TEXT" "$SPAWN_LAUNCH_ATTEMPT" "$FM_BACKLOG_DISPATCH_PLAN"
+  ) 2>"$work_busy_err" || delivery_rc=$?
+  if [ "$delivery_rc" = 79 ] && [ ! -f "$SPAWN_LAUNCH_ATTEMPT" ]; then
+    if [ "$RELAUNCH" = 1 ] ||
+      { [ "${FM_AUTODISPATCH:-0}" != 1 ] && [ "$(date +%s)" -lt "$work_busy_deadline" ]; }; then
+      if [ "$work_busy_noticed" = 0 ]; then
+        if [ "$RELAUNCH" = 1 ]; then
+          echo "spawn: work controls are busy; waiting to deliver the replacement for $ID" >&2
+        else
+          echo "spawn: work controls are busy; waiting up to ${work_busy_secs}s to deliver $ID" >&2
+        fi
+        work_busy_noticed=1
+      fi
+      sleep 2
+      continue
+    elif [ "${FM_AUTODISPATCH:-0}" = 1 ]; then
+      if [ "${FM_SPAWN_DEFERRED_RETRY:-0}" = 1 ]; then
+        echo "deferred: work controls are busy; the saved dispatch of $ID was not delivered" >&2
+      fi
+      delivery_rc=78
+    else
+      delivery_rc=1
+    fi
+  fi
+  cat "$work_busy_err" >&2
+  rm -f -- "$work_busy_err"
+  break
+  done
+  if [ -f "$SPAWN_LAUNCH_ATTEMPT" ]; then
+    SPAWN_LAUNCH_SENT=1
+    if grep -Fxq committed "$SPAWN_LAUNCH_ATTEMPT"; then
+      SPAWN_WORK_COMMITTED=1
+      SPAWN_FRESH_COMMIT_PENDING=0
+    fi
+    rm -f -- "$SPAWN_LAUNCH_ATTEMPT"
+  fi
+  SPAWN_LAUNCH_ATTEMPT=
+  [ "$delivery_rc" -eq 0 ] || exit "$delivery_rc"
+else
+  SPAWN_LAUNCH_SENT=1
+  spawn_send_literal "$T" "$LAUNCH_SOURCE_TEXT" || exit 1
+  sleep 0.3
+  spawn_send_key "$T" Enter || exit 1
 fi
 sleep 0.3
 if [ "${HERDR_PROJECTED:-0}" -eq 1 ]; then
   HERDR_PROJECTION_ABORT_CLEANUP=0
   spawn_herdr_presentation_order_lock_release
-fi
-if ! spawn_send_key "$T" Enter; then
-  exit 1
 fi
 if [ "$pace_lane_launch" -eq 1 ]; then
   # The next admission must see this launch even if preparing it was slow.
@@ -4543,5 +4939,12 @@ SPAWN_ACCOUNT=
 [ ! -e "$CONFIG/fleet-ledger" ] || [ "$RELAUNCH" -eq 1 ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" dispatched "$ID" "$KIND" "${PROJ_ABS##*/}" "$HARNESS" "$MODEL" || true
 # Opt-in Herdr project groups (docs/herdr-backend.md "Project groups") tag the
 # new endpoint now rather than at the next watcher poll; off costs one file test.
+# Pilot units record each launch, escalations included, in the per-unit ledger.
+pilot_launch_kind=fresh
+[ "$RELAUNCH" -eq 0 ] || pilot_launch_kind=relaunch
+[ -z "$DISPATCH_ARM" ] || FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA python3 -I "$SCRIPT_DIR/fm-pilot.py" record-launch "$ID" \
+  --harness "$HARNESS" --model "${MODEL:-default}" --effort "${EFFORT:-default}" \
+  --category "$(sed -n 's/^Dispatch category: //p' "$DATA/$ID/brief.md" 2>/dev/null | head -n 1)" \
+  --launch-kind "$pilot_launch_kind" ${pilot_verdict:+--pace "$pilot_verdict"} || true
 [ ! -e "$CONFIG/herdr-project-groups" ] || [ "$BACKEND" != herdr ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-herdr-groups.sh" sync "$ID" || true
 echo "spawned $ID harness=$HARNESS kind=$KIND$SPAWN_DELIVERY window=$META_WINDOW worktree=$WT$SPAWN_ACCOUNT"

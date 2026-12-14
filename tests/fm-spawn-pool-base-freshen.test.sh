@@ -1171,8 +1171,8 @@ test_scout_base_branch_refused_on_gerrit_forge() {
   pass "a based scout on a forge=gerrit project is refused at spawn"
 }
 
-test_full_pool_reports_failure_without_recycling() {
-  local rec id out status slot_root world saved
+test_full_pool_waits_with_owner_diagnosis() {
+  local rec id out status slot_root world saved last
   id="pool-recycle-dispatch"
   rec=$(make_originless_case recycle-dispatch "$id")
   read_case_record "$rec"
@@ -1181,9 +1181,10 @@ test_full_pool_reports_failure_without_recycling() {
   git -C "$PROJECT_DIR" worktree move "$POOL_DIR" "$slot_root/1/project"
   POOL_DIR="$slot_root/1/project"
   printf '{"worktrees":[{"name":"1","path":"%s"}]}\n' "$POOL_DIR" > "$slot_root/treehouse-state.json"
-  git -C "$POOL_DIR" switch -qc saved
+  git -C "$POOL_DIR" switch -q --detach
   git -C "$POOL_DIR" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m saved
   saved=$(git -C "$POOL_DIR" rev-parse HEAD)
+  printf 'task=parked-owner\nhome=%s\n' "$HOME_DIR" > "$slot_root/1/.fm-slot-owner"
   world="$CASE_DIR/tmux-world"
   install_pool_world_tmux "$FAKEBIN_DIR" "$world" "$slot_root"
   : > "$world/full"
@@ -1191,16 +1192,40 @@ test_full_pool_reports_failure_without_recycling() {
   fm_test_fake_sleep_noop "$FAKEBIN_DIR"
   out=$(FM_MODEL_CATEGORY_OVERRIDE=1 run_spawn "$id" --scout)
   status=$?
-  [ "$status" -ne 0 ] || fail "dispatch accepted an exhausted pool"
+  expect_code 75 "$status" "dispatch did not wait for an exhausted pool: $out"
   assert_contains "$out" "all 1 worktrees are in use or dirty" "dispatch omitted the Treehouse failure"
-  [ "$(git -C "$PROJECT_DIR" rev-parse saved)" = "$saved" ] || fail "dispatch lost the saved commit"
+  last=$(printf '%s\n' "$out" | tail -n 1)
+  assert_contains "$last" 'Firstmate owner parked-owner' 'dispatch lost the owner in its supervisor summary'
+  assert_contains "$last" "HEAD $saved has no preserving ref" 'dispatch lost the unreferenced HEAD in its supervisor summary'
+  [ "$(git -C "$POOL_DIR" rev-parse HEAD)" = "$saved" ] || fail "dispatch moved the unreferenced commit"
+  assert_grep 'task=parked-owner' "$slot_root/1/.fm-slot-owner" "dispatch lost the slot owner"
   [ ! -e "$world/recycled" ] || fail "dispatch returned a pool slot"
   [ ! -e "$HOME_DIR/state/$id.meta" ] || fail "dispatch published a task after exhaustion"
-  pass "dispatch reports an exhausted pool without returning a slot"
+  assert_present "$HOME_DIR/state/$id.spawn-deferred" "dispatch lost the deferred invocation"
+  assert_grep 'Firstmate owner parked-owner' "$HOME_DIR/state/$id.spawn-deferred.reason" "the saved reason lost the owner"
+  assert_grep "HEAD $saved has no preserving ref" "$HOME_DIR/state/$id.dispatch-wait" "the dispatch wait lost the orphaned HEAD"
+  assert_grep 'treehouse-slot-available' "$HOME_DIR/state/$id.dispatch-wait" "dispatch lost the native retry trigger"
+
+  # Even when Treehouse yields the path, Firstmate still owns the claim decision.
+  git -C "$PROJECT_DIR" update-ref refs/heads/saved "$saved"
+  rm "$world/full"
+  out=$(FM_MODEL_CATEGORY_OVERRIDE=1 run_spawn "$id" --scout)
+  status=$?
+  [ "$status" -ne 0 ] || fail "dispatch accepted a yielded slot with another owner"
+  assert_contains "$(printf '%s\n' "$out" | tail -n 1)" 'Firstmate owner parked-owner' 'yielded slot lost its owner in the refusal'
+  assert_grep 'task=parked-owner' "$slot_root/1/.fm-slot-owner" "dispatch replaced the existing owner"
+  [ ! -s "$slot_root/1/fixture-lease" ] || fail "dispatch leased a yielded slot with another owner"
+  [ ! -e "$HOME_DIR/state/$id.meta" ] || fail "dispatch published a task in a slot with another owner"
+  pass "dispatch preserves and names the owner of exhausted and yielded Treehouse slots"
 }
 
+if [ "${FM_SPAWN_POOL_EXHAUSTION_ONLY:-0}" = 1 ]; then
+  test_full_pool_waits_with_owner_diagnosis
+  exit 0
+fi
+
 test_existing_and_new_task_copies_remain_reserved() {
-  local dir="$TMP_ROOT/reservation" home project pool fakebin failed_bin treehouse a b c mate out status
+  local dir="$TMP_ROOT/reservation" home project pool fakebin failed_bin treehouse a b c d mate out status
   treehouse=$(command -v treehouse) || { echo '# skip: treehouse unavailable'; return; }
   home="$dir/home"; project="$dir/project"; pool="$dir/pool"
   mkdir -p "$home/data" "$home/projects" "$home/state" "$home/config" "$project" "$pool"
@@ -1221,6 +1246,7 @@ test_existing_and_new_task_copies_remain_reserved() {
   fakebin=$(make_spawn_fakebin "$dir/fake")
   cat > "$fakebin/treehouse" <<'SH'
 #!/usr/bin/env bash
+[ "${1:-}" != status ] || [ "${2:-}" != --json ] || printf 'status\n' >> "${FM_TEST_TREEHOUSE_LOG:-/dev/null}"
 exec "$FM_TEST_TREEHOUSE" --root "$FM_TEST_TREEHOUSE_ROOT" "$@"
 SH
   chmod +x "$fakebin/treehouse"
@@ -1239,9 +1265,16 @@ SH
   printf 'task=old-a\nhome=%s\n' "$home" > "$(dirname "$a")/.fm-slot-owner"
   (cd "$project" && "$treehouse" --root "$pool" lease 1 --lease-holder setup-a && "$treehouse" --root "$pool" lease 2 --lease-holder setup-b) >/dev/null || fail 'could not protect slots while preparing a secondmate'
   mate=$(cd "$project" && "$treehouse" --root "$pool" get --lease --no-fetch --lease-holder mate-home) || fail 'could not prepare a secondmate home'
-  (cd "$project" && "$treehouse" --root "$pool" return --force "$a" && "$treehouse" --root "$pool" return --force "$b") >/dev/null || fail 'could not restore task slots'
+  d=$(cd "$project" && "$treehouse" --root "$pool" get --lease --no-fetch --lease-holder setup-d) || fail 'could not create D'
+  (cd "$project" && "$treehouse" --root "$pool" return --force "$a" && "$treehouse" --root "$pool" return --force "$b" &&
+    "$treehouse" --root "$pool" return --force "$d") >/dev/null || fail 'could not restore task slots'
   printf 'kind=secondmate\nproject=%s\nworktree=%s\n' "$project" "$mate" > "$home/state/mate.meta"
-  out=$(FM_TEST_TREEHOUSE="$treehouse" FM_TEST_TREEHOUSE_ROOT="$pool" \
+  # A second recorded copy shows the pass reading the pool once, not per copy.
+  printf 'kind=ship\nproject=%s\nworktree=%s\n' "$project" "$d" > "$home/state/old-d.meta"
+  printf 'park_phase=parked\n' > "$home/state/old-d.parked"
+  printf 'task=old-d\nhome=%s\n' "$home" > "$(dirname "$d")/.fm-slot-owner"
+  : > "$dir/status.log"
+  out=$(FM_TEST_TREEHOUSE="$treehouse" FM_TEST_TREEHOUSE_ROOT="$pool" FM_TEST_TREEHOUSE_LOG="$dir/status.log" \
     FM_HOME="$home" HOME="$home/user-home" FM_STATE_OVERRIDE="$home/state" \
     FM_DATA_OVERRIDE="$home/data" FM_PROJECTS_OVERRIDE="$home/projects" \
     FM_CONFIG_OVERRIDE="$home/config" FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$b" \
@@ -1251,9 +1284,11 @@ SH
   status=$?
   expect_code 0 "$status" "spawn should reserve both task copies"$'\n'"$out"
   out=$(cd "$project" && "$treehouse" --root "$pool" status --json) || fail 'could not inspect reservations'
-  printf '%s' "$out" | jq -e --arg a "$a" --arg b "$b" --arg mate "$mate" \
-    'any(.[]; .path == $a and .lease_holder == "firstmate:old-a") and any(.[]; .path == $b and .lease_holder == "firstmate:new-b") and any(.[]; .path == $mate and .lease_holder == "mate-home")' >/dev/null \
+  printf '%s' "$out" | jq -e --arg a "$a" --arg b "$b" --arg d "$d" --arg mate "$mate" \
+    'any(.[]; .path == $a and .lease_holder == "firstmate:old-a") and any(.[]; .path == $d and .lease_holder == "firstmate:old-d") and any(.[]; .path == $b and .lease_holder == "firstmate:new-b") and any(.[]; .path == $mate and .lease_holder == "mate-home")' >/dev/null \
     || fail 'task copies and the secondmate home must keep their own durable reservations'
+  [ "$(wc -l < "$dir/status.log" | tr -d ' ')" -le 2 ] ||
+    fail "the recorded copies were not reserved from one pool listing: $(wc -l < "$dir/status.log") listings"
   c=$(cd "$project" && "$treehouse" --root "$pool" get --lease --no-fetch --lease-holder setup-c) || fail 'could not create C'
   (cd "$project" && "$treehouse" --root "$pool" return --force "$c") >/dev/null || fail 'could not prepare C'
   git -C "$project" config --unset user.name
@@ -1279,14 +1314,202 @@ SH
   pass 'spawn reserves an existing parked task and the new task before allocation can reuse them'
 }
 
+test_local_commit_pin_without_fetch() {
+  local id='pool-offline-existing' rec task_head out before after
+  rec=$(make_case pinned "$id")
+  read_case_record "$rec"
+  git -C "$PROJECT_DIR" remote set-url origin https://unused.invalid/project.git
+  git -C "$PROJECT_DIR" checkout -qb "fm/$id"
+  git -C "$PROJECT_DIR" commit -q --allow-empty -m 'preserved worker change'
+  task_head=$(git -C "$PROJECT_DIR" rev-parse HEAD)
+  git -C "$PROJECT_DIR" checkout -q main
+
+  out=$(GIT_ALLOW_PROTOCOL='file' run_spawn "$id" --mode local-only --yolo off --local-base-commit "$INITIAL_SHA")
+  expect_code 1 "$?" "a prior task tip must not be silently replaced with the default branch"
+  assert_contains "$out" "refusing stale launch" "no clear stale-pin refusal"
+  [ ! -f "$HOME_DIR/state/$id.meta" ] || fail "stale pin started a worker"
+
+  printf 'pending edit\n' >> "$POOL_DIR/README.md"
+  out=$(GIT_ALLOW_PROTOCOL='file' run_spawn "$id" --mode local-only --yolo off --local-base-commit "$task_head")
+  expect_code 1 "$?" "a dirty slot must refuse the pinned launch"
+  assert_contains "$out" "not clean" "missing dirty slot refusal"
+  assert_grep 'pending edit' "$POOL_DIR/README.md" "pinned launch discarded an edit"
+  git -C "$POOL_DIR" restore README.md
+
+  out=$(GIT_ALLOW_PROTOCOL='file' run_spawn "$id" --mode local-only --yolo off --local-base-commit "$task_head")
+  expect_code 0 "$?" "offline launch from reviewed task commit"$'\n'"$out"
+  assert_contains "$out" "verified local base refs/heads/fm/$id at $task_head" "task pin was not checked"
+  [ "$(git -C "$POOL_DIR" rev-parse HEAD)" = "$task_head" ] || fail "wrong task checkout"
+  [ "$(git -C "$PROJECT_DIR" rev-parse main)" = "$INITIAL_SHA" ] || fail "local main moved"
+
+  id='pool-offline-new'
+  rec=$(make_case pinned-new "$id" trunk)
+  read_case_record "$rec"
+  git -C "$PROJECT_DIR" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+  git -C "$PROJECT_DIR" remote set-url origin https://unused.invalid/project.git
+  before=$(git -C "$PROJECT_DIR" rev-parse trunk)
+  out=$(GIT_ALLOW_PROTOCOL='file' run_spawn "$id" --mode direct-PR --yolo off --local-base-commit "$before")
+  expect_code 1 "$?" "remote delivery must not use a local commit pin"
+  assert_contains "$out" "fresh local-only ship" "missing delivery mode refusal"
+  after=$(git -C "$PROJECT_DIR" commit-tree "$before^{tree}" -p "$before" -m 'default branch moved during the deferral') ||
+    fail 'could not move the default branch'
+  git -C "$PROJECT_DIR" update-ref refs/heads/trunk "$after" "$before" || fail 'could not move the default branch'
+  out=$(GIT_ALLOW_PROTOCOL='file' run_spawn "$id" --mode local-only --yolo off --local-base-commit="$before")
+  expect_code 1 "$?" "an ordinary launch followed a moved default branch"$'\n'"$out"
+  assert_contains "$out" "refusing stale launch" "no stale-pin refusal for an ordinary launch"
+  {
+    (cd "$PROJECT_DIR" && pwd -P)
+    printf '%s\0' "$id" "$PROJECT_DIR" --model codex-test --effort high --mode local-only --yolo off --local-base-commit="$before"
+  } > "$HOME_DIR/state/$id.spawn-deferred"
+  out=$(GIT_ALLOW_PROTOCOL='file' FM_AUTODISPATCH=1 FM_SPAWN_DEFERRED_RETRY=1 \
+    run_spawn "$id" --mode local-only --yolo off --local-base-commit="$before")
+  expect_code 0 "$?" "a deferred launch did not follow its default branch forward"$'\n'"$out"
+  assert_contains "$out" "deferred launch moves its pinned base $before forward to $after" "missing forward note"
+  assert_contains "$out" "verified local base refs/heads/trunk at $after" "default pin was not checked"
+  [ "$(git -C "$POOL_DIR" rev-parse HEAD)" = "$after" ] || fail "deferred launch did not start from the moved default branch"
+  assert_grep "worktree=$POOL_DIR" "$HOME_DIR/state/$id.meta" "worker was not launched in the slot"
+  pass "pinned local ships start offline, preserve task heads, refuse stale pins or dirty slots, and deferred new tasks follow their default branch"
+}
+
+test_pinned_acquisition_skips_fetch() {
+  local id=pool-pinned-codex rec state pin out acquisition provider_args
+  rec=$(make_case pin-provider "$id" trunk)
+  read_case_record "$rec"
+  state="$HOME_DIR/state"
+  git -C "$PROJECT_DIR" commit -q --allow-empty -m 'Reviewable local base'
+  pin=$(git -C "$PROJECT_DIR" rev-parse HEAD)
+  [ "$(git -C "$POOL_DIR" rev-parse HEAD)" != "$pin" ] || fail 'fixture pool is already at the pin'
+  git -C "$PROJECT_DIR" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+  git -C "$PROJECT_DIR" remote set-url origin https://unused.invalid/project.git
+  mv "$FAKEBIN_DIR/tmux" "$FAKEBIN_DIR/tmux-fixture"
+  cat > "$FAKEBIN_DIR/tmux" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = capture-pane ] && [ -n "${FM_STARTUP_DIALOGS_ALERT_ID:-}" ]; then
+  printf '%s\n' 'Working (esc to interrupt)'
+  exit 0
+fi
+exec "$(dirname "$0")/tmux-fixture" "$@"
+SH
+  cat > "$FAKEBIN_DIR/treehouse" <<'SH'
+#!/usr/bin/env bash
+if [ -n "${FM_FAKE_TREEHOUSE_ARGS:-}" ]; then
+  printf '%s\n' "$@" >> "$FM_FAKE_TREEHOUSE_ARGS"
+fi
+SH
+  chmod +x "$FAKEBIN_DIR/tmux" "$FAKEBIN_DIR/treehouse"
+  out=$(GIT_ALLOW_PROTOCOL=file GIT_TRACE2_EVENT="$CASE_DIR/git-trace.jsonl" \
+    FM_FAKE_PANE_LOG="$CASE_DIR/pane.log" \
+    run_spawn "$id" --harness codex --mode local-only --yolo off \
+    --local-base-commit "$pin") || fail "pinned Codex spawn failed: $out"
+  acquisition=$(grep -E '^treehouse get( |;)' "$CASE_DIR/pane.log") || fail 'missing Treehouse acquisition in the pane'
+  FM_FAKE_TREEHOUSE_ARGS="$CASE_DIR/treehouse-args" PATH="$FAKEBIN_DIR:$PATH" \
+    bash -c "$acquisition" >/dev/null || fail 'could not run the captured Treehouse acquisition'
+  provider_args=$(cat "$CASE_DIR/treehouse-args") || fail 'Treehouse provider received no arguments'
+  [ "$provider_args" = $'get\n--no-fetch' ] ||
+    fail "pinned acquisition must call Treehouse with get --no-fetch, got: $provider_args"
+  assert_contains "$out" "verified local base refs/heads/trunk at $pin" 'requested pin was not verified'
+  [ "$(git -C "$POOL_DIR" rev-parse HEAD)" = "$pin" ] || fail 'Codex did not start at the pinned local commit'
+  [ "$(git -C "$PROJECT_DIR" rev-parse trunk)" = "$pin" ] || fail 'spawn moved the local branch'
+  assert_grep 'harness=codex' "$state/$id.meta" 'missing Codex worker identity'
+  assert_grep 'mode=local-only' "$state/$id.meta" 'spawn changed delivery mode'
+  assert_grep "worktree=$POOL_DIR" "$state/$id.meta" 'spawn recorded another pool slot'
+  [ "$(grep -c '^spawn_gen=.' "$state/$id.meta")" = 1 ] || fail 'expected one worker generation'
+  python3 - "$CASE_DIR/git-trace.jsonl" <<'PY' || fail 'pinned launch attempted to contact origin'
+import json
+from pathlib import Path
+import sys
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+commands = {event.get("name") for event in events if event["event"] == "cmd_name"}
+assert "checkout" in commands, commands
+assert not commands.intersection({"fetch", "pull", "push", "clone", "ls-remote", "remote-https"}), commands
+assert not any(event["event"] == "child_start" and
+               any("unused.invalid" in arg or "remote-https" in arg for arg in event.get("argv", ()))
+               for event in events)
+PY
+  printf '# treehouse=get --no-fetch pin=%s origin-contact=0 generations=1\n' "$pin"
+  pass 'pinned Codex acquisition passes no-fetch to the provider and records the native ship'
+}
+
+test_preserved_branch_bypasses_the_default_base() {
+  local mode id branch ref saved out recorded status
+  for mode in saved legacy; do
+    id="pool-preserved-$mode"
+    branch="fm/$id"
+    ref="refs/heads/$branch"
+    read_case_record "$(make_case "$mode" "$id")"
+    git -C "$POOL_DIR" switch -qc "$branch" || fail "could not create saved branch"
+    printf 'saved work\n' > "$POOL_DIR/saved.txt"
+    git -C "$POOL_DIR" add saved.txt
+    git -C "$POOL_DIR" commit -qm saved
+    saved=$(git -C "$POOL_DIR" rev-parse HEAD)
+    git -C "$POOL_DIR" switch -q --detach "$INITIAL_SHA"
+    # shellcheck disable=SC2016 # Backticks delimit the literal command in the brief.
+    printf '\n# Setup\n1. First action: create your branch: `git checkout -b %s --`\n\nShip branch: %s\n' \
+      "$branch" "$branch" >> "$HOME_DIR/data/$id/brief.md"
+    printf '# Backlog\n\n## In flight\n\n## Queued\n\n## Done\n' > "$HOME_DIR/data/backlog.md"
+    tasks-axi add "$id" 'Resume the saved branch' --kind ship --file "$HOME_DIR/data/backlog.md" >/dev/null ||
+      fail "could not queue preserved task"
+    tasks-axi update "$id" --body "Preserved work: preserved-branch:$branch; remaining: tests" \
+      --file "$HOME_DIR/data/backlog.md" >/dev/null || fail "could not seed preserved work note"
+    if [ "$mode" = saved ]; then
+      recorded=$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-common-dir)
+      jq -cn --arg repo "$recorded" --arg branch "$branch" --arg head "$saved" \
+        '{schema:"fm-preserved-branch.v1", repo:$repo, branch:$branch, head:$head, spawn_gen:"preserving-worker"}' \
+        > "$HOME_DIR/data/$id/preserved-branch.json"
+      git -C "$PROJECT_DIR" tag "$branch" "$saved"
+      git -C "$PROJECT_DIR" update-ref -d "$ref" "$saved"
+      status=0
+      out=$(run_spawn "$id" --mode local-only --yolo off) || status=$?
+      expect_code 1 "$status" "spawn should refuse a missing local branch with a same-named tag"
+      assert_contains "$out" "missing preserved local branch" "spawn did not identify the absent branch"
+      git -C "$PROJECT_DIR" update-ref "$ref" "$INITIAL_SHA"
+      status=0
+      out=$(run_spawn "$id" --mode local-only --yolo off) || status=$?
+      expect_code 1 "$status" "spawn should refuse a moved branch"
+      assert_contains "$out" "was saved at $saved but now points to $INITIAL_SHA" "spawn did not name the two tips"
+      assert_absent "$HOME_DIR/state/$id.meta" "refused spawn wrote task metadata"
+      git -C "$PROJECT_DIR" update-ref "$ref" "$saved" "$INITIAL_SHA"
+      printf 'unsaved\n' > "$POOL_DIR/unsaved.txt"
+      status=0
+      out=$(run_spawn "$id" --mode local-only --yolo off) || status=$?
+      expect_code 1 "$status" "spawn should refuse to repurpose a dirty pooled worktree"
+      assert_grep 'unsaved' "$POOL_DIR/unsaved.txt" "refused spawn lost working-tree changes"
+      rm -- "$POOL_DIR/unsaved.txt"
+    fi
+    out=$(run_spawn "$id" --mode local-only --yolo off) || fail "saved branch could not dispatch: $out"
+    [ "$(git -C "$POOL_DIR" symbolic-ref HEAD)" = "$ref" ] || fail "spawn left the saved branch detached"
+    [ "$(git -C "$POOL_DIR" rev-parse HEAD)" = "$saved" ] || fail "spawn changed the saved tip"
+    git -C "$POOL_DIR" commit -q --allow-empty -m continued
+    [ "$(git -C "$PROJECT_DIR" rev-parse "$ref^")" = "$saved" ] || fail "new commit did not extend the saved branch"
+    assert_grep "already on preserved branch" "$HOME_DIR/data/$id/launch-brief.md" "worker was not told its branch already exists"
+    pass "spawn binds the $mode branch before launch"
+  done
+}
+
+if [ "${FM_SPAWN_PRESERVED_BRANCH_ONLY:-0}" = 1 ]; then
+  test_preserved_branch_bypasses_the_default_base
+  exit 0
+fi
+if [ "${FM_SPAWN_PIN_ACQUISITION_ONLY:-0}" = 1 ]; then
+  test_pinned_acquisition_skips_fetch
+  exit 0
+fi
+if [ "${FM_SPAWN_LOCAL_PIN_ONLY:-0}" = 1 ]; then
+  test_local_commit_pin_without_fetch
+  exit 0
+fi
 if [ "${FM_SPAWN_RESERVATION_ONLY:-0}" = 1 ]; then
   test_existing_and_new_task_copies_remain_reserved
   exit 0
 fi
+test_local_commit_pin_without_fetch
+test_preserved_branch_bypasses_the_default_base
+test_pinned_acquisition_skips_fetch
 test_existing_and_new_task_copies_remain_reserved
 test_remote_seeded_home_spawns_from_treehouse_pool
 test_pool_slot_claim_follows_the_spawn_outcome
-test_full_pool_reports_failure_without_recycling
+test_full_pool_waits_with_owner_diagnosis
 test_refused_launch_keeps_its_window
 test_treehouse_isolation_refusal_points_at_what_survives
 test_linked_spawning_home_rejects_primary_before_refresh

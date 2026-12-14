@@ -298,6 +298,26 @@ read_note_body() {  # <file>
   awk 'found { print; next } /^--$/ { found=1 }' "$1"
 }
 
+# Read a saved note by its idempotency key. A reservation alone does not prove
+# publication, and the immutable note must carry the same key.
+cmd_request_body() {
+  local request_id=${1-} reserved note id
+  [ "$#" -eq 1 ] && valid_request_id "$request_id" || return 1
+  [ ! -L "$INBOX" ] && [ ! -L "$REQUESTS" ] && [ ! -L "$INBOX/handled" ] || return 1
+  reserved="$REQUESTS/$request_id"
+  [ -f "$reserved" ] && [ ! -L "$reserved" ] || return 1
+  IFS= read -r id < "$reserved" && valid_note_id "$id" || return 1
+  note=$(note_path "$id") || return 1
+  [ ! -L "$note" ] || return 1
+  awk -v expected="request_id=$request_id" -v id="id=$id" '
+    split_header { if (found_key && found_id) print; next }
+    $0 == expected { found_key = 1 }
+    $0 == id { found_id = 1 }
+    /^--$/ { split_header = 1 }
+    END { if (!split_header || !found_key || !found_id) exit 1 }
+  ' "$note"
+}
+
 note_summary_from_body() {
   printf '%s' "$1" | tr '\n\t' '  ' | cut -c1-100
 }
@@ -1172,6 +1192,7 @@ cmd_drain() {
 
 case "${1:-}" in
   note)     shift; cmd_note "$@" ;;
+  _request-body) shift; cmd_request_body "$@" ;;
   announce) shift; cmd_announce "$@" ;;
   reply)    shift; cmd_reply "$@" ;;
   receipts) shift; cmd_receipts "$@" ;;

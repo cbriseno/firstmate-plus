@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Native Codex transport for the pinned Stop owner and primary qualification.
+"""Native Codex transport for Stop supervision and primary qualification.
 
-queue/outcome retain fm-codex-stop-autoarm.sh's unchanged Codex 0.164 contract.
+selected classifies the launch choice for a specific current lock owner, even
+when its thread binding is unavailable. The local Stop authenticates the Unix
+peer on its RPC connection. Legacy/probe calls use the vendor proxy.
 
 inspect is a read-only qualification probe for an explicitly named thread on
 the existing endpoint. It returns only its identity, runtime status and cwd;
@@ -9,8 +11,7 @@ it does not load, resume or subscribe to a thread, or select native ownership.
 queue-status also reads at most four one-entry queue pages, projecting only
 the explicitly requested submission's ID and client ID. Not-found does not
 mean delivered; a truncated search remains unknown. Neither mode sends input.
-Its use on another version requires coordinated live qualification separately
-from the Stop owner's unchanged version pin.
+The launcher lists the qualified Codex version.
 
 submit is a one-shot qualification of turn/start, not an installed wake owner.
 It requires --home, --owner-pid and --executable-sha256, the caller's exact own
@@ -36,15 +37,18 @@ submit again. Missing/invalid receivers remain explicit unavailable receipts
 with the note/queue intact. The primary replies through the existing inbox;
 native acceptance alone does not establish handling or policy application.
 
-Uses the attested executable's ephemeral `app-server proxy --sock` client;
-never starts a server. That command is a byte relay; the existing control
-socket requires RFC6455 upgrade and masked JSON text frames, not JSON lines.
+The control socket uses RFC6455 upgrade and masked JSON text frames.
+The vendor's ephemeral `app-server proxy --sock` command is a byte relay.
 Only initialize, an exact thread/read, bounded queue/list, an exact queue/delete,
 our queue/add, a guarded turn/start, and bounded turns/list
 are allowed. stdout is a metadata projection, stderr never contains vendor
-responses. Summary is used only to join our clientId to its turn ID; item
-content is discarded in memory. Outcomes use notLoaded. No notification or
-arbitrary error text is retained. Requires Python 3's standard library.
+responses. Queue reads one complete UTF-8 input of at most 128 KiB.
+Batch keeps complete notices together when they fit. A larger notice uses
+contiguous UTF-8 parts and pins the initial manifest until delivery completes.
+Outcome --expect-sha256 compares only the typed input associated with the
+supplied client ID and projects a boolean. Plain outcomes discard all item
+content. No notification or arbitrary error text is retained.
+Requires Python 3's standard library.
 """
 
 import argparse
@@ -63,9 +67,17 @@ import tempfile
 import time
 import uuid
 
+# Callers can load this file by path without adding its directory to sys.path.
+bin_dir = str(Path(__file__).resolve().parent)
+if bin_dir not in sys.path:
+    sys.path.insert(0, bin_dir)
+
+from fm_codex_process import native_image, peer_identity, process_info, selected_owner
+
 
 CAPACITY = "Selected model is at capacity. Please try a different model."
 MAX_LINE = 1024 * 1024
+MAX_INPUT = 128 * 1024
 PAGES = 4
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -78,10 +90,116 @@ def identifier(value):
     return value
 
 
-def target_guard(args):
-    """Exact current Linux receiver, without borrowing the sender's identity."""
-    if not sys.platform.startswith("linux"):
+def read_input(limit):
+    # Buffered read waits for EOF or the overflow byte, including on a pipe
+    # whose first write ends inside a UTF-8 character.
+    data = sys.stdin.buffer.read(limit + 1)
+    if not data or len(data) > limit:
         raise ValueError()
+    return data.decode("utf-8")
+
+
+def notice_part(header, entry, start):
+    body = entry["body"].encode("utf-8")
+    total = len(body)
+    # Keep the next offset on a character boundary. Reserve the bytes for the
+    # widest possible end offset and suffix before taking a slice.
+    label = f"Firstmate notice {entry['sequence']}, bytes {start}:"
+    suffix = f" of {total}. Join the parts in order and wait for the final part before acting.\n\n"
+    available = MAX_INPUT - len(header) - len((label + str(total) + suffix).encode("utf-8"))
+    if available < 4 or not 0 <= start < total:
+        raise ValueError()
+    chunk = body[start:start + available].decode("utf-8", errors="ignore").encode("utf-8")
+    end = start + len(chunk)
+    if not chunk or body[start:end] != chunk:
+        raise ValueError()
+    if end == total:
+        suffix = f" of {total}. Final part.\n\n"
+    message = header + (label + str(end) + suffix).encode("utf-8") + chunk
+    return message, {"start": start, "end": end, "total": total}
+
+
+def form_batch(args):
+    """Keep the manifest and exact bounded input together before dispatch."""
+    header = read_input(MAX_INPUT).encode("utf-8")
+    message = bytearray(header)
+    attempted = bytearray()
+    part = None
+    resumed = False
+    progress = json.loads(args.progress)
+    with open(args.manifest, "rb") as manifest:
+        if progress:
+            pinned = Path(args.previous_attempt).read_bytes()
+            if hashlib.sha256(pinned).hexdigest() != progress["attempt_sha256"]:
+                raise ValueError()
+            entry = json.loads(pinned)
+            start = progress["next_byte"]
+            if type(start) is not int or not 0 < start < progress["total"] == len(entry["body"].encode("utf-8")):
+                raise ValueError()
+            identity = (entry["sequence"], entry["row_sha256"])
+            for line in manifest:
+                current = json.loads(line)
+                if (current["sequence"], current["row_sha256"]) == identity:
+                    message, part = notice_part(header, entry, start)
+                    attempted = pinned
+                    resumed = True
+                    break
+            manifest.seek(0)
+        if not attempted:
+            for line in manifest:
+                entry = json.loads(line)
+                body = entry["body"].encode("utf-8")
+                if len(body) + len(message) + 1 > MAX_INPUT:
+                    if not attempted:
+                        message, part = notice_part(header, entry, 0)
+                        attempted = line
+                    break
+                message.extend(body)
+                message.extend(b"\n")
+                attempted.extend(line)
+    if attempted:
+        Path(args.message_file).write_bytes(message)
+        Path(args.attempt).write_bytes(attempted)
+    return {"body_sha256": hashlib.sha256(message).hexdigest() if attempted else "",
+            "attempt_sha256": hashlib.sha256(attempted).hexdigest() if attempted else "",
+            "part": part, "resumed": resumed}
+
+
+def local_endpoint(remote):
+    if not remote.startswith("unix:///"):
+        raise ValueError()
+    endpoint = Path(remote[7:])
+    logical = endpoint.lstat()
+    parent = endpoint.parent.lstat()
+    if (endpoint.parent.resolve() != endpoint.parent or logical.st_uid != os.geteuid()
+            or parent.st_uid != os.geteuid() or parent.st_mode & 0o022):
+        raise ValueError()
+    # The installed CLI can publish a private symlink to its actual short
+    # socket. Both directories must be protected and the connected peer is
+    # authenticated on the RPC connection itself.
+    endpoint = endpoint.resolve(strict=True)
+    info, parent = endpoint.lstat(), endpoint.parent.lstat()
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid()
+            or parent.st_uid != os.geteuid() or parent.st_mode & 0o022):
+        raise ValueError()
+    return endpoint, info
+
+
+def owner_proof(args):
+    """Capture the process and endpoint that will be rechecked on the RPC socket."""
+    _, uid, born = process_info(args.owner_pid)
+    image = native_image(args.owner_pid)
+    info = image.stat()
+    if uid != os.geteuid() or not os.path.samefile(image, args.executable):
+        raise ValueError()
+    _, endpoint = local_endpoint(args.remote)
+    # JSON consumers can round 64-bit inode and nanosecond values.
+    return [str(value) for value in (args.owner_pid, born, info.st_dev, info.st_ino,
+                                    info.st_size, info.st_mtime_ns, endpoint.st_dev, endpoint.st_ino)]
+
+
+def target_guard(args):
+    """Exact current receiver, without borrowing the sender's identity."""
     home = Path(args.home)
     marker = home / ".fm-secondmate-home"
     if not home.is_absolute() or str(home.resolve()) != str(home) or marker.exists() or marker.is_symlink():
@@ -90,28 +208,21 @@ def target_guard(args):
     lock = state / ".lock"
     if state.is_symlink() or lock.is_symlink() or lock.read_text().strip() != str(args.owner_pid):
         raise ValueError()
-    owner = Path("/proc") / str(args.owner_pid)
-    if owner.stat().st_uid != os.getuid() or not os.path.samefile(owner / "exe", args.executable):
-        raise ValueError()
-    digest = hashlib.sha256()
-    with open(args.executable, "rb") as executable:
-        for block in iter(lambda: executable.read(1024 * 1024), b""):
-            digest.update(block)
-    if digest.hexdigest() != args.executable_sha256:
-        raise ValueError()
-    if not args.remote.startswith("unix:///"):
-        raise ValueError()
-    endpoint = Path(args.remote[7:])
-    endpoint_stat = endpoint.lstat()
-    parent = endpoint.parent.stat()
-    if (str(endpoint.resolve()) != str(endpoint) or not stat.S_ISSOCK(endpoint_stat.st_mode)
-            or endpoint_stat.st_uid != os.getuid() or parent.st_uid != os.getuid() or parent.st_mode & 0o022):
-        raise ValueError()
+    owner = owner_proof(args)
+    image = (args.executable_sha256, *owner[2:6])
+    if getattr(args, "verified_image", None) != image:
+        digest = hashlib.sha256()
+        with open(args.executable, "rb") as executable:
+            for block in iter(lambda: executable.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != args.executable_sha256:
+            raise ValueError()
+        args.verified_image = image
+    endpoint, endpoint_stat = local_endpoint(args.remote)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         peer.settimeout(1)
         peer.connect(str(endpoint))
-        peer_pid, peer_uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        if peer_pid != args.owner_pid or peer_uid != os.getuid():
+        if peer_identity(peer) != (args.owner_pid, os.geteuid()):
             raise ValueError()
     env = dict(os.environ, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state))
     env.pop("FM_PROC_ROOT_OVERRIDE", None)
@@ -119,31 +230,45 @@ def target_guard(args):
         env.pop(key, None)
     proof = subprocess.run(["bash", "-c", r'''
 . "$1/fm-primary-scope-lib.sh"
-fm_primary_scope_matches "$2" "$2/state" || exit 1
-. "$1/fm-wake-lib.sh"
-fm_pid_identity "$3"
-''', "fm-native-qualification", str(Path(__file__).resolve().parent), str(home), str(args.owner_pid)],
+fm_primary_scope_matches "$2" "$2/state"
+''', "fm-native-qualification", str(Path(__file__).resolve().parent), str(home)],
         env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
-    if proof.returncode or not proof.stdout.strip():
+    if proof.returncode:
         raise ValueError()
-    return (proof.stdout.strip(), endpoint_stat.st_dev, endpoint_stat.st_ino, lock.stat().st_ino)
+    identity = owner[1]
+    if sys.platform == "linux":
+        # Keep the existing registered ingress format while reading the
+        # process fields directly instead of forking the shell identity path.
+        cmdline = (Path("/proc") / str(args.owner_pid) / "cmdline").read_bytes()
+        if not cmdline:
+            raise ValueError()
+        identity = f"linux-starttime={identity} cmdline-hex={cmdline.hex()}"
+    if owner_proof(args) != owner:
+        raise ValueError()
+    return (identity, endpoint_stat.st_dev, endpoint_stat.st_ino, lock.stat().st_ino)
+
+
+def require_thread_caller(thread, owner_pid):
+    if os.environ.get("CODEX_THREAD_ID") != thread:
+        raise ValueError()
+    require_ancestor(owner_pid)
+
+
+def require_ancestor(owner_pid):
+    # Kernel ancestry, not a process title or a shared daemon's mere existence.
+    pid = os.getpid()
+    for _ in range(64):
+        if pid == owner_pid:
+            return
+        pid, _, _ = process_info(pid)
+        if not pid:
+            raise ValueError()
+    raise ValueError()
 
 
 def primary_guard(args):
     """Only the owning primary may qualify or register an ingress receiver."""
-    if os.environ.get("CODEX_THREAD_ID") != args.thread:
-        raise ValueError()
-    # Kernel ancestry, not a process title or a shared daemon's mere existence.
-    pid = os.getpid()
-    for _ in range(64):
-        if pid == args.owner_pid:
-            break
-        fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
-        pid = int(fields[1])
-        if not pid:
-            raise ValueError()
-    else:
-        raise ValueError()
+    require_thread_caller(args.thread, args.owner_pid)
     return target_guard(args)
 
 
@@ -238,7 +363,7 @@ def prepare_delivery(args):
     return None
 
 
-def queue_presence(client, thread, submission):
+def queue_presence(client, thread, *, submission=None, client_id=None):
     cursor = None
     for _ in range(PAGES):
         params = {"threadId": thread, "limit": 1}
@@ -246,7 +371,7 @@ def queue_presence(client, thread, submission):
             params["cursor"] = cursor
         page = client.request("thread/queue/list", params)
         for row in page["data"]:
-            if row["id"] == submission:
+            if row["id"] == submission or (client_id is not None and row["client_id"] == client_id):
                 return {"queue_state": "queued", "client_id": row["client_id"]}
         cursor = page["nextCursor"]
         if cursor is None:
@@ -263,18 +388,36 @@ class Client:
         self.deadline = time.monotonic() + (args.wait_for_idle + 6 if args.wait_for_idle else 4)
         self.pending = b""
         self.sequence = 0
-        command = [args.executable, "app-server", "proxy"]
-        if args.remote != "unix://":
-            command += ["--sock", args.remote[7:]]
-        self.proc = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
+        self.proc = self.connection = None
+        if getattr(args, "socket_owner", None):
+            self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self.connection.settimeout(1)
+                endpoint, _ = local_endpoint(args.remote)
+                self.connection.connect(str(endpoint))
+                if (peer_identity(self.connection) != (args.owner_pid, os.geteuid())
+                        or owner_proof(args) != args.socket_owner):
+                    raise ValueError()
+                self.reader = self.connection
+            except (OSError, ValueError, struct.error):
+                self.connection.close()
+                raise
+        else:
+            command = [args.executable, "app-server", "proxy"]
+            if args.remote != "unix://":
+                command += ["--sock", args.remote[7:]]
+            self.proc = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            self.reader = self.proc.stdout
         self.selector = selectors.DefaultSelector()
-        self.selector.register(self.proc.stdout, selectors.EVENT_READ)
+        self.selector.register(self.reader, selectors.EVENT_READ)
 
     def close(self):
         self.selector.close()
+        if self.connection is not None:
+            self.connection.close()
+            return
         self.proc.stdin.close()
         if self.proc.poll() is None:
             self.proc.terminate()
@@ -288,6 +431,17 @@ class Client:
     def send(self, obj):
         self.diagnostic["phase"] = "write"
         self.send_frame(1, json.dumps(obj, separators=(",", ":")).encode())
+
+    def write(self, data):
+        if self.connection is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            self.connection.settimeout(remaining)
+            self.connection.sendall(data)
+        else:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
 
     def send_frame(self, opcode, data):
         # The public control socket is WebSocket over Unix, even when reached
@@ -303,14 +457,13 @@ class Client:
             header += b"\xfe" + struct.pack("!H", size)
         else:
             header += b"\xff" + struct.pack("!Q", size)
-        self.proc.stdin.write(header + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(data)))
-        self.proc.stdin.flush()
+        self.write(header + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(data)))
 
     def receive(self):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0 or not self.selector.select(remaining):
             raise TimeoutError()
-        block = os.read(self.proc.stdout.fileno(), 65536)
+        block = os.read(self.reader.fileno(), 65536)
         if not block:
             raise EOFError()
         self.pending += block
@@ -329,8 +482,7 @@ class Client:
         request = ("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
                    "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
                    "Sec-WebSocket-Key: " + key + "\r\n\r\n")
-        self.proc.stdin.write(request.encode())
-        self.proc.stdin.flush()
+        self.write(request.encode())
         while b"\r\n\r\n" not in self.pending:
             if len(self.pending) >= 16384:
                 raise ValueError()
@@ -398,7 +550,7 @@ class Client:
         self.diagnostic["phase"] = "decode"
         return json.loads(parts)
 
-    def request(self, method, params):
+    def request(self, method, params, *, worker_activity=False, expected_input=None):
         self.diagnostic["operation"] = method
         self.sequence += 1
         self.send({"id": self.sequence, "method": method, "params": params})
@@ -424,10 +576,15 @@ class Client:
                     if not isinstance(cwd, str) or not cwd.startswith("/") or any(ord(c) < 32 for c in cwd):
                         raise ValueError()
                     # Never return preview, items, history or arbitrary errors.
-                    return {"thread_id": thread["id"], "status": status, "cwd": cwd}
+                    projected = {"thread_id": thread["id"], "status": status, "cwd": cwd}
+                    if worker_activity:
+                        if type(thread.get("ephemeral")) is not bool:
+                            raise ValueError("missing thread lifetime")
+                        projected.update(ephemeral=thread["ephemeral"], parent=thread.get("parentThreadId"))
+                    return projected
                 if method == "thread/turns/list":
-                    # Drop inseparable content at the decoding boundary,
-                    # before returning anything to correlation/outcome logic.
+                    # Project at the decoding boundary so no thread content
+                    # reaches output or clients of this transport.
                     data = result["data"]
                     if not isinstance(data, list) or len(data) > 1:
                         raise ValueError()
@@ -441,6 +598,12 @@ class Client:
                             row["status"] = turn.get("status")
                             error = turn.get("error") or {}
                             row["error_class"] = "capacity" if row["status"] == "failed" and error.get("message") == CAPACITY else "other"
+                            if expected_input is not None:
+                                client_id, digest = expected_input
+                                matches = [item for item in turn.get("items", [])
+                                           if item.get("type") == "userMessage" and item.get("clientId") == client_id]
+                                row["client_matches"] = len(matches)
+                                row["body_verified"] = len(matches) == 1 and exact_input(matches[0], digest)
                         projected.append(row)
                     return {"data": projected, "nextCursor": result.get("nextCursor")}
                 if method == "thread/queue/list":
@@ -466,14 +629,14 @@ class Client:
             # inspecting, projecting, logging or responding to its payload.
         raise ValueError()
 
-    def turns(self, thread, view):
+    def turns(self, thread, view, *, expected_input=None):
         cursor = None
         for _ in range(PAGES):
             params = {"threadId": thread, "limit": 1,
                       "sortDirection": "desc", "itemsView": view}
             if cursor is not None:
                 params["cursor"] = cursor
-            result = self.request("thread/turns/list", params)
+            result = self.request("thread/turns/list", params, expected_input=expected_input)
             data = result["data"]
             if not isinstance(data, list) or len(data) > 1:
                 raise ValueError()
@@ -484,6 +647,17 @@ class Client:
             identifier(cursor)
 
 
+def exact_input(item, digest):
+    parts = item.get("content")
+    if not isinstance(parts, list) or len(parts) != 1:
+        return False
+    part = parts[0]
+    text = part.get("text")
+    return (part.get("type") == "text" and isinstance(text, str)
+            and not part.get("text_elements") and not part.get("textElements")
+            and hashlib.sha256(text.encode("utf-8")).hexdigest() == digest)
+
+
 def project(args, client):
     thread = identifier(args.thread)
     client.upgrade()
@@ -492,8 +666,14 @@ def project(args, client):
         "capabilities": {"experimentalApi": True, "requestAttestation": False},
     })
     client.send({"method": "initialized"})
-    if args.mode == "inspect":
-        return client.request("thread/read", {"threadId": thread, "includeTurns": False})
+    if args.mode == "inspect" or args.socket_owner:
+        metadata = client.request("thread/read", {"threadId": thread, "includeTurns": False})
+        if args.socket_owner and (metadata["cwd"] != args.home
+                                  or metadata["status"] not in ("active", "idle")
+                                  or owner_proof(args) != args.socket_owner):
+            raise ValueError()
+        if args.mode == "inspect":
+            return metadata
     if args.mode == "register":
         metadata = client.request("thread/read", {"threadId": thread, "includeTurns": False})
         if (metadata["cwd"] != args.home or metadata["status"] not in ("active", "idle")
@@ -505,10 +685,13 @@ def project(args, client):
         write_private(Path(args.home) / "state/.codex-primary-ingress.json", route)
         return {"state": "registered", "thread_id": thread}
     if args.mode in ("queue-status", "queue-remove"):
+        if args.mode == "queue-status" and args.socket_owner and not args.submission_id:
+            return queue_presence(client, thread, client_id=identifier(args.client_id))
         submission = identifier(args.submission_id)
-        metadata = client.request("thread/read", {"threadId": thread, "includeTurns": False})
+        if not args.socket_owner:
+            metadata = client.request("thread/read", {"threadId": thread, "includeTurns": False})
         base = {"thread_id": thread, "thread_status": metadata["status"], "submission_id": submission}
-        presence = queue_presence(client, thread, submission)
+        presence = queue_presence(client, thread, submission=submission)
         if args.mode == "queue-remove" and presence["queue_state"] == "queued":
             client.diagnostic["phase"] = "primary-guard"
             if (metadata["cwd"] != args.home or metadata["status"] not in ("active", "idle")
@@ -517,7 +700,7 @@ def project(args, client):
             if time.monotonic() >= client.deadline:
                 raise TimeoutError()
             deletion = client.request("thread/queue/delete", {"threadId": thread, "queuedSubmissionId": submission})
-            presence = queue_presence(client, thread, submission)
+            presence = queue_presence(client, thread, submission=submission)
             if presence["queue_state"] != "not-found":
                 raise ValueError()
             return dict(base, queue_state="removed" if deletion["deleted"] else "not-found", client_id=args.client_id)
@@ -549,7 +732,7 @@ def project(args, client):
             raise ValueError()
         if args.mode == "deliver" and not (Path(args.home) / "state/inbox" / (args.note_id + ".note")).is_file():
             return {"state": "already-handled"}
-        message = args.native_message if args.mode == "deliver" else sys.stdin.buffer.read(16385).decode()
+        message = args.native_message if args.mode == "deliver" else args.message
         if not message.strip() or len(message.encode()) > 16384:
             raise ValueError()
         if time.monotonic() >= client.deadline:
@@ -563,19 +746,27 @@ def project(args, client):
         return dict(result, client_id=client_id)
     if args.mode == "queue":
         client_id = identifier(args.client_id)
-        # Only the owner's freshly generated operational instruction arrives
-        # here. Never read a transcript, old queue input or response input.
-        message = os.read(0, 16385).decode()
-        if not message or len(message.encode()) > 16384:
-            raise ValueError()
         result = client.request("thread/queue/add", {
             "threadId": thread, "clientUserMessageId": client_id,
-            "input": [{"type": "text", "text": message, "textElements": []}],
+            "input": [{"type": "text", "text": args.message, "textElements": []}],
         })
         submission = result["queuedSubmission"]
         if submission["clientUserMessageId"] != client_id:
             raise ValueError()
         return {"client_id": client_id, "submission": identifier(submission["id"])}
+    if args.expect_sha256:
+        expected = (identifier(args.client_id), args.expect_sha256)
+        rows = [row for row in client.turns(thread, "full", expected_input=expected)
+                if row["client_matches"]]
+        if len(rows) != 1 or rows[0]["client_matches"] != 1:
+            return {"status": "unknown", "error_class": "correlation-missing", "body_verified": False}
+        row = rows[0]
+        if args.turn_id and row["id"] != args.turn_id:
+            raise ValueError()
+        if row["status"] not in ("inProgress", "completed", "interrupted", "failed"):
+            raise ValueError()
+        return {"turn_id": row["id"], "status": row["status"], "error_class": row["error_class"],
+                "body_verified": row["body_verified"]}
     turn_id = args.turn_id
     if not turn_id:
         client_id = identifier(args.client_id)
@@ -601,7 +792,7 @@ def project(args, client):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("inspect", "queue-status", "submit", "queue-remove", "register", "deliver", "queue", "outcome"))
+    parser.add_argument("mode", choices=("selected", "batch", "owner", "inspect", "queue-status", "submit", "queue-remove", "register", "deliver", "queue", "outcome"))
     parser.add_argument("--executable", default="")
     parser.add_argument("--remote", default="")
     parser.add_argument("--thread", default="")
@@ -609,20 +800,49 @@ def main():
     parser.add_argument("--turn-id", default="")
     parser.add_argument("--submission-id", default="")
     parser.add_argument("--home", default="")
+    parser.add_argument("--state", default="", help="state directory for selected: 0 native, 1 absent, 2 unknown")
     parser.add_argument("--owner-pid", type=int, default=0)
     parser.add_argument("--executable-sha256", default="")
     parser.add_argument("--wait-for-idle", type=int, default=0)
     parser.add_argument("--note-id", default="")
+    parser.add_argument("--expect-sha256", default="")
+    parser.add_argument("--socket-owner", default="", help="require an exact owner proof on the actual RPC connection")
+    parser.add_argument("--require-ancestor", action="store_true", help="require owner PID in this process's ancestry")
+    parser.add_argument("--manifest", default="")
+    parser.add_argument("--attempt", default="")
+    parser.add_argument("--message-file", default="")
+    parser.add_argument("--previous-attempt", default="")
+    parser.add_argument("--progress", default="null")
     args = parser.parse_args()
+    if args.mode == "selected":
+        return selected_owner(Path(args.state), args.owner_pid)
     if not 0 <= args.wait_for_idle <= 180 or (args.wait_for_idle and args.mode != "submit"):
         parser.error("--wait-for-idle requires submit and a bound of 1..180 seconds")
+    if args.expect_sha256 and (args.mode != "outcome" or len(args.expect_sha256) != 64
+                               or any(c not in "0123456789abcdef" for c in args.expect_sha256)):
+        parser.error("--expect-sha256 requires outcome and a lowercase SHA-256")
     client = None
     diagnostic = {"phase": "spawn", "operation": "initialize", "rpcCode": None,
                   "exitCode": None, "deadline": False}
     try:
+        if args.mode == "batch":
+            print(json.dumps(form_batch(args), separators=(",", ":")))
+            return 0
+        if args.mode == "owner":
+            if args.require_ancestor:
+                require_ancestor(args.owner_pid)
+            print(json.dumps(owner_proof(args), separators=(",", ":")))
+            return 0
+        args.socket_owner = json.loads(args.socket_owner) if args.socket_owner else None
+        if args.socket_owner is not None and (args.mode not in ("inspect", "queue", "outcome", "queue-status")
+                                              or owner_proof(args) != args.socket_owner):
+            raise ValueError()
         if args.mode in ("submit", "queue-remove", "register"):
             diagnostic["phase"] = "primary-guard"
             args.guard = primary_guard(args)
+        if args.mode in ("queue", "submit"):
+            diagnostic["phase"] = "input"
+            args.message = read_input(MAX_INPUT if args.mode == "queue" else 16384)
         if args.mode == "deliver":
             diagnostic["phase"] = "registered-target"
             existing = prepare_delivery(args)
@@ -631,6 +851,8 @@ def main():
                 return 0
         client = Client(args, diagnostic)
         result = project(args, client)
+        if args.socket_owner and owner_proof(args) != args.socket_owner:
+            raise ValueError()
         if args.mode in ("submit", "queue-remove", "register", "deliver"):
             diagnostic["phase"] = "primary-guard"
             guard = target_guard if args.mode == "deliver" else primary_guard
@@ -643,11 +865,11 @@ def main():
             result = receipt
         print(json.dumps(result, separators=(",", ":")))
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError,
-            EOFError, TimeoutError, subprocess.SubprocessError) as error:
+            EOFError, TimeoutError, struct.error, subprocess.SubprocessError) as error:
         # Includes rejected, interrupted and ambiguous dispatch. Never echo a
         # raw exception, vendor error or partially decoded private response.
         diagnostic["deadline"] = isinstance(error, TimeoutError)
-        if client is not None:
+        if client is not None and client.proc is not None:
             diagnostic["exitCode"] = client.proc.poll()
         result = {"status": "unknown", "error_class": "protocol-unproved", "diagnostic": diagnostic}
         if args.mode == "deliver":

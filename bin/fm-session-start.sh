@@ -38,6 +38,8 @@
 #                       handoff retry, X-mode artifact writes, fleet sync) also run only when
 #                       locked; the four network sweeps run in the deferred
 #                       stage rather than this synchronous bootstrap section.
+#                       The configuration cue resolves chat language and offers
+#                       setup once on the first lock-owning start of this home.
 #   3. wake-drain     - presents durable wakes and advances recovery handling
 #                       state, so it only runs when locked. The local bounded
 #                       inactive-outcome startup scan runs in the deferred worker.
@@ -49,7 +51,8 @@
 #   5. read-once contract - the do-not-re-read contract covering every source
 #                       represented by the two digests below.
 #   6. fleet digest   - a compact data/backlog.md identity/metadata listing,
-#                       every state/*.meta, a bounded state/*.status tail,
+#                       task recovery fields with links to every state/*.meta,
+#                       a bounded state/*.status tail,
 #                       the away posture (state/.afk-contract and the legacy
 #                       state/.afk daemon flag), and a cheap per-task
 #                       endpoint-liveness read, each bounded and crash-
@@ -164,11 +167,11 @@
 # compatible tasks-axi is available, or `data/backlog.md` when the file body is
 # truly needed.
 #
-# STATUS TAILS: FM_SESSION_START_STATUS_TAIL bounds how many lines each task's
-# tail prints, and bin/fm-line-cap-lib.sh bounds how long each of those lines
-# may be. Both bounds are safe because the section prints every task's full
-# status log path, and SUPERVISOR.md section 8 treats a status line as a wake EVENT
-# rather than current state - bin/fm-crew-state.sh owns current state.
+# STATUS TAILS: FM_SESSION_START_STATUS_TAIL sets the number of lines per task.
+# The default is one once the locked path has drained the durable notices and
+# five when read-only skipped that drain. bin/fm-line-cap-lib.sh bounds each
+# line. The full log path is always printed. Status tails are event history;
+# bin/fm-crew-state.sh owns current crew state.
 #
 # RUNTIME BOUND: the digest is now executed through a native session-open
 # adapter (see bin/fm-sessionstart-run.sh), which blocks either hook-driven
@@ -197,6 +200,9 @@
 # the digest never runs without the same hard bound and process-group cleanup.
 #
 # Usage: fm-session-start.sh [--reemit] [--source <source>]
+#        fm-session-start.sh --check-handoff-context <sha256|absent>
+# The handoff check renders the shared preferences section locally and prints
+# only its receipt. It never takes the fleet lock or runs startup sweeps.
 #   Prints the full ordered digest to stdout and always exits 0: this is a
 #   reporting command, not a gate. A lock refusal is reported as a loud
 #   banner inline, never a silent failure or a non-zero exit that would make
@@ -244,6 +250,58 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 COMPLETION_FILE="$STATE/.session-start-complete"
 AGENTS_BASELINE_FILE="$STATE/.session-start-agents-baseline"
+
+RULE='================================================================================'
+SUBRULE='--------------------------------------------------------------------------------'
+
+section() { printf '\n%s\n%s\n%s\n' "$RULE" "$1" "$RULE"; }
+subsection() { printf '\n%s\n%s\n' "$1" "$SUBRULE"; }
+
+# The startup digest distinguishes a missing home record from an empty one.
+print_file_or_absent() {
+  local path=$1 label=$2
+  subsection "$label"
+  if [ -f "$path" ]; then
+    if [ -s "$path" ]; then
+      cat "$path"
+    else
+      printf '(present, empty)\n'
+    fi
+  else
+    printf 'ABSENT\n'
+  fi
+}
+
+print_shared_captain_context() {
+  print_file_or_absent "$DATA/captain-shared.md" "data/captain-shared.md (shared, main-authoritative, read-only in secondmate homes)"
+}
+
+# Render the same shared section as an ordinary startup without acquiring the
+# fleet lock or printing any preference contents to the sending home.
+if [ "${1:-}" = --check-handoff-context ]; then
+  [ "$#" -eq 2 ] || exit 2
+  # shellcheck source=/dev/null
+  . "$SCRIPT_DIR/fm-config-inherit-lib.sh"
+  shared_commitment=$(fm_shared_captain_commitment "$DATA/captain-shared.md") || exit 1
+  if [ "$shared_commitment" != "$2" ]; then
+    echo 'error: destination shared captain preferences differ from the handoff commitment' >&2
+    exit 1
+  fi
+  context_body=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-handoff-context.XXXXXX") || exit 1
+  trap 'rm -f -- "$context_body"' EXIT
+  if ! (set -o pipefail; print_shared_captain_context | tail -n +4 > "$context_body"); then
+    echo 'error: could not generate shared captain startup context' >&2
+    exit 1
+  fi
+  if [ "$shared_commitment" = absent ]; then
+    printf 'ABSENT\n' | cmp -s - "$context_body" || exit 1
+  elif [ "$(fm_shared_captain_commitment "$context_body")" != "$shared_commitment" ]; then
+    echo 'error: generated shared captain startup context is incomplete' >&2
+    exit 1
+  fi
+  printf 'startup context verified: shared captain preferences %s\n' "$shared_commitment"
+  exit 0
+fi
 
 REEMIT=0
 SESSION_SOURCE=
@@ -427,8 +485,6 @@ PRIMARY_HARNESS=$("$SCRIPT_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
 if fm_tasks_axi_compatible; then TASKS_AXI_COMPATIBLE=1; else TASKS_AXI_COMPATIBLE=0; fi
 TASKS_AXI_CHECK_REASON=$(fm_tasks_axi_check_reason)
 
-STATUS_TAIL=${FM_SESSION_START_STATUS_TAIL:-5}
-case "$STATUS_TAIL" in ''|*[!0-9]*) STATUS_TAIL=5 ;; esac
 QUEUED_LIMIT=${FM_SESSION_START_QUEUED_LIMIT:-20}
 case "$QUEUED_LIMIT" in ''|*[!0-9]*|0) QUEUED_LIMIT=20 ;; esac
 # One per-task endpoint read may never outlive this bound: a hung backend CLI
@@ -438,32 +494,6 @@ ENDPOINT_TIMEOUT=${FM_SESSION_START_ENDPOINT_TIMEOUT:-10}
 case "$ENDPOINT_TIMEOUT" in ''|*[!0-9]*) ENDPOINT_TIMEOUT=10 ;; esac
 [ "$ENDPOINT_TIMEOUT" -gt 0 ] 2>/dev/null || ENDPOINT_TIMEOUT=10
 BACKLOG_FIELDS=blocked_by,hold_kind,hold_reason
-
-RULE='================================================================================'
-SUBRULE='--------------------------------------------------------------------------------'
-
-section() { printf '\n%s\n%s\n%s\n' "$RULE" "$1" "$RULE"; }
-subsection() { printf '\n%s\n%s\n' "$1" "$SUBRULE"; }
-
-# print_file_or_absent <path> <label>: full contents under a labeled
-# subsection, or an explicit ABSENT marker. Absence is semantically
-# meaningful for every one of these files (captain.md absent = firstmate
-# repo built-in defaults, projects.md absent = rebuild from clones, etc. -
-# SUPERVISOR.md section 3) and must never be confused with an empty-but-present
-# file, so the two cases print differently.
-print_file_or_absent() {
-  local path=$1 label=$2
-  subsection "$label"
-  if [ -f "$path" ]; then
-    if [ -s "$path" ]; then
-      cat "$path"
-    else
-      printf '(present, empty)\n'
-    fi
-  else
-    printf 'ABSENT\n'
-  fi
-}
 
 print_backlog_pointer() {
   printf 'Full task bodies remain available on demand: bin/fm-tasks-axi.sh show <id> --full when compatible tasks-axi is available, or data/backlog.md.\n'
@@ -659,34 +689,62 @@ print(f'({len(pending)} pending; no age cutoff)' if pending else '(none)')
 PY
 }
 
+read_single_status_tails() {
+  # Read the default locked view in one pass across tasks. Seek backwards so
+  # a long existing history does not have to pass through the session digest.
+  python3 - "$STATE"/*.status <<'PY'
+import os
+import sys
+
+output = sys.stdout.buffer
+for path in sys.argv[1:]:
+    if not os.path.isfile(path):
+        continue
+    try:
+        with open(path, "rb") as log:
+            end = log.seek(0, os.SEEK_END)
+            if not end:
+                line = b""
+            else:
+                log.seek(end - 1)
+                last = log.read(1)
+                newline = b"\n" if last == b"\n" else b""
+                end -= len(newline)
+                pos = end
+                chunks = []
+                while pos:
+                    start = max(0, pos - 8192)
+                    log.seek(start)
+                    chunk = log.read(pos - start)
+                    boundary = chunk.rfind(b"\n")
+                    chunks.append(chunk[boundary + 1:])
+                    if boundary >= 0:
+                        break
+                    pos = start
+                line = b"".join(reversed(chunks)) + newline
+    except OSError:
+        continue
+    output.write(os.fsencode(path) + b"\0" + line.replace(b"\0", b"") + b"\0")
+PY
+}
+
 print_status_tail() {
-  local status=$1 line
+  local status=$1 line i
   printf 'status tail (last %s line(s), each capped at %s characters, wake-EVENT history, not current state; full log: %s):\n' \
     "$STATUS_TAIL" "$FM_LINE_CAP_DEFAULT" "$status"
   # A crewmate writes its own status lines, so their length is unbounded: one
   # observed line ran 865 characters. Cap each one the way the wake digest's
   # OPEN DECISIONS section does; the lede carries the state word and the key,
   # and the full log path above reaches the rest.
+  for ((i=0; i<STATUS_TAIL_COUNT; i++)); do
+    [ "${STATUS_TAIL_PATHS[i]}" = "$status" ] || continue
+    line=${STATUS_TAIL_LINES[i]}
+    [ -z "$line" ] || fm_cap_line "${line%$'\n'}"
+    return 0
+  done
   while IFS= read -r line || [ -n "$line" ]; do
     fm_cap_line "$line"
   done < <(tail -n "$STATUS_TAIL" "$status")
-}
-
-# fm_session_start_endpoint_read <backend> <target> [expected-label]: ONE
-# bounded, crash-isolated endpoint-liveness read. The read runs in its own
-# bash under fm_run_timed's bound instead of in this digest process, because
-# a per-task backend liveness read that dies mid-read would otherwise take
-# every later stage with it. Isolation turns any death, hang, or nonzero
-# surprise in one task's read into that task's own endpoint line - never a
-# silently missing rest of digest. The inner bash re-sources fm-backend.sh
-# per read; that cost is a few milliseconds per task and buys the isolation.
-fm_session_start_endpoint_read() {  # <backend> <target> [expected-label]
-  local backend=$1 target=$2 label=${3:-}
-  # shellcheck disable=SC2016  # Positional parameters expand inside the child bash, not here.
-  fm_run_timed "$ENDPOINT_TIMEOUT" bash -c '
-    . "$1"
-    fm_backend_target_exists "$2" "$3" "$4"
-  ' _ "$SCRIPT_DIR/fm-backend.sh" "$backend" "$target" "$label"
 }
 
 hash_file_sha256() {
@@ -746,6 +804,24 @@ if [ "$REEMIT" -eq 1 ]; then
 else
   section "SESSION START - $FM_HOME"
 fi
+# Prints the relay-launch record, written within the last hour, whose incoming
+# pane is this pane and whose start marker the launch created but the official
+# relay command has not yet written (bin/fm-lock-transfer.py reads the same
+# record). Records left by long-finished relays are never named.
+incoming_relay_record() {
+  local record pane mark
+  [ -n "${HERDR_PANE_ID:-}" ] || return 1
+  for record in "$STATE"/relay-launch.*; do
+    [ -f "$record" ] && [ ! -L "$record" ] || continue
+    [ -n "$(find "$record" -mmin -60 2>/dev/null)" ] || continue
+    { IFS= read -r pane && IFS= read -r mark; } < "$record" || continue
+    [ "$pane" = "$HERDR_PANE_ID" ] && [ -f "$mark" ] && [ ! -s "$mark" ] || continue
+    printf 'state/%s\n' "${record##*/}"
+    return 0
+  done
+  return 1
+}
+
 # --- 1. lock -----------------------------------------------------------
 stage lock
 subsection "LOCK"
@@ -766,12 +842,44 @@ if [ "$LOCK_RC" -ne 0 ]; then
     printf '●  diagnostics and the rest of this read-only-safe digest still ran below.\n'
     printf '●  Operate read-only until this resolves - do not spawn, steer, merge, or\n'
     printf '●  otherwise mutate fleet state from this session.\n'
+    # The incoming primary of a context relay always starts here, because the
+    # outgoing primary still holds the lock. Its relay invitation's command is
+    # the lock handoff itself, so name that exception where the refusal is read.
+    if relay_record=$(incoming_relay_record); then
+      printf '●  CONTEXT RELAY: this pane is the incoming primary of %s.\n' "$relay_record"
+      printf '●  Run the exact command of the relay invitation now, in the foreground of\n'
+      printf '●  this pane. It is the lock handoff: it only writes its start marker and\n'
+      printf '●  waits in bin/fm-lock.sh wait-release until the outgoing primary transfers\n'
+      printf '●  the lock. Everything else stays read-only until that command confirms it.\n'
+    fi
     printf '%s\n' "$BAR"
   }
-elif ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
-  "$SCRIPT_DIR/fm-watch-arm.sh" --start-continuity; then
-  printf 'WATCHER CONTINUITY: startup could not launch the session-owned arm.\n'
+else
+  native_start_session=${FM_CODEX_NATIVE_START_SESSION:-${CODEX_THREAD_ID:-}}
+  if [ -n "${FM_CODEX_NATIVE_ENDPOINT:-}" ] && [ -n "$native_start_session" ]; then
+    # shellcheck source=bin/fm-codex-native-lib.sh
+    . "$SCRIPT_DIR/fm-codex-native-lib.sh"
+    if ! fm_codex_native_attach "$FM_ROOT" "$STATE" "$CONFIG" "$native_start_session"; then
+      printf 'Firstmate Codex native Stop capability unknown at session start.\n'
+    fi
+  fi
+  if [ "$SESSION_SOURCE" = startup ]; then
+    # shellcheck source=bin/fm-primary-wake-lib.sh
+    . "$SCRIPT_DIR/fm-primary-wake-lib.sh"
+    fm_primary_turn_record idle || :
+  fi
+  if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-watch-arm.sh" --start-continuity; then
+    printf 'WATCHER CONTINUITY: startup could not launch the session-owned arm.\n'
+  fi
 fi
+STATUS_TAIL=${FM_SESSION_START_STATUS_TAIL:-}
+case "$STATUS_TAIL" in
+  ''|*[!0-9]*)
+    STATUS_TAIL=1
+    [ "$READ_ONLY" -eq 0 ] || STATUS_TAIL=5
+    ;;
+esac
 
 # --- 1b. home role -------------------------------------------------------
 # This home's firstmate-repository role: user/operator unless an explicit
@@ -784,11 +892,6 @@ FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-role.sh" report 
 
 if [ "$READ_ONLY" -eq 0 ]; then
   if [ "$REEMIT" -eq 0 ]; then
-    if [ -f "$CONFIG/overseer" ]; then
-      FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" FM_STATE_OVERRIDE="$STATE" \
-        "$SCRIPT_DIR/fm-overseer.sh" start >"$STATE/overseer-start.log" 2>&1 &
-      printf 'OVERSEER: starting if enabled; see state/overseer-start.log for the result.\n'
-    fi
     rm -f "$COMPLETION_FILE" 2>/dev/null || true
     # Enable event publication before any startup producer or deferred work.
     # Presence remains the producer contract; preserve an existing flag.
@@ -801,12 +904,6 @@ if [ "$READ_ONLY" -eq 0 ]; then
       || printf 'UPDATE_ACTIONS: detection failed; run bin/fm-upgrade.sh check after resolving the error.\n'
   fi
   fm_trace_context_session_start "$CONFIG" "$STATE/.trace-context-effective"
-  # A full locked start publishes this home's current structured summary.
-  # Publication is side-band and best-effort, so it can never change the
-  # session-start result. A context re-emit is not another session start.
-  if [ "$REEMIT" -eq 0 ]; then
-    "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
-  fi
   # Every network call and the potentially slow inactive-outcome startup scan
   # are launched HERE, detached and bounded, so they run concurrently with the
   # whole digest below instead of in front of it. Step 7 harvests whatever has
@@ -850,6 +947,17 @@ else
   printf '(silent - all good)\n'
 fi
 
+# The cue is local and runs after bootstrap has applied any distributed defaults.
+emit_configuration_cue() {
+  FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" FM_STATE_OVERRIDE="$STATE" \
+    python3 -I "$SCRIPT_DIR/fm-configuration.py" startup "$@" 2>&1
+}
+if [ "$READ_ONLY" -eq 0 ] && [ "$REEMIT" -eq 0 ]; then
+  emit_configuration_cue --invite || :
+else
+  emit_configuration_cue || :
+fi
+
 # Recover this home's board listeners before the startup wake drain.
 if [ "$READ_ONLY" -eq 0 ] && [ "$REEMIT" -eq 0 ]; then
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-lavish-watch.sh" scan \
@@ -883,8 +991,28 @@ if [ "$READ_ONLY" -eq 1 ]; then
   GUARD_OUT=$(FM_GUARD_READ_ONLY=1 "$SCRIPT_DIR/fm-guard.sh" 2>&1)
   [ -n "$GUARD_OUT" ] && printf '%s\n' "$GUARD_OUT"
 else
+  # The open action is the source of work after a relay. The queue may still
+  # contain an unrelated deferred remote row, or its check may already be acked.
+  # Each part of this stage records its duration (fm_diag_step).
+  fm_diag_step session-wake-queue primary-actions
+  if PRIMARY_ACTIONS=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" pending); then
+    if [ -n "$PRIMARY_ACTIONS" ]; then
+      subsection "OPEN PRIMARY ACTIONS"
+      printf '%s\n' "$PRIMARY_ACTIONS"
+      printf '%s\n' 'Held actions keep their existing pause or publication guard.'
+    fi
+  else
+    printf '%s\n' 'OPEN PRIMARY ACTIONS: read failed. Check the native action records before ending the turn.'
+  fi
+  printf '%s\n' \
+    'After a relay, resume eligible work from the open actions or the saved handoff in this first turn.' \
+    'Give each pending installation lane a primary action with its owner and next trigger. Keep it open until you verify first work or record its blocker, owner, and next check.' \
+    'For a lane held by a task pause, record the remaining work with fm-primary-action.sh defer-paused TASK KEY DETAILS. Its check becomes presentable when the pause clears.'
+  fm_diag_step session-wake-queue branch-outcome-seed
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-branch-outcome.sh" seed-tail >/dev/null 2>&1 || true
+  fm_diag_step session-wake-queue wake-drain
   DRAIN_OUT=$("$SCRIPT_DIR/fm-wake-drain.sh" 2>&1)
+  fm_diag_step session-wake-queue ''
   if [ -n "$DRAIN_OUT" ]; then
     printf '%s\n' "$DRAIN_OUT"
   else
@@ -916,10 +1044,10 @@ X_MODE_PRESENT=0
 stage read-once
 section "READ-ONCE CONTRACT"
 cat <<'EOF'
-Everything below is printed in full for this session start: every state/*.meta,
-a compact data/backlog.md listing, a bounded tail of every state/*.status,
-data/projects.md, data/secondmates.md, data/captain.md, data/captain-shared.md,
-and data/learnings.md.
+Below are the task recovery fields from every state/*.meta, a compact
+data/backlog.md listing, a bounded tail of every state/*.status, and the full
+contents of data/projects.md, data/secondmates.md, data/captain.md,
+data/captain-shared.md, and data/learnings.md.
 Do NOT re-read any of them after reading this digest, and do NOT bulk-read
 data/backlog.md or state/*.status: re-reading everything defeats the entire
 point of this command.
@@ -927,6 +1055,8 @@ point of this command.
 Go to a source directly only when:
   - this digest flagged it ABSENT (then rebuild or create it per SUPERVISOR.md),
   - its contents looked unparseable or corrupt,
+  - a recovery action needs additional fields from a task's full metadata
+    (the exact metadata path is printed for each task),
   - an individual full status log is needed for older wake-event history, or a
     status line was capped and its tail matters (each task's full log path is
     printed with its tail),
@@ -948,24 +1078,49 @@ section "FLEET STATE"
 print_backlog_compact "$DATA/backlog.md" "data/backlog.md"
 print_pending_report_results
 
+STATUS_TAIL_COUNT=0
+STATUS_TAIL_PATHS=() STATUS_TAIL_LINES=()
+if [ "$STATUS_TAIL" = 1 ]; then
+  while IFS= read -r -d '' status && IFS= read -r -d '' line; do
+    STATUS_TAIL_PATHS[STATUS_TAIL_COUNT]=$status
+    STATUS_TAIL_LINES[STATUS_TAIL_COUNT]=$line
+    STATUS_TAIL_COUNT=$((STATUS_TAIL_COUNT + 1))
+  done < <(read_single_status_tails)
+fi
+
 subsection "Work under way (state/*.meta)"
 META_FOUND=0
+FM_ENDPOINT_INVENTORY_SESSION=''
+FM_ENDPOINT_INVENTORY_WINDOWS=''
 for meta in "$STATE"/*.meta; do
   [ -f "$meta" ] || continue
   META_FOUND=1
-  id=$(basename "$meta" .meta)
+  id=${meta##*/}; id=${id%.meta}
   printf '\n--- %s ---\n' "$id"
-  cat "$meta"
+  printf 'full metadata: %s\n' "$meta"
+  window='' backend=tmux
+  if ! while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      window=*) window=${line#*=}; printf '%s\n' "$line" ;;
+      backend=*) backend=${line#*=}; printf '%s\n' "$line" ;;
+      project=*|kind=*|mode=*|worktree=*|branch=*|harness=*|endpoint_task_id=*|\
+      home=*|projects=*|remote_host=*|remote_root=*|remote_backend=*|pr=*|pr_head=*)
+        printf '%s\n' "$line" ;;
+    esac
+  done < "$meta"; then
+    printf 'metadata could not be read; check the full path above.\n'
+  fi
 
-  window=$(fm_meta_get "$meta" window)
-  target=$(fm_backend_target_of_meta "$meta")
-  if [ -f "$STATE/$id.parked" ]; then
-    printf 'endpoint: parked (phase=%s; wait=%s)\n' \
-      "$(fm_meta_get "$STATE/$id.parked" park_phase)" "$(fm_meta_get "$STATE/$id.parked" park_wait)"
+  parked="$STATE/$id.parked"
+  if [ -f "$parked" ]; then
+    park_phase='' park_wait=''
+    fm_meta_get "$parked" park_phase park_phase
+    fm_meta_get "$parked" park_wait park_wait
+    printf 'endpoint: parked (phase=%s; wait=%s)\n' "$park_phase" "$park_wait"
   elif [ -n "$window" ]; then
-    backend=$(fm_backend_of_meta "$meta")
+    backend=${backend:-tmux}
     endpoint_rc=0
-    fm_session_start_endpoint_read "$backend" "${target:-$window}" "fm-$id" || endpoint_rc=$?
+    fm_backend_target_exists_bounded "$ENDPOINT_TIMEOUT" "$backend" "$window" "fm-$id" || endpoint_rc=$?
     # Only the timeout owner's own statuses mean the read itself failed: 124 is
     # the bound firing and >=128 is a signal death. Every other nonzero status
     # is the probe's own verdict that the endpoint is gone.
@@ -994,7 +1149,7 @@ subsection "Orphan status logs (state/*.status without matching .meta)"
 ORPHAN_STATUS_FOUND=0
 for status in "$STATE"/*.status; do
   [ -f "$status" ] || continue
-  id=$(basename "$status" .status)
+  id=${status##*/}; id=${id%.status}
   [ -f "$STATE/$id.meta" ] && continue
   ORPHAN_STATUS_FOUND=1
   printf '\n--- %s ---\n' "$id"
@@ -1089,7 +1244,7 @@ section "CONTEXT"
 print_file_or_absent "$DATA/projects.md" "data/projects.md"
 print_file_or_absent "$DATA/secondmates.md" "data/secondmates.md"
 print_file_or_absent "$DATA/captain.md" "data/captain.md"
-print_file_or_absent "$DATA/captain-shared.md" "data/captain-shared.md (shared, main-authoritative, read-only in secondmate homes)"
+print_shared_captain_context
 print_file_or_absent "$DATA/learnings.md" "data/learnings.md"
 
 # --- 9. closing reminder -----------------------------------------------

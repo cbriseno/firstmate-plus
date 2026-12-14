@@ -39,7 +39,8 @@
 # modes, runs at startup and then at most every 60 seconds, never more rarely
 # than the shortest record reap age.
 #
-# The worker is abandoned when its configured FM_ROOT stops being a genuine
+# The worker is abandoned when its state root or queue disappears, or when
+# its configured FM_ROOT stops being a genuine
 # Firstmate checkout - the state a pruned no-mistakes gate worktree, a returned
 # pooled worktree, or a removed test fixture root leaves behind. It can never
 # validate or execute another job from a root that is gone, so both the serving
@@ -337,13 +338,19 @@ worker_cleanup() {
 # this worker has nothing left to process. Confirming over the window keeps a
 # momentary read during an ordinary checkout operation from stopping a healthy
 # worker.
-worker_code_root_abandoned() {
+worker_resources_live() {
+  fm_remote_job_root_is_live "$FM_ROOT" &&
+    [ -d "$FM_REMOTE_JOB_STATE" ] && [ ! -L "$FM_REMOTE_JOB_STATE" ] &&
+    [ -d "$FM_REMOTE_JOB_JOBS" ] && [ ! -L "$FM_REMOTE_JOB_JOBS" ]
+}
+
+worker_resources_abandoned() {
   local waited=0
-  fm_remote_job_root_is_live "$FM_ROOT" && return 1
+  worker_resources_live && return 1
   while [ "$waited" -lt "$FM_REMOTE_JOB_ORPHAN_GRACE_SECONDS" ]; do
     sleep 1
     waited=$((waited + 1))
-    fm_remote_job_root_is_live "$FM_ROOT" && return 1
+    worker_resources_live && return 1
   done
   return 0
 }
@@ -1211,10 +1218,12 @@ worker_wait_for_work() {
 
 main() {
   local account_home identity lock_status next_sweep=0 sweep_interval
+  local FM_REMOTE_JOB_EXISTING_ONLY=${FM_REMOTE_JOB_WORKER_EXISTING_ONLY:-0}
   account_home=$(worker_account_home) || { worker_error "cannot resolve account home"; exit 1; }
   FM_ROOT=$(fm_remote_job_canonical_existing_dir "$FM_ROOT") || { worker_error "configured FM_ROOT is unsafe"; exit 1; }
   [ -f "$FM_ROOT/AGENTS.md" ] && [ ! -L "$FM_ROOT/AGENTS.md" ] || { worker_error "FM_ROOT is not a Firstmate checkout"; exit 1; }
   fm_remote_job_prepare_state "$account_home" || { worker_error "$FM_REMOTE_JOB_ERROR"; exit 1; }
+  FM_REMOTE_JOB_EXISTING_ONLY=1
   identity=$(fm_remote_job_code_identity "$FM_ROOT" "$account_home") || { worker_error "cannot compute worker code identity"; exit 1; }
   WORKER_LOCK=$(fm_remote_job_worker_lock_path)
   trap worker_exit_cleanup EXIT
@@ -1246,8 +1255,8 @@ main() {
       worker_error "readiness heartbeat process stopped"
       exit 1
     fi
-    if worker_code_root_abandoned; then
-      worker_error "configured FM_ROOT $FM_ROOT no longer exists; stopping the abandoned worker"
+    if worker_resources_abandoned; then
+      worker_error "configured code root, state root, or queue no longer exists; stopping the abandoned worker"
       exit 0
     fi
     if [ "$SECONDS" -ge "$next_sweep" ]; then
@@ -1261,6 +1270,7 @@ main() {
 
 worker_supervisor_cleanup_dead_child() { # <account-home> <pid>
   local account_home=$1 pid=$2 lock recorded pid_file ready identity
+  local FM_REMOTE_JOB_EXISTING_ONLY=1
   fm_remote_job_prepare_state "$account_home" || return 1
   lock=$(fm_remote_job_worker_lock_path)
   [ -d "$lock" ] && [ ! -L "$lock" ] || return 1
@@ -1296,12 +1306,12 @@ worker_supervise_linux() {
   fm_remote_job_prepare_state "$account_home" || { worker_error "$FM_REMOTE_JOB_ERROR"; return 1; }
   trap worker_supervisor_shutdown HUP INT TERM
   while :; do
-    if worker_code_root_abandoned; then
-      worker_error "configured FM_ROOT $FM_ROOT no longer exists; stopping the abandoned worker supervisor"
+    if worker_resources_abandoned; then
+      worker_error "configured code root, state root, or queue no longer exists; stopping the abandoned worker supervisor"
       return 0
     fi
     started=$SECONDS
-    "$SCRIPT_DIR/fm-remote-job-worker.sh" --serve &
+    FM_REMOTE_JOB_WORKER_EXISTING_ONLY=1 "$SCRIPT_DIR/fm-remote-job-worker.sh" --serve &
     WORKER_SUPERVISED_PID=$!
     wait "$WORKER_SUPERVISED_PID" 2>/dev/null
     child_status=$?

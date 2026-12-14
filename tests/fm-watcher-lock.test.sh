@@ -13,12 +13,11 @@ WATCH_ARM="$ROOT/bin/fm-watch-arm.sh"
 DRAIN="$ROOT/bin/fm-wake-drain.sh"
 LIB="$ROOT/bin/fm-wake-lib.sh"
 
-# An arm only reports its typed failure after wait_for_healthy_successor has
-# spent the whole confirmation budget, so cases that wait for that failure must
-# outlast the largest production default (30s on MSYS, 10s elsewhere - see
-# ARM_CONFIRM_DEFAULT in bin/fm-watch-arm.sh). This is a ceiling spent only when
-# an arm genuinely fails to exit; a passing case returns as soon as it does.
-ARM_FAIL_EXIT_POLLS=400
+# Startup and successor checks share the arm's confirmation budget. Pin that
+# budget in the cases that deliberately spend it, and give their test waits
+# room to observe the typed close after the arm's own deadline expires.
+ARM_FIXTURE_CONFIRM_SECONDS=30
+ARM_FAIL_EXIT_POLLS=$(( (ARM_FIXTURE_CONFIRM_SECONDS + 15) * 10 ))
 
 TMP_ROOT=$(fm_test_tmproot fm-watcher-lock-tests)
 
@@ -78,8 +77,8 @@ try:
     out, err = p.communicate(timeout=60)
 except subprocess.TimeoutExpired:
     os.killpg(p.pid, signal.SIGKILL)
-    p.communicate()
-    raise SystemExit("wait_for_exit hung after its deadline on a stopped child")
+    out, err = p.communicate()
+    raise SystemExit(f"wait_for_exit hung after its deadline on a stopped child: stdout={out}, stderr={err}")
 if p.returncode or "survived TERM; sending KILL" not in err:
     raise SystemExit(f"cleanup rc={p.returncode}, stdout={out}, stderr={err}")
 PY
@@ -268,7 +267,7 @@ test_guard_warnings() {
   printf 'project=x\n' > "$state/task.meta"
   printf 'project=y\n' > "$state/task2.meta"
   append_wake "$state" heartbeat heartbeat heartbeat || fail "guard heartbeat append failed"
-  PATH="$blind:$PATH" CLAUDECODE=1 PI_CODING_AGENT='' GROK_AGENT='' FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=1 "$ROOT/bin/fm-guard.sh" 2> "$err" >/dev/null || fail "guard failed"
+  PATH="$blind:$PATH" CLAUDECODE=1 PI_CODING_AGENT='' GROK_AGENT='' FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=1 "$ROOT/bin/fm-guard.sh" 2> "$err" >/dev/null || fail "guard failed"
   first=$(grep -v '^[[:space:]]*$' "$err" | head -1)
   case "$first" in
     '●'*) ;;
@@ -294,7 +293,7 @@ test_guard_warnings() {
   mkdir -p "$dir/config"
   printf 'project=x\n' > "$state/task.meta"
   : > "$dir/config/x-mode.env"
-  PATH="$blind:$PATH" CLAUDECODE=1 PI_CODING_AGENT='' GROK_AGENT='' FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=1 "$ROOT/bin/fm-guard.sh" 2> "$err" >/dev/null || fail "guard failed"
+  PATH="$blind:$PATH" CLAUDECODE=1 PI_CODING_AGENT='' GROK_AGENT='' FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=1 "$ROOT/bin/fm-guard.sh" 2> "$err" >/dev/null || fail "guard failed"
   grep -F "source '$dir/config/x-mode.env' first" "$err" >/dev/null || fail "guard repair line did not source the X-mode cadence config"
 
   # (2) live watcher plus fresh beacon, empty queue -> silence.
@@ -313,7 +312,7 @@ test_guard_warnings() {
   touch "$state/.last-watcher-beat"
   # Non-git FM_ROOT keeps the worktree-tangle check inert so "fresh watcher ->
   # total silence" stays a pure assertion about watcher state.
-  FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=300 "$ROOT/bin/fm-guard.sh" 2> "$err" >/dev/null || fail "guard failed"
+  FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=300 "$ROOT/bin/fm-guard.sh" 2> "$err" >/dev/null || fail "guard failed"
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   [ ! -s "$err" ] || fail "guard warned with a live watcher and fresh beacon: $(cat "$err")"
@@ -901,7 +900,7 @@ test_watch_restart_rejects_reused_pid() {
   kill "$live" 2>/dev/null || true
   wait "$live" 2>/dev/null || true
   [ "$watcher_alive" = no ] \
-    || fail "restart did not surface recovery after replacing a reused-pid lock"
+    || fail "restart did not surface recovery after replacing a reused-pid lock: output=$(cat "$out") queue=$(cat "$state/.wake-queue" 2>/dev/null)"
   grep -F 'check: rearm-resurface' "$out" >/dev/null \
     || fail "restart replaced reused-pid lock without surfacing recovery: $(cat "$out")"
   [ "$live_preserved" = yes ] || fail "restart killed a reused unrelated pid"
@@ -990,17 +989,12 @@ test_arm_self_eviction_is_loud_without_successor() {
   state="$dir/state"
   fakebin="$dir/fakebin"
   armout="$dir/arm.out"
-  # The arm's confirmation budget bounds a REAL child startup (fork, exec, lock
-  # acquisition, beacon publication), so this case holds the arm to production's
-  # own budget rather than a shrunken fixture one: a one-second budget turned
-  # ordinary CPU contention into an honest "FAILED - no live watcher with a fresh
-  # beacon" and broke this case's premise under full-suite load (issue #2844).
-  # It stays at the production default rather than something roomier because the
-  # same budget bounds the successor wait this case deliberately spends below.
-  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=0.2 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH_ARM" > "$armout" &
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=0.2 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_ARM_CONFIRM_TIMEOUT="$ARM_FIXTURE_CONFIRM_SECONDS" \
+    "$WATCH_ARM" > "$armout" &
   armpid=$!
   i=0
-  while [ "$i" -lt 80 ]; do
+  while [ "$i" -lt "$ARM_FAIL_EXIT_POLLS" ] && is_live_non_zombie "$armpid"; do
     grep -qF 'watcher: started pid=' "$armout" 2>/dev/null && break
     sleep 0.1
     i=$((i + 1))
@@ -1014,7 +1008,7 @@ test_arm_self_eviction_is_loud_without_successor() {
   printf '%s\n' "$$" > "$state/.watch.lock/pid"
   wait_for_exit "$armpid" "$ARM_FAIL_EXIT_POLLS"
   status=$?
-  [ "$status" -ne 0 ] && [ "$status" -ne 124 ] || fail "self-evicted arm did not fail nonzero (status $status)"
+  [ "$status" -ne 0 ] && [ "$status" -ne 124 ] || fail "self-evicted arm did not fail nonzero (status $status): $(cat "$armout")"
   grep -qF 'watcher: FAILED - cycle ended without an actionable reason' "$armout" || fail "self-evicted arm omitted the typed cycle-end failure"
   grep -q "reason=unexpected-clean-exit" "$state/.watch-cycle-exits.log" || fail "self-evicted cycle was not classified in the lifecycle ledger"
   pass "arm turns clean self-eviction without a successor into a typed failure"
@@ -1059,6 +1053,49 @@ test_arm_attaches_and_waits_for_live_fresh_watcher() {
   [ "$status" -ne 0 ] && [ "$status" -ne 124 ] || fail "attached arm did not fail after seed died (status $status)"
   grep -qF 'watcher: FAILED - cycle ended without an actionable reason' "$armout" || fail "attached arm did not emit the typed cycle-end failure"
   pass "arm attaches to a live fresh watcher and fails loudly when that cycle has no successor"
+}
+
+test_attached_arm_polls_without_forking() {
+  local dir state fakebin countbin out armout i wpid armpid before after
+  dir=$(make_case arm-attach-cheap)
+  state="$dir/state"
+  fakebin="$dir/fakebin"
+  countbin="$dir/countbin"
+  out="$dir/watch.out"
+  armout="$dir/arm.out"
+  mkdir -p "$countbin"
+  printf '#!/bin/sh\nprintf x >> "%s"\nexec %s "$@"\n' "$dir/cat.calls" "$(command -v cat)" > "$countbin/cat"
+  chmod +x "$countbin/cat"
+  : > "$dir/cat.calls"
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" 2>&1 &
+  wpid=$!
+  i=0
+  while [ "$i" -lt 60 ]; do
+    [ "$(cat "$state/.watch.lock/pid" 2>/dev/null || true)" = "$wpid" ] && [ -e "$state/.last-watcher-beat" ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ "$(cat "$state/.watch.lock/pid" 2>/dev/null || true)" = "$wpid" ] || fail "seed watcher did not take the lock"
+  PATH="$countbin:$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_ARM_ATTACH_POLL=0.1 FM_ARM_ATTACH_FULL_CHECK=999 \
+    FM_ARM_CONFIRM_TIMEOUT=1 "$WATCH_ARM" > "$armout" &
+  armpid=$!
+  i=0
+  while [ "$i" -lt 80 ]; do
+    grep -qF "watcher: attached pid=$wpid" "$armout" 2>/dev/null && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -qF "watcher: attached pid=$wpid" "$armout" || fail "arm did not report attach to the live watcher"
+  before=$(wc -c < "$dir/cat.calls")
+  sleep 2
+  after=$(wc -c < "$dir/cat.calls")
+  is_live_non_zombie "$armpid" || fail "arm exited while the seed watcher was still healthy"
+  # Twenty polls in two seconds: the full check would read the lock about
+  # eighty times. Between full checks the arm only reads liveness.
+  [ "$((after - before))" -le 4 ] || fail "attached arm forked the full health check on every poll ($((after - before)) reads in 2 s)"
+  stop_seed_watcher "$wpid" "$out"
+  wait_for_exit "$armpid" 80 || :
+  pass "an attached arm follows a healthy watcher without forking on every poll"
 }
 
 test_attached_arm_signal_is_recorded_in_cycle_ledger() {
@@ -1218,7 +1255,7 @@ test_arm_starts_and_self_heals() {
     PATH="$fakebin:$PATH" FM_HOME="$dir" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH_ARM" > "$armout" &
     armpid=$!
     i=0
-    while [ "$i" -lt 80 ]; do
+    while [ "$i" -lt "$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 10))" ]; do
       if [ "$row" = dead-pid ]; then
         is_live_non_zombie "$armpid" || break
       else
@@ -1234,7 +1271,7 @@ test_arm_starts_and_self_heals() {
       fi
       wait "$armpid" 2>/dev/null || true
       [ "$arm_alive" = no ] \
-        || fail "arm did not surface recovery after reclaiming a dead-pid lock"
+        || fail "arm did not surface recovery after reclaiming a dead-pid lock: output=$(cat "$armout") queue=$(cat "$state/.wake-queue" 2>/dev/null)"
       grep -F 'check: rearm-resurface' "$armout" >/dev/null \
         || fail "arm reclaimed dead-pid lock without surfacing recovery: $(cat "$armout")"
       continue
@@ -1328,10 +1365,11 @@ test_arm_waits_for_peer_beacon_after_child_stands_down() {
   printf '%s\n' "$dir" > "$state/.watch.lock/fm-home"
   printf '%s\n' "$WATCH" > "$state/.watch.lock/watcher-path"
   printf '%s\n' "$identity" > "$state/.watch.lock/pid-identity"
-  # Same budget contract as the self-eviction case: the owned child's real
-  # startup and stand-down happen inside the arm's confirmation window, so the
-  # window stays production-sized (issue #2844).
-  PATH="$fakebin:$PATH" FM_HOME="$dir" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_ARM_ATTACH_POLL=0.1 "$WATCH_ARM" > "$armout" &
+  # Give the real child time to observe the peer's lock before testing the
+  # successor handshake.
+  PATH="$fakebin:$PATH" FM_HOME="$dir" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 \
+    FM_HEARTBEAT=999999 FM_ARM_ATTACH_POLL=0.1 FM_ARM_CONFIRM_TIMEOUT="$ARM_FIXTURE_CONFIRM_SECONDS" \
+    "$WATCH_ARM" > "$armout" &
   armpid=$!
   # Synchronize on the owned child declining the live peer lock before making
   # the peer healthy. Sleeping for the same budget the arm spends made this
@@ -1395,7 +1433,7 @@ test_arm_fails_loud_when_no_fresh_watcher_confirmable() {
 }
 
 test_cycle_exit_ledger_links_successor_and_stays_bounded() {
-  local dir state fakebin armout check_file first_arm successor_arm successor_pid i size iteration
+  local dir state fakebin armout check_file first_arm successor_arm successor_pid i size iteration startup_limit
   dir=$(make_case cycle-ledger)
   state="$dir/state"
   fakebin="$dir/fakebin"
@@ -1409,25 +1447,27 @@ SH
   FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-check-register.sh" task >/dev/null \
     || fail "could not register cycle-ledger check"
 
-  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=0 FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=0 FM_HEARTBEAT=999999 "$WATCH_ARM" > "$armout" &
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_GUARD_GRACE=0 FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=0 FM_HEARTBEAT=999999 FM_ARM_CONFIRM_TIMEOUT=60 "$WATCH_ARM" > "$armout" &
   first_arm=$!
-  wait "$first_arm" || fail "first ledger cycle did not surface its actionable wake"
+  wait "$first_arm" || fail "first ledger cycle did not surface its actionable wake: arm=$(cat "$armout" 2>/dev/null); ledger=$(cat "$state/.watch-cycle-exits.log" 2>/dev/null); queue=$(cat "$state/.wake-queue" 2>/dev/null)"
   grep -q "arm_pid=$first_arm.*reason=actionable-check.*successor=none" "$state/.watch-cycle-exits.log" \
     || fail "first ledger record omitted its actionable classification"
   drain_and_ack "$state" || fail "first ledger wake handling acknowledgement failed"
 
   rm -f "$check_file" "$state/task.check-trust"
   armout="$dir/successor-arm.out"
-  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_WATCH_PREDECESSOR_ARM_PID="$first_arm" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH_ARM" > "$armout" &
+  startup_limit=$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 20))
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_WATCH_PREDECESSOR_ARM_PID="$first_arm" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_ARM_CONFIRM_TIMEOUT=60 "$WATCH_ARM" > "$armout" &
   successor_arm=$!
   i=0
-  while [ "$i" -lt 80 ]; do
+  while [ "$i" -lt "$startup_limit" ] && is_live_non_zombie "$successor_arm"; do
     grep -qF 'watcher: started pid=' "$armout" 2>/dev/null && break
     sleep 0.1
     i=$((i + 1))
   done
   successor_pid=$(cat "$state/.watch.lock/pid" 2>/dev/null || true)
-  grep -qF "watcher: started pid=$successor_pid" "$armout" || fail "successor ledger cycle did not start"
+  grep -qF "watcher: started pid=$successor_pid" "$armout" \
+    || fail "successor ledger cycle did not start: arm=$(cat "$armout" 2>/dev/null); ledger=$(cat "$state/.watch-cycle-exits.log" 2>/dev/null); lock=$(cat "$state/.watch.lock/pid" 2>/dev/null)"
   grep -q "arm_pid=$first_arm.*successor=started:$successor_pid" "$state/.watch-cycle-exits.log" \
     || fail "predecessor ledger record was not linked to its verified successor"
   kill -HUP "$successor_arm" 2>/dev/null || true
@@ -1443,10 +1483,10 @@ SH
   iteration=0
   while [ "$iteration" -lt 6 ]; do
     armout="$dir/bounded-$iteration.out"
-    PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_WATCH_CYCLE_LOG_MAX_BYTES=1400 FM_WATCH_CYCLE_LOG_KEEP_LINES=2 FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH_ARM" > "$armout" &
+    PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_WATCH_CYCLE_LOG_MAX_BYTES=1400 FM_WATCH_CYCLE_LOG_KEEP_LINES=2 FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_ARM_CONFIRM_TIMEOUT=60 "$WATCH_ARM" > "$armout" &
     successor_arm=$!
     i=0
-    while [ "$i" -lt 80 ]; do
+    while [ "$i" -lt "$startup_limit" ] && is_live_non_zombie "$successor_arm"; do
       grep -qF 'watcher: started pid=' "$armout" 2>/dev/null && break
       sleep 0.1
       i=$((i + 1))
@@ -1699,6 +1739,16 @@ test_stale_watch_lock_reclaimed
 test_stale_watch_reclaim_publishes_before_clear
 test_live_stale_watch_lock_is_actionable
 test_live_stalled_watch_lock_is_replaced_past_hard_bound
+if [ "${FM_TEST_ONLY:-}" = arm-attach-cheap ]; then
+  test_arm_attaches_and_waits_for_live_fresh_watcher
+  test_attached_arm_polls_without_forking
+  exit 0
+fi
+if [ "${FM_TEST_ONLY:-}" = self-eviction ]; then
+  test_arm_self_eviction_is_loud_without_successor
+  exit 0
+fi
+
 test_guard_warnings
 test_lock_single_winner_under_concurrency
 test_lock_release_after_parent_removal
@@ -1721,6 +1771,7 @@ test_watch_restart_attaches_to_healthy_peer
 test_watcher_self_evicts_on_lock_takeover
 test_arm_self_eviction_is_loud_without_successor
 test_arm_attaches_and_waits_for_live_fresh_watcher
+test_attached_arm_polls_without_forking
 test_attached_arm_signal_is_recorded_in_cycle_ledger
 test_arm_starts_and_self_heals
 test_arm_hup_cleans_child_and_temp_output

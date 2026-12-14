@@ -34,7 +34,7 @@
 # on their own for on-demand reads (fm-peek.sh, fm-crew-state.sh).
 
 FM_BACKEND_SCRIPT=${BASH_SOURCE[0]:-$0}
-FM_BACKEND_LIB_DIR="$(cd "$(dirname "$FM_BACKEND_SCRIPT")" && pwd)"
+FM_BACKEND_LIB_DIR="$(d=${FM_BACKEND_SCRIPT%/*}; [ "$d" != "${FM_BACKEND_SCRIPT}" ] || d=.; cd "${d:-/}" && pwd)"
 unset FM_BACKEND_SCRIPT
 FM_BACKEND_DEFAULT_ROOT="$(cd "$FM_BACKEND_LIB_DIR/.." && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-${FM_ROOT:-$FM_BACKEND_DEFAULT_ROOT}}"
@@ -174,29 +174,44 @@ fm_backend_required_tool_available() {  # <backend> <tool>
 # fm_meta_get: the LAST value of `key=` in <meta-file>, or empty (never
 # errors) if the file or key is absent. Mirrors the ad hoc `grep '^key=' |
 # tail -1 | cut -d= -f2-` snippet every fm-*.sh script used to repeat inline.
-fm_meta_get() {  # <meta-file> <key>
-  local meta=$1 key=$2 line value=''
-  [ -f "$meta" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-      "$key="*) value=${line#*=} ;;
-    esac
-  done < "$meta" 2>/dev/null || true
-  printf '%s' "$value"
+# With <out-var> the value is assigned there instead of printed, so a hot loop
+# reads a record without a subshell.
+fm_meta_get() {  # <meta-file> <key> [<out-var>]
+  local _fmg_line _fmg_value=''
+  if [ -f "$1" ]; then
+    while IFS= read -r _fmg_line || [ -n "$_fmg_line" ]; do
+      case "$_fmg_line" in
+        "$2="*) _fmg_value=${_fmg_line#*=} ;;
+      esac
+    done < "$1" 2>/dev/null || true
+  fi
+  if [ -n "${3:-}" ]; then printf -v "$3" '%s' "$_fmg_value"; return 0; fi
+  printf '%s' "$_fmg_value"
+}
+
+# The parking receipt starts at stopping and confirms park only after the
+# control plane verifies closure. Its presence alone is a transition guard.
+fm_task_parking_confirmed() {  # <parked-file>
+  local _ftpc_phase
+  [ -f "$1" ] || return 1
+  fm_meta_get "$1" park_phase _ftpc_phase
+  [ "$_ftpc_phase" = parked ]
 }
 
 # fm_backend_of_meta: the backend recorded in <meta-file>, defaulting to
 # `tmux` when the field is absent - the P1 compatibility contract.
-fm_backend_of_meta() {  # <meta-file>
-  local v
-  v=$(fm_meta_get "$1" backend)
-  printf '%s' "${v:-tmux}"
+fm_backend_of_meta() {  # <meta-file> [<out-var>]
+  local _fbom_backend
+  fm_meta_get "$1" backend _fbom_backend
+  if [ -n "${2:-}" ]; then printf -v "$2" '%s' "${_fbom_backend:-tmux}"
+  else printf '%s' "${_fbom_backend:-tmux}"; fi
 }
 
-fm_backend_target_of_meta() {  # <meta-file>
-  local meta=$1 window
-  window=$(fm_meta_get "$meta" window)
-  [ -n "$window" ] && printf '%s' "$window"
+fm_backend_target_of_meta() {  # <meta-file> [<out-var>]
+  local _fbt_window
+  fm_meta_get "$1" window _fbt_window
+  if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_fbt_window"; [ -n "$_fbt_window" ]; return; fi
+  [ -n "$_fbt_window" ] && printf '%s' "$_fbt_window"
 }
 
 # fm_backend_validate_task_endpoint: validate a task cleanup record entirely
@@ -207,12 +222,17 @@ fm_backend_target_of_meta() {  # <meta-file>
 # valid only when their window name itself is exactly fm-<task-id>.
 # On success, sets FM_BACKEND_VALIDATED_BACKEND and
 # FM_BACKEND_VALIDATED_TARGET. On failure, prints one refusal and returns 1.
+# One builtin read pass: a sweep validates every task record several times, and
+# starting grep twice and cut once per field cost seconds of each pass.
 fm_backend_meta_exact_value() {  # <meta-file> <key>
-  local meta=$1 key=$2 count value
-  count=$(grep -c "^$key=" "$meta" 2>/dev/null || true)
-  [ "$count" -eq 1 ] || return 1
-  value=$(grep "^$key=" "$meta" | cut -d= -f2-)
-  [ -n "$value" ] || return 1
+  local meta=$1 key=$2 line count=0 value=''
+  [ -f "$meta" ] && [ -r "$meta" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "$key="*) count=$((count + 1)); value=${line#*=} ;;
+    esac
+  done < "$meta" 2>/dev/null || return 1
+  [ "$count" -eq 1 ] && [ -n "$value" ] || return 1
   printf '%s' "$value"
 }
 
@@ -222,9 +242,24 @@ fm_backend_endpoint_atom_valid() {  # <value>
   esac
 }
 
-fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
-  local meta=$1 id=$2 backend_count backend window worktree project binding_count binding
-  local session pane recorded_session workspace tab
+fm_backend_archived_task_source() {  # <meta-file> <recorded window>
+  local parked="${1%.meta}.parked" source generation ref
+  [ ! -L "$parked" ] && fm_task_parking_confirmed "$parked" || return 1
+  [ "$(grep -c '^worktree=' "$1")" = 1 ] && grep -qx 'worktree=' "$1" || return 1
+  source=$(fm_backend_meta_exact_value "$1" archive_source) || return 1
+  generation=$(fm_backend_meta_exact_value "$1" archive_gen) || return 1
+  ref=$(fm_backend_meta_exact_value "$1" archive_ref) || return 1
+  case "$ref" in refs/firstmate/archive/*) ;; *) return 1 ;; esac
+  [ "$generation" = "$(fm_backend_meta_exact_value "$1" spawn_gen)" ] &&
+    [ "$generation" = "$(fm_backend_meta_exact_value "$parked" spawn_gen)" ] &&
+    [ "$source" = "$(fm_backend_meta_exact_value "$parked" worktree)" ] &&
+    [ "$2" = "$(fm_backend_meta_exact_value "$parked" window)" ] || return 1
+  printf '%s\n' "$source"
+}
+
+fm_backend_validate_task_endpoint() {  # <meta-file> <task-id> [parked-archive]
+  local meta=$1 id=$2 backend_count=0 backend='' window='' worktree='' project='' binding_count=0 binding=''
+  local session pane='' recorded_session='' workspace='' tab='' line field value seen=' '
   FM_BACKEND_VALIDATED_BACKEND=
   FM_BACKEND_VALIDATED_TARGET=
   [ -f "$meta" ] && [ ! -L "$meta" ] || {
@@ -235,15 +270,42 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
     echo "REFUSED: task endpoint identity has an invalid task id; preserving task state." >&2
     return 1
   esac
-  window=$(fm_backend_meta_exact_value "$meta" window) || {
+  # A fleet read visits every endpoint. Read this record once, retaining
+  # the distinction between omitted legacy fields and empty or repeated
+  # ones. Once repeated, a field stays invalid even if its values agree.
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in *=*) ;; *) continue ;; esac
+    field=${line%%=*}
+    case "$field" in
+      window|worktree|project|backend|endpoint_task_id|herdr_session|herdr_workspace_id|herdr_tab_id|herdr_pane_id) ;;
+      *) continue ;;
+    esac
+    case "$seen" in
+      *" $field "*) value='' ;;
+      *) value=${line#*=}; seen="$seen$field " ;;
+    esac
+    case "$field" in
+      window) window=$value ;;
+      worktree) worktree=$value ;;
+      project) project=$value ;;
+      backend) backend=$value; backend_count=$((backend_count + 1)) ;;
+      endpoint_task_id) binding=$value; binding_count=$((binding_count + 1)) ;;
+      herdr_session) recorded_session=$value ;;
+      herdr_workspace_id) workspace=$value ;;
+      herdr_tab_id) tab=$value ;;
+      herdr_pane_id) pane=$value ;;
+    esac
+  done < "$meta" || return 1
+  [ -n "$window" ] || {
     echo "REFUSED: task $id has a missing, empty, or ambiguous window endpoint; preserving task state." >&2
     return 1
   }
-  worktree=$(fm_backend_meta_exact_value "$meta" worktree) || {
+  if [ -z "$worktree" ] &&
+    ! { [ "${3:-}" = parked-archive ] && worktree=$(fm_backend_archived_task_source "$meta" "$window"); }; then
     echo "REFUSED: task $id has a missing, empty, or ambiguous worktree identity; preserving task state." >&2
     return 1
-  }
-  project=$(fm_backend_meta_exact_value "$meta" project) || {
+  fi
+  [ -n "$project" ] || {
     # An installation audit has no project: bind its endpoint to its own exact
     # task-data scratch instead of accepting an arbitrary empty identity.
     local audit kind audit_data audit_parent audit_work
@@ -266,21 +328,15 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
     echo "REFUSED: task $id has malformed endpoint metadata; preserving task state." >&2
     return 1
   esac
-  backend_count=$(grep -c '^backend=' "$meta" 2>/dev/null || true)
-  case "$backend_count" in
-    0) backend=tmux ;;
-    1) backend=$(fm_backend_meta_exact_value "$meta" backend) || backend= ;;
-    *) backend= ;;
-  esac
+  [ "$backend_count" -ne 0 ] || backend=tmux
   if [ -z "$backend" ] || ! fm_backend_is_known "$backend"; then
     echo "REFUSED: task $id has a missing, ambiguous, or unknown backend identity; preserving task state." >&2
     return 1
   fi
-  binding_count=$(grep -c '^endpoint_task_id=' "$meta" 2>/dev/null || true)
   case "$binding_count" in
     0) binding= ;;
     1)
-      binding=$(fm_backend_meta_exact_value "$meta" endpoint_task_id) || {
+      [ -n "$binding" ] || {
         echo "REFUSED: task $id has an empty endpoint task binding; preserving task state." >&2
         return 1
       }
@@ -310,10 +366,6 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
         echo "REFUSED: legacy Herdr endpoint metadata for task $id lacks an exact task binding; preserving task state." >&2
         return 1
       }
-      recorded_session=$(fm_backend_meta_exact_value "$meta" herdr_session) || recorded_session=
-      workspace=$(fm_backend_meta_exact_value "$meta" herdr_workspace_id) || workspace=
-      tab=$(fm_backend_meta_exact_value "$meta" herdr_tab_id) || tab=
-      pane=$(fm_backend_meta_exact_value "$meta" herdr_pane_id) || pane=
       if [ -z "$recorded_session" ] || [ -z "$workspace" ] || [ -z "$tab" ] || [ -z "$pane" ] \
         || [ "$window" != "$recorded_session:$pane" ] \
         || ! fm_backend_endpoint_atom_valid "$recorded_session" \
@@ -332,17 +384,59 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
   return 0
 }
 
-fm_backend_meta_for_window() {  # <target> <state-dir>
-  local target=$1 state=$2 meta window terminal
-  for meta in "$state"/*.meta; do
-    [ -e "$meta" ] || continue
-    window=$(fm_meta_get "$meta" window)
-    terminal=$(fm_meta_get "$meta" terminal)
-    { [ -n "$window" ] && [ "$window" = "$target" ]; } || { [ -n "$terminal" ] && [ "$terminal" = "$target" ]; } || continue
-    printf '%s' "$meta"
+fm_backend_meta_for_window() {  # <target> <state-dir> [<out-var>]
+  local _fbmw_target=$1 _fbmw_state=$2 _fbmw_meta _fbmw_window _fbmw_terminal _fbmw_line
+  # Callers ask once per queued wake row; read each record with builtins
+  # (last value wins, as in fm_meta_get) instead of two subshells per record.
+  for _fbmw_meta in "$_fbmw_state"/*.meta; do
+    [ -e "$_fbmw_meta" ] || continue
+    _fbmw_window='' _fbmw_terminal=''
+    if [ -f "$_fbmw_meta" ]; then
+      while IFS= read -r _fbmw_line || [ -n "$_fbmw_line" ]; do
+        case "$_fbmw_line" in
+          window=*) _fbmw_window=${_fbmw_line#*=} ;;
+          terminal=*) _fbmw_terminal=${_fbmw_line#*=} ;;
+        esac
+      done < "$_fbmw_meta" 2>/dev/null || true
+    fi
+    { [ -n "$_fbmw_window" ] && [ "$_fbmw_window" = "$_fbmw_target" ]; } ||
+      { [ -n "$_fbmw_terminal" ] && [ "$_fbmw_terminal" = "$_fbmw_target" ]; } || continue
+    if [ -n "${3:-}" ]; then printf -v "$3" '%s' "$_fbmw_meta"
+    else printf '%s' "$_fbmw_meta"; fi
     return 0
   done
   return 1
+}
+
+# One pass over the records for a caller that resolves many targets: lines of
+# "<target>\t<meta>" in the same record order and window-then-terminal
+# precedence fm_backend_meta_for_window applies, so the first match agrees.
+fm_backend_meta_window_index() {  # <state-dir> <out-var>
+  local meta line window terminal index=''
+  for meta in "$1"/*.meta; do
+    [ -f "$meta" ] || continue
+    window='' terminal=''
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        window=*) window=${line#*=} ;;
+        terminal=*) terminal=${line#*=} ;;
+      esac
+    done < "$meta" 2>/dev/null || true
+    [ -z "$window" ] || index+="$window"$'\t'"$meta"$'\n'
+    [ -z "$terminal" ] || index+="$terminal"$'\t'"$meta"$'\n'
+  done
+  printf -v "$2" '%s' "$index"
+}
+
+fm_backend_meta_from_index() {  # <index> <target> <out-var>
+  local rest before
+  [ -n "$2" ] || return 1
+  case $'\n'"$1" in *$'\n'"$2"$'\t'*) ;; *) return 1 ;; esac
+  rest=$'\n'"$1"
+  # Linear split: ${x#*row} costs time quadratic in the length of x.
+  before=${rest%%$'\n'"$2"$'\t'*}
+  rest=${rest:$((${#before} + ${#2} + 2))}
+  printf -v "$3" '%s' "${rest%%$'\n'*}"
 }
 
 fm_backend_task_id_for_selector() {  # <raw-target> <state-dir>
@@ -553,8 +647,9 @@ fm_backend_send_key() {  # <backend> <target> <key> [expected-label]
 # proof-carrying verdict; callers require exact empty for confirmed delivery.
 # A pane that already shows the recognised dialog is refused before any
 # adapter types, so that submit neither types the text nor sends Enter.
+# FM_SEND_REQUIRE_EMPTY=1 also refuses unless the composer is proven empty.
 fm_backend_send_text_submit() {  # <backend> <target> <text> <retries> <enter-sleep> <settle> [expected-label]
-  local backend=$1 rc=0 target label dialog
+  local backend=$1 rc=0 target label dialog composer
   shift
   target=$1
   label=${6:-}
@@ -568,15 +663,17 @@ fm_backend_send_text_submit() {  # <backend> <target> <text> <retries> <enter-sl
   # One composer read after the sink exists and before the adapter types.
   # The classify writes the sink; a named dialog means the next Enter would
   # answer it.
-  if [ -n "$label" ]; then
-    fm_backend_composer_state "$backend" "$target" "$label" >/dev/null || true
-  else
-    fm_backend_composer_state "$backend" "$target" >/dev/null || true
-  fi
+  composer=$(fm_backend_composer_state "$backend" "$target" "$label") || composer=unknown
   if dialog=$(fm_composer_blocking_dialog_noted); then
     fm_composer_dialog_sink_release
     echo "error: blocked on a prompt: $dialog" >&2
     return 1
+  fi
+  if [ "${FM_SEND_REQUIRE_EMPTY:-0}" = 1 ] && [ "$composer" != empty ]; then
+    fm_composer_dialog_sink_release
+    printf 'error: composer is not proven empty (%s)\n' "${composer:-unknown}" >&2
+    printf 'send-failed'
+    return 0
   fi
   case "$backend" in
     tmux) fm_backend_tmux_send_text_submit "$@" || rc=$? ;;
@@ -690,6 +787,40 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
       return 1
       ;;
   esac
+}
+
+# Bounded read for a single fleet snapshot. The caller initializes the two
+# FM_ENDPOINT_INVENTORY_* variables for its pass. Exact tmux names in the
+# same session reuse one successful observation; other selectors and adapters
+# keep the individual crash-isolated probe and its existing exit status.
+fm_backend_target_exists_bounded() {  # <seconds> <backend> <target> <expected-label>
+  local seconds=$1 backend=$2 target=$3 label=$4 session name windows rc
+  if [ "$backend" = tmux ]; then
+    declare -F fm_backend_tmux_named_window_target >/dev/null || fm_backend_source tmux || return 1
+    if fm_backend_tmux_named_window_target "$target" session name; then
+      if [ "${FM_ENDPOINT_INVENTORY_SESSION:-}" != "$session" ]; then
+        # shellcheck disable=SC2016  # The child receives the adapter and target as arguments.
+        windows=$(fm_run_timed "$seconds" bash -c '
+          . "$1"
+          fm_backend_source tmux && fm_backend_tmux_window_inventory "=$2"
+        ' _ "$FM_BACKEND_LIB_DIR/fm-backend.sh" "$session") || {
+          rc=$?
+          case "$rc" in 2) return 1 ;; *) return "$rc" ;; esac
+        }
+        FM_ENDPOINT_INVENTORY_SESSION=$session
+        FM_ENDPOINT_INVENTORY_WINDOWS=$windows
+      fi
+      case $'\n'"$FM_ENDPOINT_INVENTORY_WINDOWS"$'\n' in
+        *$'\n'"$name"$'\n'*) return 0 ;;
+        *) return 1 ;;
+      esac
+    fi
+  fi
+  # shellcheck disable=SC2016  # Positional parameters expand inside the child bash.
+  fm_run_timed "$seconds" bash -c '
+    . "$1"
+    fm_backend_target_exists "$2" "$3" "$4"
+  ' _ "$FM_BACKEND_LIB_DIR/fm-backend.sh" "$backend" "$target" "$label"
 }
 
 # fm_backend_agent_state: the single recovery-grade agent/endpoint state

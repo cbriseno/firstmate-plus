@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Apply one primary-authoritative inherited item inside the selected remote home.
+# Reconcile one inherited item inside the selected remote home.
 #
 # Usage:
 #   fm-remote-inherit.sh put <allowlisted-relative-path> <bytes> <sha256> <generation> < stdin
 #   fm-remote-inherit.sh absent <allowlisted-relative-path> 0 <empty-sha256> <generation>
 #
-# Only the inherited-material allowlist is writable or removable. Writes are
-# atomic ordinary-file replacements. data/captain-shared.md is read-only and is
+# Senders use managed-put and managed-absent for shared configuration to require
+# an updated receiver before it can touch the destination.
+#
+# Only the inherited-material allowlist is writable or removable. Shared config
+# uses fm-config-inherit-managed.py to preserve operator values and warn on
+# divergence. data/captain-shared.md is read-only and is
 # quarantined before removal or before replacing bytes not last published here.
 set -eu
 
@@ -66,13 +70,25 @@ mkdir -p "$PARENT" || die "cannot create inherited destination parent"
 PARENT_REAL=$(CDPATH='' cd -- "$PARENT" && pwd -P)
 case "$PARENT_REAL" in "$HOME_REAL/config"|"$HOME_REAL/data") ;; *) die "inherited destination escapes FM_HOME" ;; esac
 DEST="$PARENT_REAL/$(basename "$REL")"
-[ ! -L "$DEST" ] || die "inherited destination is a symlink"
-if [ -e "$DEST" ]; then
-  [ -f "$DEST" ] || die "inherited destination is not a regular file"
-  [ "$(file_link_count "$DEST")" = 1 ] || die "inherited destination is hardlinked"
-fi
-
 BASE=$(basename "$REL")
+MANAGED=0
+if [ "${REL#config/}" != "$REL" ] && fm_config_inherit_managed "$BASE"; then
+  MANAGED=1
+else
+  [ ! -L "$DEST" ] || die "inherited destination is a symlink"
+  if [ -e "$DEST" ]; then
+    [ -f "$DEST" ] || die "inherited destination is not a regular file"
+    [ "$(file_link_count "$DEST")" = 1 ] || die "inherited destination is hardlinked"
+  fi
+fi
+case "$COMMAND" in
+  managed-put|managed-absent)
+    [ "$MANAGED" -eq 1 ] || die "path has no managed configuration policy: $REL"
+    COMMAND=${COMMAND#managed-}
+    ;;
+  put|absent) ;;
+  *) usage ;;
+esac
 LOCK="$PARENT_REAL/.fm-inherit-$BASE.lock"
 GENERATION_FILE="$PARENT_REAL/.fm-inherit-$BASE.generation"
 fm_lock_acquire_wait "$LOCK" || die "cannot lock inherited destination"
@@ -87,6 +103,20 @@ cleanup() {
   fm_lock_release "$LOCK" || true
 }
 trap cleanup EXIT
+
+reconcile_managed_config() {  # <source-file-or-empty>
+  local outcome
+  if ! destination_allows_inherited_item "$PARENT_REAL" "$BASE"; then
+    printf 'skipped: %s (destination guard failed)\n' "$REL"
+    return 0
+  fi
+  outcome=$(fm_config_inherit_reconcile "$DEST" "$1" "$GENERATION") || return 1
+  if [ "$outcome" = diverged ]; then
+    fm_config_inherit_divergence "$REL" >&2
+    outcome=skipped
+  fi
+  printf '%s: %s\n' "$outcome" "$REL"
+}
 
 commit_generation() {
   local existing_generation existing_bytes existing_hash existing_command
@@ -159,6 +189,10 @@ case "$COMMAND" in
     [ "$BYTES" -eq "$EXPECTED_BYTES" ] || die "inherited material length does not match its commitment"
     ACTUAL_HASH=$(sha256_file "$TMP") || die "cannot hash inherited material"
     [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || die "inherited material digest does not match its commitment"
+    if [ "$MANAGED" -eq 1 ]; then
+      reconcile_managed_config "$TMP"
+      exit $?
+    fi
     commit_generation
     if [ -f "$DEST" ] && cmp -s "$TMP" "$DEST"; then
       [ "$REL" != data/captain-shared.md ] || chmod 444 "$DEST"
@@ -179,6 +213,10 @@ case "$COMMAND" in
     EMPTY_HASH=$(sha256_file "$EMPTY") || die "cannot hash empty inheritance payload"
     rm -f -- "$EMPTY"
     [ "$EMPTY_HASH" = "$EXPECTED_HASH" ] || die "absent inheritance digest is not the empty payload"
+    if [ "$MANAGED" -eq 1 ]; then
+      reconcile_managed_config ""
+      exit $?
+    fi
     commit_generation
     if [ ! -e "$DEST" ]; then
       printf 'unchanged: %s\n' "$REL"

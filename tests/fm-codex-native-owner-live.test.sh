@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Read-only live guard for the opt-in native owner's structural binding.
+# Read-only live guard for the native Stop owner's structural binding.
 # Run in the owning primary while its actual Stop callback is watching or
-# observing an accepted queue. The latter reads bounded metadata through the
-# attested executable's existing proxy and projects its own clientId/turn join.
+# observing an accepted queue. The latter verifies the exact bound client ID
+# and typed input for a current local app-server delivery.
 # This guard submits no input, changes no hook/trust/config and does not prove
 # delayed idle reentry. The coordinated acceptance in runtime-backends.md is
 # separately required before treating that frontend as continuous.
@@ -17,16 +17,13 @@ version=$(codex --version 2>&1) || fail 'Codex live guard cannot read installed 
 home=${FM_HOME:-$ROOT}
 state=${FM_STATE_OVERRIDE:-$home/state}
 config=${FM_CONFIG_OVERRIDE:-$home/config}
-[ -f "$config/codex-native-supervision.json" ] \
-  || fail "$version: native owner live check requested without an explicit binding"
 # shellcheck source=bin/fm-wake-lib.sh
 . "$ROOT/bin/fm-wake-lib.sh"
 # shellcheck source=bin/fm-codex-native-lib.sh
 . "$ROOT/bin/fm-codex-native-lib.sh"
 fm_codex_native_binding "${FM_ROOT_OVERRIDE:-$ROOT}" "$home" "$state" "$config" \
   || fail "$version: no verified native binding in this owning primary; run after coordinated hook acceptance"
-version=$("$FM_CN_BIN" --version 2>&1) || fail "$version: cannot read bound executable version"
-[ "$version" = 'codex-cli 0.164.0' ] || fail "$version: native owner supports only the pinned 0.164.0 capability"
+version=$("$FM_CN_BIN" --version 2>/dev/null) || fail "$version: cannot read bound executable version"
 record="$state/.codex-native.json"
 jq -e --arg binding "$FM_CN_BINDING" --arg thread "$FM_CN_THREAD" --arg session "$FM_CN_SESSION" \
   --arg anchor "$FM_CN_ANCHOR" --arg identity "$FM_CN_ANCHOR_ID" '
@@ -47,8 +44,14 @@ if [ "$(jq -r '.phase' "$record")" = queued ]; then
     || fail "$version: queued receipt lacks explicit client ID"
   expected_binding=$FM_CN_BINDING
   generation=$(jq -r '.generation' "$record")
-  metadata=$(CODEX_HOME="$FM_CN_HOME" fm_run_timed 6 python3 "$ROOT/bin/fm-codex-native-rpc.py" outcome \
-    --executable "$FM_CN_BIN" --remote "$FM_CN_REMOTE" --thread "$FM_CN_THREAD" --client-id "$client") \
+  proof_args=()
+  if [ -n "$FM_CN_PROOF" ]; then
+    digest=$(jq -er '.body_sha256 | select(type == "string" and length == 64)' "$record") \
+      || fail "$version: missing the full input hash"
+    proof_args=(--home "${FM_ROOT_OVERRIDE:-$ROOT}" --owner-pid "$FM_CN_ANCHOR" --socket-owner "$FM_CN_PROOF" --expect-sha256 "$digest")
+  fi
+  metadata=$(CODEX_HOME="$FM_CN_HOME" fm_run_timed 6 python3 -B "$ROOT/bin/fm-codex-native-rpc.py" outcome \
+    --executable "$FM_CN_BIN" --remote "$FM_CN_REMOTE" --thread "$FM_CN_THREAD" --client-id "$client" "${proof_args[@]}") \
     || fail "$version: native outcome protocol unproved"
   fm_codex_native_binding "${FM_ROOT_OVERRIDE:-$ROOT}" "$home" "$state" "$config" \
     || fail "$version: binding changed during metadata read"
@@ -59,6 +62,9 @@ if [ "$(jq -r '.phase' "$record")" = queued ]; then
     || fail "$version: delivery changed during metadata read"
   jq -e '(.turn_id | type) == "string" and (.status == "inProgress" or .status == "completed" or .status == "failed" or .status == "interrupted")' \
     <<< "$metadata" >/dev/null || fail "$version: own queued client ID has no explicit turn/outcome join"
+  if [ -n "$FM_CN_PROOF" ]; then
+    jq -e '.body_verified == true' <<< "$metadata" >/dev/null || fail "$version: native receiver lacks exact input"
+  fi
   pass "$version: real queued client ID joined to its turn and metadata outcome (automatic recovery not tested)"
   exit 0
 fi

@@ -41,31 +41,88 @@
 #                             A held lock is not proof the holder is consuming
 #                             wakes. Machine-readable lock fields live on
 #                             fm-inbox.sh ready, from the same inspect helper.
+#        fm-lock.sh wait-release [--timeout SECONDS]
+#                             For a successor taking over: wait (default 300s)
+#                             for the live owner recorded in state/.lock, not
+#                             for a guessed predecessor pid; on timeout name
+#                             that owner and the safe recovery, exit 1.
 #        fm-lock.sh release --authority TEXT --receipt DIR
 #                             Supported outgoing handoff; fm-lock-release.sh
 #                             owns the proof, receipt and supported limits.
+#        fm-lock.sh transfer START_FILE SUCCESSOR_PID
+#                             Voluntary relay to the same successor after
+#                             its official command starts.
+#        fm-lock.sh transfer-ack START_FILE SUCCESSOR_PID [--release-receipt FILE]
+#                             Report acknowledged or empty after that
+#                             successor's native drain and ack; else exit 1.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ "${1:-}" = release ]; then
+case "${1:-}" in release|transfer)
+  operation=$1
   shift
-  exec bash "$SCRIPT_DIR/fm-lock-release.sh" "$@"
-fi
+  exec bash "$SCRIPT_DIR/fm-lock-$operation.sh" "$@"
+;; esac
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 LOCK="$STATE/.lock"
 LOCK_SESSION="$STATE/.lock-session"
-mkdir -p "$STATE" 2>/dev/null || {
-  echo "error: cannot create session-lock state directory $STATE; operate read-only until resolved" >&2
-  exit 1
-}
 
 # Harness identity (FM_HARNESS_RE, ancestry walk, holder liveness, trusted
 # session id, anchor pid) is owned by the shared session-lock lib so the Claude
 # Stop auto-arm applies the exact same identity contract.
 # shellcheck source=bin/fm-session-lock-lib.sh
 . "$SCRIPT_DIR/fm-session-lock-lib.sh"
+
+if [ "${1:-}" = transfer-ack ]; then
+  receipt='' drained=0
+  # --drained also accepts the successor's first wake drain: the outgoing
+  # session is retired and cannot drain, and unacknowledged wakes stay queued.
+  if [ "$#" -ge 4 ] && [ "${!#}" = --drained ]; then
+    drained=1
+    set -- "${@:1:$(($# - 1))}"
+  fi
+  case "$#" in
+    3) ;;
+    5) [ "$4" = --release-receipt ] && [ -n "$5" ] || exit 2; receipt=$5 ;;
+    *) exit 2 ;;
+  esac
+  case "$3" in ''|*[!0-9]*|0|1) exit 2 ;; esac
+  compgen -G "$STATE/.lock-retired.*" >/dev/null || exit 1
+  # shellcheck source=bin/fm-lock-transfer-ack-lib.sh
+  . "$SCRIPT_DIR/fm-lock-transfer-ack-lib.sh"
+  if [ -z "$receipt" ]; then
+    fm_transfer_ack_record "$STATE" "$3" "$2" || exit 1
+    if [ -n "$FM_TRANSFER_ACK_RECEIPT" ]; then
+      auto_dir=$(fm_transfer_release_directory "$STATE" "$2") || exit 1
+      [ "$FM_TRANSFER_ACK_RECEIPT" = "$auto_dir/outgoing-retired.json" ] || exit 1
+      receipt=$FM_TRANSFER_ACK_RECEIPT
+    fi
+  else
+    fm_transfer_ack_record "$STATE" "$3" "$2" "$receipt" || exit 1
+  fi
+  if ! fm_transfer_ack_complete "$FM_TRANSFER_ACK_PROOF"; then
+    case "$FM_TRANSFER_ACK_PROOF" in
+      'pending '*) [ "$drained" = 1 ] || exit 1 ;;
+      *) exit 1 ;;
+    esac
+  fi
+  if [ -n "$receipt" ]; then
+    python3 "$SCRIPT_DIR/fm-lock-release.py" verify-receipt "$FM_HOME" "$receipt" "$FM_TRANSFER_ACK_FILE" ||
+      exit 1
+  fi
+  case "$FM_TRANSFER_ACK_PROOF" in
+    'pending '*) echo drained ;;
+    *) printf '%s\n' "$FM_TRANSFER_ACK_PROOF" ;;
+  esac
+  exit 0
+fi
+
+mkdir -p "$STATE" 2>/dev/null || {
+  echo "error: cannot create session-lock state directory $STATE; operate read-only until resolved" >&2
+  exit 1
+}
 
 if [ "${1:-}" = "status" ]; then
   fm_session_lock_inspect "$STATE"
@@ -76,6 +133,46 @@ if [ "${1:-}" = "status" ]; then
     *) echo "lock: stale (pid $FM_LOCK_INSPECT_PID dead or not a harness)" ;;
   esac
   exit 0
+fi
+
+# Name a live lock owner and the safe recovery, for a refusal or a wait that
+# timed out. Command lines are cut short: a harness argv can carry a prompt.
+describe_live_owner() {  # <pid>
+  local args
+  args=$(fm_ps_args "$1" 2>/dev/null) || args=
+  [ "${#args}" -le 120 ] || args="${args:0:117}..."
+  echo "lock owner: pid $1 (${args:-command unknown}), still a live harness" >&2
+  echo "safe recovery: confirm with 'bin/fm-lock.sh status' whether that pid is the outgoing primary; let it finish and exit its harness session, or have it hand over with 'bin/fm-lock.sh release'; never delete state/.lock while that pid is live; then start again" >&2
+}
+
+# wait-release: wait until no other live session owns the lock, so a successor
+# waits for the real owner recorded in state/.lock rather than for whatever
+# process it believes is the outgoing primary. Exits 0 when the lock is free,
+# stale, unclassifiable or already this session's (acquisition then decides),
+# and 1 naming the owner and the recovery when it is still live at the timeout.
+if [ "${1:-}" = wait-release ]; then
+  timeout=300
+  case "${2:-}" in
+    '') ;;
+    --timeout) timeout=${3:-} ;;
+    *) echo "usage: fm-lock.sh wait-release [--timeout SECONDS]" >&2; exit 2 ;;
+  esac
+  case "$timeout" in ''|*[!0-9]*) echo "usage: fm-lock.sh wait-release [--timeout SECONDS]" >&2; exit 2 ;; esac
+  start=$SECONDS named=
+  while :; do
+    fm_session_lock_inspect "$STATE"
+    [ "$FM_LOCK_INSPECT_STATE" = held ] || exit 0
+    fm_session_lock_owned_by_self "$STATE" && exit 0
+    if [ "$FM_LOCK_INSPECT_PID" != "$named" ]; then
+      named=$FM_LOCK_INSPECT_PID
+      echo "waiting up to ${timeout}s for lock owner pid $named to exit" >&2
+    fi
+    if [ $((SECONDS - start)) -ge "$timeout" ]; then
+      describe_live_owner "$named"
+      exit 1
+    fi
+    sleep 1
+  done
 fi
 
 me=$(fm_session_lock_anchor_pid) || {
@@ -133,6 +230,13 @@ release_claim_lock() {
     fm_lock_release "$CLAIM_LOCK"
     CLAIM_LOCK_HELD=0
   fi
+}
+refuse_retired() {
+  if fm_session_lock_retired "$STATE" >/dev/null; then
+    echo "error: this session transferred its authority; leave the successor in control" >&2
+    exit 1
+  fi
+  fm_session_lock_retired_prune "$STATE"
 }
 restore_uncommitted_lock_session() {
   case "$LOCK_SESSION_PHASE" in
@@ -224,6 +328,7 @@ confirm_own_lock() {  # <recorded-pid>
     CLAIM_LOCK_HELD=1
     waited=1
   fi
+  refuse_retired
   recorded=$(cat "$LOCK" 2>/dev/null || true)
   if [ "$recorded" = "$me" ] || fm_session_lock_owned_by_self "$STATE"; then
     if [ "$recorded" != "$me" ] && pids=$(fm_harness_ancestry_pids) \
@@ -252,9 +357,11 @@ refuse_live_owner() {  # <recorded-pid>
   else
     echo "error: another live firstmate session holds the lock (pid $1); operate read-only until resolved" >&2
   fi
+  describe_live_owner "$1"
   exit 1
 }
 
+refuse_retired
 if [ -f "$LOCK" ] && [ ! -L "$LOCK" ]; then
   old=$(cat "$LOCK" 2>/dev/null || true)
   if [ "$old" = "$me" ] || fm_session_lock_owned_by_self "$STATE"; then
@@ -277,6 +384,7 @@ if [ "$CLAIM_LOCK_HELD" -ne 1 ]; then
   fi
   CLAIM_LOCK_HELD=1
 fi
+refuse_retired
 
 if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then
   if [ ! -f "$LOCK" ] || [ -L "$LOCK" ]; then

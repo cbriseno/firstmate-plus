@@ -59,7 +59,7 @@ new_world() {
   git init -q -b main "$w/main"
   # Mirror the real repo: the gitignored operational dirs never dirty a worktree,
   # so a secondmate home's data/state/projects can never block its fast-forward.
-  printf 'projects/\nstate/\ndata/\n.no-mistakes/\nconfig/crew-harness\nscratchpad*\n' > "$w/main/.gitignore"
+  printf 'projects/\nstate/\ndata/\n.no-mistakes/\n/config/\nscratchpad*\n' > "$w/main/.gitignore"
   printf 'v1\n' > "$w/main/AGENTS.md"
   printf 'r1\n' > "$w/main/README.md"
   mkdir -p "$w/main/bin" "$w/main/.agents/skills"
@@ -756,6 +756,36 @@ test_bootstrap_sweep_surfaces_skipped_home() {
   pass "T9 bootstrap surfaces a skipped dirty live secondmate home"
 }
 
+test_local_current_sync_applies_factory_defaults() {
+  local w out fakebin
+  w=$(new_world boot-factory)
+  add_sm_worktree "$w" sm "$(head_of "$w/main")"
+  mkdir -p "$w/main/defaults/config" "$w/sm/config" "$w/home/config"
+  cp "$ROOT/bin/fm-config-defaults.py" "$ROOT/bin/fm_config_defaults.py" "$w/main/bin/"
+  printf 'on\n' > "$w/main/defaults/config/auto-land"
+  printf 'high\n' > "$w/main/defaults/config/primary-effort"
+  printf 'codex\n' > "$w/main/defaults/config/crew-harness"
+  printf 'codex\n' > "$w/home/config/crew-harness"
+  printf 'claude\n' > "$w/sm/config/crew-harness"
+  printf 'off\n' > "$w/sm/config/auto-land"
+  bump_primary "$w" readme
+  fakebin=$(make_fake_toolchain "$w")
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
+    FM_SEND_SETTLE=0 "$ROOT/bin/fm-bootstrap.sh" 2>&1)
+  assert_equals high "$(cat "$w/sm/config/primary-effort")" "local sync must seed a new default"
+  assert_equals off "$(cat "$w/sm/config/auto-land")" "local sync must preserve an existing override"
+  assert_equals claude "$(cat "$w/sm/config/crew-harness")" "local inheritance must preserve a bundled setting's override"
+  assert_contains "$out" "FACTORY_DEFAULTS: secondmate sm: config/auto-land:" \
+    "local sync must surface the divergence"
+  assert_contains "$out" "configuration divergence: config/crew-harness" \
+    "local propagation must reach the override guard"
+  rm -f -- "$w/sm/config/primary-effort"
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
+    FM_SEND_SETTLE=0 "$ROOT/bin/fm-bootstrap.sh" >/dev/null 2>&1
+  assert_equals high "$(cat "$w/sm/config/primary-effort")" "already-current local sync must retry missing defaults"
+  pass "local secondmate sync applies defaults after an advance and when already current"
+}
+
 # --- T10: spawning a secondmate fast-forwards its worktree before launch ------
 test_spawn_fast_forwards_before_launch() {
   local w c1 c2 fakebin
@@ -915,7 +945,7 @@ new_remote_world() {
   w="$TMP_ROOT/$name"
   mkdir -p "$w/home/state" "$w/home/data"
   git init -q -b main "$w/main"
-  printf 'projects/\nstate/\ndata/\nconfig/\n.no-mistakes/\n.fm-secondmate-home\n' > "$w/main/.gitignore"
+  printf 'projects/\nstate/\ndata/\n/config/\n.no-mistakes/\n.fm-secondmate-home\n' > "$w/main/.gitignore"
   printf 'v1\n' > "$w/main/AGENTS.md"
   mkdir -p "$w/main/bin" "$w/main/.agents/skills"
   printf 'echo a\n' > "$w/main/bin/tool.sh"
@@ -950,7 +980,6 @@ make_remote_leg_ssh_stub() { # <w> -> echoes the fakebin dir
   cat > "$fb/fake-ssh" <<'SH'
 #!/usr/bin/env bash
 set -u
-cat > /dev/null
 while [ "$#" -gt 0 ]; do
   case "$1" in -o) shift 2 ;; --) shift; break ;; *) exit 90 ;; esac
 done
@@ -962,6 +991,8 @@ remote_home=$(decode "$home_b64")
 rargs=()
 while IFS= read -r -d '' a; do rargs+=("$a"); done < <(decode "$argv_b64")
 cmd=${rargs[0]}
+# Config inheritance streams committed bytes to the receiver on stdin.
+[ "$cmd" = fm-remote-inherit.sh ] || cat > /dev/null
 [ "$cmd" != fm-remote-doctor.sh ] || exit 0
 # An older remote Firstmate copy rejects a command shape it does not know with
 # the usage status, which is exactly what a parent-targeted sync meets there.
@@ -1224,6 +1255,14 @@ test_bootstrap_syncs_remote_home_to_primary_commit() {
   git -C "$w/main" push -q origin main
   c1=$(head_of "$w/main")
   add_remote_home "$w" sm "$w/forge.git" "$c1"
+  mkdir -p "$w/main/defaults/config" "$w/sm/config" "$w/home/config"
+  cp "$ROOT/bin/fm-config-defaults.py" "$ROOT/bin/fm_config_defaults.py" "$w/main/bin/"
+  printf 'high\n' > "$w/main/defaults/config/primary-effort"
+  printf 'on\n' > "$w/main/defaults/config/auto-land"
+  printf 'codex\n' > "$w/main/defaults/config/crew-harness"
+  printf 'codex\n' > "$w/home/config/crew-harness"
+  printf 'claude\n' > "$w/sm/config/crew-harness"
+  printf 'off\n' > "$w/sm/config/auto-land"
   bump_primary "$w" instr
   c2=$(head_of "$w/main")
   git -C "$w/main" push -q origin main
@@ -1254,6 +1293,13 @@ test_bootstrap_syncs_remote_home_to_primary_commit() {
     || fail "session start left the remote home off the primary's commit (out: $out)"
   [ "$(head_of "$w/coderoot")" = "$coderoot_before" ] \
     || fail "session start moved the host's own Firstmate copy"
+  assert_equals high "$(cat "$w/sm/config/primary-effort")" "remote sync must use the target home's bundled defaults"
+  assert_equals off "$(cat "$w/sm/config/auto-land")" "remote sync must preserve the remote home's override"
+  assert_equals claude "$(cat "$w/sm/config/crew-harness")" "remote inheritance must preserve a bundled setting's override"
+  assert_contains "$out" "FACTORY_DEFAULTS: remote secondmate sm:" "remote sync must surface divergence across transport"
+  assert_contains "$out" "config/auto-land:" "remote sync must identify the divergent setting"
+  assert_contains "$out" "configuration divergence: config/crew-harness" \
+    "remote propagation must reach the override guard and report its result"
   pass "R8 session start converges a remote home on the primary's default-branch commit"
 }
 
@@ -1450,6 +1496,7 @@ test_bootstrap_nudge_retry_is_idempotent
 test_bootstrap_nudge_retry_refuses_changed_home
 test_nudge_retry_uses_fresh_herdr_endpoint_after_respawn
 test_bootstrap_sweep_surfaces_skipped_home
+test_local_current_sync_applies_factory_defaults
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 4 ]; then
 test_spawn_fast_forwards_before_launch

@@ -29,6 +29,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-remote-secondmate-route-lib.sh
+. "$SCRIPT_DIR/fm-remote-secondmate-route-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 usage() { sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
@@ -45,6 +47,12 @@ META="$STATE/$ID.meta"
 REMOTE_HOST=$(fm_meta_get "$META" remote_host)
 [ -n "$REMOTE_HOST" ] \
   || die "task $ID is not a remotely placed secondmate; use bin/fm-control.sh $ID relaunch instead"
+REMOTE_HOME=$(fm_meta_get "$META" home)
+REMOTE_ROOT=$(fm_meta_get "$META" remote_root)
+OLD_TARGET=$(fm_meta_get "$META" remote_target)
+REGISTRY="${FM_DATA_OVERRIDE:-$FM_HOME/data}/secondmates.md"
+fm_remote_secondmate_route_matches "$REGISTRY" "$ID" "$REMOTE_HOST" "$REMOTE_ROOT" "$REMOTE_HOME" ||
+  die "the parent route disagrees with the secondmate registry"
 
 RELAUNCH_OUT=$("$SCRIPT_DIR/fm-on.sh" "$ID" fm-remote-secondmate-control.sh \
   relaunch "$ID" "$HARNESS" "$MODEL" "$EFFORT" </dev/null 2>&1) || {
@@ -59,8 +67,7 @@ printf '%s\n' "$RELAUNCH_OUT"
 # line: a relaunch onto "default" prints that literal word there, while the
 # endpoint's own record - and this parent's, to match it - store an empty
 # field for "no explicit pin".
-[ "$(printf '%s\n' "$RELAUNCH_OUT" | sed -n 's/^schema=//p' | tail -1)" \
-  = fm-remote-secondmate-control.v1 ] \
+NEW_TARGET=$(fm_remote_secondmate_route_target "$RELAUNCH_OUT") \
   || die "the host relaunched $ID but reported no route confirmation to record"
 NEW_HARNESS=$(printf '%s\n' "$RELAUNCH_OUT" | sed -n 's/^harness=//p' | tail -1)
 NEW_MODEL=$(printf '%s\n' "$RELAUNCH_OUT" | sed -n 's/^model=//p' | tail -1)
@@ -69,27 +76,14 @@ NEW_EFFORT=$(printf '%s\n' "$RELAUNCH_OUT" | sed -n 's/^effort=//p' | tail -1)
 
 META_LOCK=$(fm_meta_lock_path "$META") || die "metadata lock path is invalid for $ID"
 fm_lock_acquire_wait "$META_LOCK"
-META_TMP=$(mktemp "$STATE/.fm-remote-relaunch-meta.XXXXXX") || {
-  fm_lock_release "$META_LOCK"
-  die "cannot stage the updated record"
-}
-{
-  printf 'harness=%s\n' "$NEW_HARNESS"
-  printf 'model=%s\n' "$NEW_MODEL"
-  printf 'effort=%s\n' "$NEW_EFFORT"
-} >> "$META_TMP"
-# Every other line is preserved in its original relative order after the
-# refreshed harness/model/effort. A pr= line's own identity block (pr_head=
-# and the x_* fields fm_pr_metadata_identity_parse allows after it) must stay
-# LAST in the record: that parser rejects any other key following pr=, so
-# writing harness/model/effort after it would break PR movement monitoring on
-# a task that already had one armed.
-while IFS= read -r line || [ -n "$line" ]; do
-  case "$line" in
-    harness=*|model=*|effort=*) ;;
-    *) printf '%s\n' "$line" >> "$META_TMP" ;;
-  esac
-done < "$META"
-chmod 0600 "$META_TMP"
-mv -f -- "$META_TMP" "$META"
-fm_lock_release "$META_LOCK"
+trap 'fm_lock_release "$META_LOCK"' EXIT
+CURRENT_TARGET=$(fm_meta_get "$META" remote_target)
+if ! fm_remote_secondmate_route_matches "$REGISTRY" "$ID" "$REMOTE_HOST" "$REMOTE_ROOT" "$REMOTE_HOME" ||
+  [ "$(fm_meta_get "$META" remote_host)" != "$REMOTE_HOST" ] ||
+  [ "$(fm_meta_get "$META" home)" != "$REMOTE_HOME" ] ||
+  [ "$(fm_meta_get "$META" remote_root)" != "$REMOTE_ROOT" ] ||
+  { [ "$CURRENT_TARGET" != "$OLD_TARGET" ] && [ "$CURRENT_TARGET" != "$NEW_TARGET" ]; }; then
+  die "the parent route changed during relaunch; preserving its current record"
+fi
+fm_remote_secondmate_route_update "$META" "harness=$NEW_HARNESS" "model=$NEW_MODEL" \
+  "effort=$NEW_EFFORT" "remote_target=$NEW_TARGET" || die "cannot publish the updated record"

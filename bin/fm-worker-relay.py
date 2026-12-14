@@ -3,9 +3,11 @@
 
 Usage: fm-worker-relay.py HOME STATE ID BUSY_GEN CHECKER
        fm-worker-relay.py --status HOME HARNESS MODEL
+       fm-worker-relay.py --checker HOME  (print the available worker checker)
+       fm-worker-relay.py --resume-check HOME STATE ID  (exit 0: resume fresh, reason printed)
 Claude Stop and Codex notify call this with the current launch generation.
-CHECKER is relay-lite's relay-check executable (FM_RELAY_CHECK at spawn, then
-PATH, then $XDG_DATA_HOME/firstmate-extensions/runtime/context-relay-lite/relay-check).
+CHECKER selection honors FM_RELAY_CHECK. Homes with local configuration keep
+their PATH or previously installed checker. Fresh homes use the bundled checker.
 Thresholds and measurement belong exclusively to that checker. Missing inputs
 emit the existing diagnostic event and leave the worker running.
 Status probes the same checker with disposable worker measurements and reports
@@ -18,13 +20,14 @@ retired generation. The hook publishes state/ID.relay-ready; the owning watcher
 uses --dispatch HOME STATE to start control outside the retiring worker scope.
 It waits for the hook to exit, then publishes ID.relay-result for the watcher's
 event classification. Success is informative; failure wakes supervision.
+A relay parked by native plan alignment has its own checked primary action.
 A safe-point note with unavailable activity emits one actionable failure per
 verdict through the existing request marker; busy waits, idle recovers.
-fm-control exit 75 (native background work still running) is informative:
-relay-deferred-GEN stops idle recovery until the next completed turn retries.
+fm-control exit 75 is retryable. A native Stop can retry immediately while
+the watcher revisits a deferred relay from verified idle after a cooldown.
 A turn that never ends never runs the callback: --dispatch checks each busy
-worker at most once a minute (--midturn) and may send the request; only a
-completed turn publishes the safe point.
+Claude worker and every Codex worker at most once a minute (--midturn) and may
+send the request; only a completed turn publishes the safe point.
 Replacement spawn retires only obsolete automatic relay inbox requests.
 sessions.jsonl owns history. Internal --request/--control
 PID modes continue after the native callback exits, without reevaluating usage.
@@ -40,24 +43,55 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
+from fm_relay_config import local_config, read_config
+
 ROOT = Path(__file__).resolve().parent
+DEFERRED_RETRY_SECS = 30
 
 
-def checker_path():
-    return os.environ.get('FM_RELAY_CHECK') or shutil.which('relay-check') or str(
-        Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+def deferred_retry_due(marker):
+    try:
+        return time.time() - marker.stat().st_mtime >= DEFERRED_RETRY_SECS
+    except FileNotFoundError:
+        return True
+
+
+def checker_path(home):
+    selected = os.environ.get('FM_RELAY_CHECK')
+    if selected:
+        return selected
+    bundled = ROOT / 'fm_relay_check.py'
+    has_bundle = bundled.is_file()
+    override = local_config(home)
+    if has_bundle and not override.is_file():
+        return str(bundled)
+    selected = shutil.which('relay-check')
+    if selected:
+        return selected
+    installed = (Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
         / 'firstmate-extensions/runtime/context-relay-lite/relay-check')
+    extension_config = Path(home) / 'config/relay-lite.json'
+    if installed.is_file() and (not has_bundle or override == extension_config):
+        return str(installed)
+    return str(bundled)
 
 
 def relay_status(home, harness, model):
     """Ask the installed checker about this worker, independently of primary settings."""
-    checker = checker_path()
+    checker = checker_path(home)
     if harness not in ('claude', 'codex'):
         return 'unsupported harness'
     if not Path(checker).is_file():
         return 'checker missing'
-    if not (Path(home) / 'config/relay-lite.json').is_file():
+    try:
+        config = read_config(home)
+    except (OSError, ValueError) as error:
+        return 'configuration unavailable: ' + str(error)
+    if config is None:
         return 'worker thresholds disabled (configuration absent)'
+    if config.get('enabled') is False:
+        return 'worker thresholds disabled'
     if not model or model == 'default':
         return 'requested model unknown; readiness unknown'
     with tempfile.TemporaryDirectory(prefix='fm-relay-status-') as tmp:
@@ -84,7 +118,8 @@ def relay_status(home, harness, model):
                 text=True, capture_output=True, timeout=10,
                 env=dict(os.environ, FM_TASK_ID='relay-status-probe'))
             data = json.loads(result.stdout)
-            if result.returncode or data.get('schema') != 'relay-lite.check.v1' or data.get('role') != 'worker' \
+            if result.returncode or not isinstance(data, dict) \
+                    or data.get('schema') != 'relay-lite.check.v1' or data.get('role') != 'worker' \
                     or data.get('harness') != harness or data.get('state') not in ('below', 'reached'):
                 return 'checker unavailable or incompatible'
             if any(isinstance(data.get(k), (int, float)) and not isinstance(data.get(k), bool)
@@ -135,12 +170,39 @@ def main():
             except OSError:
                 sys.exit(2)
         sys.exit(1)
+    if sys.argv[1:2] == ['--resume-check']:
+        # A parked chat already past its relay point is not worth resuming:
+        # resuming re-sends its whole context and only relays a turn later.
+        home, state, task = sys.argv[2:5]
+        saved = dict(line.split('=', 1) for line in (Path(state) / (task + '.parked')).read_text().splitlines()
+                     if '=' in line)
+        rows = [json.loads(line) for line in Path(saved['sessions_file']).read_text().splitlines()]
+        row = next((row for row in reversed(rows) if row.get('launch') == saved.get('spawn_gen')
+                   and row.get('harness') == saved.get('harness') and row.get('session')), None)
+        config = read_config(home)
+        checker = checker_path(home)
+        if not row or config is None or config.get('enabled') is False or not Path(checker).is_file():
+            sys.exit(1)
+        check = subprocess.run([sys.executable, checker, '--json', home],
+                               input=json.dumps({'cwd': saved['worktree'], 'transcript_path': row['session']}),
+                               text=True, capture_output=True, timeout=30,
+                               env=dict(os.environ, FM_HOME=home, FM_STATE_OVERRIDE=state, FM_TASK_ID=task))
+        result = json.loads(check.stdout) if check.returncode == 0 else {}
+        if result.get('schema') == 'relay-lite.check.v1' and result.get('state') == 'reached':
+            print('saved chat reached its context relay point (' + ', '.join(result.get('reached') or []) + ')')
+            return
+        sys.exit(1)
     if sys.argv[1:2] == ['--status']:
         home, harness, model = sys.argv[2:5]
         print('worker context relay (' + harness + ', requested model ' + (model or 'unknown') + '): ' +
               relay_status(home, harness, model))
-        print('installation: firstmate-extensions bin/fm-extension install --home <home> --harness ' + harness)
-        print('Linux: tested; macOS: relay with Herdr unverified; see https://github.com/cbriseno/firstmate-extensions')
+        return
+    if sys.argv[1:2] == ['--checker']:
+        home = sys.argv[2]
+        checker = checker_path(home)
+        config = read_config(home)
+        if Path(checker).is_file() and config is not None and config.get('enabled') is not False:
+            print(os.path.abspath(checker))
         return
     if sys.argv[1:2] == ['--retire']:
         state, task, current_gen = sys.argv[2:5]
@@ -166,7 +228,7 @@ def main():
             note = data / ('relay-note-' + gen + '.md')
             if not gen or not (data / ('relay-request-' + gen)).exists() or not note.exists() or not note.read_text().strip():
                 continue
-            if not eligible(Path(state), task, gen) or (data / ('relay-deferred-' + gen)).exists():
+            if not eligible(Path(state), task, gen) or not deferred_retry_due(data / ('relay-deferred-' + gen)):
                 continue
             probe = subprocess.run(['bash', '-c',
                 'source "$1/fm-backend.sh"; source "$1/fm-busy-lib.sh"; fm_busy_classify_meta "$2" "$3" "$4"',
@@ -193,14 +255,20 @@ def main():
                         request.write(message + '\n')
                         (Path(state) / (task + '.relay-result')).write_text(message)
                         event(dict(os.environ, FM_HOME=home), task, 'incomplete', 'activity-unavailable')
-        checker = checker_path()
+        checker = checker_path(home)
         for path in Path(state).glob('*.meta'):
             task = path.stem
             record = meta(Path(state), task)
             gen = record.get('busy_gen', '')
             busy = Path(state) / (task + '.busy-state')
             if record.get('harness') not in ('claude', 'codex') or not gen or not record.get('sessions_file') \
-                    or not busy.exists() or ' state=busy ' not in busy.read_text():
+                    or not busy.exists():
+                continue
+            # Codex reports only completed turns, so its record never reads busy:
+            # every relay on 8-9 Dec was Claude's while one Codex turn ran 13 hours
+            # to 775K tokens. The checker's reading of the live transcript decides,
+            # and a doorbell reaches a running Codex turn.
+            if record.get('harness') == 'claude' and ' state=busy ' not in busy.read_text():
                 continue
             data = Path(record.get('sessions_file', '/nonexistent')).parent
             stamp = data / ('relay-midturn-' + gen)
@@ -216,6 +284,17 @@ def main():
         for ready in Path(state).glob('*.relay-ready'):
             task = ready.name[:-len('.relay-ready')]
             gen, checker, pid = json.loads(ready.read_text())
+            try:
+                current = eligible(Path(state), task, gen)
+            except OSError:
+                current = None  # The task record is gone with its launch.
+            if not current:
+                # A later launch, a park or a final status ended the chat this
+                # safe point belonged to. Left in place it would hold off
+                # parking and closing forever.
+                ready.unlink(missing_ok=True)
+                event(dict(os.environ, FM_HOME=home), task, 'dropped', 'stale-safe-point')
+                continue
             env = dict(os.environ)
             env.pop('FM_WORKER_PROCESS_SCOPE', None)
             subprocess.Popen([sys.executable, str(Path(__file__).resolve()), home, state, task,
@@ -239,21 +318,23 @@ def main():
     data = Path(record['sessions_file']).parent
     env['FM_DATA_OVERRIDE'] = str(data.parent)
     note = data / ('relay-note-' + gen + '.md')
+    deferred = data / ('relay-deferred-' + gen)
     mode = sys.argv[6:7]
     if mode in ([], ['--midturn']):
         midturn = bool(mode)
         if not midturn and (data / ('relay-request-' + gen)).exists() and note.exists() and note.read_text().strip():
-            (data / ('relay-deferred-' + gen)).unlink(missing_ok=True)
             (state / (task + '.relay-ready')).write_text(json.dumps([gen, checker, os.getpid()]))
             return
-        if not (home / 'config/relay-lite.json').exists():
+        config = read_config(home)
+        if config is None or config.get('enabled') is False:
             return
+        checker = checker or checker_path(home)
         payload = {'cwd': record['worktree'], 'transcript_path': current['session']}
         snapshot = state / (task + '.' + gen + '.claude-context.json')
         if record.get('harness') == 'claude' and snapshot.exists():
             payload['statusline'] = json.loads(snapshot.read_text())
         payload = json.dumps(payload)
-        check = subprocess.run(['python3', checker, '--json', str(home)], input=payload,
+        check = subprocess.run([sys.executable, checker, '--json', str(home)], input=payload,
                                text=True, capture_output=True, env=env, timeout=10)
         result = json.loads(check.stdout) if check.returncode == 0 else {}
         if result.get('schema') != 'relay-lite.check.v1' or result.get('state') != 'reached':
@@ -292,6 +373,8 @@ def main():
         if not ready.exists():
             return
         ready.unlink()
+        if int(sys.argv[7]) == 0 and not deferred_retry_due(deferred):
+            return
     record = eligible(state, task, gen)
     if not record:
         return
@@ -321,22 +404,39 @@ def main():
     # Keep command output in memory; logs and transcript content stay out of notices.
     control = subprocess.run(['bash', str(ROOT / 'fm-control.sh'), task, 'relaunch',
                               '--harness', record['harness'], '--model', record['model'],
-                              '--effort', record['effort'], '--note-file', str(note)],
+                              '--effort', record['effort'], '--relay-generation', gen],
                              env=env, text=True, capture_output=True)
     log = data / ('relay-control-' + gen + '.log')
     with log.open('w') as stream:
         subprocess.run([sys.executable, str(ROOT / 'fm-redact-log.py')],
                        input=control.stdout + control.stderr, text=True, stdout=stream, check=True)
     if control.returncode == 75:
-        # The old agent keeps running its background work; its next turn end retries.
-        (data / ('relay-deferred-' + gen)).write_text('deferred\n')
-        status(state, task, 'waiting for background work to finish; diagnostic=' + str(log))
-        event(env, task, 'deferred', 'background-work')
+        # Keep the safe point, even when completion produces no Stop callback.
+        deferred.write_text('deferred\n')
+        # A contended lock names itself on a `deferred:` line; the exit picker
+        # of background work does not.
+        if any(line.startswith('deferred: ') for line in control.stderr.splitlines()):
+            status(state, task, 'relaunch deferred while another relaunch finishes; diagnostic=' + str(log))
+            event(env, task, 'deferred', 'relaunch-contended')
+        else:
+            status(state, task, 'waiting for background work to finish; diagnostic=' + str(log))
+            event(env, task, 'deferred', 'background-work')
         return
     if control.returncode:
         status(state, task, 'incomplete; work and note preserved; diagnostic=' + str(log))
         (state / (task + '.relay-result')).write_text('failed: worker context relay ' + task + ' incomplete; diagnostic=' + str(log))
         event(env, task, 'incomplete', 'control-relaunch-failed')
+        return
+    deferred.unlink(missing_ok=True)
+    if control.stdout.strip() == 'relay-parked ' + task + ' backlog-blocked':
+        status(state, task, 'parked until its backlog blockers clear; note=' + str(note))
+        (state / (task + '.relay-result')).write_text('working: worker context relay ' + task + ' parked until its backlog blockers clear')
+        event(env, task, 'parked', 'backlog-blocked')
+        return
+    if control.stdout.strip() == 'relay-parked ' + task:
+        status(state, task, 'parked for plan alignment; note=' + str(note))
+        (state / (task + '.relay-result')).write_text('working: worker context relay ' + task + ' parked for plan alignment')
+        event(env, task, 'parked', 'plan-alignment')
         return
     status(state, task, 'replacement launched; session history=' + record['sessions_file'])
     (state / (task + '.relay-result')).write_text('working: worker context relay ' + task + ' replacement launched; session history=' + record['sessions_file'])

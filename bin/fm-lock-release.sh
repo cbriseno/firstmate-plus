@@ -4,7 +4,7 @@
 # its refusal of live owners remain owned by fm-lock.sh.
 #
 # Usage: fm-lock-release.sh --authority TEXT --receipt ABSOLUTE_DIRECTORY
-#        [--binding ABSOLUTE_FILE]
+#        [--binding ABSOLUTE_FILE] [--relay-start FILE --successor-pid PID]
 # The authority names the approved handoff. The new private receipt directory
 # retains the original lock, optional session sidecar and outgoing-retired.json.
 # Its parent must already exist on the same filesystem as the state directory.
@@ -22,26 +22,35 @@
 # The receipt records the proven session, kernel process identity, authority,
 # time and preserved lock identity. After release the outgoing primary must do
 # no more fleet work and exit; this command does not close its session for it.
+# For a relay, bind the existing launch and its exact successor to this
+# receipt. The same outgoing thread can add this binding to a released
+# receipt without touching the successor's lock.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 usage() { sed -n '2,/^set -u/p' "$SCRIPT_DIR/fm-lock-release.sh" | sed '$d;s/^# *//'; }
-authority='' receipt='' binding=''
+authority='' receipt='' binding='' relay_start='' successor='' queue_held=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
-    --authority|--receipt|--binding)
+    --authority|--receipt|--binding|--relay-start|--successor-pid)
       [ "$#" -ge 2 ] || { usage >&2; exit 2; }
       case "$1" in
         --authority) authority=$2 ;;
         --receipt) receipt=$2 ;;
         --binding) binding=$2 ;;
+        --relay-start) relay_start=$2 ;;
+        --successor-pid) successor=$2 ;;
       esac
       shift 2 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
 [ -n "$authority" ] && [ -n "$receipt" ] || { usage >&2; exit 2; }
+if [ -n "$relay_start$successor" ]; then
+  [ -n "$relay_start" ] || { usage >&2; exit 2; }
+  case "$successor" in ''|*[!0-9]*|0|1) usage >&2; exit 2 ;; esac
+fi
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd -P)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
@@ -52,11 +61,22 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 claim="$STATE/.lock.acquire"
 fm_lock_acquire_wait_max "$claim" 5 || { echo 'error: session-lock claim is busy; retry the same receipt' >&2; exit 1; }
-trap 'fm_lock_release "$claim"' EXIT
+cleanup() {
+  [ "$queue_held" -eq 0 ] || fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+  fm_lock_release "$claim"
+}
+trap cleanup EXIT
+if [ -n "$relay_start" ]; then
+  fm_lock_acquire_wait_max "$FM_WAKE_QUEUE_LOCK" 5 || {
+    echo 'error: wake queue is busy; retry the same receipt' >&2
+    exit 1
+  }
+  queue_held=1
+fi
 [ -n "$binding" ] || binding="$STATE/.codex-primary-ingress.json"
 # The helper rechecks the exact archived/current inode while this same claim
 # lock excludes acquisition, re-anchoring and another supported release.
 # Keep caller-supplied paths and authority out of the interpreter's argv: the
 # shared harness classifier legitimately recognizes Python-hosted harnesses.
-printf '%s\0' "$FM_HOME" "$STATE" "$authority" "$receipt" "$binding" \
+printf '%s\0' "$FM_HOME" "$STATE" "$authority" "$receipt" "$binding" "$relay_start" "$successor" \
   | python3 "$SCRIPT_DIR/fm-lock-release.py"

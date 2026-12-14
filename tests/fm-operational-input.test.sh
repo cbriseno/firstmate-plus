@@ -231,6 +231,52 @@ test_record_prune_outgrows_one_argument_list() {
   pass "record pruning: expired records past one argument list are all pruned on a write"
 }
 
+test_launch_reference_scope_and_integrity() (
+  local tmp state data id=focal key doorbell record pinned stored
+  tmp=$(fm_test_tmproot fm-launch-reference)
+  state="$tmp/state"; data="$tmp/data"
+  mkdir -p "$state" "$data/$id" "$tmp/foreign/state/operational-inbox" "$tmp/foreign/data/$id"
+  pinned="$data/$id/.launch-brief.fixture"
+  printf 'crudo: café\n\n' > "$pinned"
+  key=$(python3 "$ROOT/bin/fm-launch-brief.py" pin "$state" "$data" "$id" "${pinned##*/}") ||
+    fail "could not publish the immutable brief"
+  stored="$data/$id/launch-brief.$key.md"
+  [ "$stored" -ef "$data/$id/launch-brief.md" ] || fail "latest view duplicated the immutable body"
+  export FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_TASK_ID="$id"
+  doorbell=$("$OWNER" launch-record "$id" "$key") || fail "could not publish launch reference"
+  fm_operational_doorbell_path "$doorbell" record || fail "could not parse launch doorbell"
+  "$OWNER" open "$record" > "$tmp/resolved" || fail "authorized resolution failed"
+  cmp -s "$tmp/resolved" "$stored" || fail "resolution changed the payload bytes"
+  FM_TASK_ID=other "$OWNER" open "$record" > "$tmp/rejected" && fail "wrong task could open the reference"
+  FM_TASK_ID='' "$OWNER" open "$record" > "$tmp/rejected" && fail "missing task could open the reference"
+  FM_STATE_OVERRIDE="$tmp/foreign/state" "$OWNER" open "$record" > "$tmp/rejected" && fail "wrong home could open the reference"
+  cp "$record" "$tmp/foreign/state/operational-inbox/"
+  cp "$stored" "$tmp/foreign/data/$id/"
+  FM_STATE_OVERRIDE="$tmp/foreign/state" FM_DATA_OVERRIDE="$tmp/foreign/data" \
+    "$OWNER" open "$tmp/foreign/state/operational-inbox/${record##*/}" > "$tmp/rejected" &&
+    fail "a copied reference and its bytes authenticated in a different home"
+  FM_DATA_OVERRIDE="$tmp/foreign/data" "$OWNER" open "$record" > "$tmp/rejected" && fail "wrong data root could open the reference"
+  mkdir "$tmp/aliased-state"
+  ln -s "$state/operational-inbox" "$tmp/aliased-state/operational-inbox"
+  FM_STATE_OVERRIDE="$tmp/aliased-state" "$OWNER" open "$record" > "$tmp/rejected" &&
+    fail "an inbox symlink gave another state root access to the record"
+  ln -s "$record" "$state/operational-inbox/1-symlink-launch-ref.msg"
+  "$OWNER" open "$state/operational-inbox/1-symlink-launch-ref.msg" > "$tmp/rejected" &&
+    fail "a symlink was accepted as a record"
+  printf '%s invalid\n' "${FM_OPERATIONAL_HEADER_PREFIX}launch-brief:" > "$state/operational-inbox/1-invalid-launch-ref.msg"
+  "$OWNER" open "$state/operational-inbox/1-invalid-launch-ref.msg" > "$tmp/rejected" &&
+    fail "invalid reference syntax was treated as a legacy body"
+  mv "$stored" "$tmp/renamed"
+  "$OWNER" open "$record" > "$tmp/rejected" && fail "missing brief resolved through latest"
+  ln -s "$tmp/renamed" "$stored"
+  "$OWNER" open "$record" > "$tmp/rejected" && fail "symlink brief was accepted"
+  rm -f -- "$stored"
+  printf 'changed body\n' > "$stored"
+  "$OWNER" open "$record" > "$tmp/rejected" && fail "changed brief bytes were accepted"
+  [ ! -s "$tmp/rejected" ] || fail "a rejected reference emitted bytes"
+  pass "launch references require the receiving task, physical home, and exact immutable bytes"
+)
+
 test_current_generic_matrix
 test_current_from_firstmate_carrier
 test_landed_untyped_prefix_is_explicitly_legacy
@@ -238,4 +284,5 @@ test_isolated_legacy_matrix
 test_genuine_near_misses_remain_unclassified
 test_invalid_current_encodings_are_rejected
 test_record_backed_doorbell_carrier
+test_launch_reference_scope_and_integrity
 test_record_prune_outgrows_one_argument_list

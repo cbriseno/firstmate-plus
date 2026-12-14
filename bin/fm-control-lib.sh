@@ -194,6 +194,36 @@ fm_control_absence_recheck_applies() {  # <backend> <raw-state>
   esac
 }
 
+# Revalidate the observing watcher, task generation and relay under the
+# task metadata lock before either final teardown or recoverable parking.
+fm_control_watch_owns_retirement() {  # <task> <owner pid> <owner identity> <observed generation>
+  local task=$1 owner=$2 identity=$3 gen=$4 relay_request relay_marker relay_rc
+  if ! declare -F fm_backlog_meta_spawn_gen_optional >/dev/null; then
+    # shellcheck source=bin/fm-tasks-axi-lib.sh
+    . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+    # shellcheck source=bin/fm-backlog-transition-lib.sh
+    . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+  fi
+  # A relay may publish after releasing control. Its request lock remains
+  # held until publication, so check it before reading the result again.
+  fm_backlog_meta_spawn_gen_optional "$META" "$STATE" || return 1
+  [ "$FM_BACKLOG_META_SPAWN_GEN" = "$gen" ] || return 1
+  for relay_request in "$DATA/$task"/relay-request-*; do
+    [ -f "$relay_request" ] || continue
+    relay_rc=0
+    python3 "$SCRIPT_DIR/fm-worker-relay.py" --inflight "$DATA/$task" || relay_rc=$?
+    [ "$relay_rc" = 1 ] || return 1
+    break
+  done
+  fm_pid_alive "$owner" || return 1
+  fm_watcher_lock_matches_pid "$STATE" "$SCRIPT_DIR/fm-watch.sh" "$owner" "$FM_HOME" || return 1
+  [ "$FM_WATCHER_MATCHED_IDENTITY" = "$identity" ] || return 1
+  [ "$(cat "$STATE/.watch.lock/pid" 2>/dev/null)" = "$owner" ] || return 1
+  for relay_marker in "$STATE/$task.relay-ready" "$STATE/$task.relay-result"; do
+    [ ! -e "$relay_marker" ] && [ ! -L "$relay_marker" ] || return 1
+  done
+}
+
 # fm_control_endpoint_absence_verdict: the ONE owner of the per-backend proof
 # that an endpoint reading `missing` is actually GONE rather than merely
 # unreachable from this seat. Call it only for a raw state that
@@ -235,17 +265,17 @@ fm_control_absence_recheck_applies() {  # <backend> <raw-state>
 #
 # Both control-plane callers share this one implementation so the proof cannot
 # drift into two answers for the same endpoint.
-fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta]
-  local backend=${1-} target=${2-} meta=${3-} socket
+fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta [parked-record]]
+  local backend=${1-} target=${2-} meta=${3-} parked socket
+  parked=${4:-${meta%.meta}.parked}
   fm_backend_source "$backend" \
     || { printf 'unproven\tbackend %s could not be loaded to prove anything about that endpoint' "'$backend'"; return 0; }
   case "$backend" in
     tmux)
       # A deliberately parked task saved its socket before closing the window.
       # Ordinary missing records still refuse: absence on another server proves nothing.
-      if [ -n "$meta" ] && [ -f "${meta%.meta}.parked" ] \
-        && [ "$(fm_meta_get "${meta%.meta}.parked" park_phase)" = parked ]; then
-        socket=$(fm_meta_get "${meta%.meta}.parked" park_tmux_socket)
+      if [ -n "$meta" ] && fm_task_parking_confirmed "$parked"; then
+        socket=$(fm_meta_get "$parked" park_tmux_socket)
         if [ -n "$socket" ] && [ "$(tmux display-message -p '#{socket_path}' 2>/dev/null)" = "$socket" ] \
           && [ "$(fm_backend_agent_state tmux "$target")" = missing ]; then
           printf 'gone\t'

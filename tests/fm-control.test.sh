@@ -92,8 +92,16 @@ case "${1:-}" in
       esac
     else
       printf '%s\n' "$payload" >> "$D/keys"
-      # The recorded exit picker closes on its own Esc and keeps the agent.
-      [ "$payload" != Escape ] || [ ! -f "$D/escape-closes" ] || rm -f "$D/pane" "$D/after-enter"
+      case "$payload" in
+        Escape)
+          if [ -f "$D/task-focus" ]; then
+            cp "$D/task-focus" "$D/pane"
+          elif [ -f "$D/escape-closes" ]; then
+            rm -f "$D/pane" "$D/after-enter"
+          fi
+          ;;
+        Up) [ ! -f "$D/task-focus" ] || rm -f "$D/pane" "$D/task-focus" ;;
+      esac
       printf '%s %s\n' "$(perl -MTime::HiRes=time -e 'printf "%.3f", time')" "$payload" >> "$D/key-times"
       if [ -n "${FM_FAKE_INTERRUPT_STOPS_AGENT:-}" ] \
          && { [ "$payload" = Escape ] || [ "$payload" = C-c ]; }; then
@@ -114,7 +122,13 @@ case "${1:-}" in
         *cursor_y*)
           printf '1\n'
           exit 0 ;;
-        *pane_current_command*) cat "$D/command"; printf '\n'; exit 0 ;;
+        *pane_current_command*)
+          if [ -f "$D/after-enter-state-delay" ] && grep -qx Enter "$D/keys"; then
+            sleep "$(cat "$D/after-enter-state-delay")"
+            printf 'read\n' >> "$D/after-enter-state-reads"
+            if [ -f "$D/stop-on-state-read" ]; then printf 'zsh' > "$D/command"; fi
+          fi
+          cat "$D/command"; printf '\n'; exit 0 ;;
         *pane_current_path*) cat "$D/cwd"; printf '\n'; exit 0 ;;
       esac
     done
@@ -545,13 +559,247 @@ test_park_declared_waits_preserves_work() {
   pass 'park: merge, decision, hold and dated pause preserve work and close only the endpoint'
 }
 
+test_park_dependency_and_blocker_preserves_work() {
+  local dir harness declaration out
+  for harness in claude codex; do
+    for declaration in 'paused [key=review]: waiting [wait-task=review]' 'blocked [key=build]: waiting for the build owner'; do
+      dir=$(new_case park-dependency)
+      add_task "$dir" t1 "$harness"
+      printf '%s\n' "$declaration" > "$dir/home/state/t1.status"
+      out=$(run_control "$dir" t1 park) || fail "$out"
+      [ ! -s "$dir/fake/windows" ] || fail "$harness worker endpoint remained open"
+      grep -Fxq "park_wait=$declaration" "$dir/home/state/t1.parked" || fail 'wait not preserved'
+      [ -d "$dir/wt-t1" ] || fail 'worker copy removed'
+    done
+  done
+  pass 'dependency waits and declared blockers preserve work across adapters'
+}
+
+backlog_blocked_case() {  # <name> <worker>: t1 waits on an open blocker, t2 has none
+  local dir
+  dir=$(new_case "$1")
+  mkdir -p "$dir/home/config"
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-tasks-axi.sh" add call 'Captain call' --repo demo >/dev/null 2>&1 || fail 'fixture: add call'
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-tasks-axi.sh" add t1 'Blocked worker' --repo demo --blocked-by call >/dev/null 2>&1 ||
+    fail 'fixture: add t1'
+  FM_HOME="$dir/home" bash "$ROOT/bin/fm-tasks-axi.sh" add t2 'Free worker' --repo demo >/dev/null 2>&1 || fail 'fixture: add t2'
+  # The stub endpoint belongs to the named worker. Neither worker recorded a
+  # status, as when its hooks never ran.
+  add_task "$dir" "$2" codex
+  rm -f -- "$dir/home/state/$2.status"
+  printf '%s\n' "$dir"
+}
+
+test_manual_park_waits_on_backlog_blockers() {
+  local dir out
+  dir=$(backlog_blocked_case park-backlog-automatic t1)
+  out=$(run_control "$dir" t1 park --when-idle) || :
+  ! grep -qx 'park_cause=backlog-blocked' "$dir/home/state/t1.parked" 2>/dev/null ||
+    fail "an automatic park used backlog blockers: $out"
+  dir=$(backlog_blocked_case park-backlog t1)
+  out=$(run_control "$dir" t1 park) || fail "$out"
+  assert_contains "$out" 'parked t1' 'a manual park did not wait on open backlog blockers'
+  grep -qx 'park_cause=backlog-blocked' "$dir/home/state/t1.parked" || fail 'backlog cause not recorded'
+  grep -q '^park_wait=Open backlog blockers: call\. ' "$dir/home/state/t1.parked" || fail 'backlog blockers not recorded'
+  [ ! -s "$dir/fake/windows" ] || fail 'blocked worker endpoint remained open'
+  dir=$(backlog_blocked_case park-backlog-free t2)
+  if out=$(run_control "$dir" t2 park); then fail 'parked a worker with neither a wait nor a backlog blocker'; fi
+  assert_contains "$out" 'parking requires' 'a worker without a wait or blocker was not refused'
+  pass 'a manual park of a worker without a wait waits on its open backlog blockers'
+}
+
+test_park_rejects_unrelated_resolution() {
+  local dir harness out
+  for harness in claude codex; do
+    dir=$(new_case park-unrelated-resolution)
+    add_task "$dir" t1 "$harness"
+    printf '%s\n' 'working [key=assignment]: Apply the approved fix' 'resolved [key=unrelated]: Another wait resolved' \
+      > "$dir/home/state/t1.status"
+    if out=$(run_control "$dir" t1 park --when-idle); then fail "$harness parked an unfinished assignment"; fi
+    assert_contains "$out" 'parking requires' 'the unrelated resolution should not authorize parking'
+    [ ! -e "$dir/home/state/t1.parked" ] && [ -s "$dir/fake/windows" ] ||
+      fail 'a refused park changed the endpoint or preservation record'
+    [ -d "$dir/wt-t1" ] || fail 'a refused park lost the worker copy'
+  done
+  pass 'neither adapter parks an assignment on the resolution of another key'
+}
+
+test_automatic_park_keeps_a_deferred_relay_eligible() {
+  local dir state data gen harness out rc
+  for harness in claude codex; do
+    dir=$(new_case deferred-relay)
+    add_task "$dir" t1 "$harness"
+    state=$dir/home/state
+    data=$dir/home/data/t1
+    gen=g1
+    printf 'busy_gen=%s\nspawn_gen=launch-one\n' "$gen" >> "$state/t1.meta"
+    printf 'process_scope=%s/t1:launch-one\n' "$(cd "$state" && pwd -P)" >> "$state/t1.meta"
+    printf 'resolved [at=1000]: the comparison finished, continue the assignment\n' > "$state/t1.status"
+    printf 'requested\n' > "$data/relay-request-$gen"
+    printf 'unsaved\n' > "$dir/wt-t1/draft"
+    rc=0
+    out=$(run_control "$dir" t1 park --when-idle) || rc=$?
+    expect_code 75 "$rc" "a request awaiting its handoff note still owns $harness: $out"
+    printf 'Continue the second check.\n' > "$data/relay-note-$gen.md"
+    rc=0
+    out=$(run_control "$dir" t1 park --when-idle) || rc=$?
+    expect_code 75 "$rc" "the first relay attempt still owns $harness: $out"
+    printf 'deferred\n' > "$data/relay-deferred-$gen"
+    rc=0
+    out=$(run_control "$dir" t1 park --when-idle) || rc=$?
+    expect_code 75 "$rc" "a deferred relay still owns the next turn on $harness: $out"
+    [ ! -f "$state/t1.parked" ] && [ -s "$dir/fake/windows" ] && [ -s "$data/relay-note-$gen.md" ] &&
+      [ "$(cat "$dir/wt-t1/draft")" = unsaved ] || fail 'automatic parking disturbed the handoff'
+    printf 'busy_gen=next\n' >> "$state/t1.meta"
+    : > "$data/relay-request-next"
+    out=$(run_control "$dir" t1 park --when-idle) || fail "a retired relay held a later generation: $out"
+    grep -qx 'park_phase=parked' "$state/t1.parked" || fail 'the later generation did not park'
+  done
+  pass 'a deferred relay survives idle parking without pinning later generations'
+}
+
+test_automatic_park_yields_to_a_new_turn() {
+  local dir gen out rc=0
+  dir=$(new_case park-new-turn)
+  add_task "$dir" t1 claude
+  alive_as "$dir" claude
+  printf 'paused: waiting [wait-task=review]\n' > "$dir/home/state/t1.status"
+  gen=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" t1 --state idle --source claude-hook)
+  printf 'busy_gen=%s\nspawn_gen=launch-one\n' "$gen" >> "$dir/home/state/t1.meta"
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 idle --gen "$gen" --source claude-hook --event Stop || fail 'initial idle event'
+  cat > "$dir/fakebin/python3" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == */fm-worker-processes.py ]] && [ "${2:-}" = park-safe ]; then
+  bash "$FM_NEW_TURN_EVENT" apply "$FM_HOME/state" t1 busy --gen "$FM_NEW_TURN_GEN" --source claude-hook --event UserPromptSubmit
+  exit $?
+fi
+exec "$FM_NEW_TURN_PYTHON" "$@"
+SH
+  chmod +x "$dir/fakebin/python3"
+  out=$(FM_NEW_TURN_EVENT="$ROOT/bin/fm-busy-event.sh" FM_NEW_TURN_GEN="$gen" FM_NEW_TURN_PYTHON="$(command -v python3)" \
+    run_control "$dir" t1 park --when-idle) || rc=$?
+  expect_code 75 "$rc" "a new turn must defer automatic exit: $out"
+  [ -z "$(literals "$dir")" ] && [ -z "$(keys_sent "$dir")" ] || fail 'automatic park interrupted the new turn'
+  grep -Fxq 'park_phase=stopping' "$dir/home/state/t1.parked" || fail 'the checkpoint cannot be retried'
+  pass 'automatic parking defers without sending a key when a turn starts during the checkpoint'
+}
+
+# A declared task job runs outside the worker and survives its relaunch, so
+# its wait may park, beside other running jobs; a process wait or an
+# undeclared pending job may not.
+test_automatic_park_accepts_a_declared_task_job() {
+  local dir gen out state
+  dir=$(new_case park-job)
+  state="$dir/home/state"
+  add_task "$dir" t1 claude
+  alive_as "$dir" claude
+  printf 'paused: [wait-job=build] waiting for the lint job\n' > "$state/t1.status"
+  gen=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$state" t1 --state idle --source claude-hook)
+  printf 'busy_gen=%s\n' "$gen" >> "$state/t1.meta"
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$state" t1 idle --gen "$gen" --source claude-hook --event Stop || fail 'initial idle event'
+  mkdir -p "$state/t1.jobs"
+  printf '{"state":"running","pid":1}\n' > "$state/t1.jobs/build.json"
+  out=$(run_control "$dir" t1 park --when-idle) || :
+  case "$out" in *'owns a pending'*) fail "a declared task job kept its worker's pane: $out" ;; esac
+  assert_contains "$out" 'active or unverified work' 'the declared job wait did not reach the process-scope check'
+  rm -f -- "$state/t1.parked"
+  # Another running job beside the declared wait survives the park too.
+  printf '{"state":"running","pid":1}\n' > "$state/t1.jobs/other.json"
+  out=$(run_control "$dir" t1 park --when-idle) || :
+  case "$out" in *'owns a pending'*) fail "a running job beside the declared wait kept the pane: $out" ;; esac
+  assert_contains "$out" 'active or unverified work' 'the running job beside the wait did not reach the process-scope check'
+  rm -f -- "$state/t1.parked"
+  # A wait can name several jobs; the second name counts as declared.
+  printf '{"state":"pending"}\n' > "$state/t1.jobs/queued.json"
+  printf 'paused: [wait-job=build] [wait-job=queued] waiting for two jobs\n' > "$state/t1.status"
+  out=$(run_control "$dir" t1 park --when-idle) || :
+  case "$out" in *'owns a pending'*) fail "the second declared job was treated as undeclared: $out" ;; esac
+  rm -f -- "$state/t1.parked"
+  printf 'paused: [wait-job=build] waiting for the lint job\n' > "$state/t1.status"
+  if out=$(run_control "$dir" t1 park --when-idle); then fail 'parked beside an undeclared pending job'; fi
+  assert_contains "$out" 'owns a pending job' 'an undeclared pending job did not keep the worker'
+  rm -f -- "$state/t1.jobs/other.json" "$state/t1.jobs/queued.json" "$state/t1.parked"
+  printf 'paused: [wait-pid=1] until 2099-01-01T00:00Z\n' > "$state/t1.status"
+  if out=$(run_control "$dir" t1 park --when-idle); then fail 'parked a worker waiting on its own process'; fi
+  assert_contains "$out" 'owns a pending process' 'a process wait did not keep the worker'
+  # A pause on someone else's answer has no condition to watch, but an idle
+  # worker observes nothing either: only a steer resumes it, through the inbox.
+  rm -rf -- "$state/t1.jobs" "$state/t1.parked"
+  printf 'paused [key=review]: waiting for the primary to review the result\n' > "$state/t1.status"
+  if out=$(run_control "$dir" t1 park); then fail 'a manual park accepted a pause without a condition'; fi
+  assert_contains "$out" 'parking requires' 'a manual park of an unconditioned pause was not refused'
+  out=$(run_control "$dir" t1 park --when-idle) || :
+  case "$out" in *'parking requires'*|*'unfinished assignment'*) fail "an idle worker's unconditioned pause kept its pane: $out" ;; esac
+  assert_contains "$out" 'active or unverified work' 'the unconditioned pause did not reach the process-scope check'
+  pass 'automatic parking accepts a declared task job wait or an idle unconditioned pause and refuses process waits and undeclared jobs'
+}
+
+test_reviewed_idle_park_skips_open_activities() {
+  local dir gen out state python
+  dir=$(new_case park-reviewed)
+  state="$dir/home/state"
+  python=$(command -v python3)
+  add_task "$dir" t1 claude
+  alive_as "$dir" claude
+  printf 'working [key=old] [at=1]: started long ago\nresolved [key=step] [at=2]: the step is done\n' > "$state/t1.status"
+  gen=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$state" t1 --state idle --source claude-hook)
+  printf 'busy_gen=%s\n' "$gen" >> "$state/t1.meta"
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$state" t1 idle --gen "$gen" --source claude-hook --event Stop || fail 'initial idle event'
+  cat > "$dir/fakebin/python3" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == */fm-worker-message.py ]] && [ "${2:-}" = idle-revision ]; then
+  printf 'rev-1\n'
+  exit 0
+fi
+exec "$FM_TEST_REAL_PYTHON" "$@"
+SH
+  chmod +x "$dir/fakebin/python3"
+  if out=$(FM_TEST_REAL_PYTHON="$python" run_control "$dir" t1 park --when-idle); then fail 'parked open activities without a review'; fi
+  assert_contains "$out" 'parking requires a result' 'unreviewed open activities did not keep the worker'
+  printf 'rev-0\n' > "$state/.idle-reviewed-t1"
+  if out=$(FM_PARK_REVIEWED_IDLE=rev-1 FM_TEST_REAL_PYTHON="$python" run_control "$dir" t1 park --when-idle); then
+    fail 'parked on a review of another turn'
+  fi
+  assert_contains "$out" 'parking requires a result' 'a review of another turn released open activities'
+  printf 'rev-1\n' > "$state/.idle-reviewed-t1"
+  out=$(FM_PARK_REVIEWED_IDLE=rev-1 FM_TEST_REAL_PYTHON="$python" run_control "$dir" t1 park --when-idle) || :
+  assert_contains "$out" 'active or unverified work' 'the reviewed idle turn did not reach the process-scope check'
+  pass 'automatic parking releases open activities only for the reviewed idle turn'
+}
+
+test_incomplete_park_recovery_keeps_a_new_order() {
+  local dir harness meta saved target wt out
+  for harness in claude codex; do
+    dir=$(new_case partial-park)
+    add_task "$dir" t1 "$harness"
+    alive_as "$dir" "$harness"
+    meta="$dir/home/state/t1.meta"
+    saved="$dir/home/state/t1.parked"
+    target=$(sed -n 's/^window=//p' "$meta")
+    wt=$(sed -n 's/^worktree=//p' "$meta")
+    printf 'spawn_gen=worker-one\n' >> "$meta"
+    mkdir -p "$dir/home/state/t1.inbox"
+    printf 'one new order\n' > "$dir/home/state/t1.inbox/001.msg"
+    printf 'park_phase=stopping\nspawn_gen=retired\nwindow=%s\nworktree=%s\n' "$target" "$wt" > "$saved"
+    if out=$(run_control "$dir" t1 resume); then fail 'resumed an unrelated partial park'; fi
+    [ -f "$saved" ] || fail 'stale parking proof was erased'
+    printf 'park_phase=stopping\nspawn_gen=worker-one\nwindow=%s\nworktree=%s\n' "$target" "$wt" > "$saved"
+    out=$(run_control "$dir" t1 resume) || fail "$out"
+    assert_contains "$out" 'retained live worker t1' 'existing worker keeps the single order'
+    [ ! -e "$saved" ] && [ -s "$dir/home/state/t1.inbox/001.msg" ] || fail 'partial park stranded or lost the order'
+    [ -z "$(literals "$dir")" ] && [ -z "$(keys_sent "$dir")" ] || fail 'recovery typed into the live worker'
+  done
+  pass 'both adapters retain a new order on the same live generation after an interrupted park'
+}
+
 # shellcheck disable=SC2034,SC2329 # Globals and callbacks are consumed by the sourced lifecycle owner.
 test_session_mechanics_preserve_declared_wait() {
-  local dir declaration
+  local dir declaration recorded
   for declaration in 'paused: until 2099-01-01T00:00Z' 'captain-held [key=route]: awaiting choice'; do
     dir=$(new_case mechanics-wait)
     add_task "$dir" t1 claude
-    printf '%s\n' "$declaration" > "$dir/home/state/t1.status"
+    recorded="$declaration"$'\n''note: relay context'
+    printf '%s\n' "$recorded" > "$dir/home/state/t1.status"
     (
       STATE="$dir/home/state"; DATA="$dir/home/data"; ID=t1; SCRIPT_DIR="$ROOT/bin"
       HARNESS_SET=1; NEW_HARNESS=codex; HARNESS=claude
@@ -567,19 +815,20 @@ test_session_mechanics_preserve_declared_wait() {
       printf 'saved progress\n' > "$DATA/t1/park-note.md"
       do_resume || fail 'mechanical resume failed'
     ) || fail 'resume fixture failed'
-    [ "$(cat "$dir/home/state/t1.status")" = "$declaration" ] || fail 'mechanical resume changed declared wait'
+    [ "$(cat "$dir/home/state/t1.status")" = "$recorded" ] || fail 'mechanical resume changed the status history'
     if [ "${declaration%%:*}" = paused ]; then
       printf 'busy_gen=relay\nsessions_file=%s\n' "$dir/home/data/t1/sessions.jsonl" >> "$dir/home/state/t1.meta"
       printf '{"status":"active","session":"fixture-session"}\n' > "$dir/home/data/t1/sessions.jsonl"
       PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
         python3 "$ROOT/bin/fm-worker-relay.py" "$dir/home" "$dir/home/state" t1 relay "$dir/checker" --request 99999999
-      [ "$(cat "$dir/home/state/t1.status")" = "$declaration" ] || fail 'relay changed declared wait'
+      [ "$(cat "$dir/home/state/t1.status")" = "$recorded" ] || fail 'relay changed the status history'
       grep -F 'handoff requested' "$dir/home/state/t1.relay-result" >/dev/null || fail 'relay inbox request failed'
       [ -f "$dir/home/state/t1.inbox/001.msg" ] || fail 'relay did not reach its inbox'
     fi
-    FM_HOME="$dir/home" bash "$ROOT/bin/fm-task-status.sh" t1 working 'worker explicitly resumed' || fail 'worker could not resume'
     # shellcheck source=/dev/null
     . "$ROOT/bin/fm-classify-lib.sh"
+    [ "$(status_declared_wait_line "$dir/home/state/t1.status")" = "$declaration" ] || fail 'the note hid the declared wait'
+    FM_HOME="$dir/home" bash "$ROOT/bin/fm-task-status.sh" t1 working 'worker explicitly resumed' || fail 'worker could not resume'
     [ -z "$(status_declared_wait_line "$dir/home/state/t1.status")" ] || fail 'explicit worker progress retained old wait'
   done
   pass 'session restoration preserves pauses and holds; explicit worker intent resumes work'
@@ -599,6 +848,49 @@ test_park_under_general_pause_needs_no_date() {
   done
   pass 'park: a general pause parks any idle worker without a date or threshold'
 }
+
+test_automatic_park_checks_exempt_worker_wait() {
+  local dir out
+  dir=$(new_case exempt-wait)
+  add_task "$dir" t1 claude
+  printf 'working: continuing the authorized task\n' > "$dir/home/state/t1.status"
+  printf '1\nfleet pause\nt1\n' > "$dir/home/state/.pause-general"
+  if out=$(run_control "$dir" t1 park --when-idle); then fail 'automatic parking accepted an active exempt task'; fi
+  assert_contains "$out" 'parking requires' 'exemption preserves active work'
+  [ ! -f "$dir/home/state/t1.parked" ] && [ -s "$dir/fake/windows" ] || fail 'exempt endpoint changed'
+  pass 'automatic parking rechecks the declared wait on an exempt worker'
+}
+
+test_pause_repairs_parked_record_with_live_process() (
+  local dir task=t1 state data scope pid output
+  dir=$(new_case pause-live-process)
+  state=$dir/home/state; data=$dir/home/data/t1
+  mkdir -p "$data/work/bin"
+  touch "$data/work/bin/fm-test-run.sh"
+  # This checkout cannot pass the host relaunch guard. Emergency shutdown
+  # still preserves the worker's files so the checkout can be repaired later.
+  mkdir "$data/work/.git"
+  scope="$state/t1:test"
+  printf 'worktree=%s\nproject=%s\nharness=claude\nkind=host\nwindow=fmses:fm-t1\nendpoint_task_id=t1\nspawn_gen=test\nprocess_scope=%s\n' "$data/work" "$data/work" "$scope" > "$state/t1.meta"
+  printf '1\npilot\n' > "$state/.pause-general"
+  printf 'park_phase=parked\npark_cause=general-pause\n' > "$state/t1.parked"
+  printf 'fm-t1\n' > "$dir/fake/windows"
+  alive_as "$dir" claude
+  FM_WORKER_PROCESS_SCOPE="$scope" sleep 120 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+  export FM_GENERAL_PAUSE_EPOCH=1
+  printf 'working: continue from step two\n' > "$state/t1.status"
+  output=$(run_control "$dir" "$task" park) || fail "$output"
+  case "$output" in *"run(s) of this copy ($data/work)"*) ;; *) fail 'pause omitted cancellation for this worktree' ;; esac
+  if kill -0 "$pid" 2>/dev/null; then fail 'park marker published while the scoped process still ran'; fi
+  wait "$pid" 2>/dev/null || true
+  trap - EXIT
+  [ ! -s "$dir/fake/windows" ] || fail 'worker endpoint remained'
+  [ -d "$data/work/.git" ] || fail 'pause modified the host checkout'
+  grep -F 'continue from step two' "$data/park-note.md" >/dev/null || fail 'worker checkpoint missing on resume'
+  pass 'a stale parked marker is reconciled with the process and worker checkpoint'
+)
 
 test_park_refuses_active_or_undated_wait() {
   local dir out declaration gen
@@ -649,6 +941,7 @@ test_resume_changed_policy_opens_choice() {
   local dir out
   dir=$(new_case resume-policy)
   add_task "$dir" t1 claude
+  printf 'model=\neffort=\n' >> "$dir/home/state/t1.meta"
   printf 'needs-decision: waiting for work\n' > "$dir/home/state/t1.status"
   run_control "$dir" t1 park >/dev/null || fail 'could not park policy fixture'
   mkdir -p "$dir/home/config" "$dir/home/data/t1"
@@ -660,6 +953,27 @@ test_resume_changed_policy_opens_choice() {
   [ -f "$dir/home/state/t1.parked" ] || fail 'failed launch lost parking record'
   assert_contains "$(cat "$dir/home/state/t1.control-relaunch")" 'to_model=gpt-test' 'category model must reach launch'
   assert_contains "$(cat "$dir/home/state/t1.control-relaunch")" 'to_effort=high' 'brief effort must reach launch'
+  # A historical record with a known model and no effort can use a unique match.
+  dir=$(new_case resume-array-policy)
+  add_task "$dir" t1 claude
+  printf 'model=model-b\neffort=\n' >> "$dir/home/state/t1.meta"
+  printf 'needs-decision: waiting for work\n' > "$dir/home/state/t1.status"
+  run_control "$dir" t1 park >/dev/null || fail 'could not park array-policy fixture'
+  mkdir -p "$dir/home/config"
+  printf '{"rules":[{"category":"critical","use":[{"harness":"codex","model":"model-a"},{"harness":"claude","model":"model-b","effort":"max"}]}],"default":{"harness":"claude"}}\n' > "$dir/home/config/crew-dispatch.json"
+  printf 'Dispatch category: critical\n' > "$dir/home/data/t1/brief.md"
+  out=$(run_control "$dir" t1 resume 2>&1) || true
+  assert_not_contains "$out" 'resolve the current dispatch profile' 'a listed launch profile still needed a selection'
+  assert_contains "$(cat "$dir/home/state/t1.control-relaunch" 2>/dev/null)" 'to_effort=max' 'the launched profile did not reach the resume'
+  printf '{"rules":[{"category":"critical","use":[{"harness":"claude","model":"model-b","effort":"max"},{"harness":"claude","model":"model-b","effort":"low"}]}]}\n' > "$dir/home/config/crew-dispatch.json"
+  rm -f "$dir/home/state/t1.control-relaunch"
+  out=$(run_control "$dir" t1 resume) || true
+  assert_contains "$out" 'resolve the current dispatch profile' 'an incomplete record cannot choose between efforts'
+  [ ! -e "$dir/home/state/t1.control-relaunch" ] || fail 'ambiguous effort reached the launch transaction'
+  printf '{"rules":[{"category":"critical","use":[{"harness":"codex","model":"model-a"},{"harness":"claude","model":"model-c"}]}],"default":{"harness":"claude"}}\n' > "$dir/home/config/crew-dispatch.json"
+  rm -f "$dir/home/state/t1.control-relaunch"
+  out=$(run_control "$dir" t1 resume 2>&1) || true
+  assert_contains "$out" 'resolve the current dispatch profile' 'an unlisted launch profile chose for Firstmate'
   dir=$(new_case resume-mixed-policy)
   add_task "$dir" t1 codex
   mkdir -p "$dir/home/config"
@@ -670,6 +984,76 @@ test_resume_changed_policy_opens_choice() {
   out=$(FM_HOME="$dir/home" SCRIPT_DIR="$ROOT/bin" HARNESS=codex bash -c '. "$SCRIPT_DIR/fm-worker-parking-lib.sh"; die() { echo "$*" >&2; exit 1; }; resume_policy_harness') || fail "$out"
   [ "$out" = codex ] || fail 'mixed policy must retain saved candidate'
   pass 'resume: changed usage policy proceeds without captain choice'
+}
+
+test_record_profile_for_next_resume() {
+  local dir out state
+  dir=$(new_case later-usage-profile)
+  add_task "$dir" t1 claude
+  state="$dir/home/state"
+  printf 'spawn_gen=one\n' >> "$state/t1.meta"
+  cp "$state/t1.meta" "$dir/before"
+  printf 'pending\n' > "$state/t1.composer-dialog"
+  if run_control "$dir" t1 resume --record-for stale --harness codex --model chosen --effort high; then
+    fail 'a choice for a stale launch was accepted'
+  fi
+  if run_control "$dir" t1 resume --record-for one --harness codex; then
+    fail 'an incomplete takeover profile was accepted'
+  fi
+  out=$(run_control "$dir" t1 resume --record-for one --harness codex --model chosen --effort high) ||
+    fail "could not record the next profile: $out"
+  cmp "$state/t1.meta" "$dir/before" || fail 'selecting the next profile mutated the current launch'
+  [ "$(cat "$state/t1.composer-dialog")" = pending ] || fail 'recording a profile cleared a pending dialog'
+  [ ! -e "$state/t1.parked" ] && [ ! -e "$state/t1.control-relaunch" ] ||
+    fail 'a deferred choice performed lifecycle work'
+  printf 'needs-decision: waiting for work\n' > "$state/t1.status"
+  run_control "$dir" t1 park >/dev/null || fail 'could not park takeover fixture'
+  out=$(run_control "$dir" t1 resume) || true
+  assert_contains "$out" 'replacement agent for t1 could not be launched' 'the fixture must stop at the fake launcher'
+  assert_contains "$(cat "$state/t1.control-relaunch")" 'to_harness=codex' 'resume ignored the chosen harness'
+  assert_contains "$(cat "$state/t1.control-relaunch")" 'to_model=chosen' 'resume ignored the chosen model'
+  assert_contains "$(cat "$state/t1.control-relaunch")" 'to_effort=high' 'resume ignored the chosen effort'
+  [ -f "$state/t1.parked" ] || fail 'a failed takeover lost the park'
+
+  dir=$(new_case stale-usage-profile)
+  add_task "$dir" t1 claude
+  state="$dir/home/state"
+  printf 'spawn_gen=one\n' >> "$state/t1.meta"
+  run_control "$dir" t1 resume --record-for one --harness codex --model chosen --effort high >/dev/null ||
+    fail 'could not prepare the first generation'
+  sed 's/^spawn_gen=one$/spawn_gen=two/' "$state/t1.meta" > "$dir/replaced"
+  mv "$dir/replaced" "$state/t1.meta"
+  printf 'needs-decision: waiting for work\n' > "$state/t1.status"
+  run_control "$dir" t1 park >/dev/null || fail 'could not park the next generation'
+  out=$(run_control "$dir" t1 resume) || true
+  assert_contains "$(cat "$state/t1.control-relaunch")" 'to_harness=claude' 'a stale choice changed a different launch'
+  pass 'one explicit resume choice preserves running work and belongs only to its original launch'
+}
+
+test_resume_refuses_damaged_saved_profiles() {
+  local dir out state
+  dir=$(new_case resume-invalid)
+  add_task "$dir" t1 codex
+  state="$dir/home/state"
+  printf 'model=gpt-6.2-astra\neffort=unrecognized\nspawn_gen=original\n' >> "$state/t1.meta"
+  printf 'needs-decision: waiting for work\n' > "$state/t1.status"
+  run_control "$dir" t1 park >/dev/null || fail 'could not park invalid historical profile'
+  mkdir -p "$state/t1.inbox"
+  printf 'pending response\n' > "$state/t1.inbox/001.msg"
+
+  if out=$(run_control "$dir" t1 resume); then fail 'invalid effort was allowed'; fi
+  assert_contains "$out" 'invalid saved effort' 'invalid effort must explain how to resume'
+  [ ! -e "$state/t1.control-relaunch" ] || fail 'invalid effort reached the launch transaction'
+
+  # An incomplete older checkpoint cannot inherit the replacement harness.
+  sed '/^harness=/d; s/^effort=.*/effort=high/' "$state/t1.parked" > "$state/t1.parked.tmp"
+  mv "$state/t1.parked.tmp" "$state/t1.parked"
+  printf 'harness=claude\nspawn_gen=replacement\n' >> "$state/t1.meta"
+  if out=$(run_control "$dir" t1 resume); then fail 'profile mixed axes from two launches'; fi
+  assert_contains "$out" 'incomplete saved profile from an earlier launch' 'the incomplete launch must explain how to resume'
+  [ ! -e "$state/t1.control-relaunch" ] || fail 'incomplete checkpoint reached the launch transaction'
+  [ -f "$state/t1.parked" ] && [ -s "$state/t1.inbox/001.msg" ] || fail 'refusal discarded the parking record or response'
+  pass 'resume refuses a damaged saved profile before launch and keeps the pending response'
 }
 
 test_resume_identity_comes_from_saved_launch() {
@@ -944,7 +1328,7 @@ test_exit_defers_an_open_background_picker() {
   dir=$(new_case open-picker)
   add_task "$dir" t1 claude
   alive_as "$dir" claude
-  exit_picker_screen > "$dir/fake/pane"
+  exit_picker_screen | sed 's/Enter to confirm · Esc to cancel/enter to confirm · esc to cancel/' > "$dir/fake/pane"
   : > "$dir/fake/escape-closes"
   out=$(run_control "$dir" t1 exit); rc=$?
   expect_code 75 "$rc" "an open exit picker should defer"$'\n'"$out"
@@ -969,6 +1353,34 @@ test_exit_refuses_a_picker_that_stays_open() {
   pass "fm-control exit: a picker that stays open after Esc refuses without Enter"
 }
 
+test_exit_leaves_the_background_task_details() {
+  local dir gen out rc
+  dir=$(new_case task-details)
+  add_task "$dir" t1 claude
+  alive_as "$dir" claude
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" t1 --state idle --source fm-spawn --event seed)
+  printf 'busy_gen=%s\n' "$gen" >> "$dir/home/state/t1.meta"
+  cat > "$dir/fake/pane" <<'SCREEN'
+  Background shell
+  Status:   running
+  Runtime:  5s
+  Command:  sleep 300
+  Output
+  ← to go back · x to stop · enter/space to close · esc to close
+SCREEN
+  printf '  ⏵⏵ bypass permissions on · 1 shell · enter to view tasks\n' > "$dir/fake/task-focus"
+  exit_picker_screen > "$dir/fake/after-enter"
+  : > "$dir/fake/escape-closes"
+  out=$(env FM_FAKE_NEVER_DIES=1 PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" \
+    FM_FAKE_DIR="$dir/fake" FM_CONTROL_POLL=0.01 "$CONTROL" t1 exit 2>&1); rc=$?
+  expect_code 75 "$rc" "the worker must defer cleanly after leaving the task viewer"$'\n'"$out"
+  [ "$(cat "$dir/fake/keys")" = $'Escape\nUp\nEnter\nEscape' ] ||
+    fail "the exit must navigate to the composer and cancel the exit picker: $(cat "$dir/fake/keys")"
+  [ "$(literals "$dir")" = /exit ] || fail "the exit command must be sent once"
+  [ "$(cat "$dir/fake/command")" = claude ] || fail "background work must keep running"
+  pass "fm-control exit: the Claude task details return to the composer, then the exit picker defers"
+}
+
 test_exit_defers_instead_of_the_confirming_enter() {
   local dir out rc enters
   dir=$(new_case confirm-picker)
@@ -989,18 +1401,20 @@ test_exit_defers_instead_of_the_confirming_enter() {
 }
 
 # The submit reads a cleared composer before the picker renders, so it reports
-# delivery and no read inside it sees the picker. Exit's own read after the
-# stop wait times out must still name the dialog.
+# delivery and no read inside it sees the picker. Recognize it during the stop
+# wait, even when each process-state read is slow.
 test_exit_names_a_picker_that_renders_after_the_submit() {
-  local dir out rc enters
+  local dir out rc
   dir=$(new_case late-picker)
   add_task "$dir" t1 claude
   alive_as "$dir" claude
   exit_picker_screen > "$dir/fake/after-enter"
   : > "$dir/fake/escape-closes"
   printf '1' > "$dir/fake/after-enter-late"
+  printf '0.3' > "$dir/fake/after-enter-state-delay"
+  rm -f -- "$dir/fakebin/sleep"
   out=$(env FM_FAKE_NEVER_DIES=1 PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" \
-    FM_FAKE_DIR="$dir/fake" FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=0.05 \
+    FM_FAKE_DIR="$dir/fake" FM_CONTROL_POLL=0.5 FM_CONTROL_EXIT_WAIT=5 \
     "$CONTROL" t1 exit 2>&1); rc=$?
   expect_code 75 "$rc" "a picker that renders after the submit should defer"$'\n'"$out"
   [ "$(cat "$dir/fake/after-enter-late")" = 0 ] \
@@ -1008,9 +1422,40 @@ test_exit_names_a_picker_that_renders_after_the_submit() {
   assert_contains "$out" "exit-deferred t1" "the deferral should be named"
   assert_not_contains "$out" "did not stop within" \
     "a recognised picker must not fall back to the generic timeout message"
-  enters=$(grep -c '^Enter$' "$dir/fake/keys" || true)
-  [ "$enters" -eq 1 ] || fail "only the submitting Enter should be sent, got $enters"
-  pass "fm-control exit: a picker that renders after the submit returned is named when the stop wait times out"
+  [ "$(cat "$dir/fake/keys")" = $'Enter\nEscape' ] \
+    || fail "only the submitting Enter and the picker's Escape should be sent"
+  [ -s "$dir/fake/after-enter-state-reads" ] || fail "no slow state read was exercised"
+  awk '$2 == "Enter" { submit = $1 } $2 == "Escape" { cancel = $1 }
+    END { elapsed = cancel - submit; printf "# picker cancelled after %.3f s\n", elapsed
+          exit !(submit && cancel && elapsed > 0 && elapsed < 4) }' "$dir/fake/key-times" \
+    || fail "the picker should be cancelled before the 5 s stop wait expires"
+  pass "fm-control exit: a picker that renders after submit is cancelled during the stop wait"
+}
+
+test_exit_budget_counts_slow_state_reads() {
+  local dir out rc
+  dir=$(new_case slow-stop)
+  add_task "$dir" t1 claude
+  alive_as "$dir" claude
+  printf '0.4' > "$dir/fake/after-enter-state-delay"
+  rm -f -- "$dir/fakebin/sleep"
+  out=$(env FM_FAKE_NEVER_DIES=1 PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" \
+    FM_FAKE_DIR="$dir/fake" FM_CONTROL_POLL=0.1 FM_CONTROL_EXIT_WAIT=0.25 \
+    "$CONTROL" t1 exit 2>&1); rc=$?
+  expect_code 1 "$rc" "an agent that stays alive should time out"$'\n'"$out"
+  assert_contains "$out" "the agent did not stop within 0.25s" "a timeout should name its budget"
+  [ "$(cat "$dir/fake/after-enter-state-reads")" = read ] \
+    || fail "the first slow state read exhausted the budget, but more reads were started"
+
+  : > "$dir/fake/keys"
+  : > "$dir/fake/after-enter-state-reads"
+  : > "$dir/fake/stop-on-state-read"
+  out=$(env FM_FAKE_NEVER_DIES=1 PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" \
+    FM_FAKE_DIR="$dir/fake" FM_CONTROL_POLL=0.1 FM_CONTROL_EXIT_WAIT=0.25 \
+    "$CONTROL" t1 exit 2>&1); rc=$?
+  expect_code 0 "$rc" "a slow read that proves the agent exited should still succeed"$'\n'"$out"
+  [ -s "$dir/fake/after-enter-state-reads" ] || fail "no slow state read verified the exit"
+  pass "fm-control exit: slow state reads consume the budget and can still prove a stop"
 }
 
 test_idle_agent_is_not_interrupted() {
@@ -1245,11 +1690,10 @@ test_relay_generation_and_lost_callback() {
   pass 'relay: accepted threshold, callback recovery, busy deferral and generation retirement'
 }
 
-# Claude background work at the safe point (18 Nov 2026: two relays stuck on
-# the exit picker): the relay cancels it, keeps agent and work, waits quietly
-# until the next completed turn, and never retries from idle recovery meanwhile.
+# A completed Claude background job need not cause another Stop callback.
+# Reconcile the existing durable deferral without interrupting a busy turn.
 test_relay_waits_for_background_work() {
-  local dir gen
+  local dir gen deferred
   dir=$(new_case relay-background)
   add_task "$dir" t1 claude
   alive_as "$dir" claude
@@ -1266,17 +1710,63 @@ test_relay_waits_for_background_work() {
     python3 "$ROOT/bin/fm-worker-relay.py" "$dir/home" "$dir/home/state" t1 "$gen" checker --control 0
   grep -F 'waiting for background work to finish' "$dir/home/state/t1.relay-result" >/dev/null \
     || fail "background work was not reported as a quiet wait: $(cat "$dir/home/state/t1.relay-result" 2>/dev/null)"
-  [ -e "$dir/home/data/t1/relay-deferred-$gen" ] || fail 'deferral was not recorded'
+  grep -Fx 'phase=deferred:stopping' "$dir/home/state/t1.control-relaunch" >/dev/null \
+    || fail 'the cancelled stop must be recorded as a deferral'
+  deferred="$dir/home/data/t1/relay-deferred-$gen"
+  [ -e "$deferred" ] || fail 'deferral was not recorded'
   [ "$(cat "$dir/fake/command")" = claude ] || fail 'the agent and its background work were stopped'
   : > "$dir/fake/keys"
   env PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
     python3 "$ROOT/bin/fm-worker-relay.py" --dispatch "$dir/home" "$dir/home/state"
-  [ ! -e "$dir/home/state/t1.relay-ready" ] || fail 'idle recovery retried a deferred relay'
-  [ ! -s "$dir/fake/keys" ] || fail "idle recovery typed into a deferred worker: $(cat "$dir/fake/keys")"
-  python3 "$ROOT/bin/fm-worker-relay.py" "$dir/home" "$dir/home/state" t1 "$gen" checker
-  [ -s "$dir/home/state/t1.relay-ready" ] && [ ! -e "$dir/home/data/t1/relay-deferred-$gen" ] \
-    || fail 'the next completed turn did not retry the relay'
-  pass 'relay: background work defers the relaunch to the next completed turn without stopping it'
+  [ ! -e "$dir/home/state/t1.relay-ready" ] || fail 'idle recovery skipped the deferral cooldown'
+  [ ! -s "$dir/fake/keys" ] || fail 'idle recovery typed during the deferral cooldown'
+  # Use the existing record format and age its timestamp, as on an upgraded home.
+  touch -t 200001010000 "$deferred"
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 busy --gen "$gen" --source claude-hook --event prompt >/dev/null
+  env PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
+    python3 "$ROOT/bin/fm-worker-relay.py" --dispatch "$dir/home" "$dir/home/state"
+  [ ! -e "$dir/home/state/t1.relay-ready" ] || fail 'a busy turn was queued for retirement'
+  [ ! -s "$dir/fake/keys" ] || fail 'a busy turn was interrupted'
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" t1 idle --gen "$gen" --source claude-hook --event stop >/dev/null
+  env PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
+    FM_CONTROL_POLL=0.01 FM_CONTROL_SETTLE_WAIT=0.05 FM_CONTROL_EXIT_WAIT=0.05 \
+    python3 "$ROOT/bin/fm-worker-relay.py" --dispatch "$dir/home" "$dir/home/state"
+  for _ in $(seq 1 200); do
+    [ ! -s "$dir/fake/literal" ] || break
+    sleep 0.1
+  done
+  [ "$(literals "$dir")" = /exit ] || fail 'the deferred relay never retried from idle without a Stop callback'
+  pass 'relay: background work is preserved and the durable deferral is retried only from idle'
+}
+
+# On 10 Dec relaunches that met another relaunch's Herdr presentation lock
+# reported failure and woke supervision, though the worker kept running and the
+# next pass would succeed. A `deferred:` contention is a quiet retry.
+test_relay_defers_a_contended_relaunch() {
+  local dir gen codebin result
+  dir=$(new_case relay-contended)
+  add_task "$dir" t1 claude
+  codebin="$dir/code/bin"
+  mkdir -p "$dir/code"
+  cp -R "$ROOT/bin" "$codebin"
+  printf '#!/usr/bin/env bash\necho "deferred: Herdr relaunch could not acquire its presentation lock for t1 before stopping the agent; another relaunch holds it and the agent keeps running" >&2\nexit 75\n' \
+    > "$codebin/fm-control.sh"
+  chmod +x "$codebin/fm-control.sh"
+  gen=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" t1 --state idle --source claude-hook --event stop)
+  printf 'busy_gen=%s\nsessions_file=%s\nmodel=gpt-test\neffort=medium\n' "$gen" "$dir/home/data/t1/sessions.jsonl" >> "$dir/home/state/t1.meta"
+  printf '{"status":"active","session":"fixture-session"}\n' > "$dir/home/data/t1/sessions.jsonl"
+  printf requested > "$dir/home/data/t1/relay-request-$gen"
+  printf 'safe point\n' > "$dir/home/data/t1/relay-note-$gen.md"
+  printf '["%s","checker",0]\n' "$gen" > "$dir/home/state/t1.relay-ready"
+  FM_HOME="$dir/home" FM_DIAGNOSTICS=0 \
+    python3 "$codebin/fm-worker-relay.py" "$dir/home" "$dir/home/state" t1 "$gen" checker --control 0
+  result=$(cat "$dir/home/state/t1.relay-result" 2>/dev/null)
+  case "$result" in
+    'working: context relay relaunch deferred while another relaunch finishes; diagnostic='*) ;;
+    *) fail "a contended relaunch was not reported as a quiet wait: $result" ;;
+  esac
+  [ -e "$dir/home/data/t1/relay-deferred-$gen" ] || fail 'the contended relaunch was not kept for retry'
+  pass 'relay: a relaunch deferred by another relaunch waits quietly for its retry'
 }
 
 test_task_job_survives_worker_scope() {
@@ -1315,6 +1805,218 @@ finally:
     if worker.poll() is None: worker.terminate();worker.wait(timeout=20)
 PY
   pass 'explicit task job advances after conversation exit and completes once'
+}
+
+test_general_pause_stops_task_jobs() {
+  local dir
+  dir=$(new_case pause-task-jobs)
+  add_task "$dir" t1 claude
+  python3 - "$ROOT" "$dir" <<'PY' || fail 'general pause did not settle durable task jobs'
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+root, directory = map(Path, sys.argv[1:])
+home = directory / 'home'
+state = home / 'state'
+work = home / 'data/t1/work/other-copy'
+work.mkdir(parents=True)
+env = dict(os.environ, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state),
+           FM_DATA_OVERRIDE=str(home / 'data'), FM_FAKE_DIR=str(directory / 'fake'))
+env.pop('FM_WORKER_PROCESS_SCOPE', None)
+pause_env = dict(env, PATH=str(directory / 'fakebin') + ':' + env['PATH'])
+tool = [sys.executable, str(root / 'bin/fm-task-job.py')]
+pause = ['bash', str(root / 'bin/fm-pause-general.sh'), '--home-only']
+declaration = 'paused: waiting for durable validation [wait-job=validation]'
+(state / 't1.status').write_text(declaration + '\n')
+child = work / 'descendant.pid'
+suite_pid = work / 'suite.pid'
+suite = work / 'pause-fixture.test.sh'
+suite.write_text(f'printf "%s\\n" "$$" > {shlex.quote(str(suite_pid))}\n'
+                 'while :; do sleep 1; done\n')
+payload = ('import os, time; from pathlib import Path; '
+           'Path("descendant.pid").write_text(str(os.getpid())); time.sleep(120)')
+command = ('import subprocess, sys; '
+           'subprocess.run([sys.executable, "-c", sys.argv[1]], start_new_session=True)')
+
+def submit(name, *argv, task='t1'):
+    result = subprocess.check_output(tool + [str(state), task, name, *argv], cwd=work, env=env)
+    return Path(os.fsdecode(result.strip()))
+
+def dispatch():
+    subprocess.run(tool + ['--dispatch', str(state)], check=True, env=env)
+
+def wait_for(test):
+    for _ in range(600):
+        if test():
+            return
+        time.sleep(0.05)
+    raise AssertionError('condition did not complete')
+
+def status(path):
+    return json.loads(path.read_text())['state']
+
+def gone(pid):
+    result = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+    return result.returncode != 0 or result.stdout.strip().startswith('Z')
+
+running = submit('validation', sys.executable, '-c', command, payload)
+testing = submit('tests', 'bash', str(root / 'bin/fm-test-run.sh'), '--jobs', '1', str(suite))
+dispatch()
+try:
+    wait_for(lambda: all(path.exists() and path.stat().st_size > 0 for path in (child, suite_pid)))
+    pending = submit('queued', 'touch', 'queued.started')
+    subprocess.run(pause + ['on', '--also', 'exempt-parent'], check=True, env=pause_env)
+    assert status(running) == 'stopped', f'job after pause: {status(running)}'
+    assert json.loads(running.read_text())['stop_reason'] == 'general-pause'
+    assert status(testing) == 'stopped', f'test job after pause: {status(testing)}'
+    assert gone(int(child.read_text())), 'detached job descendant survived'
+    assert gone(int(suite_pid.read_text())), 'suite running in the other copy survived'
+    assert declaration in (home / 'data/t1/park-note.md').read_text()
+    (state / 'covered.meta').write_text('kind=host\n')
+    (state / 'delegated.meta').write_text('kind=host\n')
+    delegations = home / 'data/.delegations'
+    delegations.mkdir()
+    (delegations / 'delegated').write_text('exempt-parent\n')
+    covered = submit('new', 'true', task='covered')
+    exempt = submit('allowed', 'true', task='delegated')
+    dispatch()
+    assert status(pending) == 'pending', f'queued job during pause: {status(pending)}'
+    assert status(covered) == 'pending', 'general pause did not cover the unparked task'
+    wait_for(lambda: status(exempt) == 'done')
+    assert not (work / 'queued.started').exists()
+    subprocess.run(pause + ['off'], check=True, env=pause_env)
+    subprocess.run([sys.executable, str(root / 'bin/fm-pause-job.py'),
+                    str(state), 't1', declaration], check=True, env=env)
+    dispatch()
+    assert status(pending) == 'pending', 'job ran before its owner resumed'
+    # The resume controller retires this receipt after the worker is restored.
+    (state / 't1.parked').unlink()
+    retry = submit('validation-retry', 'touch', 'validation.retried')
+    dispatch()
+    wait_for(lambda: all(status(path) == 'done' for path in (retry, pending, covered)))
+    assert (work / 'validation.retried').exists() and (work / 'queued.started').exists()
+finally:
+    for path in (child, suite_pid):
+        if path.exists() and path.stat().st_size:
+            pid = int(path.read_text())
+            if not gone(pid):
+                os.kill(pid, signal.SIGTERM)
+    wait_for(lambda: all(status(path) in ('done', 'failed', 'stopped') for path in (running, testing)))
+PY
+  pass 'general pause stops a durable job and its detached descendant and holds pending work'
+}
+
+test_manual_park_stops_legacy_job() {
+  local dir
+  dir=$(new_case park-legacy-job)
+  add_task "$dir" t1 claude
+  python3 - "$ROOT" "$dir" <<'PY' || fail 'parking did not stop the pre-upgrade job'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root, directory = map(Path, sys.argv[1:])
+home = directory / 'home'
+state = home / 'state'
+jobs = state / 't1.jobs'
+jobs.mkdir()
+record = jobs / 'old.json'
+declaration = 'paused: [wait-job=old] work is running'
+(state / 't1.status').write_text(declaration + '\n')
+with (state / 't1.meta').open('a') as meta:
+    meta.write(f'spawn_gen=test\nprocess_scope={state.resolve()}/t1:test\n')
+legacy = directory / 'fm-task-job.py'
+# Model the old wrapper's argv, session, child PID and unmarked environment.
+legacy.write_text("""
+import json, subprocess, sys
+from pathlib import Path
+path = Path(sys.argv[2])
+child = subprocess.Popen(['sleep', '300'], start_new_session=True)
+path.write_text(json.dumps(dict(state='running', pid=child.pid)))
+child.wait()
+""")
+wrapper = subprocess.Popen([sys.executable, str(legacy), '--run', str(record)],
+                           start_new_session=True)
+env = dict(os.environ, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state),
+           FM_DATA_OVERRIDE=str(home / 'data'), FM_FAKE_DIR=str(directory / 'fake'),
+           PATH=str(directory / 'fakebin') + ':' + os.environ['PATH'])
+pid = None
+try:
+    for _ in range(600):
+        if record.exists() and record.stat().st_size > 0:
+            break
+        time.sleep(0.05)
+    pid = json.loads(record.read_text())['pid']
+    control = ['bash', str(root / 'bin/fm-control.sh'), 't1', 'park']
+    subprocess.run(control + ['--when-idle'], check=True,
+                   env=dict(env, FM_PARK_WAIT_JOB=declaration))
+    assert (state / 't1.parked').exists(), 'waiting worker did not park'
+    assert wrapper.poll() is None and json.loads(record.read_text())['state'] == 'running', (
+        'retiring the waiting conversation stopped its job')
+    subprocess.run(control, check=True, env=env)
+    assert json.loads(record.read_text())['stop_reason'] == 'park'
+    assert json.loads(record.read_text())['state'] == 'stopped'
+    wrapper.wait(timeout=10)
+    probe = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+    assert probe.returncode != 0 or probe.stdout.strip().startswith('Z')
+finally:
+    # The fixture controls these two processes even on a failed assertion.
+    if wrapper.poll() is None:
+        if pid is not None:
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass
+        wrapper.terminate()
+        wrapper.wait(timeout=10)
+PY
+  pass 'a declared job survives idle retirement and stops with its detached child on explicit park'
+}
+
+test_pause_task_jobs() {
+  test_general_pause_stops_task_jobs
+  test_manual_park_stops_legacy_job
+}
+
+# A job is worker work the watcher starts, so it runs at the worker's priority;
+# an automatic dispatch retry is the watcher's own and keeps its priority.
+test_task_jobs_yield_like_their_worker() {
+  local dir state base expected nice_of i
+  dir=$(new_case task-job-priority)
+  state="$dir/home/state"
+  mkdir -p "$state/queued.jobs"
+  printf 'kind=ship\n' > "$state/t2.meta"
+  printf 'kind=ship\n' > "$state/queued.meta"
+  nice_of='import os, sys; open(sys.argv[1] + ".tmp", "w").write(str(os.nice(0))); os.replace(sys.argv[1] + ".tmp", sys.argv[1])'
+  base=$(python3 -c 'import os; print(os.nice(0))')
+  expected=$((base + 10)); [ "$expected" -le 19 ] || expected=19
+  (cd "$dir" && env -u FM_WORKER_PROCESS_SCOPE python3 "$ROOT/bin/fm-task-job.py" "$state" t2 suite \
+    python3 -c "$nice_of" "$dir/job.nice" >/dev/null) || fail 'cannot submit the job'
+  python3 -c 'import json, sys; json.dump(dict(kind="autodispatch", state="pending", cwd=sys.argv[3], env={},
+    argv=["python3", "-c", sys.argv[1], sys.argv[2]]), open(sys.argv[4], "w"))' \
+    "$nice_of" "$dir/retry.nice" "$dir" "$state/queued.jobs/autodispatch-a.json" || fail 'cannot queue the retry'
+  env -u FM_WORKER_PROCESS_SCOPE -u FM_WORKER_NICE python3 "$ROOT/bin/fm-task-job.py" --dispatch "$state" ||
+    fail 'dispatch failed'
+  for ((i = 0; i < 300; i++)); do
+    [ -s "$dir/job.nice" ] && [ -s "$dir/retry.nice" ] && break
+    sleep 0.1
+  done
+  [ -s "$dir/job.nice" ] || fail 'the job did not run'
+  [ -s "$dir/retry.nice" ] || fail 'the automatic dispatch retry did not run'
+  [ "$(cat "$dir/job.nice")" = "$expected" ] ||
+    fail "a worker job ran at priority $(cat "$dir/job.nice"), not the worker's $expected"
+  [ "$(cat "$dir/retry.nice")" = "$base" ] ||
+    fail "the automatic dispatch retry ran at priority $(cat "$dir/retry.nice"), not the watcher's $base"
+  pass "a worker's job yields the CPU like its worker, and the watcher's own retry keeps its priority"
 }
 
 # Submission needs TASK.meta, so a jobs directory without it belongs to a torn-down
@@ -1411,7 +2113,10 @@ fi
 
 test_relay_generation_and_lost_callback
 test_relay_waits_for_background_work
+test_relay_defers_a_contended_relaunch
 test_task_job_survives_worker_scope
+test_pause_task_jobs
+test_task_jobs_yield_like_their_worker
 test_task_jobs_leave_with_their_task
 
 test_live_lavish_board_blocks_stop_pause_and_relaunch
@@ -1433,11 +2138,23 @@ test_verb_allowlist_is_closed
 test_resume_requires_parking
 test_relaunch_blocked_dispatch_keeps_owner_running
 test_park_declared_waits_preserves_work
+test_park_dependency_and_blocker_preserves_work
+test_park_rejects_unrelated_resolution
+test_automatic_park_keeps_a_deferred_relay_eligible
+test_automatic_park_yields_to_a_new_turn
+test_automatic_park_accepts_a_declared_task_job
+test_reviewed_idle_park_skips_open_activities
+test_incomplete_park_recovery_keeps_a_new_order
 test_session_mechanics_preserve_declared_wait
 test_park_refuses_active_or_undated_wait
+test_manual_park_waits_on_backlog_blockers
 test_park_under_general_pause_needs_no_date
+test_pause_repairs_parked_record_with_live_process
+test_automatic_park_checks_exempt_worker_wait
 test_resume_identity_comes_from_saved_launch
 test_resume_changed_policy_opens_choice
+test_record_profile_for_next_resume
+test_resume_refuses_damaged_saved_profiles
 test_relaunch_only_flags_are_rejected_on_other_verbs
 test_worker_resource_cleanup
 test_worker_wrapper_reaps_orphans_while_running
@@ -1452,8 +2169,10 @@ test_idle_agent_is_not_interrupted
 test_exit_drops_meta_busy_gen_with_the_sidecar
 test_exit_defers_an_open_background_picker
 test_exit_refuses_a_picker_that_stays_open
+test_exit_leaves_the_background_task_details
 test_exit_defers_instead_of_the_confirming_enter
 test_exit_names_a_picker_that_renders_after_the_submit
+test_exit_budget_counts_slow_state_reads
 test_interrupt_without_acknowledgement_preserves_busy_state
 test_exit_accepts_agent_stopped_by_busy_interrupt
 test_agent_that_does_not_stop_fails_closed

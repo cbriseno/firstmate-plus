@@ -10,6 +10,7 @@
 #   fm-procevent-remote-reply.sh self-announcing
 #   fm-procevent-remote-reply.sh source-id <secondmate-id>
 #   fm-procevent-remote-reply.sh relisten [result-file]
+#   fm-procevent-remote-reply.sh unavailable <exit-status>
 #   fm-procevent-remote-reply.sh retire <secondmate-id>
 #
 # `arm` registers one blocking, non-destructive delta source for the remote
@@ -23,6 +24,9 @@
 # window, so it relistens too (see JOB_PREEMPTED below).
 # A continuity break is escalated and not re-armed, so the registration is dropped
 # and the runner stops. The runner does not refresh the owner lease.
+# `unavailable` answers yes (exit 0) only for SSH_UNAVAILABLE, so the runner
+# spaces out relaunches while the remote host cannot be reached; a reader
+# refusal keeps the ordinary relaunch cadence.
 #
 # `autohandle` is the runner's own entry into that same `handle`: it takes the
 # canonical source id instead of the secondmate id and is called by the runner
@@ -33,12 +37,11 @@
 # `self-announcing` declares this adapter's one-announcement contract to the
 # runner: every byte autohandle applies lands in the parent's state/<id>.status
 # stream, whose ordinary signal-scan announcement is durable, so a fully
-# autohandled capture needs - and gets - no `check` wake of its own. One remote
-# note therefore produces exactly one firstmate wake, through the same signal
-# classification a local secondmate's own status append gets, and a replayed
-# capture whose source lines are already recorded adds no bytes and stays
-# completely quiet. Only a capture autohandle could NOT
-# fully apply is published as a `check` wake for the manual handler, and
+# autohandled capture has no `check` wake of its own. A parent-facing note
+# wakes through the same signal classification as a local append. A note with
+# an explicit task recipient has its own inbox route and reports a failure
+# there through dependency-delivery. A replayed capture adds no status bytes.
+# Only a capture autohandle could not fully apply wakes the manual handler, and
 # running `handle` on that wake is idempotent.
 #
 # This channel is a status-stream MIRROR, not a correlated-reply channel. A local
@@ -61,6 +64,8 @@
 #     pointer, fetched through the path-confined remote file reader and rewritten
 #     to their local copies, because the parent cannot read the remote filesystem
 #   - source-line replay deduplication, because a captured generation can be replayed
+#   - staging delegated child results for the local accountable primary
+#     (bin/fm-remote-outcome-lib.sh owns the journal and replay)
 #   - control-byte normalization, so content-bearing bytes from another machine
 #     cannot make the parent's status file unsafe to read
 #   - the caught-up watermark this channel publishes for
@@ -80,7 +85,6 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 CURSOR_DIR="$STATE/remote-replies"
 REMOTE_LOG='state/parent-replies.status'
 WAIT_SECONDS=${FM_REMOTE_REPLY_WAIT_SECONDS:-55}
-MAX_DOC_BYTES=${FM_REMOTE_REPLY_MAX_DOC_BYTES:-262144}
 # fm-on.sh returns ssh's status unchanged, so 255 alone means unavailable
 # transport or unknown remote completion. Any other nonzero status is the remote
 # reader's own refusal of that path at that moment. The reader has no permanence
@@ -88,17 +92,22 @@ MAX_DOC_BYTES=${FM_REMOTE_REPLY_MAX_DOC_BYTES:-262144}
 # path that will never exist - so a refusal fails open rather than being read as
 # final (see cmd_ingest).
 SSH_UNAVAILABLE=255
-DOCUMENT_LOCAL_FAILURE=2
 
+# shellcheck source=bin/fm-local-operation-lib.sh
+. "$SCRIPT_DIR/fm-local-operation-lib.sh"
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-secondmate-registry-lib.sh
 . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
+# shellcheck source=bin/fm-task-dependency-lib.sh
+. "$SCRIPT_DIR/fm-task-dependency-lib.sh"
+# shellcheck source=bin/fm-remote-outcome-lib.sh
+. "$SCRIPT_DIR/fm-remote-outcome-lib.sh"
 # shellcheck source=bin/fm-pending-reply-lib.sh
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then
@@ -129,6 +138,7 @@ source_id() {
 
 cursor_path() { printf '%s/%s.cursor\n' "$CURSOR_DIR" "$1"; }
 ingest_receipt_path() { printf '%s/%s.%s.ingested\n' "$CURSOR_DIR" "$1" "$2"; }
+ingest_lock_path() { printf '%s/.remote-reply-ingest-%s.lock\n' "$STATE" "$1"; }
 retirement_count_path() { printf '%s/%s.retirements\n' "$CURSOR_DIR" "$1"; }
 mirrored_source_path() { printf '%s/.remote-reply-mirrored-%s\n' "$STATE" "$1"; }
 
@@ -306,9 +316,58 @@ WINDOW_CLOSED_EMPTY=75
 # channel being caught up, so it records no watermark.
 JOB_PREEMPTED=76
 
+remote_reply_read_prefix_page() { # <mate> <offset> <digest> <capture> <history>
+  local id=$1 offset=$2 hash=$3 page=$4 history=$5 next digest blank
+  # The transport already bounds both queue admission and execution. Let the
+  # page wait its ordinary turn and leave the next page for the next live poll.
+  "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-delta-read.sh \
+    "$REMOTE_LOG" "$offset" "$hash" 0 < /dev/null > "$page" || return 1
+  [ "$(classify_result "$page")" = delta ] &&
+    [ "$(result_field "$page" path)" = "$REMOTE_LOG" ] &&
+    [ "$(result_field "$page" from_offset)" = "$offset" ] &&
+    [ "$(result_field "$page" from_prefix_sha256)" = "$hash" ] || return 1
+  next=$(result_field "$page" to_offset) || return 1
+  digest=$(result_field "$page" to_prefix_sha256) || return 1
+  [[ "$next" =~ ^[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ ]] &&
+    [ "$next" -gt "$offset" ] || return 1
+  blank=$(LC_ALL=C awk '$0 == "" { print NR; exit }' "$page")
+  [ -n "$blank" ] || return 1
+  python3 - "$page" "$history" "$blank" "$offset" "$next" <<'PY' || return 1
+import sys
+
+page, history, header_lines, start, end = sys.argv[1:]
+start, end = int(start), int(end)
+with open(page, "rb") as capture:
+    for _ in range(int(header_lines)):
+        capture.readline()
+    payload = capture.read()
+if len(payload) != end - start:
+    sys.exit(1)
+with open(history, "r+b") as prefix:
+    if prefix.seek(0, 2) < start:
+        sys.exit(1)
+    # A crash before the checkpoint was replaced can leave uncommitted bytes.
+    prefix.seek(start)
+    prefix.write(payload)
+    prefix.truncate()
+PY
+  printf '%s %s\n' "$next" "$digest"
+}
+
 cmd_source() {
-  local id=${1:-} started rc=0
+  local id=${1:-} started rc=0 local_only=0
   validate_id "$id"
+  if fm_local_operation "$CONFIG"; then
+    local_only=1
+  else
+    fm_remote_outcome_backfill "$id" || true
+  fi
+  fm_remote_outcome_retry "$id" || true
+  if [ "$local_only" -eq 1 ]; then
+    # Retain the source claim and cursor without claiming a caught-up window.
+    sleep "$WAIT_SECONDS"
+    return "$WINDOW_CLOSED_EMPTY"
+  fi
   read_cursor "$id"
   started=$(fm_pending_reply_now)
   "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-delta-read.sh \
@@ -319,16 +378,6 @@ cmd_source() {
     rc=$WINDOW_CLOSED_EMPTY
   fi
   return "$rc"
-}
-
-safe_doc_path() {
-  case "$1" in
-    data/*.md) ;;
-    *) return 1 ;;
-  esac
-  case "/$1/" in */../*|*/./*) return 1 ;; esac
-  case "$1" in *'//'*) return 1 ;; esac
-  return 0
 }
 
 # Only an explicit structured pointer OFFERS a document. `report=data/....md` is
@@ -367,7 +416,7 @@ process_document_pointers() { # <extract|rewrite> <pointer-map-file>
     {
       rest = "\001" $0
       rewritten = ""
-      while (match(rest, /[^A-Za-z0-9._\/-]report=data\/[A-Za-z0-9._\/-]+[.]md/)) {
+      while (match(rest, /[^A-Za-z0-9._\/-]report=data\/[A-Za-z0-9._\/-]+[.](md|html)/)) {
         doc = substr(rest, RSTART + 8, RLENGTH - 8)
         next_index = RSTART + RLENGTH
         next_char = next_index <= length(rest) ? substr(rest, next_index, 1) : ""
@@ -398,59 +447,6 @@ rewrite_document_pointers() { # <input-file> <pointer-map-file> <output-file>
   process_document_pointers rewrite "$2" < "$1" > "$3"
 }
 
-# The reader's own explanation for a refusal, reduced to one bounded, tab-free,
-# control-free line. bin/fm-procevent.sh runs this adapter with its stderr
-# discarded, so a reason that is not carried into the status stream is lost.
-summarize_fetch_reason() { # <stderr-file> <remote-relative>
-  local reason
-  reason=$(LC_ALL=C tr '\000-\010\011\013-\037\177' ' ' < "$1" 2>/dev/null \
-    | awk 'NF { last = $0 } END { if (last != "") print last }' \
-    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-  reason=${reason#error: }
-  # The note already names the document, so the reader's habit of echoing the
-  # path back is redundant noise.
-  reason=${reason%": $2"}
-  [ -n "$reason" ] || reason='the remote reader gave no reason'
-  [ "${#reason}" -le 160 ] || reason="${reason:0:157}..."
-  printf '%s' "$reason"
-}
-
-# Fetch one referenced remote document. Returns 0 on success, 1 when the remote
-# reader refused the path or size, DOCUMENT_LOCAL_FAILURE when local storage
-# failed, and SSH_UNAVAILABLE when transport completion is unknown. A refusal
-# leaves the reader's own explanation in FETCH_DOC_REASON.
-FETCH_DOC_REASON=''
-fetch_document() { # <id> <remote-relative> <result-var>
-  local id=$1 rel=$2 result_var=$3 base destination parent parent_real tmp err local_rel rc=0
-  FETCH_DOC_REASON=''
-  if ! safe_doc_path "$rel"; then
-    FETCH_DOC_REASON='pointer is not a confined data/*.md path'
-    return 1
-  fi
-  base="$DATA/remote-secondmates/$id"
-  destination="$base/$rel"
-  parent=$(dirname "$destination")
-  mkdir -p "$parent" || return "$DOCUMENT_LOCAL_FAILURE"
-  [ ! -L "$base" ] && [ ! -L "$parent" ] || return "$DOCUMENT_LOCAL_FAILURE"
-  parent_real=$(CDPATH='' cd -- "$parent" 2>/dev/null && pwd -P) || return "$DOCUMENT_LOCAL_FAILURE"
-  case "$parent_real" in "$base"|"$base"/*) ;; *) return "$DOCUMENT_LOCAL_FAILURE" ;; esac
-  [ ! -L "$destination" ] || return "$DOCUMENT_LOCAL_FAILURE"
-  err=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-remote-doc-reason.XXXXXX") || return "$DOCUMENT_LOCAL_FAILURE"
-  tmp=$(umask 077; mktemp "$parent/.remote-doc.XXXXXX") || { rm -f -- "$err"; return "$DOCUMENT_LOCAL_FAILURE"; }
-  "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-file.sh get "$rel" "$MAX_DOC_BYTES" < /dev/null > "$tmp" 2> "$err" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    FETCH_DOC_REASON=$(summarize_fetch_reason "$err" "$rel")
-    rm -f -- "$tmp" "$err"
-    [ "$rc" -ne "$SSH_UNAVAILABLE" ] || return "$SSH_UNAVAILABLE"
-    return 1
-  fi
-  rm -f -- "$err"
-  chmod 600 "$tmp" || { rm -f -- "$tmp"; return "$DOCUMENT_LOCAL_FAILURE"; }
-  mv -f -- "$tmp" "$destination" || { rm -f -- "$tmp"; return "$DOCUMENT_LOCAL_FAILURE"; }
-  local_rel="data/remote-secondmates/$id/$rel"
-  printf -v "$result_var" '%s' "$local_rel"
-}
-
 # The one adaptation a machine boundary forces on the mirrored bytes: NUL and
 # every other C0 control except tab and newline, plus DEL, become '?'. Printable
 # ASCII and every high byte pass through untouched, so ordinary UTF-8 notes
@@ -471,7 +467,7 @@ append_status_once() { # <status-file> <line>
   grep -Fqx -- "$2" "$1" 2>/dev/null && return 1
   printf '%s\n' "$2" >> "$1" || return 2
   if [ -e "$CONFIG/fleet-ledger" ]; then
-    bash "$SCRIPT_DIR/fm-fleet-ledger.sh" appended "$CONFIG" "$1" || return 2
+    bash "$SCRIPT_DIR/fm-fleet-ledger.sh" appended "$CONFIG" "$1" --without-observation || return 2
   fi
   return 0
 }
@@ -525,6 +521,7 @@ cmd_ingest() {
   local id=${1:-} result=${2:-} seq=${3:-} class blank payload normalized_payload schema status path from to from_hash to_hash payload_hash payload_bytes reason
   local actual_bytes actual_hash line doc local_doc appended=0 cursor_already=0 lock status_file source_record tmp
   local fetch_rc append_rc offered='' delivered_map='' mirrored='' status_additions='' source_additions='' undelivered=''
+  local outcome_dir outcome_route RETIREMENT_COUNT
   validate_id "$id"
   [ -f "$result" ] && [ ! -L "$result" ] || die "result file is unavailable or unsafe: $result"
   class=$(classify_result "$result")
@@ -560,7 +557,7 @@ cmd_ingest() {
   status_file="$STATE/$id.status"
   mkdir -p "$STATE" || die "cannot create parent state directory"
   [ ! -L "$status_file" ] || die "parent status log is a symlink"
-  lock="$STATE/.remote-reply-ingest-$id.lock"
+  lock=$(ingest_lock_path "$id")
   fm_lock_acquire_wait "$lock" || die "cannot lock remote reply ingest for $id"
   if [ ! -e "$status_file" ]; then
     (umask 077; : > "$status_file") \
@@ -646,16 +643,28 @@ EOF
   stage_mirror_lines "$normalized_payload" "$mirrored" "$source_record" "$status_file" \
     "$status_additions" "$source_additions" \
     || { fm_lock_release "$lock"; die "cannot stage remote reply mirror identity"; }
+  if grep -Eq '^(done|failed)[[:blank:]]+\[key=child-outcome-' "$normalized_payload"; then
+    outcome_dir="$CURSOR_DIR/$id.outcomes"
+    outcome_route=$(fm_remote_outcome_route "$id") \
+      || { fm_lock_release "$lock"; die "cannot identify delegated remote outcome route"; }
+    fm_remote_outcome_init "$outcome_dir" \
+      || { fm_lock_release "$lock"; die "cannot retain delegated remote outcomes"; }
+  fi
   cat "$status_additions" >> "$status_file" \
     || { fm_lock_release "$lock"; die "cannot append remote reply"; }
   if [ -e "$CONFIG/fleet-ledger" ]; then
-    bash "$SCRIPT_DIR/fm-fleet-ledger.sh" appended "$CONFIG" "$status_file" \
+    bash "$SCRIPT_DIR/fm-fleet-ledger.sh" appended "$CONFIG" "$status_file" --without-observation \
       || { fm_lock_release "$lock"; die "cannot publish remote reply"; }
   fi
   appended=$(LC_ALL=C awk 'END { print NR + 0 }' "$status_additions") \
     || { fm_lock_release "$lock"; die "cannot count appended remote replies"; }
   cat "$source_additions" >> "$source_record" \
     || { fm_lock_release "$lock"; die "cannot commit remote reply mirror identity"; }
+  if [ -n "${outcome_dir:-}" ]; then
+    read_retirement_count "$id"
+    fm_remote_outcome_stage "$outcome_dir" "$outcome_route" "$RETIREMENT_COUNT" "$normalized_payload" "$(date +%s)" \
+      || { fm_lock_release "$lock"; die "cannot retain delegated remote outcomes"; }
+  fi
   # A note, never a decision: it stays visible without entering the open-decision
   # fold, so it cannot stand open the way a keyed block did.
   while IFS=$'\t' read -r doc reason || [ -n "$doc" ]; do
@@ -676,6 +685,9 @@ EOF
     [ -n "$corr" ] || continue
     fm_pending_reply_try_resolve "$STATE" "$corr" "$status_file" >/dev/null 2>&1 || true
   done < <(grep -Eo 'corr=[A-Fa-f0-9]{16}' "$normalized_payload" | cut -d= -f2- | tr 'A-F' 'a-f' | awk '!seen[$0]++')
+  while IFS= read -r line; do
+    fm_dependency_addressed "$id" "$line" || die "cannot deliver addressed remote status"
+  done < <(grep -F '[to=' "$mirrored" || true)
   if [ -n "$seq" ]; then
     write_ingest_receipt "$id" "$seq" "$result" \
       || { fm_lock_release "$lock"; die "cannot commit remote reply ingestion receipt"; }
@@ -689,16 +701,37 @@ EOF
   printf 'ingested: %s appended=%s offset=%s\n' "$id" "$appended" "$to"
 }
 
+# The receipt proves the mirror finished even if the cursor write did not.
+# Complete that write only from the exact prefix the captured delta extends.
+replay_ingest_receipt() ( # <id> <validated-result>
+  local id=$1 result=$2 lock from to from_hash to_hash
+  from=$(result_field "$result" from_offset) || die "result start offset is ambiguous"
+  to=$(result_field "$result" to_offset) || die "result end offset is ambiguous"
+  from_hash=$(result_field "$result" from_prefix_sha256) || die "result start hash is ambiguous"
+  to_hash=$(result_field "$result" to_prefix_sha256) || die "result end hash is ambiguous"
+  lock=$(ingest_lock_path "$id")
+  fm_lock_acquire_wait "$lock" || die "cannot lock remote reply ingest for $id"
+  trap 'fm_lock_release "$lock"' EXIT
+  read_cursor "$id"
+  if [ "$CURSOR_OFFSET" -lt "$to" ]; then
+    [ "$CURSOR_OFFSET" -eq "$from" ] && [ "$CURSOR_HASH" = "$from_hash" ] \
+      || die "result does not continue the current cursor for $id"
+    write_cursor "$id" "$to" "$to_hash" || die "cannot commit remote reply cursor"
+  elif [ "$CURSOR_OFFSET" -eq "$to" ] && [ "$CURSOR_HASH" != "$to_hash" ]; then
+    die "result does not match the current cursor for $id"
+  fi
+  printf 'ingested: %s appended=0 offset=%s\n' "$id" "$to"
+)
+
 cmd_handle_locked() {
-  local id=${1:-} seq=${2:-} result=${3:-} sid class rc=0 to
+  local id=${1:-} seq=${2:-} result=${3:-} sid class rc=0
   validate_id "$id"
   case "$seq" in ''|*[!0-9]*) die "sequence must be a nonnegative integer" ;; esac
   sid=$(source_id "$id")
   class=$(classify_result "$result")
   [ "$class" != malformed ] || die "remote reply result is malformed"
   if ingest_receipt_matches "$id" "$seq" "$result"; then
-    to=$(result_field "$result" to_offset) || die "result end offset is ambiguous"
-    printf 'ingested: %s appended=0 offset=%s\n' "$id" "$to"
+    replay_ingest_receipt "$id" "$result" || return 1
   else
     cmd_ingest "$id" "$result" "$seq" || rc=$?
   fi
@@ -776,10 +809,14 @@ cmd_retire_quiesce_locked() {
   fi
 }
 
-cmd_retire_finalize_locked() {
-  local id=${1:-} force=${2:-} sid path cursor
+cmd_retire_finalize_locked() (
+  local id=${1:-} force=${2:-} sid path cursor lock
+  local RETIREMENT_COUNT
   validate_id "$id"
   [ -z "$force" ] || [ "$force" = --force ] || die "invalid retirement option: $force"
+  lock=$(ingest_lock_path "$id")
+  fm_lock_acquire_wait "$lock" || die "cannot lock remote reply ingest for $id"
+  trap 'fm_lock_release "$lock"' EXIT
   sid=$(source_id "$id")
   RETIREMENT_PENDING=0
   if retirement_capture_scan "$id"; then
@@ -805,7 +842,7 @@ cmd_retire_finalize_locked() {
     || die "cannot record remote reply retirement"
   rm -f -- "$CURSOR_DIR/$id".*.ingested
   rm -f -- "$(fm_pending_reply_remote_channel_watermark_path "$STATE" "$id")"
-}
+)
 
 cmd_retire() {
   local id=${1:-} force=${2:-} lock
@@ -843,6 +880,7 @@ case "${1:-}" in
   terminal) shift; [ "$#" -eq 1 ] || usage; [ -s "$1" ] ;;
   self-announcing) shift; [ "$#" -eq 0 ] || usage; exit 0 ;;
   source-id) shift; [ "$#" -eq 1 ] || usage; source_id "$1" ;;
+  unavailable) shift; [ "$#" -eq 1 ] || usage; [ "$1" = "$SSH_UNAVAILABLE" ] ;;
   relisten)
     shift
     [ "$#" -le 1 ] || usage

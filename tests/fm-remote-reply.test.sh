@@ -19,6 +19,7 @@ mkdir -p "$PARENT/data" "$PARENT/state" "$REMOTE/state" "$REMOTE/data/reply" "$C
 # The recorded worker pid is the serving child, not its restart supervisor, so
 # stopping that pid alone leaves the supervisor to respawn - the leak
 # tests/fm-remote-job-orphan-reap.test.sh pins. Stop the whole worker tree.
+quiet_poll=
 cleanup() {
   local worker_pid=''
   FM_HOME="$PARENT" FM_PROCEVENT_CLAIM_ROOT="$CLAIMS" \
@@ -26,6 +27,10 @@ cleanup() {
   if [ -f "$TMP_ROOT/remote-jobs/worker.pid" ]; then
     worker_pid=$(cat "$TMP_ROOT/remote-jobs/worker.pid")
     fm_remote_job_stop_worker_tree "$worker_pid" || true
+  fi
+  if [ -n "$quiet_poll" ]; then
+    kill -TERM "$quiet_poll" 2>/dev/null || true
+    wait "$quiet_poll" 2>/dev/null || true
   fi
   fm_test_remove_tree "$TMP_ROOT"
 }
@@ -50,14 +55,44 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 if [ -n "${FM_REMOTE_REPLY_POLL_LOG:-}" ]; then
-  printf 'x\n' >> "$FM_REMOTE_REPLY_POLL_LOG"
+  # One line per transport attempt, stamped so cases can measure launch spacing.
+  perl -MTime::HiRes=time -e 'printf "%.3f\n", time' >> "$FM_REMOTE_REPLY_POLL_LOG"
 fi
 [ "${FM_REMOTE_REPLY_FAIL_READ:-}" != 1 ] || exit 255
+# Any other status stands for the remote reader refusing the read.
+[ -z "${FM_REMOTE_REPLY_READ_STATUS:-}" ] || exit "$FM_REMOTE_REPLY_READ_STATUS"
 host=$1
 entry=$2
 shift 2
 [ "$host" = remote-mac ] || exit 91
 [ "$entry" = fm-remote-entrypoint.sh ] || exit 92
+if [ -n "${FM_TEST_REMOTE_REPLY_FAIL_AT_OFFSET:-}" ]; then
+  if python3 -c '
+import base64, os, sys
+args = base64.b64decode(sys.argv[1]).split(b"\0")
+sys.exit(not (args[0] == b"fm-remote-delta-read.sh"
+              and args[2] == os.fsencode(os.environ["FM_TEST_REMOTE_REPLY_FAIL_AT_OFFSET"])))
+' "$4"; then
+    exit 255
+  fi
+fi
+if [ -n "${FM_TEST_REMOTE_REPLY_DIRECT_HOME:-}" ]; then
+  # This fixture exercises the wire commands without depending on the remote
+  # job scheduler. The other parts cover scheduling through the entrypoint.
+  exec python3 -c '
+import base64, os, sys
+from pathlib import Path
+_, root, home, wire = sys.argv[1:]
+root, home = (Path(os.fsdecode(base64.b64decode(value))) for value in (root, home))
+assert home == Path(os.environ["FM_TEST_REMOTE_REPLY_DIRECT_HOME"])
+args = [os.fsdecode(value) for value in base64.b64decode(wire).split(b"\0")[:-1]]
+assert args[0] in ("fm-remote-delta-read.sh", "fm-remote-file.sh")
+os.environ["FM_HOME"] = str(home)
+for name in ("FM_STATE_OVERRIDE", "FM_DATA_OVERRIDE", "FM_CONFIG_OVERRIDE"):
+    os.environ.pop(name, None)
+os.execv(root / "bin" / args[0], args)
+' "$@"
+fi
 exec "$FM_FAKE_REMOTE_ENTRYPOINT" "$@"
 SH
 chmod +x "$FAKEBIN/fake-ssh"
@@ -174,7 +209,7 @@ SH
   [ "$(cat "$log")" = cadence-delivered ] || fail "$label delta reader changed its source log"
   pass "$label delta reader waits $expected seconds then delivers a non-destructive complete-line delta"
 }
-case "${FM_TEST_SUITE_PART:-0}" in 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16) ;; *) echo "invalid suite part" >&2; exit 2 ;; esac
+case "${FM_TEST_SUITE_PART:-0}" in 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18) ;; *) echo "invalid suite part" >&2; exit 2 ;; esac
 if [ "${FM_TEST_SUITE_PART:-0}" = 0 ]; then
   delta_cadence_case default '' 0.5
   delta_cadence_case override 0.07 0.07
@@ -184,6 +219,552 @@ ADAPTER="$ROOT/bin/fm-procevent-remote-reply.sh"
 SID=$(remote_env "$ADAPTER" source-id ios)
 out=$(remote_env "$ADAPTER" arm ios)
 assert_contains "$out" "armed: $SID offset=0" "remote reply source was not armed at the empty cursor"
+
+if [ "${FM_TEST_SUITE_PART:-0}" = 18 ]; then
+# Every read here either fails before the remote entrypoint or is an empty wait
+# the direct fixture serves, so this part needs no remote job scheduler.
+export FM_TEST_REMOTE_REPLY_DIRECT_HOME="$REMOTE"
+# Each relaunch of an unreachable source costs a runner, its guard and a
+# transport attempt, so repeated unavailable reads must space out the source's
+# restarts (BASE doubling to CAP), while a refusal keeps the ordinary cadence
+# and the first successful read restores it. Every `start` below stands for the
+# watcher's reconcile relaunching the source after the previous runner ended.
+# A gap is measured between transport attempts, so it can fall short of its
+# launch spacing by the runner's own start-up jitter; each bound allows 1s.
+poll_gap() { # <log> <n>: seconds between attempt n-1 and attempt n
+  awk -v n="$2" 'NR == n - 1 { a = $1 } NR == n { printf "%.3f\n", $1 - a }' "$1"
+}
+gap_at_least() { awk -v g="$1" -v m="$2" 'BEGIN { exit !(g >= m) }'; }
+backoff_start() { # <poll-log> [env assignments...]
+  local log=$1
+  shift
+  env "$@" FM_REMOTE_REPLY_POLL_LOG="$log" FM_PROCEVENT_LAUNCH_FLOOR_SECONDS=1 \
+    FM_PROCEVENT_UNAVAILABLE_BACKOFF_SECONDS=4 FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_SECONDS=10 \
+    FM_HOME="$PARENT" FM_ROOT_OVERRIDE="$ROOT" FM_PROCEVENT_CLAIM_ROOT="$CLAIMS" \
+    FM_SSH_BIN="$FAKEBIN/fake-ssh" FM_FAKE_REMOTE_ENTRYPOINT="$ROOT/bin/fm-remote-entrypoint.sh" \
+    FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" \
+    "$ROOT/bin/fm-procevent.sh" start "$SID"
+}
+BACKOFF_LOG="$TMP_ROOT/backoff-polls"
+: > "$BACKOFF_LOG"
+for _ in 1 2; do
+  backoff_start "$BACKOFF_LOG" FM_REMOTE_REPLY_READ_STATUS=1 >/dev/null 2>&1 \
+    || fail "a refused reader did not leave the runner"
+done
+gap=$(poll_gap "$BACKOFF_LOG" 2)
+! gap_at_least "$gap" 3.5 || fail "a refused read delayed the next launch: ${gap}s"
+for _ in 1 2 3 4; do
+  backoff_start "$BACKOFF_LOG" FM_REMOTE_REPLY_FAIL_READ=1 >/dev/null 2>&1 \
+    || fail "an unavailable reader did not leave the runner"
+done
+gap=$(poll_gap "$BACKOFF_LOG" 3)
+! gap_at_least "$gap" 3.5 || fail "a first unavailable read waited after a refusal: ${gap}s"
+gap=$(poll_gap "$BACKOFF_LOG" 4)
+gap_at_least "$gap" 3 || fail "a second unavailable read relaunched after ${gap}s, not the 4s backoff"
+gap=$(poll_gap "$BACKOFF_LOG" 5)
+gap_at_least "$gap" 7 || fail "the backoff did not grow to 8s: third unavailable read after ${gap}s"
+gap=$(poll_gap "$BACKOFF_LOG" 6)
+gap_at_least "$gap" 9 || fail "the backoff did not reach its 10s cap: ${gap}s"
+! gap_at_least "$gap" 15 || fail "the backoff exceeded its cap: ${gap}s"
+backoff_start "$BACKOFF_LOG" FM_REMOTE_REPLY_WAIT_SECONDS=1 \
+  > "$TMP_ROOT/backoff-recovered.out" 2>&1 &
+REPLY_START_PID=$!
+polls=0
+for _ in $(seq 1 1200); do
+  polls=$(wc -l < "$BACKOFF_LOG" | tr -d ' ')
+  [ "$polls" -ge 8 ] && break
+  sleep 0.1
+done
+[ "$polls" -ge 8 ] || fail "the recovered reply listener did not poll twice"
+stop_reply_listener || fail "the recovered reply listener did not stop"
+gap=$(poll_gap "$BACKOFF_LOG" 7)
+gap_at_least "$gap" 9 || fail "a relaunch skipped the pending backoff: ${gap}s"
+gap=$(poll_gap "$BACKOFF_LOG" 8)
+! gap_at_least "$gap" 6 || fail "a successful read did not restore the normal cadence: ${gap}s"
+if [ "${FM_TEST_EVIDENCE:-0}" = 1 ]; then
+  printf 'Backoff gaps (s): refusal=%s unavailable=%s,%s,%s,%s pending=%s recovered=%s\n' \
+    "$(poll_gap "$BACKOFF_LOG" 2)" "$(poll_gap "$BACKOFF_LOG" 3)" "$(poll_gap "$BACKOFF_LOG" 4)" \
+    "$(poll_gap "$BACKOFF_LOG" 5)" "$(poll_gap "$BACKOFF_LOG" 6)" "$(poll_gap "$BACKOFF_LOG" 7)" \
+    "$(poll_gap "$BACKOFF_LOG" 8)"
+fi
+pass "repeated transport failures space out the source's restarts until a read succeeds"
+echo "ALL TESTS PASSED"
+exit 0
+fi
+
+if [ "${FM_TEST_SUITE_PART:-0}" = 17 ]; then
+  # Drive the native producer, delta reader, ingest, and listener separately
+  # so a stopped listener can be replaced while all its durable state remains.
+  printf 'ios\n' > "$REMOTE/.fm-secondmate-home"
+  printf 'schema=fm-secondmate-parent.v1\nroute=remote\n' > "$REMOTE/.fm-secondmate-parent"
+  export FM_TEST_REMOTE_REPLY_DIRECT_HOME="$REMOTE"
+  mkdir -p "$REMOTE/data/.delegations"
+  cursor="$PARENT/state/remote-replies/ios.cursor"
+  capture="$TMP_ROOT/native-delta"
+  ingest_native_delta() {
+    local offset=0 hash
+    if [ -f "$cursor" ]; then
+      offset=$(sed -n 's/^offset=//p' "$cursor")
+      hash=$(sed -n 's/^prefix_sha256=//p' "$cursor")
+    else
+      hash=$(sha256_file "$SOURCE_BEFORE")
+    fi
+    FM_HOME="$REMOTE" "$ROOT/bin/fm-remote-delta-read.sh" state/parent-replies.status "$offset" "$hash" 1 \
+      > "$capture" || fail "native delta capture failed"
+    remote_env "$ADAPTER" ingest ios "$capture" || fail "native delta ingestion failed"
+  }
+  reconcile_delivery() {
+    local rc=0
+    FM_REMOTE_REPLY_WAIT_SECONDS=1 remote_env "$ADAPTER" source ios >/dev/null || rc=$?
+    [ "$rc" -eq 75 ] || fail "native reply source failed while reconciling outcomes (exit $rc)"
+  }
+  write_owner() { # <id> <spawn-gen> <harness> <backend> [spawned-at]
+    cat > "$PARENT/state/$1.meta" <<EOF
+kind=scout
+endpoint_task_id=$1
+spawn_gen=$2
+spawned_at=${5:-2000-01-01T00:00:00Z}
+harness=$3
+backend=$4
+EOF
+    printf 'paused: waiting for review [wait-job=review]\n' > "$PARENT/state/$1.status"
+  }
+  close_remote_piece() { # <child> <owner> [report extension] [terminal state]
+    local child=$1 owner=$2 terminal=${4:-done}
+    printf '%s\n' "$owner" > "$REMOTE/data/.delegations/$child"
+    mkdir -p "$REMOTE/data/$child"
+    [ -z "${3:-}" ] || printf '# Report for %s\n' "$child" > "$REMOTE/data/$child/report.$3"
+    printf 'kind=scout\nmode=scout\nspawn_gen=child-%s\n' "$child" > "$REMOTE/state/$child.meta"
+    printf '%s: review complete\n' "$terminal" > "$REMOTE/state/$child.status"
+    FM_HOME="$REMOTE" "$ROOT/bin/fm-inactive-reconcile.sh" report "$child" --try-lock \
+      || fail "native child close failed"
+  }
+  owner_outcomes() { # <owner>
+    remote_env "$ROOT/bin/fm-primary-action.sh" outcomes "$1"
+  }
+  verify_staged() { # <owner> <child> <report extension>
+    local result
+    assert_absent "$PARENT/state/$1.inbox/001.msg" "a bare remote result entered the worker inbox"
+    result=$(owner_outcomes "$1") || fail "the primary could not read delegated evidence"
+    assert_contains "$result" "Delegated task: ios:$2" "the result was not staged for the owner"
+    assert_contains "$result" "Report: $PARENT/data/remote-secondmates/ios/data/$2/report.$3" \
+      "the staged report has no local path"
+  }
+
+  write_owner integrator original codex herdr
+  printf 'park_phase=parked\nspawn_gen=original\n' > "$PARENT/state/integrator.parked"
+  write_owner integrator-other other claude tmux
+  close_remote_piece review integrator md
+  ingest_native_delta
+  assert_grep 'child review done:' "$PARENT/state/ios.status" "native ingest did not mirror the child outcome"
+  assert_present "$PARENT/data/remote-secondmates/ios/data/review/report.md" "native ingest did not mirror the report"
+  # An older adapter could finish mirroring before staging the delivery.
+  journal="$PARENT/state/remote-replies/ios.outcomes"
+  if [ -d "$journal" ]; then
+    mv "$journal" "$TMP_ROOT/new-version-journal"
+  fi
+  reconcile_delivery
+  verify_staged integrator review md
+  assert_grep 'spawn_gen=original' "$PARENT/state/integrator.parked" "a report for an unrelated job resumed the worker"
+  [ -z "$(owner_outcomes integrator-other)" ] || fail "the result was staged for a similarly named owner"
+  set -- "$journal"/child-outcome-review-done-*.staged
+  [ -f "$1" ] || fail "the mirrored outcome has no staging receipt"
+  pass "an upgraded listener stages the report for its exact owner without waking an unrelated parked wait"
+
+  cat "$REMOTE/state/parent-replies.status" > "$TMP_ROOT/duplicate"
+  cat "$TMP_ROOT/duplicate" >> "$REMOTE/state/parent-replies.status"
+  ingest_native_delta
+  reconcile_delivery
+  [ "$(owner_outcomes integrator | grep -c '^Outcome: ')" -eq 1 ] || fail "the mirror replay duplicated the staged result"
+  verify_staged integrator review md
+  pass "duplicate outcome leaves one primary record and no worker delivery"
+
+  write_owner legacy-owner legacy claude tmux
+  close_remote_piece legacy legacy-owner md
+  legacy_key=$(sed -n 's/^done \[key=\(child-outcome-legacy-done-[0-9a-f]*\)\].*/\1/p' "$REMOTE/state/parent-replies.status")
+  [ -n "$legacy_key" ] || fail "the legacy fixture has no native outcome key"
+  mkdir -p "$PARENT/state/legacy-owner.inbox/handled"
+  printf 'Outcome: %s\n' "$legacy_key" > "$PARENT/state/legacy-owner.inbox/handled/001.msg"
+  printf 'legacy-owner\nlegacy\n001.msg\n' > "$journal/$legacy_key.deposited"
+  ingest_native_delta
+  reconcile_delivery
+  assert_grep "$legacy_key" "$PARENT/state/legacy-owner.inbox/handled/001.msg" "the upgrade lost an earlier acknowledgement"
+  assert_present "$journal/$legacy_key.deposited" "the upgrade lost an earlier transport receipt"
+  assert_present "$PARENT/data/remote-secondmates/ios/data/legacy/report.md" "the upgrade lost the mirrored legacy report"
+  assert_absent "$PARENT/state/legacy-owner.inbox/002.msg" "an already delivered outcome replayed"
+  pass "an existing mirror, deposit receipt and worker acknowledgement survive an upgrade"
+
+  write_owner late-owner waiting claude tmux
+  close_remote_piece late late-owner
+  ingest_native_delta
+  reconcile_delivery
+  assert_absent "$PARENT/state/late-owner.inbox/001.msg" "a reportless outcome was deposited"
+  assert_contains "$(owner_outcomes late-owner)" "Delegated task: ios:late" "a late report hid the child outcome"
+  write_owner late-owner resumed claude tmux
+  printf 'scope_authority_gen=waiting\n' >> "$PARENT/state/late-owner.meta"
+  printf '# Late HTML report\n' > "$REMOTE/data/late/report.html"
+  reconcile_delivery
+  verify_staged late-owner late html
+  pass "a late report joins the same result after a verified resume without a second status"
+
+  cat > "$FAKEBIN/tmux" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  display-message) printf '%%1\n' ;;
+  capture-pane) printf 'idle\n> \n' ;;
+esac
+SH
+  chmod +x "$FAKEBIN/tmux"
+  printf 'window=firstmate:fm-late-owner\n' >> "$PARENT/state/late-owner.meta"
+  late_key=$(owner_outcomes late-owner | sed -n 's/^Outcome: //p')
+  instruction='Keep the delivery ready and leave activation gated.'
+  disposition() {
+    env -u FM_TASK_ID PATH="$FAKEBIN:$PATH" FM_SEND_NO_GUARD=1 FM_SEND_SETTLE=0 FM_HOME="$PARENT" \
+      bash "$ROOT/bin/fm-primary-action.sh" "$@"
+  }
+  disposition open late-owner inventory 'Decide how to use the remote inventory' >/dev/null || fail "could not open the remote action"
+  deliver_remote_disposition() {
+    disposition deliver-outcome late-owner inventory ios:late "$late_key" disposition "$instruction"
+  }
+  receipt=$(deliver_remote_disposition) || fail "could not send the disposition with the remote result"
+  assert_equals "$receipt" late-owner.inbox/001.msg "the remote result and disposition have no common receipt"
+  assert_grep "$instruction" "$PARENT/state/$receipt" "the combined message omitted the disposition"
+  assert_grep "$late_key" "$PARENT/state/$receipt" "the combined message omitted the remote outcome key"
+  assert_grep "Report: $PARENT/data/remote-secondmates/ios/data/late/report.html" "$PARENT/state/$receipt" \
+    "the combined message omitted the mirrored report"
+  mv "$PARENT/state/$receipt" "$PARENT/state/late-owner.inbox/handled/"
+  assert_equals "$(deliver_remote_disposition)" "$receipt" "a remote disposition retry lost the existing receipt"
+  assert_absent "$PARENT/state/late-owner.inbox/002.msg" "the remote disposition was sent twice"
+  pass "the primary's disposition and remote report arrive as one actionable message"
+
+  close_remote_piece missing absent-owner md
+  write_owner replaced-owner previous codex cmux
+  close_remote_piece replaced replaced-owner
+  ingest_native_delta
+  reconcile_delivery
+  assert_absent "$PARENT/state/absent-owner.inbox/001.msg" "an absent owner was given a new inbox record"
+  set -- "$journal"/child-outcome-missing-done-*.pending
+  [ ! -e "$1" ] || fail "a result for a closed owner stays pending and is retried on every listener iteration"
+  set -- "$journal"/child-outcome-missing-done-*.unrouted
+  [ -f "$1" ] || fail "a result for a closed owner left no unrouted record"
+  write_owner absent-owner later-respawn claude tmux 2099-01-01T00:00:00Z
+  write_owner replaced-owner replacement codex cmux
+  printf '# Report after reassignment\n' > "$REMOTE/data/replaced/report.md"
+  reconcile_delivery
+  assert_absent "$PARENT/state/replaced-owner.inbox/001.msg" "a replacement worker received the previous worker's outcome"
+  assert_absent "$PARENT/state/absent-owner.inbox/001.msg" "a worker created after the result was treated as its absent owner"
+  assert_grep 'child missing done:' "$PARENT/state/ios.status" "absence discarded the mirrored result"
+  assert_grep 'child replaced done:' "$PARENT/state/ios.status" "reassignment discarded the mirrored result"
+  pass "absent and reassigned owners leave the remote results retained"
+
+  write_owner resumed-owner same-session pi cmux
+  printf 'scope_authority_gen=first-session\n' >> "$PARENT/state/resumed-owner.meta"
+  mkdir -p "$PARENT/state/primary-actions"
+  printf 'blocked stage creation\n' > "$PARENT/state/primary-actions/resumed-owner"
+  close_remote_piece resumed resumed-owner md
+  ingest_native_delta
+  reconcile_delivery
+  assert_grep 'child resumed done:' "$PARENT/state/ios.status" "failed staging lost the accepted result"
+  set -- "$journal"/child-outcome-resumed-done-*.pending
+  [ -f "$1" ] || fail "interrupted staging lost the pending binding"
+  # The pre-upgrade journal pinned the current generation in its last field.
+  sed -n '1,4p' "$1" > "$TMP_ROOT/legacy-pending"
+  printf 'same-session\n' >> "$TMP_ROOT/legacy-pending"
+  mv "$TMP_ROOT/legacy-pending" "$1"
+  rm -f -- "$PARENT/state/primary-actions/resumed-owner"
+  reconcile_delivery
+  verify_staged resumed-owner resumed md
+  assert_grep 'first-session' "${1%.pending}.staged" "the upgraded listener lost the pending owner's verified lineage"
+  pass "an upgraded listener recovers a staging interruption after native receipt"
+
+  write_owner intermediate-owner intermediate-launch pi cmux
+  printf 'scope_authority_gen=initial-launch\n' >> "$PARENT/state/intermediate-owner.meta"
+  printf 'blocked stage creation\n' > "$PARENT/state/primary-actions/intermediate-owner"
+  close_remote_piece intermediate intermediate-owner
+  ingest_native_delta
+  reconcile_delivery
+  set -- "$journal"/child-outcome-intermediate-done-*.pending
+  assert_present "$1" "the intermediate fixture did not retain the accepted outcome"
+  sed -n '1,4p' "$1" > "$TMP_ROOT/legacy-pending"
+  printf 'intermediate-launch\n' >> "$TMP_ROOT/legacy-pending"
+  mv "$TMP_ROOT/legacy-pending" "$1"
+  rm -f -- "$PARENT/state/primary-actions/intermediate-owner"
+  sessions="$TMP_ROOT/intermediate-sessions.jsonl"
+  cat > "$sessions" <<'JSON'
+{"launch":"initial-launch","started_at":"1999-01-01T00:00:00Z","status":"archived"}
+{"launch":"intermediate-launch","started_at":"2000-01-01T00:00:00Z","status":"archived"}
+JSON
+  cp "$sessions" "$TMP_ROOT/verified-launches"
+  cat >> "$sessions" <<'JSON'
+{"launch":"replacement-root","started_at":"2098-01-01T00:00:00Z","status":"archived"}
+{"launch":"replacement-resume","started_at":"2099-01-01T00:00:00Z","status":"active"}
+JSON
+  write_owner intermediate-owner replacement-resume pi cmux 2099-01-01T00:00:00Z
+  printf 'scope_authority_gen=replacement-root\nsessions_file=%s\n' "$sessions" >> "$PARENT/state/intermediate-owner.meta"
+  printf '# Late report for an intermediate launch\n' > "$REMOTE/data/intermediate/report.md"
+  reconcile_delivery
+  [ -z "$(owner_outcomes intermediate-owner)" ] || fail "an unrelated lineage adopted an older pending result"
+  assert_present "$1" "a replacement retired the original pending result"
+
+  mv "$TMP_ROOT/verified-launches" "$sessions"
+  printf '%s\n' '{"launch":"later-resume","started_at":"2099-01-01T00:00:00Z","status":"active"}' >> "$sessions"
+  write_owner intermediate-owner later-resume pi cmux 2099-01-01T00:00:00Z
+  printf 'scope_authority_gen=initial-launch\nsessions_file=%s\n' "$sessions" >> "$PARENT/state/intermediate-owner.meta"
+  reconcile_delivery
+  verify_staged intermediate-owner intermediate md
+  assert_grep 'initial-launch' "${1%.pending}.staged" "the intermediate pin did not carry its original lineage"
+  pass "a legacy intermediate pin survives another verified resume and refuses another incarnation"
+
+  write_owner historical-owner historical-launch claude tmux
+  close_remote_piece historical historical-owner md failed
+  ingest_native_delta
+  historical_key=$(sed -n 's/^failed \[key=\(child-outcome-historical-failed-[0-9a-f]*\)\].*/\1/p' "$REMOTE/state/parent-replies.status")
+  [ -n "$historical_key" ] || fail "the historical fixture has no native failure key"
+  # The old listener mirrored the failure and committed the cursor, but its
+  # completed index covered successes only. Keep both old receipts in place.
+  printf 'remote-mac\t%s\t%s\n' "$ROOT" "$REMOTE" > "$journal/.indexed"
+  rm -f -- "$journal/.indexed-v2" "$journal/.indexed-v3" "$journal/.indexed-v4" "$journal/$historical_key.pending"
+  cp "$cursor" "$TMP_ROOT/legacy-cursor"
+  cp "$journal/$legacy_key.deposited" "$TMP_ROOT/legacy-deposit"
+  reconcile_delivery
+  verify_staged historical-owner historical md
+  assert_contains "$(owner_outcomes historical-owner)" 'child historical failed:' "the historical failure lost its terminal state"
+  reconcile_delivery
+  [ "$(owner_outcomes historical-owner | grep -c '^Outcome: ')" -eq 1 ] || fail "a backfilled outcome was staged twice"
+  cmp -s "$cursor" "$TMP_ROOT/legacy-cursor" || fail "index upgrade rewrote the committed cursor"
+  cmp -s "$journal/$legacy_key.deposited" "$TMP_ROOT/legacy-deposit" || fail "index upgrade rewrote a legacy receipt"
+  assert_grep "$legacy_key" "$PARENT/state/legacy-owner.inbox/handled/001.msg" "index upgrade changed an acknowledged delivery"
+  pass "a continuous older index recovers a historical failure and preserves prior delivery receipts"
+
+  write_owner prior-owner prior-launch claude tmux
+  close_remote_piece prior-only prior-owner md failed
+  ingest_native_delta
+  prior_key=$(sed -n 's/^failed \[key=\(child-outcome-prior-only-failed-[0-9a-f]*\)\].*/\1/p' "$REMOTE/state/parent-replies.status")
+  [ -n "$prior_key" ] || fail "the prior route has no native failure key"
+  cp "$journal/$prior_key.pending" "$TMP_ROOT/prior-pending"
+  write_owner prior-legacy-owner prior-legacy-launch claude tmux
+  close_remote_piece prior-legacy prior-legacy-owner md failed
+  ingest_native_delta
+  prior_legacy_key=$(sed -n 's/^failed \[key=\(child-outcome-prior-legacy-failed-[0-9a-f]*\)\].*/\1/p' "$REMOTE/state/parent-replies.status")
+  [ -n "$prior_legacy_key" ] || fail "the prior route has no legacy control key"
+  sed -n '1,6p' "$journal/$prior_legacy_key.pending" > "$TMP_ROOT/prior-legacy-pending"
+  cp "$TMP_ROOT/prior-legacy-pending" "$journal/$prior_legacy_key.pending"
+  remote_env "$ADAPTER" retire ios >/dev/null || fail "the fixture could not retire its prior route"
+  # Rearm after the source changed, while the parent retains the old mirror.
+  # Put the failure beyond one reader page to exercise a full-prefix recovery.
+  LC_ALL=C awk 'BEGIN { for (i = 0; i < 2000; i++) printf "working: rearmed source progress %04d\n", i }' \
+    > "$REMOTE/state/parent-replies.status"
+  write_owner rearmed-owner rearmed-launch claude tmux
+  close_remote_piece rearmed rearmed-owner md failed
+  write_owner rearmed-legacy-owner rearmed-legacy-launch claude tmux
+  close_remote_piece rearmed-legacy rearmed-legacy-owner md failed
+  remote_env "$ADAPTER" arm ios >/dev/null || fail "the fixture could not rearm its route"
+  ingest_native_delta
+  ingest_native_delta
+  assert_grep "$prior_key" "$PARENT/state/.remote-reply-mirrored-ios" "the fixture lost its prior-route negative control"
+  assert_present "$REMOTE/data/.delegations/prior-only" "the fixture lost its prior-route delegation"
+  rearmed_key=$(sed -n 's/^failed \[key=\(child-outcome-rearmed-failed-[0-9a-f]*\)\].*/\1/p' "$REMOTE/state/parent-replies.status")
+  [ -n "$rearmed_key" ] || fail "the rearmed route has no native failure key"
+  assert_grep "$rearmed_key" "$PARENT/state/.remote-reply-mirrored-ios" "the rearmed failure never entered the mirror"
+  # Keep the older pending format from this source alongside the pending
+  # negatives from the retired source. Both generations share the endpoint.
+  rearmed_legacy_key=$(sed -n 's/^failed \[key=\(child-outcome-rearmed-legacy-failed-[0-9a-f]*\)\].*/\1/p' "$REMOTE/state/parent-replies.status")
+  [ -n "$rearmed_legacy_key" ] || fail "the rearmed route has no legacy control key"
+  sed -n '1,6p' "$journal/$rearmed_legacy_key.pending" > "$TMP_ROOT/rearmed-legacy-pending"
+  mv "$TMP_ROOT/rearmed-legacy-pending" "$journal/$rearmed_legacy_key.pending"
+  # Model an older index that had no source proofs in its pending records.
+  cp "$journal/.indexed" "$journal/.indexed-v2"
+  cp "$journal/.indexed" "$journal/.indexed-v3"
+  rm -f -- "$journal/.indexed-v4" "$journal/$rearmed_key.pending"
+
+  # Use the real entrypoint and worker. A same-home poll keeps the lane busy
+  # longer than the old history timeout, within the default queue budget.
+  unset FM_TEST_REMOTE_REPLY_DIRECT_HOME
+  # Match the transport-lane fixture: start the worker under a private account
+  # before the SSH entrypoint resolves the system account in this local test.
+  mkdir -p "$TMP_ROOT/account"
+  (
+    export FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux
+    fm_remote_job_ensure_worker "$ROOT" "$TMP_ROOT/account"
+  ) || fail "the isolated remote worker did not become ready"
+  : > "$REMOTE/state/quiet.status"
+  remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-delta-read.sh state/quiet.status 0 "$(sha256_file "$SOURCE_BEFORE")" 16 &
+  quiet_poll=$!
+  deadline=$((SECONDS + 30))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    for job_state in "$TMP_ROOT/remote-jobs"/jobs/*/state; do
+      [ -f "$job_state" ] && [ "$(cat "$job_state")" = running ] && break 2
+    done
+    sleep 0.1
+  done
+  [ "$SECONDS" -lt "$deadline" ] || fail "the scheduler did not start the same-home job"
+
+  poll_live_suffix() {
+    cp "$cursor" "$TMP_ROOT/rearmed-cursor"
+    cp "$PARENT/state/.remote-reply-mirrored-ios" "$TMP_ROOT/rearmed-mirror"
+    printf 'working: the rearmed source has new traffic (%s)\n' "$1" >> "$REMOTE/state/parent-replies.status"
+    FM_REMOTE_REPLY_WAIT_SECONDS=1 remote_env "$ADAPTER" source ios > "$capture" \
+      || fail "the rearmed source did not return its new traffic"
+    assert_equals "$(remote_env "$ADAPTER" classify "$capture")" delta "the active source did not return its ordinary delta"
+    cmp -s "$cursor" "$TMP_ROOT/rearmed-cursor" || fail "backfill rewrote the rearmed cursor"
+    cmp -s "$PARENT/state/.remote-reply-mirrored-ios" "$TMP_ROOT/rearmed-mirror" || fail "backfill rewrote the previous mirror"
+    remote_env "$ADAPTER" ingest ios "$capture" || fail "the rearmed source did not ingest its new traffic"
+  }
+
+  poll_live_suffix queued
+  quiet_rc=0
+  wait "$quiet_poll" || quiet_rc=$?
+  quiet_poll=
+  assert_equals "$quiet_rc" 75 "the earlier same-home poll did not finish its wait"
+  [ -z "$(owner_outcomes prior-owner)" ] || fail "retry staged a pending failure from the retired route"
+  [ -z "$(owner_outcomes prior-legacy-owner)" ] || fail "retry staged a legacy pending failure from the retired route"
+  [ -z "$(owner_outcomes rearmed-legacy-owner)" ] || fail "retry staged a legacy outcome before proving its source"
+  history="$journal/.history/checkpoint"
+  assert_present "$history" "the history page did not checkpoint after the ordinary queue wait"
+  resume_at=$(sed -n '5p' "$history")
+  [ "$resume_at" -gt 0 ] || fail "the history page made no progress"
+  assert_absent "$journal/.indexed-v4" "the index finished without reading the second page"
+  [ -z "$(owner_outcomes rearmed-owner)" ] || fail "the owner saw an unverified prefix"
+  cp "$history" "$TMP_ROOT/rearmed-checkpoint"
+  printf 'incomplete checkpoint write\n' > "$journal/.history/.outcome.fixture"
+
+  FM_TEST_REMOTE_REPLY_FAIL_AT_OFFSET="$resume_at" poll_live_suffix interrupted
+  cmp -s "$history" "$TMP_ROOT/rearmed-checkpoint" || fail "a failed read lost the committed history checkpoint"
+  assert_absent "$journal/.indexed-v4" "a failed read finalized the history index"
+  poll_live_suffix retried
+  assert_present "$journal/.indexed-v4" "the retried history page did not finalize the index"
+  assert_absent "$journal/.history" "completed history left the interrupted checkpoint writer's scratch"
+  # The retry budget can leave journaled results for a later poll on a slow
+  # host. Allow one more pass per pending row while keeping the queue and
+  # checkpoint assertions on their original polls.
+  for _ in "$journal"/*.pending; do
+    if [ -f "$journal/$rearmed_key.staged" ] && [ -f "$journal/$rearmed_legacy_key.staged" ]; then break; fi
+    reconcile_delivery
+  done
+  result=$(owner_outcomes rearmed-owner)
+  assert_contains "$result" "$rearmed_key" "the rearmed route did not backfill its committed failure"
+  verify_staged rearmed-owner rearmed md
+  verify_staged rearmed-legacy-owner rearmed-legacy md
+  [ -z "$(owner_outcomes prior-owner)" ] || fail "backfill staged a failure from the previous route"
+  [ -z "$(owner_outcomes prior-legacy-owner)" ] || fail "backfill staged a legacy failure from the previous route"
+  cmp -s "$journal/$prior_key.pending" "$TMP_ROOT/prior-pending" || fail "backfill rewrote a pending outcome from the previous route"
+  cmp -s "$journal/$prior_legacy_key.pending" "$TMP_ROOT/prior-legacy-pending" || fail "backfill rewrote an unproven legacy outcome"
+  assert_grep 'working: the rearmed source has new traffic (queued)' "$PARENT/state/ios.status" "live traffic did not pass the queued scan"
+  assert_grep 'working: the rearmed source has new traffic (interrupted)' "$PARENT/state/ios.status" "live traffic did not pass the failed read"
+  reconcile_delivery
+  [ "$(owner_outcomes rearmed-owner | grep -c '^Outcome: ')" -eq 1 ] || fail "the rearmed result replayed"
+  cmp -s "$journal/$legacy_key.deposited" "$TMP_ROOT/legacy-deposit" || fail "rearmed backfill rewrote a legacy receipt"
+  assert_grep "$legacy_key" "$PARENT/state/legacy-owner.inbox/handled/001.msg" "rearmed backfill changed an acknowledged delivery"
+  pass "a rearmed route recovers its committed failure without replaying the previous route"
+  exit 0
+fi
+
+# The focused case uses the real cursor-anchored reader, with its complete
+# output supplied locally to the runner to isolate acknowledgement from transport.
+register_reply_delta_from_cursor() {
+  local cursor=$1 offset hash delta="$TMP_ROOT/reply-cursor-delta"
+  offset=$(sed -n 's/^offset=//p' "$cursor")
+  hash=$(sed -n 's/^prefix_sha256=//p' "$cursor")
+  FM_HOME="$REMOTE" "$ROOT/bin/fm-remote-delta-read.sh" state/parent-replies.status "$offset" "$hash" 1 > "$delta" \
+    || return 1
+  remote_env "$ROOT/bin/fm-procevent.sh" register remote-reply "$SID" -- cat "$delta" >/dev/null
+}
+
+test_reply_cursor_ack_recovery() (
+  # Interrupt handling after its durable ingestion receipt, before the cursor
+  # can be committed. A wake-queue ack alone leaves that capture pending.
+  stop_reply_listener || fail "the reply listener did not stop before the cursor-write failure"
+  real_mktemp=$(command -v mktemp)
+  CURSOR_FAIL_BIN="$TMP_ROOT/cursor-fail-bin"
+  mkdir -p "$CURSOR_FAIL_BIN"
+  {
+    cat <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  */state/remote-replies/.cursor.XXXXXX) exit 73 ;;
+esac
+SH
+    printf 'exec %q "$@"\n' "$real_mktemp"
+  } > "$CURSOR_FAIL_BIN/mktemp"
+  chmod +x "$CURSOR_FAIL_BIN/mktemp"
+  GEN=$(($1 + 1))
+  CURSOR_RESULT="$PARENT/state/procevent-inbox/$SID.$GEN.result"
+  cursor="$PARENT/state/remote-replies/ios.cursor"
+  if [ ! -f "$cursor" ]; then
+    mkdir -p "${cursor%/*}"
+    printf 'schema=fm-remote-reply-cursor.v1\noffset=0\nprefix_sha256=%s\n' \
+      "$(sha256_file "$SOURCE_BEFORE")" > "$cursor"
+  fi
+  cursor_before=$(cat "$cursor")
+  printf 'working: recover the cursor write\n' >> "$REMOTE/state/parent-replies.status"
+  register_reply_delta_from_cursor "$cursor" || fail "could not register the faulted reader"
+  PATH="$CURSOR_FAIL_BIN:$PATH" remote_env "$ROOT/bin/fm-procevent.sh" start "$SID" \
+    > "$TMP_ROOT/cursor-write-fail.out" 2>&1 || true
+  assert_present "$CURSOR_RESULT" "the interrupted cursor commit lost its capture"
+  assert_present "$PARENT/state/remote-replies/ios.$GEN.ingested" "cursor failure occurred before ingestion"
+  assert_absent "${CURSOR_RESULT%.result}.handled" "cursor failure acknowledged the capture"
+  [ "$(cat "$PARENT/state/remote-replies/ios.cursor")" = "$cursor_before" ] \
+    || fail "the cursor-write fault did not leave the original cursor"
+
+  DRAIN="$ROOT/bin/fm-wake-drain.sh"
+  remote_env "$DRAIN" > "$TMP_ROOT/drain.out" 2> "$TMP_ROOT/drain.err" \
+    || fail "the pending reply could not be presented"
+  wake_seq=$(fm_test_wake_sequence_for_key "$TMP_ROOT/drain.out" "procevent:$SID:$GEN")
+  recovery=$(fm_test_wake_generation "$TMP_ROOT/drain.err")
+  [ -n "$wake_seq" ] && [ -n "$recovery" ] || fail "drain did not offer the pending reply acknowledgement"
+  remote_env "$DRAIN" --ack "$wake_seq" --recovery-generation "$recovery" >/dev/null 2>&1 \
+    || fail "wake-queue acknowledgement failed"
+  assert_no_grep "procevent:$SID:$GEN" "$PARENT/state/.wake-queue" "the queue acknowledgement did not remove its row"
+  assert_absent "${CURSOR_RESULT%.result}.handled" "queue acknowledgement marked the reply handled"
+  reconcile_out=$(remote_env "$ROOT/bin/fm-procevent.sh" reconcile)
+  assert_contains "$reconcile_out" 'published=1' "the pending capture did not survive a new reconcile process"
+  assert_grep "procevent:$SID:$GEN" "$PARENT/state/.wake-queue" "the pending capture did not return to the queue"
+
+  printf '%s\n' "$cursor_before" | sed "s/^prefix_sha256=.*/prefix_sha256=$(printf '%064d' 0)/" > "$cursor"
+  if remote_env "$ADAPTER" handle ios "$GEN" "$CURSOR_RESULT" > "$TMP_ROOT/mismatched-cursor.out" 2>&1; then
+    fail "a matching receipt advanced a different cursor prefix"
+  fi
+  assert_absent "${CURSOR_RESULT%.result}.handled" "a cursor conflict acknowledged the pending capture"
+  printf '%s\n' "$cursor_before" > "$cursor"
+  expected_offset=$(LC_ALL=C wc -c < "$REMOTE/state/parent-replies.status" | tr -d ' ')
+  remote_env "$ADAPTER" handle ios "$GEN" "$CURSOR_RESULT" > "$TMP_ROOT/recovered-cursor.out" \
+    || fail "handling could not resume the interrupted commit"
+  assert_present "${CURSOR_RESULT%.result}.handled" "recovered commit did not acknowledge the capture"
+  assert_grep "offset=$expected_offset" "$PARENT/state/remote-replies/ios.cursor" \
+    "retry marked the capture handled while leaving the cursor behind"
+
+  # The re-armed source must read only the new suffix. Keep that next capture
+  # genuinely pending while repeating the first handling call.
+  cursor_after=$(cat "$PARENT/state/remote-replies/ios.cursor")
+  mv "$PARENT/state/ios.status" "$TMP_ROOT/ios-status-before-next"
+  mkdir "$PARENT/state/ios.status"
+  printf 'done: next reply after cursor recovery\n' >> "$REMOTE/state/parent-replies.status"
+  register_reply_delta_from_cursor "$cursor" || fail "could not register the restarted reader"
+  next_gen=$((GEN + 1))
+  NEXT_RESULT="$PARENT/state/procevent-inbox/$SID.$next_gen.result"
+  remote_env "$ROOT/bin/fm-procevent.sh" start "$SID" > "$TMP_ROOT/pending-next.out" 2>&1 || true
+  assert_present "$NEXT_RESULT" "the re-armed source did not capture the next reply"
+  assert_grep "from_offset=$expected_offset" "$NEXT_RESULT" "the re-armed source recaptured the preceding reply"
+  assert_absent "${NEXT_RESULT%.result}.handled" "the reply with unavailable status was acknowledged"
+  rmdir "$PARENT/state/ios.status"
+  mv "$TMP_ROOT/ios-status-before-next" "$PARENT/state/ios.status"
+  out=$(remote_env "$ADAPTER" handle ios "$GEN" "$CURSOR_RESULT")
+  assert_contains "$out" "already-handled: $SID $GEN" "the repeated acknowledgement did not converge"
+  [ "$(cat "$PARENT/state/remote-replies/ios.cursor")" = "$cursor_after" ] \
+    || fail "the repeated acknowledgement advanced past the pending reply"
+  assert_absent "${NEXT_RESULT%.result}.handled" "the repeated acknowledgement handled another capture"
+  remote_env "$ADAPTER" handle ios "$next_gen" "$NEXT_RESULT" >/dev/null \
+    || fail "the next pending reply could not be handled"
+  for line in 'working: recover the cursor write' 'done: next reply after cursor recovery'; do
+    [ "$(grep -Fxc "$line" "$PARENT/state/ios.status")" -eq 1 ] || fail "reply was omitted or mirrored twice: $line"
+  done
+  pass "a queue acknowledgement survives restart as pending, and adapter handling commits the cursor before acknowledging"
+)
+
+if [ "${FM_TEST_ONLY:-}" = test_reply_cursor_ack_recovery ]; then
+  test_reply_cursor_ack_recovery 0
+  exit $?
+fi
 
 if [ "${FM_TEST_SUITE_PART:-0}" = 0 ]; then
 remote_env "$ROOT/bin/fm-procevent.sh" start "$SID" > "$TMP_ROOT/start-one.out" 2>&1 &
@@ -873,6 +1454,8 @@ assert_not_contains "$(status_open_decisions "$PARENT/state/ios.status")" \
 unset FM_PENDING_REPLY_GRACE_SECS
 pass "a reply that arrives after escalation resolves it and clears the open decision"
 
+test_reply_cursor_ack_recovery "$GEN"
+
 echo "ALL TESTS PASSED"
 exit 0
 fi
@@ -950,7 +1533,9 @@ mv "$PARENT/state/ios.status" "$TMP_ROOT/ios-status-before-failure"
 mkdir "$PARENT/state/ios.status"
 printf 'working: cannot ingest yet\n' >> "$REMOTE/state/parent-replies.status"
 failed_gen=$((GEN + 1))
-FM_PROCEVENT_LAUNCH_FLOOR_SECONDS=1 FM_REMOTE_REPLY_WAIT_SECONDS=1 \
+# The failed reader above left one unavailable read pending; keep its backoff
+# short here (the part 18 case owns the backoff itself).
+FM_PROCEVENT_LAUNCH_FLOOR_SECONDS=1 FM_REMOTE_REPLY_WAIT_SECONDS=1 FM_PROCEVENT_UNAVAILABLE_BACKOFF_SECONDS=1 \
   remote_env "$ROOT/bin/fm-procevent.sh" start "$SID" >/dev/null 2>&1 &
 failed_ingest=$!
 wait "$failed_ingest" || fail "failed ingestion did not leave the runner"

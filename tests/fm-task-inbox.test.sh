@@ -35,6 +35,7 @@ set -u
 . "$(dirname "${BASH_SOURCE[0]}")/wake-helpers.sh"
 
 WATCH="$ROOT/bin/fm-watch.sh"
+TASK_STATUS="$ROOT/bin/fm-task-status.sh"
 TMP_ROOT=$(fm_test_tmproot fm-task-inbox)
 # The doorbell line canonicalizes its paths, so keep the fixture root
 # canonical too (a trailing-slash TMPDIR otherwise yields a double slash).
@@ -426,7 +427,59 @@ test_idempotent_write_dedups_exact_body() {
     || fail "a re-run of an acknowledged steer should land on the handled record, got $r4"
   count=$(find "$state/t1.inbox" -maxdepth 1 -name '*.msg' | wc -l | tr -d ' ')
   [ "$count" = 1 ] || fail "a re-run of an acknowledged steer must not re-enqueue it, found $count unhandled records"
+  if inbox_lib "$state" fm_task_inbox_find_message "$state" t1 "$text"$'\n' >/dev/null; then
+    fail 'receipt lookup ignored a trailing newline'
+  fi
+  r4=$(inbox_lib "$state" fm_task_inbox_find_message "$state" t1 "$text") || fail 'cannot find the acknowledged receipt'
+  [ "$r4" = "$state/t1.inbox/handled/001.msg" ] || fail "receipt lookup changed the record, got $r4"
+  r3=$(inbox_lib "$state" fm_task_inbox_write_idempotent "$state" t1 "$text" fire-and-forget) ||
+    fail 'cannot enqueue a distinct delivery mode'
+  [ "$r3" = "$state/t1.inbox/003.msg" ] || fail 'normal delivery matched a fire-and-forget request'
+  r4=$(inbox_lib "$state" fm_task_inbox_find_message "$state" t1 "$text") || fail 'normal receipt lookup failed'
+  [ "$r4" = "$state/t1.inbox/handled/001.msg" ] || fail 'fire-and-forget receipt matched a normal request'
   pass "inbox: the idempotent enqueue dedups an exact re-run onto the same record, handled or not"
+}
+
+test_receipt_lookup_distinguishes_an_incomplete_read() {
+  local state
+  state="$TMP_ROOT/receipt-io/state"; mkdir -p "$state"
+  inbox_lib "$state" fm_task_inbox_write "$state" t1 'possible receipt' >/dev/null || fail 'cannot write the possible receipt'
+  inbox_lib "$state" fm_task_inbox_write "$state" t1 'confirmed receipt' >/dev/null || fail 'cannot write the confirmed receipt'
+  FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1"
+    cat() {
+      body=$(command cat) || return
+      printf "%s" "$body"
+      [ "$body" != "possible receipt" ]
+    }
+    rc=0
+    fm_task_inbox_find_message "$2" t1 "possible receipt" >/dev/null || rc=$?
+    [ "$rc" = 2 ] || exit 1
+    [ "$(fm_task_inbox_find_message "$2" t1 "confirmed receipt")" = "$2/t1.inbox/002.msg" ] || exit 2
+    if fm_task_inbox_write_idempotent "$2" t1 "possible receipt" >/dev/null; then exit 3; fi
+    [ ! -e "$2/t1.inbox/003.msg" ]
+  ' _ "$ROOT/bin/fm-task-inbox-lib.sh" "$state" || fail 'receipt lookup ignored an I/O error or missed a different match'
+  pass 'inbox: a failed read cannot prove delivery or absence, and a different match still proves delivery'
+}
+
+test_dependency_delivery_identity() {
+  local state line direct observed first second origin
+  line='working [at=123]: [to=t1] ready'
+  for origin in producer laptop:producer; do
+    state="$TMP_ROOT/dependency-${origin//:/-}/state"; mkdir -p "$state"
+    direct="Task $origin sent you this status:
+$line"
+    observed="Your dependency $origin published this status:
+$line
+Wait: review"
+    first=$(inbox_lib "$state" fm_task_inbox_write_idempotent "$state" t1 "$observed" '' "$origin" "$line") || fail 'observer delivery failed'
+    mv "$first" "$state/t1.inbox/handled/"
+    second=$(inbox_lib "$state" fm_task_inbox_write_idempotent "$state" t1 "$direct" '' "$origin" "$line") || fail 'addressed delivery failed'
+    [ "$second" = "$state/t1.inbox/handled/001.msg" ] || fail 'observer-first delivery repeated an acknowledged status'
+    second=$(inbox_lib "$state" fm_task_inbox_write_idempotent "$state" t1 "$direct" '' other "$line") || fail 'different producer delivery failed'
+    [ "$second" = "$state/t1.inbox/001.msg" ] && fail 'different producers were collapsed'
+  done
+  pass 'dependency delivery recognizes an acknowledged observer-first status and keeps distinct producers'
 }
 
 test_idempotent_write_follows_concurrent_ack() {
@@ -445,7 +498,7 @@ test_idempotent_write_follows_concurrent_ack() {
         *) mv "$candidate" "${candidate%/*}/handled/" || return 1
            candidate="${candidate%/*}/handled/${candidate##*/}" ;;
       esac
-      _original_fm_task_inbox_body "$candidate"
+      _original_fm_task_inbox_body "$candidate" "${@:2}"
     }
     fm_task_inbox_write_idempotent "$2" t1 "$3"
   ' _ "$ROOT/bin/fm-task-inbox-lib.sh" "$state" "$text") \
@@ -666,6 +719,16 @@ idle_capture() {  # <dir>
   printf '%s\n' "$1/idle.capture"
 }
 
+watch_pause_check() {  # <declaration> [<script-dir>]
+  bash -c '
+    . "$1"
+    SCRIPT_DIR=${3:-$SCRIPT_DIR}
+    printf "%s\n" "$2" > "$STATE/t1.status"
+    paused_until_resume sess:fm-t1 t1 "$2" || exit $?
+    [ -z "${!:-}" ] || wait "$!"
+  ' _ "$WATCH" "$@"
+}
+
 test_watcher_resumes_timed_pause_once() {
   local word dir state log rec line rings
   for word in until hasta; do
@@ -675,8 +738,7 @@ test_watcher_resumes_timed_pause_once() {
     resume_check() {
       PATH="$dir/fakebin:$PATH" FM_HOME="$dir" FM_STATE_OVERRIDE="$state" \
         FM_SEND_LOG="$log" FM_FAKE_TMUX_CAPTURE="$(idle_capture "$dir")" \
-        FM_FAKE_TMUX_AGENT=claude bash -c \
-        '. "$1"; paused_until_resume sess:fm-t1 t1 "$2"' _ "$WATCH" "$1"
+        FM_FAKE_TMUX_AGENT=claude watch_pause_check "$1"
     }
     for line in \
       "paused [at=100]: wait $word 2099-01-01T00:00Z" \
@@ -703,14 +765,16 @@ test_watcher_resumes_timed_pause_once() {
 test_watcher_resumes_load_pause() {
   local dir state rec line
   dir=$(setup_watch_case load-pause); state="$dir/state"; rec="$state/t1.inbox/001.msg"
+  # Keep this wait reachable regardless of the host's default per-core ceiling.
+  mkdir -p "$dir/config"
+  printf '12\nmax-load1 30\n' > "$dir/config/lane-capacity"
   # shellcheck disable=SC2016 # the stub expands the variable when invoked
   printf '#!/usr/bin/env bash\nprintf "load averages: %%s, 1.00, 1.00\\n" "$FM_TEST_LOAD"\n' > "$dir/fakebin/uptime"
   chmod +x "$dir/fakebin/uptime"
   load_check() {
     PATH="$dir/fakebin:$PATH" FM_HOME="$dir" FM_STATE_OVERRIDE="$state" \
       FM_SEND_LOG="$dir/send.log" FM_FAKE_TMUX_CAPTURE="$(idle_capture "$dir")" \
-      FM_FAKE_TMUX_AGENT=claude FM_TEST_LOAD="$1" bash -c \
-      '. "$1"; paused_until_resume sess:fm-t1 t1 "$2"' _ "$WATCH" "$2"
+      FM_FAKE_TMUX_AGENT=claude FM_TEST_LOAD="$1" watch_pause_check "$2"
   }
   line='paused [at=100]: Pruebas detenidas por carga; reanudar cuando load1 < 30 y Firstmate lo indique.'
   load_check 30 "$line" || fail 'load check at threshold failed'
@@ -735,8 +799,7 @@ test_watcher_rechecks_unreachable_load_pause() {
   line='paused [at=100]: wait for load1 < 4'
   PATH="$dir/fakebin:$PATH" FM_HOME="$dir" FM_STATE_OVERRIDE="$state" \
     FM_SEND_LOG="$dir/send.log" FM_FAKE_TMUX_CAPTURE="$(idle_capture "$dir")" \
-    FM_FAKE_TMUX_AGENT=claude bash -c \
-    '. "$1"; paused_until_resume sess:fm-t1 t1 "$2"' _ "$WATCH" "$line" || fail 'unreachable pause check failed'
+    FM_FAKE_TMUX_AGENT=claude watch_pause_check "$line" || fail 'unreachable pause check failed'
   [ -f "$rec" ] || fail 'existing unreachable pause was not rechecked'
   assert_contains "$(inbox_lib "$state" fm_task_inbox_body "$rec")" 'below the admission ceiling' 'unreachable pause guidance'
   pass 'watcher requests a new exit for an existing unreachable load wait'
@@ -754,8 +817,7 @@ test_watcher_timed_pause_notice_survives_failed_send() {
   chmod +x "$dir/stub/fm-send.sh"
   line="paused [at=1795052481]: wait until 2000-01-01T00:00Z"
   for i in 1 2 3; do
-    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" bash -c \
-      '. "$1"; SCRIPT_DIR=$3; paused_until_resume sess:fm-t1 t1 "$2"' _ "$WATCH" "$line" "$dir/stub" || true
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" watch_pause_check "$line" "$dir/stub" || fail 'timed pause check failed'
   done
   n=$(find "$rec" -name '*.msg' | wc -l)
   [ "$n" = 1 ] || fail "failed send re-queued the same deadline $n times"
@@ -808,14 +870,48 @@ busy_steer_check() {  # <case-dir> [capture] [busy-max]
 }
 
 busy_case() {
-  local dir rec
+  local dir
   dir=$(setup_watch_case "$1")
   "$ROOT/bin/fm-busy-event.sh" arm "$dir/state" t1 --state busy \
     --source claude-hook --event fixture >/dev/null || fail "Claude activity arm failed"
   printf 'some output\nBUSYTOKEN active\n' > "$dir/busy.capture"
-  rec=$(inbox_lib "$dir/state" fm_task_inbox_write "$dir/state" t1 "please continue")
-  age_path "$rec"
+  inbox_lib "$dir/state" fm_task_inbox_write "$dir/state" t1 "please continue" >/dev/null
   printf '%s' "$dir"
+}
+
+test_watcher_reports_overdue_ack() {
+  local dir state out log pid rec
+  dir=$(busy_case overdue-ack)
+  state="$dir/state"; out="$dir/watch.out"; log="$dir/send.log"
+  rec="$state/t1.inbox/001.msg"
+  age_path "$rec"
+  "$ROOT/bin/fm-busy-event.sh" apply "$state" t1 busy --current-gen \
+    --source claude-hook --event fixture >/dev/null || fail 'worker busy event was not recorded'
+  FM_HOME="$dir" watch_bg "$state" "$dir/fakebin" "$out" FM_SEND_LOG="$log" \
+    FM_FAKE_TMUX_CAPTURE="$dir/busy.capture" FM_WATCH_HANDLING_SUCCESSOR=1
+  pid=$!
+  # The pane observer runs beside the poll. Wait for the watcher to deliver
+  # its result, which can arrive after the first poll has completed.
+  wait_for_exit "$pid" 1200 \
+    || fail "overdue inbox wake failed: $(cat "$out")"$'\n'"$(cat "$state/.wake-queue" 2>/dev/null)"
+  grep -qF 'inbox acknowledgement overdue while the worker is busy' "$out" \
+    || fail "live watcher did not surface the overdue acknowledgement: $(cat "$out")"$'\n'"$(cat "$state/.wake-queue" 2>/dev/null)"
+  [ ! -s "$log" ] || fail 'overdue acknowledgement typed into a busy pane'
+  [ -f "$rec" ] || fail 'escalation removed the durable instruction'
+  busy_steer_check "$dir"
+  [ "$(grep -cF 'inbox acknowledgement overdue' "$state/.wake-queue")" = 1 ] \
+    || fail 'the same overdue message escalated again'
+  pass 'watcher: an overdue busy inbox escalates once without typing'
+
+  dir=$(busy_case overdue-decision)
+  rec="$dir/state/t1.inbox/001.msg"
+  age_path "$rec"
+  printf 'needs-decision [key=next]: waiting for a decision\n' > "$dir/state/t1.status"
+  busy_steer_check "$dir" "$(idle_capture "$dir")"
+  grep -qF 'inbox acknowledgement overdue while the worker waits for a decision' "$dir/state/.wake-queue" \
+    || fail 'an open decision hid an overdue acknowledgement'
+  [ ! -s "$dir/send.log" ] && [ -f "$rec" ] || fail 'escalation interfered with the waiting worker'
+  pass 'watcher: an open decision cannot hide an overdue inbox acknowledgement'
 }
 
 test_watcher_waits_on_busy_pane() {
@@ -940,16 +1036,25 @@ test_watcher_nonbusy_reset_failure_escalates_once() {
 }
 
 test_watcher_busy_limit_validation() {
-  local limit=$1 expected=$2 dir check
+  local limit=$1 expected=$2 dir
   dir=$(busy_case "busy-limit-$limit")
-  for ((check=1; check<expected; check++)); do
-    busy_steer_check "$dir" "$dir/busy.capture" "$limit"
-    [ ! -s "$dir/state/.wake-queue" ] || fail "busy limit '$limit' escalated early at $check"
-  done
-  busy_steer_check "$dir" "$dir/busy.capture" "$limit"
-  [ ! -s "$dir/state/.wake-queue" ] || fail "busy limit escalated legitimate work"
-  busy_steer_check "$dir" "$dir/busy.capture" "$limit"
-  [ ! -s "$dir/state/.wake-queue" ] || fail "busy limit repeated escalation"
+  # Other cases exercise persistence across watcher restarts. These checks
+  # exercise successive polls in one watcher, without reloading it each time.
+  "$ROOT/bin/fm-busy-event.sh" apply "$dir/state" t1 busy --current-gen \
+    --source claude-hook --event fixture >/dev/null || fail "Claude activity fixture failed"
+  PATH="$dir/fakebin:$PATH" FM_STATE_OVERRIDE="$dir/state" FM_SEND_LOG="$dir/send.log" \
+    FM_FAKE_TMUX_CAPTURE="$dir/busy.capture" FM_TASK_INBOX_GRACE_SECS=0 \
+    FM_TASK_INBOX_BUSY_MAX="$limit" bash -c '
+      . "$1"
+      for ((check=1; check<=$2; check++)); do
+        inbox_steer_check sess:fm-t1 t1 || exit 1
+        [ ! -s "$FM_STATE_OVERRIDE/.wake-queue" ] || exit 1
+      done
+      printf done > "$3"
+    ' _ "$WATCH" "$((expected + 1))" "$dir/polls-finished" > "$dir/check.out" 2>&1 \
+    || fail "busy limit '$limit' escalated or failed: $(cat "$dir/check.out")"
+  [ -f "$dir/polls-finished" ] || fail "busy limit '$limit' did not complete every poll"
+  [ ! -s "$dir/state/.wake-queue" ] || fail "busy limit '$limit' queued a wake"
   [ ! -s "$dir/send.log" ] || fail "busy limit '$limit' typed into the pane"
   pass "watcher: busy limit '$limit' cannot turn working into a stuck verdict"
 }
@@ -1077,7 +1182,7 @@ test_watcher_ack_silences_unwritable_ladder() {
     i=$((i + 1))
   done
   [ -f "$state/t1.inbox/handled/001.msg" ] \
-    || { kill "$pid" 2>/dev/null; fail "the doorbell stub did not acknowledge the record"; }
+    || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; fail "the doorbell stub did not acknowledge the record"; }
   sleep 2
   kill -0 "$pid" 2>/dev/null \
     || fail "the watcher escalated ladder failure after the record was acknowledged:"$'\n'"$(cat "$out")"
@@ -1131,7 +1236,10 @@ test_watcher_pays_fire_and_forget_retry_once() {
     FM_TASK_INBOX_RING_MAX=1
   pid=$!
   while [ "$i" -lt 600 ]; do
-    grep -qF 'Firstmate instruction waiting' "$log" 2>/dev/null && break
+    if grep -qF 'Firstmate instruction waiting' "$log" 2>/dev/null && \
+      [ ! -e "$state/t1.inbox/.retry-ring" ]; then
+      break
+    fi
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
     i=$((i + 1))
@@ -1230,8 +1338,11 @@ test_watcher_escalates_once_after_budget() {
     FM_SEND_LOG="$log" FM_FAKE_TMUX_CAPTURE="$(idle_capture "$dir")" \
     FM_TASK_INBOX_RING_MAX=1
   pid=$!
-  wait_watcher_gone "$pid" \
-    || { kill "$pid" 2>/dev/null; fail "the watcher never escalated a spent ring budget"; }
+  if ! wait_watcher_gone "$pid" "$((FM_TEST_STUB_MAX_BLOCK_SECONDS * 10))"; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "the watcher never escalated a spent ring budget: output=$(cat "$out" 2>/dev/null); rings=$(cat "$log" 2>/dev/null); ring_state=$(cat "$state/t1.inbox/.ring-state" 2>/dev/null); queue=$(cat "$state/.wake-queue" 2>/dev/null)"
+  fi
   rings=$(grep -cF 'Firstmate instruction waiting' "$log" || true)
   [ "$rings" = 1 ] || fail "expected exactly 1 doorbell before escalation, got $rings:"$'\n'"$(cat "$log")"
   grep -qF 'unread firstmate instruction' "$state/.wake-queue" \
@@ -1297,12 +1408,338 @@ test_watcher_dead_pane_ignores_stale_busy_state() {
   pass "watcher: dead-pane recovery overrides stale busy state"
 }
 
+if [ "${FM_TEST_ONLY:-}" = test_watcher_reports_overdue_ack ]; then
+  test_watcher_reports_overdue_ack
+  exit $?
+fi
+
+if [ -z "${FM_INBOX_TEST_GROUP:-}" ]; then
+  FM_INBOX_TEST_GROUP=library bash "$0" &
+  library_pid=$!
+  FM_INBOX_TEST_GROUP=watcher-a bash "$0" &
+  watcher_a_pid=$!
+  FM_INBOX_TEST_GROUP=watcher-b bash "$0" &
+  watcher_b_pid=$!
+  result=0
+  wait "$library_pid" || result=1
+  wait "$watcher_a_pid" || result=1
+  wait "$watcher_b_pid" || result=1
+  exit "$result"
+fi
+
+if [ "$FM_INBOX_TEST_GROUP" = library ]; then
 test_write_is_durable_and_exact
 test_doorbell_is_a_shell_noop
 test_doorbell_rejects_terminal_controls
 test_ring_skips_dead_agent
 test_ring_submits_its_own_stuck_doorbell
+test_dependency_observation() (
+  local route=$1 dir state origin
+  dir=$(make_case "dependency-$route"); state="$dir/state"
+  origin=producer
+  [ "$route" != remote ] || origin=mate:producer
+  mkdir -p "$dir/data" "$dir/config"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" bash -s -- "$WATCH" "$origin" <<'SH' || fail "dependency observer fixture failed ($route)"
+source "$1"
+origin=$2
+pause="paused [key=review]: [wait-task=$origin] review"
+printf '%s\n' "$pause" > "$STATE/waiter.status"
+printf 'park_phase=parked\n' > "$STATE/waiter.parked"
+printf 'working: initial\n' > "$STATE/producer.status"
+fm_dependency_send() {
+  if [ "${FM_SEND_DEFER_PARKED_STATUS:-0}" != 1 ]; then
+    printf '%s\n' "$4" >> "$STATE/resumes"
+  fi
+  fm_task_inbox_write_idempotent "$STATE" "$1" "$2" '' "$3" "$4" >/dev/null
+}
+fm_dependency_remote_file() { cat "$STATE/producer.status"; }
+fm_dependency_remote_attachments() { printf '%s\n' "$4"; }
+observe() {
+  case "$origin" in
+    *:*) fm_dependency_remote_tick waiter "$origin" "$pause" ;;
+    *) fm_dependency_local_result waiter "$origin" "$pause" ;;
+  esac
+}
+observe || exit 1
+# Redeclaring the wait must retain the publication cursor.
+pause="paused [key=review]: [wait-task=$origin] still reviewing"
+printf '%s\n' "$pause" >> "$STATE/waiter.status"
+for i in 1 2 3 4 5 6; do
+  printf 'paused [key=lab-%s]: trial\nresolved [key=lab-%s]: finished\n' "$i" "$i"
+done >> "$STATE/producer.status"
+cat >> "$STATE/producer.status" <<'STATUS'
+working: routine progress
+paused: [to=someone-else] another worker's result
+paused [review-action=review-abc] [review-owner=primary] [reviewer=waiter]: review abc
+paused: [to=waiter] resultado único
+needs-decision [key=choice]: Firstmate must choose
+blocked [key=access]: Firstmate needs to restore access
+done: the result
+note: report saved
+STATUS
+cp "$STATE/producer.status" "$FM_HOME/source.before"
+observe && observe || exit 1
+cmp "$FM_HOME/source.before" "$STATE/producer.status" || exit 1
+for file in "$STATE/waiter.inbox"/*.msg; do
+  fm_task_inbox_body "$file" | sed -n '2p'
+done > "$FM_HOME/received"
+if ! diff -u <(sed -n '16,20p' "$FM_HOME/source.before") "$FM_HOME/received"; then
+  printf 'Inbox records (%s): %s\n' "$origin" "$(wc -l < "$FM_HOME/received")"
+  exit 1
+fi
+diff -u <(printf 'done: the result\n') "$STATE/resumes" || exit 1
+printf 'failed [key=final]: could not continue\n' >> "$STATE/producer.status"
+observe && observe || exit 1
+diff -u <(printf 'done: the result\nfailed [key=final]: could not continue\n') "$STATE/resumes"
+SH
+  pass "dependency observer preserves ordered results and leaves a parked worker alone until completion ($route)"
+)
+
+test_dependency_request_identity() (
+  local dir state
+  dir=$(make_case dependency-request-identity); state="$dir/state"
+  mkdir -p "$dir/data" "$dir/config"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" bash -s -- "$WATCH" <<'SH' || fail 'dependency requests did not follow the wait identity'
+source "$1"
+printf 'kind=scout\nspawn_gen=p1\n' > "$STATE/producer.meta"
+printf 'kind=scout\nspawn_gen=w1\n' > "$STATE/waiter.meta"
+fm_dependency_send() {
+  fm_task_inbox_write_idempotent "$STATE" "$1" "$2" '' "${3:-}" "${4:-}" >/dev/null
+}
+request() {
+  fm_dependency_local_result waiter producer "$(status_declared_wait_line "$STATE/waiter.status")"
+  wait
+}
+count() { find "$STATE/producer.inbox" -name '*.msg' | wc -l | tr -d ' '; }
+first='paused [key=review] [at=10]: [wait-task=producer] review'
+second='paused [key=review] [at=20]: [wait-task=producer] reworded [to=someone-else]'
+printf '%s\n' "$first" > "$STATE/waiter.status"
+request
+printf 'resolved [key=unrelated]: answered\n%s\n' "$second" >> "$STATE/waiter.status"
+request
+reword_count=$(count)
+[ "$reword_count" = 1 ] || { echo "Reworded wait produced $reword_count requests"; exit 1; }
+printf 'resolved [key=review]: reviewed\n%s\n' "$first" >> "$STATE/waiter.status"
+request
+[ "$(count)" = 2 ] || exit 2
+# A pre-upgrade receipt retains its old generation fields after an ACK.
+printf 'producer w1 p1 5\n%s\n' "$first" > "$STATE/.dependency-request-waiter"
+mkdir -p "$STATE/producer.inbox/handled"
+mv "$STATE/producer.inbox/"*.msg "$STATE/producer.inbox/handled/"
+printf 'kind=scout\nspawn_gen=p2\n' > "$STATE/producer.meta"
+request
+printf 'kind=scout\nspawn_gen=p3\n' > "$STATE/producer.meta"
+request
+printf 'kind=scout\nspawn_gen=w2\n' > "$STATE/waiter.meta"
+request
+[ "$(count)" = 2 ] || exit 3
+
+direct='paused [key=review] [at=30]: [wait-task=producer] [to=producer] please check'
+printf 'resolved [key=review]: reviewed\n%s\n' "$direct" >> "$STATE/waiter.status"
+fm_task_inbox_write_idempotent "$STATE" producer "Task waiter sent you this status:
+$direct" '' waiter "$direct" >/dev/null
+request
+[ "$(count)" = 3 ] || exit 6
+direct='paused [key=review] [at=40]: [wait-task=producer] [to=producer] ready now'
+printf 'resolved [key=review]: reviewed\n%s\n' "$direct" >> "$STATE/waiter.status"
+request
+fm_task_inbox_write_idempotent "$STATE" producer "Task waiter sent you this status:
+$direct" '' waiter "$direct" >/dev/null
+[ "$(count)" = 4 ] || exit 7
+printf 'kind=scout\nspawn_gen=p4\n' > "$STATE/producer.meta"
+request
+[ "$(count)" = 4 ] || exit 8
+
+# The old marker contains the text of the request already sent.
+printf '%s\n' "$direct" > "$STATE/.dependency-request-waiter"
+printf '%s\n' 'paused [key=review] [at=50]: [wait-task=producer] restated after upgrade' >> "$STATE/waiter.status"
+request
+[ "$(count)" = 4 ] || exit 9
+
+# A genuinely different producer gets its own request, even after a failed send.
+printf 'kind=scout\nspawn_gen=q1\n' > "$STATE/other.meta"
+printf 'resolved [key=review]: reviewed\npaused [key=review] [at=60]: [wait-task=other] new result\n' >> "$STATE/waiter.status"
+fm_dependency_send() { return 1; }
+fm_dependency_local_request waiter other "$(status_declared_wait_line "$STATE/waiter.status")" && exit 10
+[ -f "$STATE/.dependency-request-waiter.failed" ] || exit 11
+fm_dependency_send() {
+  fm_task_inbox_write_idempotent "$STATE" "$1" "$2" '' "${3:-}" "${4:-}" >/dev/null
+}
+# Retry once the normal retry interval has elapsed.
+sed '1s/.*/1/' "$STATE/.dependency-request-waiter.failed" > "$STATE/retry-record"
+mv "$STATE/retry-record" "$STATE/.dependency-request-waiter.failed"
+fm_dependency_local_request waiter other "$(status_declared_wait_line "$STATE/waiter.status")" || exit 12
+[ "$(find "$STATE/other.inbox" -name '*.msg' | wc -l | tr -d ' ')" = 1 ] || exit 13
+[ ! -e "$STATE/.dependency-request-waiter.failed" ] || exit 14
+SH
+  pass 'dependency requests coalesce with directed delivery and recur only for a new wait'
+)
+
+test_dependency_ship_terminal() (
+  local dir state
+  dir=$(make_case dependency-ship-terminal); state="$dir/state"
+  mkdir -p "$dir/data" "$dir/config" "$dir/repo"
+  git -C "$dir/repo" init -q -b main || fail 'cannot create dependency fixture'
+  git -C "$dir/repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty ||
+    fail 'cannot create dependency base'
+  git -C "$dir/repo" checkout -qb fm/producer || fail 'cannot create dependency branch'
+  git -C "$dir/repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm result --allow-empty ||
+    fail 'cannot create dependency result'
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" bash -s -- "$WATCH" <<'SH' || fail 'ship terminal delivery or integration release was lost or duplicated'
+source "$1"
+printf 'kind=ship\nproject=%s/repo\nbase_branch=main\nbranch=fm/producer\n' "$FM_HOME" > "$STATE/producer.meta"
+for id in waiter already-landed failed-waiter; do
+  printf 'kind=scout\n' > "$STATE/$id.meta"
+  printf 'park_phase=parked\n' > "$STATE/$id.parked"
+  printf 'paused [key=release] [at=%s]: [wait-task=producer] waiting for integration\n' "$(date +%s)" > "$STATE/$id.status"
+done
+printf 'done [at=2]: ready in branch fm/producer\n' > "$STATE/producer.status"
+pause_backlog_hold() { return 1; }
+fm_dependency_local_request() { :; }
+fm_dependency_send() {
+  fm_task_inbox_write_idempotent "$STATE" "$1" "$2" '' "$3" "$4" >/dev/null
+}
+pause_operation_start() {
+  [ "$3" = pause_timed_delivery ] || return 1
+  fm_task_inbox_write "$STATE" "$1" "${10}" >/dev/null
+}
+tick() { paused_until_resume "fixture:$1" "$1" "$(status_declared_wait_line "$STATE/$1.status")"; }
+tick waiter && wait || exit 1
+grep -Fq 'done [at=2]: ready in branch fm/producer' "$STATE/waiter.inbox/001.msg" || exit 2
+git -C "$FM_HOME/repo" branch -f main fm/producer >/dev/null || exit 3
+tick waiter && tick already-landed || exit 4
+grep -Fq 'Your declared pause condition has been reached' "$STATE/waiter.inbox/002.msg" || exit 5
+grep -Fq 'Your declared pause condition has been reached' "$STATE/already-landed.inbox/001.msg" || exit 6
+for id in waiter already-landed; do
+  found=$(grep -lF 'done [at=2]: ready in branch fm/producer' "$STATE/$id.inbox"/*.msg | wc -l | tr -d ' ')
+  [ "$found" = 1 ] || { echo "Terminal publication count for $id: $found"; exit 7; }
+done
+printf 'failed [at=3]: producer could not deliver\nnote: report stored\n' >> "$STATE/producer.status"
+tick failed-waiter && tick failed-waiter || exit 8
+grep -Fq 'failed [at=3]: producer could not deliver' "$STATE/failed-waiter.inbox/001.msg" &&
+  [ ! -e "$STATE/failed-waiter.inbox/002.msg" ]
+SH
+  pass 'ship terminal status arrives once before or at integration and the wait still releases'
+)
+
+case "${FM_TEST_ONLY:-}" in
+  test_dependency_observation_local) test_dependency_observation local; exit $? ;;
+  test_dependency_observation_remote) test_dependency_observation remote; exit $? ;;
+  test_dependency_request_identity) test_dependency_request_identity; exit $? ;;
+  test_dependency_ship_terminal) test_dependency_ship_terminal; exit $? ;;
+esac
+test_dependency_observation local
+test_dependency_observation remote
+test_dependency_request_identity
+test_dependency_ship_terminal
+
+# Exercise the two delivery routes with the real status command and watcher.
+test_directed_dependency_delivers_once() (
+  # shellcheck source=tests/watch-triage-helpers.sh
+  . "$ROOT/tests/watch-triage-helpers.sh"
+  local dir state window watcher count
+  dir=$(make_case dependency-minimal); state="$dir/state"; window=test:fm-parked
+  mkdir -p "$dir/data" "$dir/config"
+  fm_test_tasks_toml "$dir/.tasks.toml" || fail 'cannot configure task fixture'
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  export FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config"
+  printf 'window=%s\nkind=scout\nharness=claude\nbackend=tmux\n' "$window" > "$state/parked.meta"
+  printf 'window=test:fm-producer\nkind=scout\nharness=claude\nbackend=tmux\n' > "$state/producer.meta"
+  printf 'working: initial\n' > "$state/producer.status"
+  printf 'building' > "$dir/pane.txt"
+  export FM_FAKE_TMUX_WINDOWS=$'fm-parked\nfm-producer'
+  PATH="$dir/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-task-status.sh" parked paused '[wait-task=producer] espero respuesta' >/dev/null || fail 'cannot declare wait'
+  PATH="$dir/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-task-status.sh" producer working '[to=parked] resultado único' >/dev/null || fail 'cannot publish directed status'
+  prime_status_seen "$state" "$state/producer.status"
+  PATH="$dir/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: paused · source: status-log · parked' FM_WATCH_HANDLING_SUCCESSOR=1 FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$dir/watch.out" 2>&1 & watcher=$!
+  wait_poll_cycle "$state" "$watcher" 1800 || { reap "$watcher"; fail 'watcher did not complete a cycle'; }
+  reap "$watcher"
+  count=$(grep -lF 'resultado único' "$state/parked.inbox/"*.msg | wc -l | tr -d ' ')
+  [ "$count" = 1 ] || fail "directed publication reached the inbox $count times"
+  pass 'one directed publication and an observer cycle deliver one status'
+)
+test_directed_dependency_delivers_once
+
+
+# A failed request to a producer, such as one that cannot resume, is retried
+# after FM_DEPENDENCY_RETRY_SECS rather than on every watcher pass, and the
+# pass does not wait for a slow send.
+test_failed_dependency_request_waits_before_retrying() (
+  local dir state sends started prior
+  dir=$(make_case dependency-retry); state="$dir/state"
+  printf 'window=fixture:fm-producer\nkind=scout\nbackend=tmux\nharness=codex\n' > "$state/producer.meta"
+  request() {  # <send rc> <declaration>
+    printf '%s\n' "$2" >> "$state/waiter.status"
+    # shellcheck disable=SC2016,SC2031 # Expanded by the inner shell; ROOT is set once at the top.
+    FM_HOME="$dir" STATE="$state" SCRIPT_DIR="$ROOT/bin" bash -c '
+      . "$SCRIPT_DIR/fm-wake-lib.sh"; . "$SCRIPT_DIR/fm-classify-lib.sh"
+      . "$SCRIPT_DIR/fm-backend.sh"; . "$SCRIPT_DIR/fm-task-dependency-lib.sh"
+      fm_general_pause_applies() { return 1; }
+      send_rc=$1
+      fm_dependency_send() { echo send >> "$STATE/sends"; return "$send_rc"; }
+      fm_dependency_local_result waiter producer "$2"
+      wait
+    ' _ "$1" "$2" || fail 'the dependency request failed'
+  }
+  request 1 'paused: [wait-task=producer] first'
+  request 1 'paused: [wait-task=producer] first'
+  sends=$(wc -l < "$state/sends" | tr -d ' ')
+  [ "$sends" = 1 ] || fail "a failed request was resent on the next pass ($sends sends)"
+  request 1 'paused: [wait-task=producer] second'
+  [ "$(wc -l < "$state/sends" | tr -d ' ')" = 2 ] || fail 'a new wait did not send at once'
+  prior=$(sed -n '2p' "$state/.dependency-request-waiter.failed")
+  printf '%s\n%s\n' "$(( $(date +%s) - 700 ))" "$prior" > "$state/.dependency-request-waiter.failed"
+  request 0 'paused: [wait-task=producer] second'
+  [ "$(wc -l < "$state/sends" | tr -d ' ')" = 3 ] || fail 'a failed request was not retried after its interval'
+  [ ! -e "$state/.dependency-request-waiter.failed" ] || fail 'a delivered request kept its failure record'
+  request 0 'paused: [wait-task=producer] second'
+  [ "$(wc -l < "$state/sends" | tr -d ' ')" = 3 ] || fail 'a delivered request was sent again'
+  rm -f "$state/.dependency-request-waiter"
+  printf 'paused: [wait-task=producer] slow\n' >> "$state/waiter.status"
+  started=$(date +%s)
+  # shellcheck disable=SC2016,SC2031 # Expanded by the inner shell; ROOT is set once at the top.
+  FM_HOME="$dir" STATE="$state" SCRIPT_DIR="$ROOT/bin" bash -c '
+    . "$SCRIPT_DIR/fm-wake-lib.sh"; . "$SCRIPT_DIR/fm-classify-lib.sh"
+    . "$SCRIPT_DIR/fm-backend.sh"; . "$SCRIPT_DIR/fm-task-dependency-lib.sh"
+    fm_general_pause_applies() { return 1; }
+    fm_dependency_send() { sleep 5; }
+    fm_dependency_local_result waiter producer "paused: [wait-task=producer] slow"
+  ' || fail 'the slow dependency request failed'
+  [ $(($(date +%s) - started)) -lt 4 ] || fail 'the watcher pass waited for a slow send'
+  pass 'a failed dependency request waits its interval before the next attempt'
+)
+test_failed_dependency_request_waits_before_retrying
+
+test_addressed_progress_waits_for_a_parked_worker() (
+  local dir state note
+  local -a fixture_env
+  dir=$(make_case addressed-parked); state="$dir/state"
+  mkdir -p "$dir/config" "$dir/data"
+  printf 'window=fixture:fm-recipient\nkind=scout\nbackend=tmux\nharness=codex\n' > "$state/recipient.meta"
+  printf 'park_phase=parked\npark_cause=general-pause\n' > "$state/recipient.parked"
+  printf '1\nfixture general pause\n' > "$state/.pause-general"
+  fixture_env=(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data"
+    FM_CONFIG_OVERRIDE="$dir/config" PATH="$dir/fakebin:$PATH" FM_FAKE_TMUX_CURRENT_COMMAND=zsh)
+
+  note='[to=recipient] estimated delivery in two hours'
+  env "${fixture_env[@]}" "$TASK_STATUS" producer working "$note" > "$dir/progress.out" 2>&1 ||
+    fail "could not publish addressed progress: $(cat "$dir/progress.out")"
+  grep -Fq "$note" "$state/recipient.inbox/001.msg" || fail 'the parked inbox lost the estimate'
+  [ ! -s "$state/.wake-queue" ] || fail "addressed progress woke supervision: $(cat "$state/.wake-queue")"
+  ! grep -Fq 'could not resume' "$dir/progress.out" || fail 'an estimate attempted to resume the parked worker'
+
+  env "${fixture_env[@]}" "$TASK_STATUS" producer 'done' '[to=recipient] completed the requested review' >/dev/null
+  grep -Fq 'completed the requested review' "$state/recipient.inbox/002.msg" || fail 'the parked inbox lost the result'
+  grep -Fq $'\tsignal\tproducer.status\t' "$state/.wake-queue" || fail 'a real completion stopped waking the primary'
+  ! grep -Fq 'dependency-delivery:' "$state/.wake-queue" || fail 'a saved result was reported as a delivery failure'
+  [ -f "$state/recipient.parked" ] || fail 'a status publication lifted the recipient pause'
+  pass 'addressed progress stays in the parked inbox and a real completion remains actionable'
+)
+test_addressed_progress_waits_for_a_parked_worker
+
 test_idempotent_write_dedups_exact_body
+test_receipt_lookup_distinguishes_an_incomplete_read
+test_dependency_delivery_identity
 test_idempotent_write_follows_concurrent_ack
 test_handled_mv_dedups_by_sequence
 test_concurrent_writers_never_clobber
@@ -1312,12 +1749,14 @@ test_fire_and_forget_records_never_enter_the_ladder
 test_fire_and_forget_retry_is_owed_once
 test_fire_and_forget_retry_is_quiet_without_the_flag
 test_ring_ladder_policy
+elif [ "$FM_INBOX_TEST_GROUP" = watcher-a ]; then
 test_watcher_rerings_idle_pane_quietly
 test_watcher_resumes_timed_pause_once
 test_watcher_resumes_load_pause
 test_watcher_rechecks_unreachable_load_pause
 test_watcher_timed_pause_notice_survives_failed_send
 test_watcher_waits_on_busy_pane
+test_watcher_reports_overdue_ack
 test_watcher_busy_budget_resets_on_ring_and_ack
 test_watcher_busy_bookkeeping_failure_surfaces
 test_watcher_successor_busy_reset_failure_surfaces idle
@@ -1332,6 +1771,7 @@ test_watcher_busy_limit_validation '' 2
 test_watcher_busy_limit_validation invalid 2
 test_watcher_busy_limit_validation 1 1
 test_watcher_busy_limit_validation 3 3
+elif [ "$FM_INBOX_TEST_GROUP" = watcher-b ]; then
 test_watcher_retry_ignores_busy_reset_failure
 test_watcher_successor_escalation_stays_quiet busy
 test_watcher_successor_escalation_stays_quiet dead
@@ -1348,3 +1788,6 @@ test_watcher_retry_keeps_a_newer_mark
 test_watcher_escalates_once_after_budget
 test_watcher_dead_pane_escalates_once_without_ringing
 test_watcher_dead_pane_ignores_stale_busy_state
+else
+  fail "unknown inbox test group: $FM_INBOX_TEST_GROUP"
+fi

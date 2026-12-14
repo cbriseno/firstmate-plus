@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
 
 
 ROOT, SCRATCH = map(Path, sys.argv[2:])
@@ -83,7 +85,8 @@ threading.Thread(target=serve, daemon=True).start()
 
 
 def run(command, env, expected=0):
-    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=12)
+    timeout = 60 if "--relay-start" in command or "transfer" in command else 12
+    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=timeout)
     assert result.returncode == expected, (command, result.returncode, result.stdout, result.stderr)
     return result.stdout
 
@@ -125,32 +128,245 @@ def fixture(label):
     return home, env, command, binding_file
 
 
-home, env, command, binding = fixture("closed-session")
-lock = home / "state/.lock"
-original = lock.stat().st_ino
-assert "held by live harness" in run(["bash", str(ROOT / "bin/fm-lock.sh"), "status"], env)
-# The ordinary acquisition refusal remains intact while the shared daemon lives.
 fake = SCRATCH / "direct/codex"
 fake.parent.mkdir()
 fake.symlink_to("/bin/bash")
 acquire = [str(fake), "-c", 'bash "$1/bin/fm-lock.sh"; rc=$?; exit "$rc"', "successor", str(ROOT)]
-run(acquire, env, 1)
-(home / "state/.lock-session").write_text("outgoing\n")
-assert json.loads(run(command, env))["state"] == "released"
-receipt = json.loads((home / "receipt/outgoing-retired.json").read_text())
-assert receipt["sid"] == "outgoing" and receipt["authority"] == "approved fixture handoff"
-assert receipt["former_lock_pid"] == str(os.getpid()) and receipt["at"].endswith("Z")
-assert receipt["signals_sent"] is False and receipt["daemon_stopped"] is False
-assert receipt["state"] == "released" and receipt["session_status"] == "notLoaded"
-assert (home / "receipt/predecessor.lock.retired").stat().st_ino == original
-assert (home / "receipt/predecessor.lock-session.retired").read_text() == "outgoing\n"
-assert not lock.exists()
-assert json.loads(run(command, env))["state"] == "already-released"
-run(acquire, env)
-successor = lock.read_bytes()
-assert json.loads(run(command, env))["state"] == "already-released" and lock.read_bytes() == successor
-assert SERVER.fileno() >= 0 and not ERRORS
-print("ok - live shared daemon, closed session, preserved receipt, successor acquisition and idempotent replay")
+
+
+def legacy_release():
+    home, env, command, binding = fixture("closed-session")
+    lock = home / "state/.lock"
+    original = lock.stat().st_ino
+    assert "held by live harness" in run(["bash", str(ROOT / "bin/fm-lock.sh"), "status"], env)
+    # The ordinary acquisition refusal remains intact while the shared daemon lives.
+    run(acquire, env, 1)
+    (home / "state/.lock-session").write_text("outgoing\n")
+    assert json.loads(run(command, env))["state"] == "released"
+    receipt = json.loads((home / "receipt/outgoing-retired.json").read_text())
+    assert receipt["sid"] == "outgoing" and receipt["authority"] == "approved fixture handoff"
+    assert receipt["former_lock_pid"] == str(os.getpid()) and receipt["at"].endswith("Z")
+    assert receipt["signals_sent"] is False and receipt["daemon_stopped"] is False
+    assert receipt["state"] == "released" and receipt["session_status"] == "notLoaded"
+    assert (home / "receipt/predecessor.lock.retired").stat().st_ino == original
+    assert (home / "receipt/predecessor.lock-session.retired").read_text() == "outgoing\n"
+    assert not lock.exists()
+    assert json.loads(run(command, env))["state"] == "already-released"
+    run(acquire, env)
+    successor = lock.read_bytes()
+    assert json.loads(run(command, env))["state"] == "already-released" and lock.read_bytes() == successor
+    assert SERVER.fileno() >= 0 and not ERRORS
+    print("ok - live shared daemon, closed session, preserved receipt, successor acquisition and idempotent replay")
+
+
+herdr = SCRATCH / "bin/herdr"
+herdr.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+panes = dict(line.split() for line in (Path(os.environ['FM_HOME']) / 'panes').read_text().splitlines())
+if sys.argv[1:3] == ['pane', 'list']:
+    result = {'panes': [{'pane_id': pane} for pane in panes]}
+elif sys.argv[1:4] == ['pane', 'process-info', '--pane']:
+    pane = sys.argv[4]
+    result = {'process_info': {'pane_id': pane, 'shell_pid': int(panes[pane])}}
+else:
+    sys.exit(2)
+print(json.dumps({'result': result}))
+""")
+herdr.chmod(0o755)
+
+
+def shared_relay(legacy=False, automatic=False):
+    home, env, command, registration = fixture("relay-automatic" if automatic else
+                                               "relay-legacy" if legacy else "relay-bound")
+    state = home / "state"
+    (home / "bin").rmdir()
+    (home / "bin").symlink_to(ROOT / "bin")
+    env.update(FM_BACKEND="herdr", HERDR_SESSION="fixture-release-relay",
+               PATH=f"{herdr.parent}:{env['PATH']}", FM_DIAGNOSTICS="0")
+    incoming_env = dict(env)
+    incoming_env.pop("CODEX_THREAD_ID")
+    script = r"""
+wait_pid=
+trap '[ -z "$wait_pid" ] || kill "$wait_pid" 2>/dev/null || true' EXIT
+echo "ready $$"
+while IFS= read -r command; do
+    case "$command" in
+        wait) bin/fm-lock.sh wait-release >/dev/null 2>"$FM_HOME/wait.err" & wait_pid=$! ;;
+        take) wait; wait_pid=; bin/fm-lock.sh ;;
+        snapshot)
+            . bin/fm-wake-lib.sh
+            fm_wake_delivery_snapshot main > "$FM_HOME/attempt.jsonl" ;;
+        received)
+            compare_received() { cmp -s "$2" "$3"; }
+            fm_wake_delivery_retire main "$FM_HOME/attempt.jsonl" "$FM_HOME/received.jsonl" compare_received ;;
+        *) bin/fm-wake-drain.sh $command ;;
+    esac
+    printf 'result=%s\n' "$?"
+done
+"""
+    incoming_command = [str(fake), "-c", script]
+    if automatic:
+        incoming_command = [str(fake), "-c", '"$1" -c "$2"; exit "$?"', "launcher", str(fake), script]
+    with subprocess.Popen(["bash", "-c", "read -r _"], stdin=subprocess.PIPE) as outgoing, \
+            subprocess.Popen(incoming_command, cwd=home, env=incoming_env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True) as incoming:
+        def ask(command):
+            incoming.stdin.write(command + "\n")
+            incoming.stdin.flush()
+            output = []
+            for line in incoming.stdout:
+                if line.startswith("result="):
+                    assert line.strip() == "result=0", (command, line, output)
+                    return "".join(output)
+                output.append(line)
+            raise AssertionError(command)
+
+        def start_wait():
+            ask("wait")
+            diagnostic = home / "wait.err"
+            for _ in range(300):
+                if diagnostic.is_file() and "waiting up to " in diagnostic.read_text():
+                    return
+                time.sleep(0.1)
+            raise AssertionError("the successor did not enter the official lock wait")
+
+        try:
+            ready, anchor = incoming.stdout.readline().split()
+            assert ready == "ready"
+            anchor = int(anchor)
+            assert (anchor != incoming.pid) == automatic
+            (home / "panes").write_text(f"w1:p-old {outgoing.pid}\nw1:p-new {incoming.pid}\n")
+            mark = state / "relay-start.shared"
+            mark.write_text("started")
+            started = run(["env", "LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", str(outgoing.pid)], env).rstrip("\n")
+            identity = base64.urlsafe_b64encode(f"w1:p-old\0{0}\0{outgoing.pid}\0{started}".encode()).decode().rstrip("=")
+            launch = state / f"relay-launch.{identity}"
+            entry = f"w1:p-new\n{mark}\n{started}\n"
+            launch.write_text(entry if legacy else entry + "thread=outgoing\n")
+            relay = [*command, "--relay-start", str(mark), "--successor-pid", str(incoming.pid)]
+            receipt = home / "receipt/outgoing-retired.json"
+            proof = [*command[:2], "transfer-ack", str(mark), str(anchor)]
+            if automatic:
+                sys.path.insert(0, str(ROOT / "bin"))
+                from fm_codex_process import record_selection
+                record_selection(state, os.getpid())
+                record_selection(state, anchor)
+                registration.unlink()
+                remote = "unix://" + str(ENDPOINT)
+                env.update(FM_CODEX_NATIVE_ENDPOINT=remote, FM_CODEX_NATIVE_EXE=EXECUTABLE)
+                owner_proof = json.loads(run(["python3", "-B", str(ROOT / "bin/fm-codex-native-rpc.py"),
+                                              "owner", "--owner-pid", str(os.getpid()), "--executable",
+                                              EXECUTABLE, "--remote", remote], env))
+                binding = state / ".codex-native-binding.json"
+                binding.write_text(json.dumps({"schema": 2, "thread_id": "outgoing", "session_id": "outgoing",
+                                               "owner_pid": str(os.getpid()), "owner_identity": RUNTIME_IDENTITY,
+                                               "executable": EXECUTABLE, "remote": remote, "proof": owner_proof}))
+                binding.chmod(0o600)
+                transfer = [*command[:2], "transfer", str(mark), str(incoming.pid)]
+                queue = state / ".wake-queue"
+                queue.write_text("original bytes\n")
+                original = (state / ".lock").stat().st_ino
+                run(transfer, env, 1)  # No running wait.
+                start_wait()
+                run(transfer, dict(env, CODEX_THREAD_ID="foreign"), 1)
+                META.update(threads={"outgoing": [str(home), "idle"], "peer": [str(home), "idle"]},
+                            loaded=["outgoing", "peer"])
+                run(transfer, env, 1)  # The same runtime still serves a second session.
+                assert (state / ".lock").stat().st_ino == original
+                assert queue.read_text() == "original bytes\n"
+                META["loaded"] = ["outgoing"]
+                config = home / "config"
+                config.mkdir()
+                (config / "relay-lite.json").write_text("{}")
+                checker = home / "checker"
+                checker.write_text('#!/bin/bash\ncat >/dev/null\n'
+                                   'bash "$FM_HOME/bin/fm-lock.sh" transfer "$START" "$SUCCESSOR" '
+                                   '> "$FM_HOME/transfer.out" 2>&1\n'
+                                   'exit "$?"\n')
+                checker.chmod(0o700)
+                stop_env = dict(env, FM_ROOT_OVERRIDE=str(home), FM_CONFIG_OVERRIDE=str(config),
+                                FM_RELAY_CHECK=str(checker), START=str(mark), SUCCESSOR=str(incoming.pid))
+                del stop_env["CODEX_THREAD_ID"]
+                stop = subprocess.run(["bash", str(ROOT / "bin/fm-codex-stop-autoarm.sh")],
+                                      input=json.dumps({"hook_event_name": "Stop", "session_id": "outgoing",
+                                                        "turn_id": "outgoing-stop"}),
+                                      env=stop_env, text=True, capture_output=True, timeout=60)
+                assert stop.returncode == 0 and not stop.stderr, (stop.stdout, stop.stderr)
+                assert queue.read_text() == "original bytes\n"
+                receipt = state / f".lock-release.{mark.name}/outgoing-retired.json"
+                transfer_output = home / "transfer.out"
+                assert receipt.is_file(), transfer_output.read_text() if transfer_output.exists() else stop.stdout
+                assert json.loads(receipt.read_text())["state"] == "released"
+                assert receipt.with_name("predecessor.lock.retired").stat().st_ino == original
+                ask("take")
+                run(transfer, env)  # Replay cannot retire the new owner.
+            shared_proof = [*proof, "--release-receipt", str(receipt)]
+            if automatic:
+                shared_proof = proof
+            elif legacy:
+                assert json.loads(run(command, env))["state"] == "released"
+                ask("take")
+                run(shared_proof, env, 1)
+                launch.write_text(entry + "thread=another-thread\n")
+                run(relay, env, 1)
+                launch.write_text(entry)
+                assert json.loads(run(relay, env))["state"] == "already-released"
+            else:
+                run(relay, env, 1)  # A marker alone is no consent.
+                start_wait()
+                assert json.loads(run(relay, env))["state"] == "released"
+                ask("take")
+            assert (state / ".lock").read_text().strip() == str(anchor)
+            run(shared_proof, env, 1)
+            now = int(time.time())
+            queue = state / ".wake-queue"
+            paused = f"{now}\t2\tcheck\tworker-idle:held\theld\n"
+            queue.write_text(f"{now}\t1\tcheck\tshared-ack\thandle this\n" + paused)
+            (state / "held.status").write_text("paused [key=pausa-capitan]: waiting\n")
+            if automatic:
+                # The selected successor reserves delivery for its native
+                # adapter. Exercise the adapter's snapshot and receipt API.
+                assert "pending for the primary native receiver" in ask("")
+                ask("snapshot")
+                offered = (home / "attempt.jsonl").read_text()
+                assert [json.loads(row)["sequence"] for row in offered.splitlines()] == ["1"]
+                assert "shared-ack" in offered and "worker-idle:held" not in offered
+                (home / "received.jsonl").write_text(offered)
+                ask("received")
+            else:
+                presented = ask("")
+                generation = re.search(r"--recovery-generation ([A-Za-z0-9._-]+)\b", presented)[1]
+                assert "shared-ack" in presented and "worker-idle:held" not in presented
+                ask(f"--ack 1 --recovery-generation {generation}")
+            assert run(shared_proof, env) == "acknowledged\n" and queue.read_text() == paused
+            run([*proof, "--release-receipt", str(receipt.with_name("other.json"))], env, 1)
+            if automatic:
+                moved = receipt.with_name("moved.json")
+                receipt.rename(moved)
+                run(proof, env, 1)
+                moved.rename(receipt)
+            else:
+                run(proof, env, 1)
+                assert json.loads(run(relay, env))["state"] == "already-released"
+            assert run(shared_proof, env) == "acknowledged\n"
+            assert outgoing.poll() is None and incoming.poll() is None and not ERRORS
+        finally:
+            incoming.stdin.close()
+            outgoing.stdin.close()
+    print(f"ok - shared release relay legacy={legacy} automatic={automatic}: exact receipt and successor proof with paused queue")
+
+
+shared_relay(automatic=True)
+if os.environ.get("FM_LOCK_RELEASE_CASE") == "qualified":
+    sys.exit(0)
+if sys.platform != "linux":
+    print("ok - manual ingress release remains Linux-only")
+    sys.exit(0)
+legacy_release()
+shared_relay()
+shared_relay(legacy=True)
 
 for label, mutate in (
     ("foreign-owner", lambda h, e, b: (h / "state/.lock").write_text("1\n")),

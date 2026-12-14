@@ -55,6 +55,7 @@ make_tmux_stub() {  # <dir>
 #!/usr/bin/env bash
 set -u
 D=$FM_FAKE_DIR
+fixture_home="$D/../home"
 case "${1:-}" in
   send-keys)
     shift
@@ -75,10 +76,15 @@ case "${1:-}" in
       case "$payload" in
         /exit|/quit)
           printf 'zsh' > "$D/command"
+          if [ -x "$D/on-exit" ]; then "$D/on-exit" || exit 1; fi
+          if [ -f "$D/plan-on-exit" ]; then
+            cp "$D/plan-on-exit" "$fixture_home/data/work-structure.json" || exit 1
+          fi
           [ -z "${FM_FAKE_EXIT_TRANSPORT_FAIL_AFTER_STOP:-}" ] || exit 1
           ;;
         *'encode launch-brief'* | *'Firstmate operational input waiting: read'*)
           cat "$D/becomes" > "$D/command"
+          printf 'started\n' >> "$D/launches"
           [ -z "${FM_FAKE_LAUNCH_TRANSPORT_FAIL_AFTER_START:-}" ] || exit 1
           ;;
       esac
@@ -105,7 +111,7 @@ case "${1:-}" in
         *pane_current_command*)
           if [ -f "$D/recover-on-note" ]; then
             id=$(cat "$D/recover-on-note")
-            [ ! -f "$FM_HOME/state/$id.control-relaunch.brief-prior" ] || printf 'claude' > "$D/command"
+            [ ! -s "$fixture_home/data/$id/progress-notes.md" ] || printf 'claude' > "$D/command"
           fi
           cat "$D/command"; printf '\n'; exit 0 ;;
         *pane_current_path*)
@@ -120,6 +126,13 @@ case "${1:-}" in
     printf 'fakepane\n'; exit 0 ;;
   capture-pane)
     [ -z "${FM_FAKE_COMPOSER_READ_FAIL:-}" ] || exit 1
+    # A completed fake launch has a running harness, not a blank startup
+    # screen. Otherwise the instant sleep stub spins for the full window.
+    if [ -n "${FM_STARTUP_DIALOGS_ALERT_ID:-}" ] && [ -s "$D/launches" ]; then
+      printf 'active\n' >> "$D/startup-reads"
+      printf 'Working (esc to interrupt)\n'
+      exit 0
+    fi
     if [ -s "$D/composer" ]; then
       printf '╭────╮\n│ %s  │\n╰────╯\n' "$(cat "$D/composer")"
     else
@@ -143,6 +156,7 @@ case "${1:-}" in
       exit 1
     fi
     [ -f "$D/windows" ] && cat "$D/windows"; exit 0 ;;
+  kill-window) : > "$D/windows"; exit 0 ;;
   new-session)
     # Nothing in the relaunch path may ever create a session; recording the
     # call is how a refusal test proves that.
@@ -238,6 +252,11 @@ recorded_launch() {  # <case-dir>: the replacement follows the prior exit comman
 
 run_control() {  # <case-dir> <args...>
   local dir=$1; shift
+  run_control_fixture "$dir" "$CONTROL" "$@"
+}
+
+run_control_fixture() {  # <case-dir> <command> <args...>
+  local dir=$1; shift
   # A claude spawn pre-registers workspace trust in the launching user's own
   # store (bin/fm-claude-trust.sh), and a relaunch reaches it through fm-control.sh, so this runs against a throwaway HOME;
   # without it this suite would write the developer's real ~/.claude.json.
@@ -255,7 +274,7 @@ run_control() {  # <case-dir> <args...>
     FM_FAKE_TRACE_RELEASE="${FM_FAKE_TRACE_RELEASE:-}" \
     FM_FAKE_META_WRITER_READY="${FM_FAKE_META_WRITER_READY:-}" \
     FM_FAKE_TRACE_EXPORTED="${FM_FAKE_TRACE_EXPORTED:-}" \
-    "$CONTROL" "$@" 2>&1
+    "$@" 2>&1
 }
 
 run_spawn() {  # <case-dir> <args...>
@@ -708,7 +727,7 @@ test_relaunch_appends_the_progress_note_to_the_instructions() {
   printf '{"state":"running","pid":1234}\n' > "$dir/home/state/rl2.jobs/validation.json"
   out=$(run_control "$dir" rl2 relaunch --note "reproduced the crash in parser.go"); rc=$?
   expect_code 0 "$rc" "relaunch should succeed"$'\n'"$out"
-  brief="$dir/home/data/rl2/brief.md"
+  brief="$dir/home/data/rl2/launch-brief.md"
   assert_grep "Exercise relaunch behavior for rl2." "$brief" "the original instructions must survive"
   assert_grep "## Progress note" "$brief" "the note should be a dated section in the instructions"
   assert_grep "$dir/home/state/rl2.jobs/validation.json: running" "$brief" "the replacement must see the active job record and state"
@@ -732,13 +751,88 @@ test_relaunch_appends_the_progress_note_to_the_instructions() {
   pass "fm-control relaunch: progress and the Firstmate-worktree worker identity reach the replacement"
 }
 
+test_relaunch_keeps_each_claude_delivery() {
+  local dir home id=rl-delivery owner previous launch first second out
+  dir=$(new_case brief-delivery "$id")
+  home="$dir/home"
+  owner="$ROOT/bin/fm-operational-input.sh"
+  add_ship_task "$dir" "$id" claude
+  # Retained briefs may already contain many old generated notes. Preserve the
+  # exact source bytes for authority receipts while omitting them from launches.
+  python3 - "$home/data/$id/brief.md" <<'PYFIXTURE'
+import sys
+with open(sys.argv[1], 'a') as out:
+    for index in range(4):
+        out.write('\n## Progress note (2026-12-01T00:00:00Z)\n\n')
+        out.write('Continue from this saved progress note; the local copy and every\n')
+        out.write('uncommitted change are exactly as the previous worker left them.\n\n')
+        out.write('legacy marker %d: ' % index + 'x' * 4096 + '\n')
+        out.write('This is the replacement session; the relaunch is already complete.\n')
+        out.write('After checking the inbox, continue the pending work from the note.\n')
+        out.write('Any earlier wait in this note or a paused status for this handoff request\n')
+        out.write('or this relaunch is satisfied by the replacement now running.\n')
+        out.write('Do not wait for another handoff request before continuing.\n')
+        out.write('Keep all other explicit task holds and unresolved decisions in force.\n')
+    out.write('\n# Later task instruction\nPreserve this instruction.\n')
+    out.write('```text\n## Progress note (2026-12-01T00:00:00Z)\n\n')
+    out.write('Continue from this saved progress note; the local copy and every\n')
+    out.write('uncommitted change are exactly as the previous worker left them.\n')
+    out.write('quoted example must remain\n')
+    out.write('This is the replacement session; the relaunch is already complete.\n')
+    out.write('After checking the inbox, continue the pending work from the note.\n')
+    out.write('Any earlier wait in this note or a paused status for this handoff request\n')
+    out.write('or this relaunch is satisfied by the replacement now running.\n')
+    out.write('Do not wait for another handoff request before continuing.\n')
+    out.write('Keep all other explicit task holds and unresolved decisions in force.\n```\n')
+PYFIXTURE
+  cp "$home/data/$id/brief.md" "$dir/source-before"
+  # A pre-upgrade record can remain pending without any matching current brief.
+  printf 'Original pending body\n\n' > "$dir/old"
+  previous=$(FM_STATE_OVERRIDE="$home/state" "$owner" record launch-brief < "$dir/old")
+  previous=${previous#*read \'}; previous=${previous%%\'*}
+  touch -t 200001010000 "$previous"
+  printf 'Distinct pre-upgrade brief\n' > "$home/data/$id/launch-brief.md"
+
+  out=$(run_control "$dir" "$id" relaunch --note 'First handoff marker')
+  expect_code 0 "$?" "first replacement failed: $out"
+  launch=$(recorded_launch "$dir")
+  first=${launch#*"$home/state/operational-inbox/"}; first="$home/state/operational-inbox/${first%%.msg*}.msg"
+  FM_HOME="$home" FM_TASK_ID="$id" "$owner" open "$first" > "$dir/first" || fail "could not open the launch record"
+  assert_grep 'First handoff marker' "$dir/first" "first reference lost its handoff note"
+  touch -t 200001010000 "$first"
+
+  out=$(run_control "$dir" "$id" relaunch --note 'Second handoff marker')
+  expect_code 0 "$?" "second replacement failed: $out"
+  launch=$(recorded_launch "$dir")
+  second=${launch#*"$home/state/operational-inbox/"}; second="$home/state/operational-inbox/${second%%.msg*}.msg"
+  [ "$first" != "$second" ] || fail "two launches used the same record"
+  FM_HOME="$home" FM_TASK_ID="$id" "$owner" open "$second" > "$dir/second" || fail "could not open the launch record"
+  assert_grep 'Second handoff marker' "$dir/second" "replacement reference lost its handoff note"
+  assert_grep 'Preserve this instruction.' "$dir/second" "later task instructions must survive"
+  ! grep -q 'legacy marker' "$dir/second" || fail "legacy progress notes reached the replacement"
+  cmp -s "$dir/source-before" "$home/data/$id/brief.md" || fail "relaunch changed receipt-bound brief bytes"
+  printf 'brief size before=%s after=%s bytes\n' "$(wc -c < "$dir/source-before" | tr -d ' ')" "$(wc -c < "$dir/second" | tr -d ' ')"
+  assert_grep 'quoted example must remain' "$dir/second" "a fenced example must remain intact"
+  [ "$(grep -c '^## Progress note (' "$dir/second")" -eq 2 ] || fail "replacement must contain one current note and its quoted example"
+  ! grep -q 'First handoff marker' "$dir/second" || fail "replacement received the previous handoff"
+  assert_grep 'First handoff marker' "$home/data/$id/progress-notes.md" "previous handoff must remain recoverable"
+  cmp -s "$home/data/$id/launch-brief.md" "$dir/second" || fail "replacement did not read the current expediente"
+  FM_HOME="$home" FM_TASK_ID="$id" "$owner" open "$first" > "$dir/replay" || fail "could not open the launch record"
+  cmp -s "$dir/first" "$dir/replay" || fail "first reference changed after the second launch"
+  FM_HOME="$home" FM_TASK_ID="$id" "$owner" open "$previous" > "$dir/legacy-read" || fail "could not open the launch record"
+  cmp -s "$dir/old" "$dir/legacy-read" || fail "pending legacy record changed or expired"
+  grep -q -x 'Distinct pre-upgrade brief' "$home/data/$id"/launch-brief.*.md ||
+    fail "pre-upgrade brief without a verified match was lost"
+  pass "Claude relaunch preserves pending legacy bytes and replays each immutable delivery"
+}
+
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox() {
   local dir out rc brief cmd inbox shell_name status
   dir=$(new_case notelist rl2b)
   add_ship_task "$dir" rl2b claude
   out=$(run_control "$dir" rl2b relaunch --note "resume"); rc=$?
   expect_code 0 "$rc" "relaunch should succeed"$'\n'"$out"
-  brief="$dir/home/data/rl2b/brief.md"
+  brief="$dir/home/data/rl2b/launch-brief.md"
   # shellcheck disable=SC2016
   cmd=$(sed -n 's/^`\(find [^`]*\)`.*/\1/p' "$brief" | head -1)
   [ -n "$cmd" ] || fail "the progress note does not give a find-based inbox listing command"
@@ -1020,6 +1114,120 @@ test_host_relaunch_preserves_scratch() {
   pass 'host relaunch preserves scratch, session history and changes model and effort'
 }
 
+test_resume_restores_the_parked_profile() {
+  local dir home state out launch harness model native effort_flag rev task_rev rc tasks_cli now
+  local id=resume-profile uuid=11111111-2222-4333-8444-555555555555
+  for harness in codex claude; do
+    dir=$(new_case "$harness-profile" "$id")
+    add_ship_task "$dir" "$id" "$harness"
+    home="$dir/home"; state="$home/state"
+    mkdir -p "$home/config"
+    case "$harness" in
+      codex)
+        tasks_cli=$(command -v tasks-axi) || fail 'tasks-axi is required for this case'
+        printf '%s\n' 'backend = "beads"' '[beads]' 'path = ".beads"' 'prefix = "fixture"' > "$home/.tasks.toml"
+        cat > "$dir/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = show ] && [ "\${2:-}" = "$id" ]; then
+  [ "\${3:-}" != --file ] || exit 1
+  printf '%s\n' 'task:' '  id: $id' '  title: Legacy parked work' '  kind: ship' \
+    '  state: in_flight' '  held: no' '  blocked: no'
+else
+  exec "$tasks_cli" "\$@"
+fi
+SH
+        chmod +x "$dir/fakebin/tasks-axi"
+        model=gpt-6.2-astra; native="codex resume $uuid"; effort_flag='model_reasoning_effort="high"'
+        printf '%s\n' '{"gpt-6.2-astra":1000000}' >"$home/config/codex-context-windows.json"
+        printf '{"type":"session_meta","payload":{"id":"%s"}}\n' "$uuid" > "$dir/chat.jsonl" ;;
+      claude)
+        printf '# Backlog\n\n## In flight\n\n- [ ] %s - Legacy parked work (kind: ship) (since 2000-01-01)\n\n## Queued\n\n## Done\n' \
+          "$id" > "$home/data/backlog.md"
+        model=sonnet; native="--resume $uuid"; effort_flag='--effort high'
+        printf '{"sessionId":"%s"}\n' "$uuid" > "$dir/chat.jsonl" ;;
+    esac
+    printf 'Dispatch category: critical\nDispatch effort: low\n' >> "$home/data/$id/brief.md"
+    printf '{"rules":[{"category":"critical","use":[{"harness":"codex","model":"different"},{"harness":"claude"}]}]}\n' \
+      > "$home/config/crew-dispatch.json"
+    printf 'model=%s\neffort=high\nspawn_gen=original\nsessions_file=%s\n' \
+      "$model" "$home/data/$id/sessions.jsonl" >> "$state/$id.meta"
+    printf '{"launch":"original","harness":"%s","session":"%s","status":"active"}\n' \
+      "$harness" "$dir/chat.jsonl" > "$home/data/$id/sessions.jsonl"
+    printf 'paused: waiting until 2099-01-01T00:00Z\n' > "$state/$id.status"
+    printf 'dirty work\n' > "$dir/wt/changes"
+    printf zsh > "$dir/fake/command"
+    printf '%s\n' "$harness" > "$dir/fake/becomes"
+    out=$(run_control "$dir" "$id" park) || fail "could not park the original worker: $out"
+    mkdir -p "$state/$id.inbox"
+    printf 'pending response\n' > "$state/$id.inbox/001.msg"
+    if [ "$harness" = codex ]; then
+      cp "$state/$id.parked" "$dir/parked-complete"
+      sed 's/^park_phase=parked$/park_phase=stopping/' "$dir/parked-complete" > "$state/$id.parked"
+      rc=0
+      out=$(run_control "$dir" "$id" resume) || rc=$?
+      expect_code 1 "$rc" 'an incomplete park cannot dodge plan review'
+      assert_contains "$out" 'plan_alignment' 'the incomplete park reaches the same review gate'
+      grep -Fxq 'park_phase=stopping' "$state/$id.parked" || fail 'the refused recovery must preserve the original phase'
+      mv "$dir/parked-complete" "$state/$id.parked"
+    fi
+    if [ "$harness" = claude ]; then
+      # A previous replacement may have published its generation before failing.
+      printf 'spawn_gen=replacement\nmodel=opus\neffort=low\n' >> "$state/$id.meta"
+    fi
+
+    rc=0
+    out=$(run_control "$dir" "$id" resume) || rc=$?
+    expect_code 1 "$rc" 'the saved chat must remain parked without current plan review'
+    assert_contains "$out" 'plan_alignment' 'resume must explain why the task cannot continue'
+    [ -f "$state/$id.parked" ] || fail 'refused resume lost the parked record'
+    rev=$(FM_HOME="$home" PATH="$dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.status | jq -er '.rev') ||
+      fail 'could not read the plan revision token'
+    rev=$(jq -nc --arg rev "$rev" '{expected_rev:$rev, source:"Resume fixture", revision:"current-v1"}' |
+      FM_HOME="$home" PATH="$dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.set | jq -er 'select(.state == "applied") | .rev') ||
+      fail 'could not register the plan'
+    task_rev=$(FM_HOME="$home" PATH="$dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.status --task "$id" | jq -er '.task_revision') ||
+      fail 'could not read the scope revision token'
+    jq -nc --arg rev "$rev" --arg task_rev "$task_rev" --arg id "$id" '{expected_rev:$rev, task:$id, task_revision:$task_rev, aligned:true, reason:"Still delivers the active goal"}' |
+      FM_HOME="$home" PATH="$dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.review |
+      jq -e '.state == "applied"' >/dev/null || fail 'could not review the parked work against the plan'
+    if [ "$harness" = codex ]; then
+      printf 'park_cause=codex-weekly-quota\n' >> "$state/$id.parked"
+      now=$(date +%s)
+      printf '%s low 6 %s %s low\n' "$now" "$now" "$now" > "$state/.codex-weekly-quota"
+      rc=0; out=$(run_control "$dir" "$id" resume) || rc=$?
+      expect_code 75 "$rc" "Codex resume must wait at the floor: $out"
+      rc=0; out=$(run_control "$dir" "$id" relaunch --note 'Resume') || rc=$?
+      expect_code 1 "$rc" "relaunch must preserve the parked worker: $out"
+      printf '%s available 100 %s %s available\n' "$now" "$now" "$now" > "$state/.codex-weekly-quota"
+      printf '0\n' > "$home/config/lane-capacity"
+      rc=0; out=$(run_control "$dir" "$id" resume) || rc=$?
+      expect_code 75 "$rc" "the recovered account still needs a free lane: $out"
+      [ -f "$state/$id.parked" ] && [ "$(cat "$dir/fake/command")" = zsh ] ||
+        fail 'the unadmitted resume lost the checkpoint or opened a worker'
+      rm -f -- "$home/config/lane-capacity"
+    fi
+    out=$(run_control "$dir" "$id" resume) || fail "saved $harness launch could not resume: $out"
+    assert_contains "$out" "resumed $id chat=$uuid" 'resume must confirm the saved native chat'
+    launch=$(recorded_launch "$dir")
+    assert_contains "$launch" "$native" 'launch must address the original chat'
+    assert_contains "${launch//\'/}" "--model $model" 'launch must pass the saved model to the harness'
+    assert_contains "${launch//\'/}" "$effort_flag" 'launch must pass the saved effort to the harness'
+    case "$harness" in
+      codex) assert_contains "$launch" 'model_context_window=1000000' 'resumed Codex lost the managed window' ;;
+      claude) assert_contains "$launch" 'DISABLE_AUTO_COMPACT=1' 'resumed Claude lost the compaction setting' ;;
+    esac
+    [ "$(meta_field "$dir" "$id" harness)" = "$harness" ] || fail 'resume lost the saved harness'
+    [ "$(meta_field "$dir" "$id" model)" = "$model" ] || fail 'resume lost the saved model'
+    [ "$(meta_field "$dir" "$id" effort)" = high ] || fail 'resume lost the saved effort'
+    [ "$(meta_field "$dir" "$id" worktree)" = "$dir/wt" ] || fail 'resume moved the worktree'
+    [ "$(cat "$dir/wt/changes")" = 'dirty work' ] || fail 'resume changed pending edits'
+    [ "$(cat "$state/$id.inbox/001.msg")" = 'pending response' ] || fail 'resume changed pending steering'
+    grep -Fxq 'paused: waiting until 2099-01-01T00:00Z' "$state/$id.status" || fail 'resume cleared the declared wait'
+    [ ! -e "$state/$id.parked" ] || fail 'successful resume kept the worker parked'
+  done
+  pass 'native resume keeps the parked chat, all profile axes, the worktree and pending steering'
+}
+
 # A host checkpoint proves its scratch without journal lines, so the empty
 # checkpoint list must survive stock Bash 3.2's set -u through park and resume.
 test_host_park_and_resume_preserves_scratch() {
@@ -1033,6 +1241,8 @@ test_host_park_and_resume_preserves_scratch() {
   printf '%s\n' "$dir/host-target" > "$dir/home/data/host2/host-paths"
   printf '\n%s\n' "$dir/host-target" >> "$dir/home/data/host2/brief.md"
   sed -i.bak "s|^worktree=.*|worktree=$wt|; s|^project=.*|project=$wt|; s/^kind=.*/kind=host/" "$dir/home/state/host2.meta"
+  # Every spawn records its generation; an incomplete park is resumed only for it.
+  printf 'spawn_gen=host-fixture\n' >> "$dir/home/state/host2.meta"
   printf '%s' "$wt" > "$dir/fake/cwd"
   printf 'done [at=1]: host work ready\n' > "$dir/home/state/host2.status"
   # Model a stop interrupted after the endpoint disappeared, preserving the
@@ -1043,11 +1253,153 @@ test_host_park_and_resume_preserves_scratch() {
   printf zsh > "$dir/fake/command"
   out=$(run_control "$dir" host2 resume) || fail "host resume failed: $out"
   assert_contains "$out" 'resumed host2' "host resume did not complete: $out"
+  grep -qx 'ledger_origin_gen=host-fixture' "$dir/home/state/host2.meta" ||
+    fail 'host resume lost the generation of the existing completion'
+  [ "$(cat "$dir/fake/startup-reads")" = active ] || fail 'expected one startup read of the resumed harness'
   [ ! -e "$dir/home/state/host2.parked" ] || fail "host resume kept the parking record: $out"
   [ "$(cat "$wt/keep")" = keep ] || fail 'host resume did not preserve scratch'
   grep -qx 'phase=complete' "$dir/home/state/host2.control-relaunch" \
     || fail "host resume journal did not complete: $out"
   pass 'host resume finishes interrupted parking and preserves scratch'
+}
+
+test_host_scope_survives_park_and_resume() {
+  local id=host-scope dir home meta brief work target source receipt renewed generation out
+  local scope='The host task may update its additional installation path.'
+  dir=$(new_case "$id" "$id")
+  add_ship_task "$dir" "$id" claude
+  home="$dir/home"
+  meta="$home/state/$id.meta"
+  brief="$home/data/$id/brief.md"
+  work="$home/data/$id/work"
+  target="$dir/install"
+  mkdir -p "$work" "$target" "$home/config"
+  printf 'claude\n' > "$home/config/crew-harness"
+  printf '%s\n' "$target" > "$home/data/$id/host-paths"
+  printf '\n%s\n\n# Authorized outside paths\n%s\n' "$scope" "$target" >> "$brief"
+  cp "$brief" "$dir/original-brief"
+  sed -i.bak "s|^worktree=.*|worktree=$work|; s|^project=.*|project=$work|; s/^kind=.*/kind=host/" "$meta"
+  printf 'spawn_gen=before-upgrade\n' >> "$meta"
+  printf '%s' "$work" > "$dir/fake/cwd"
+  printf 'paused [at=100]: waiting until 2099-01-01T00:00Z\n' > "$home/state/$id.status"
+
+  source=$(printf '%s' "$scope" | FM_HOME="$home" bash "$BRIEF" --record-source "$id" captain 'chat/install')
+  receipt=$(printf '%s' "$scope" | FM_HOME="$home" bash "$BRIEF" --authorize "$id" scope-change "$source") ||
+    fail 'could not authorize the host scope before parking'
+
+  out=$(run_control "$dir" "$id" park) || fail "could not park the host worker: $out"
+  out=$(run_control_fixture "$dir" "$ROOT/bin/fm-send.sh" "$id" --scope-change --authority "$receipt" "$scope") ||
+    fail "authorized send could not resume the host worker: $out"
+  [ ! -e "$home/state/$id.parked" ] || fail 'send left the host worker parked'
+  generation=$(meta_field "$dir" "$id" spawn_gen)
+  [ -n "$generation" ] && [ "$generation" != before-upgrade ] || fail 'send did not replace the launch'
+  out=$(FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer "$id" 001.msg scope-change 2>&1) ||
+    fail "the worker could not verify scope after send resumed it: $out"
+
+  mv "$home/state/$id.inbox/001.msg" "$home/state/$id.inbox/handled/"
+  printf 'paused [at=101]: waiting again until 2099-01-01T00:00Z\n' >> "$home/state/$id.status"
+  out=$(run_control "$dir" "$id" park) || fail "could not park the host worker again: $out"
+  out=$(run_control "$dir" "$id" resume) || fail "could not resume the host worker: $out"
+  [ "$(meta_field "$dir" "$id" spawn_gen)" != "$generation" ] || fail 'manual resume did not replace the launch'
+  renewed=$(printf '%s' "$scope" | FM_HOME="$home" bash "$BRIEF" --authorize "$id" scope-change "$source") ||
+    fail 'could not authorize the scope again after resume'
+  [ "$renewed" = "$receipt" ] || fail 'the scope decision changed despite the same brief and task phase'
+  out=$(run_control_fixture "$dir" "$ROOT/bin/fm-send.sh" "$id" --authority "$receipt" "$scope") ||
+    fail "the receipt recorded before parking was refused after manual resume: $out"
+  out=$(FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer "$id" 002.msg scope-change 2>&1) ||
+    fail "the worker could not verify scope after manual resume: $out"
+  cmp -s "$brief" "$dir/original-brief" || fail 'resume modified the durable scope brief'
+  assert_grep 'waiting again until 2099' "$home/data/$id/launch-brief.md" 'resume lost the saved progress'
+
+  printf '\n# Changed instructions\n' >> "$brief"
+  if out=$(FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer "$id" 002.msg scope-change 2>&1); then
+    fail 'the worker accepted a receipt for an older brief'
+  fi
+  assert_contains "$out" 'authority receipt does not cover' 'wrong brief rejection'
+  cp "$dir/original-brief" "$brief"
+  sed -i.bak 's/^kind=host$/kind=ship/' "$meta"
+  if out=$(FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer "$id" 002.msg scope-change 2>&1); then
+    fail 'the worker accepted a receipt from another task phase'
+  fi
+  assert_contains "$out" 'authorized scope or phase' 'wrong phase rejection'
+  sed -i.bak 's/^kind=ship$/kind=host/' "$meta"
+  out=$(run_control "$dir" "$id" relaunch --note 'Start a deliberate replacement.') ||
+    fail "could not start a deliberate replacement: $out"
+  cp "$dir/original-brief" "$brief"
+  if out=$(FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer "$id" 002.msg scope-change 2>&1); then
+    fail 'the old scope receipt survived a deliberate replacement with the same brief'
+  fi
+  assert_contains "$out" 'authority receipt does not cover' 'wrong launch rejection'
+  pass 'host scope survives manual and send-triggered resumes and still binds the brief, phase and task continuity'
+}
+
+test_interrupted_park_finishes_the_original_checkpoint() {
+  local dir id=interrupted-park state saved note out rc=0
+  dir=$(new_case "$id" "$id")
+  add_ship_task "$dir" "$id" claude
+  state="$dir/home/state"
+  saved="$state/$id.parked"
+  note="$dir/home/data/$id/park-note.md"
+  printf 'spawn_gen=original\nprocess_scope=%s/%s:original\n' "$state" "$id" >> "$state/$id.meta"
+  printf 'zsh' > "$dir/fake/command"
+  printf 'paused [at=1]: waiting until 2099-01-01T00:00Z\n' > "$state/$id.status"
+  mkdir -p "$state/$id.inbox"
+  printf 'pending response\n' > "$state/$id.inbox/001.msg"
+  printf 'original recoverable progress\n' > "$note"
+  printf 'preserve edits\n' > "$dir/wt/changes"
+  {
+    sed 's/^spawn_gen=original$/spawn_gen=another/' "$state/$id.meta"
+    printf 'park_phase=stopping\npark_wait=original wait\npark_tmux_socket=fakepane\n'
+  } > "$saved"
+  out=$(run_control "$dir" "$id" park --when-idle) || rc=$?
+  expect_code 1 "$rc" 'the controller must refuse a checkpoint for another launch'
+  assert_contains "$out" 'different or unverified worker' 'the mismatch must be reported before touching the endpoint'
+  [ -s "$dir/fake/windows" ] || fail 'the stale checkpoint closed the current worker pane'
+  sed -i.bak 's/^spawn_gen=another$/spawn_gen=original/' "$saved"
+  printf 'working [at=2]: reconciled the original wait\n' >> "$state/$id.status"
+  out=$(run_control "$dir" "$id" park --when-idle) || fail "could not finish the interrupted park: $out"
+  [ ! -s "$dir/fake/windows" ] || fail 'recovery left the old endpoint open'
+  grep -qx 'park_phase=parked' "$saved" || fail 'recovery did not confirm the park'
+  grep -qx 'park_wait=original wait' "$saved" &&
+    [ "$(cat "$note")" = 'original recoverable progress' ] &&
+    [ "$(cat "$dir/wt/changes")" = 'preserve edits' ] &&
+    [ "$(cat "$state/$id.inbox/001.msg")" = 'pending response' ] ||
+    fail 'finishing the stop rewrote the checkpoint, working copy or pending order'
+  pass 'park finishes the original checkpoint for the same launch despite a changed wait and pending order'
+}
+
+test_parked_task_recovers_without_tasktmp() {
+  local dir home id=scratch-pause scratch out
+  dir=$(new_case scratch-pause "$id")
+  add_ship_task "$dir" "$id" claude
+  home="$dir/home"
+  scratch="$dir/fm-$id"
+  mkdir -m 700 "$scratch"
+  printf 'simulated native task scratch\n' > "$scratch/transient"
+  sed -i.bak '/^tasktmp=/d; /^spawn_gen=/d' "$home/state/$id.meta"
+  printf 'tasktmp=%s\nspawn_gen=scratch-fixture\n' "$scratch" >> "$home/state/$id.meta"
+  mkdir -p "$home/config"
+  printf 'claude\n' > "$home/config/crew-harness"
+  printf 'Read durable input from input.txt and continue the checkout.\n' > "$home/data/$id/reproduction.md"
+  printf 'unique test input\n' > "$home/data/$id/input.txt"
+  printf 'paused [at=100]: waiting until 2099-01-01T00:00Z\n' > "$home/state/$id.status"
+
+  out=$(run_control "$dir" "$id" park) || fail "scratch park failed: $out"
+  assert_contains "$out" "parked $id" 'native park confirmed the dated pause'
+  assert_present "$home/data/$id/scratch-recovery.json" "parking did not record recovery: $out"
+  mv "$scratch" "$dir/disconnected"
+  out=$(FM_HOME="$home" bash "$ROOT/bin/fm-cleanup.sh" --verify-recovery "$id") \
+    || fail "parked recovery depends on scratch: $out"
+  assert_contains "$out" '"phase": "parked"' 'durable checkpoint identifies the parked route'
+  [ ! -e "$scratch" ] || fail 'verification recreated missing scratch'
+  mkdir -p "$dir/resume-tmp"
+  out=$(TMPDIR="$dir/resume-tmp" run_control "$dir" "$id" resume) || fail "native resume without scratch failed: $out"
+  assert_contains "$out" "resumed $id" 'native resume reused the recorded task'
+  assert_grep 'waiting until 2099' "$home/data/$id/launch-brief.md" 'resume lost saved progress'
+  [ "$(cat "$home/data/$id/input.txt")" = 'unique test input' ] || fail 'durable input was lost'
+  [ ! -e "$scratch" ] && [ -d "$dir/resume-tmp/fm-$id/gotmp" ] \
+    || fail 'resume did not start with fresh scratch'
+  pass 'a dated pause resumes using durable context and input after tasktmp is disconnected'
 }
 
 test_expired_parked_pause_retries_after_enqueue() {
@@ -1072,11 +1424,15 @@ test_expired_parked_pause_retries_after_enqueue() {
       PATH="$dir/fakebin:$PATH" HOME="$dir/user-home" CLAUDE_CONFIG_DIR='' FM_FAKE_DIR="$dir/fake" \
       FM_HOME="$home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
       FM_SPAWN_NO_GUARD=1 FM_CONTROL_POLL=0.01 FM_TASK_INBOX_GRACE_SECS=900 FM_DIAGNOSTICS=0 \
-      bash -c '. "$1"; paused_until_resume "fmses:fm-$2" "$2" "$(status_declared_wait_line "$STATE/$2.status")"' \
+      bash -c '
+        . "$1"
+        paused_until_resume "fmses:fm-$2" "$2" "$(status_declared_wait_line "$STATE/$2.status")" || exit $?
+        [ -z "${!:-}" ] || wait "$!"
+      ' \
       _ "$ROOT/bin/fm-watch.sh" "$id" 2>&1
   }
   out=$(check_expired_parked_pause) || fail "initial deadline check failed: $out"
-  assert_contains "$out" 'has no instructions' 'fixture must refuse after the inbox enqueue'
+  assert_contains "$(cat "$state/.watch-triage.log")" 'has no instructions' 'fixture must refuse after the inbox enqueue'
   [ -f "$state/$id.parked" ] && [ -f "$state/$id.inbox/001.msg" ] \
     || fail "failed resume must retain the parking record and the notice: $out"
   assert_contains "$(cat "$state/.watch-triage.log")" 'watcher owns resume retries after 900s' 'failed resume names the retry owner and cadence'
@@ -1667,7 +2023,7 @@ test_promoted_scout_relaunch_receives_the_current_delivery_contract() {
     python3 "$ROOT/bin/fm_task_sessions.py" start "$home/state" "$id"
     cp "$home/data/$id/sessions.jsonl" "$dir/scout-sessions.jsonl"
     out=$(FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
-      "$PROMOTE" "$id" --mode "$mode" --yolo off 2>&1) \
+      "$PROMOTE" "$id" --mode "$mode" --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1) \
       || fail "$mode: scout promotion should succeed: $out"
     cmp "$dir/scout-sessions.jsonl" "$home/data/$id/sessions.jsonl" || fail "$mode: promotion rewrote the current session"
     assert_grep 'This is a SCOUT task' "$brief" \
@@ -1803,7 +2159,7 @@ test_launch_failure_keeps_the_prior_record_and_reports_it() {
     || fail "the journal should record the failed phase, got '$(journal_field "$dir" rl13 phase)'"
   [ "$(journal_field "$dir" rl13 rollback)" = "prior-record-kept" ] \
     || fail "the journal should record what the rollback did"
-  assert_grep "carry this forward" "$dir/home/data/rl13/brief.md" \
+  assert_grep "carry this forward" "$dir/home/data/rl13/progress-notes.md" \
     "the progress note must survive so a later recovery still has it"
   pass "fm-control relaunch: a launch failure after the stop keeps the prior record and reports the real state"
 }
@@ -1896,7 +2252,7 @@ test_stop_transport_failure_reconciles_a_dead_agent() {
   [ "$(journal_field "$dir" rl25 rollback)" = prior-record-kept-agent-dead ] \
     || fail "rollback should reconcile the observed dead agent"
   assert_contains "$out" "no agent is running" "the failure should report the reconciled dead state"
-  assert_grep "preserve this after stop" "$dir/home/data/rl25/brief.md" \
+  assert_grep "preserve this after stop" "$dir/home/data/rl25/progress-notes.md" \
     "the progress note should survive once the old agent has stopped"
   pass "fm-control relaunch: partial stop reconciles actual agent state"
 }
@@ -2475,6 +2831,7 @@ make_herdr_stub() {  # <case-dir>
 #!/usr/bin/env bash
 set -u
 D=$FM_FAKE_DIR
+fixture_home="$D/../home"
 printf '%s\n' "$*" >> "$D/herdr-log"
 if [ "${1:-}" = status ] && [ "${2:-}" = --json ]; then
   if [ -f "$D/herdr-stopped" ]; then
@@ -2642,6 +2999,23 @@ herdr_case_or_skip() {  # <name> <id> [session] [surviving-pane]
   return 0
 }
 
+test_pause_confirms_already_absent_herdr_pane() {
+  local dir saved out rc=0
+  herdr_case_or_skip absent-park rl-absent-park fmlab '%9' || {
+    echo "skip - Herdr confirmation requires jq"
+    return 0
+  }
+  dir=$HERDR_CASE_DIR
+  saved="$dir/home/state/rl-absent-park.parked"
+  printf '1\nGeneral pause\n' > "$dir/home/state/.pause-general"
+  out=$(FM_GENERAL_PAUSE_EPOCH=1 run_control "$dir" rl-absent-park park) || rc=$?
+  expect_code 0 "$rc" "the general pause must accept structured proof that the pane is already gone: $out"
+  grep -Fxq 'park_phase=parked' "$saved" || fail "missing pane was not confirmed parked"
+  grep -Fxq 'park_pause_epoch=1' "$saved" || fail "pause epoch was not acknowledged"
+  [ -s "$dir/home/data/rl-absent-park/park-note.md" ] || fail "missing checkpoint"
+  pass "general pause completes for an already absent Herdr pane"
+}
+
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server() {
   local dir out rc=0 log stray
   herdr_case_or_skip gone-herdr rl68 || {
@@ -2792,7 +3166,7 @@ test_herdr_reclaim_keeps_the_task_whole() {
   assert_present "$dir/home/state/rl75.check-trust" "a reclaim broke the armed check's registration"
   assert_contains "$(cat "$dir/home/state/rl75.status")" "parked on an approval nobody can answer" \
     "a reclaim truncated the status log"
-  assert_contains "$(cat "$dir/home/data/rl75/brief.md")" "the pane was destroyed" \
+  assert_contains "$(cat "$dir/home/data/rl75/launch-brief.md")" "the pane was destroyed" \
     "the replacement must inherit the progress note"
   [ "$(journal_field "$dir" rl75 exit_result)" = endpoint-gone ] \
     || fail "the transaction should record that the endpoint was already gone"
@@ -2860,6 +3234,59 @@ test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it() {
   [ "$(backlog_state "$dir" rl40)" = in_flight ] \
     || fail "a relaunch changed an already In-flight item to $(backlog_state "$dir" rl40)"
   pass "relaunch re-reads the backlog item instead of blindly re-running the transition"
+}
+
+test_relaunch_preserves_an_external_hold_on_an_in_flight_task() {
+  local dir out rc=0 id=rl-in-flight-hold meta backlog branch gen
+  fm_tasks_axi_compatible || { pass "skipped: compatible tasks-axi is unavailable"; return 0; }
+  dir=$(new_case in-flight-hold "$id")
+  add_ship_task "$dir" "$id" claude
+  seed_backlog "$dir" "$id" in_flight
+  backlog="$dir/home/data/backlog.md"
+  meta="$dir/home/state/$id.meta"
+  branch="task-$id"
+  tasks-axi hold "$id" --kind external --reason "integration waits for the worker's checks" \
+    --file "$backlog" >/dev/null || fail "could not hold the In-flight row"
+  cp "$backlog" "$dir/backlog.prior"
+  break_tasks_axi_start "$dir"
+  printf 'spawn_gen=fixture-prior\nbranch=%s\nmodel=sonnet\neffort=high\n' "$branch" >> "$meta"
+  printf 'Ship branch: %s\n' "$branch" >> "$dir/home/data/$id/brief.md"
+  printf 'uncommitted work\n' > "$dir/wt/unfinished.txt"
+  printf 'zsh' > "$dir/fake/command"
+
+  out=$(run_control "$dir" "$id" relaunch --note "finish the checks in this copy") || rc=$?
+  expect_code 0 "$rc" "an externally held In-flight task should be recoverable"$'\n'"$out"
+  gen=$(meta_field "$dir" "$id" spawn_gen)
+  [ -n "$gen" ] && [ "$gen" != fixture-prior ] || fail "the replacement needs its own generation"
+  [ "$(meta_field "$dir" "$id" endpoint_task_id)" = "$id" ] &&
+    [ "$(meta_field "$dir" "$id" window)" = "fmses:fm-$id" ] &&
+    [ "$(meta_field "$dir" "$id" worktree)" = "$dir/wt" ] &&
+    [ "$(meta_field "$dir" "$id" branch)" = "$branch" ] &&
+    [ "$(meta_field "$dir" "$id" harness)" = claude ] &&
+    [ "$(meta_field "$dir" "$id" model)" = sonnet ] &&
+    [ "$(meta_field "$dir" "$id" effort)" = high ] || fail "the replacement changed task identity or profile"
+  cp "$meta" "$dir/meta.replacement"
+
+  rc=0
+  out=$(run_control "$dir" "$id" relaunch --if-dead --note "do not duplicate the worker") || rc=$?
+  expect_code 1 "$rc" "automatic recovery must refuse the live replacement"
+  assert_contains "$out" "no longer confirmed dead" "the live endpoint must cause the refusal"
+  cmp "$meta" "$dir/meta.replacement" || fail "live refusal changed the replacement record"
+
+  printf 'zsh' > "$dir/fake/command"
+  printf '%s' "$dir/proj" > "$dir/fake/cwd"
+  rc=0
+  out=$(run_control "$dir" "$id" relaunch --note "retry from the preserved copy") || rc=$?
+  expect_code 1 "$rc" "a replacement cannot be started from outside the recorded copy"
+  [ "$(journal_field "$dir" "$id" rollback)" = prior-record-kept ] ||
+    fail "the unsafe launch should be refused after preflight: $out"
+  cmp "$meta" "$dir/meta.replacement" || fail "the failed launch changed the prior record"
+  cmp "$backlog" "$dir/backlog.prior" || fail "recovery changed the backlog row or removed its hold"
+  [ "$(git -C "$dir/wt" symbolic-ref --short HEAD)" = "$branch" ] &&
+    [ "$(cat "$dir/wt/unfinished.txt")" = "uncommitted work" ] || fail "recovery changed the local work"
+  [ "$(grep -c 'Firstmate operational input waiting: read' "$dir/fake/literal")" = 1 ] ||
+    fail "exactly one replacement should be delivered"
+  pass "fm-control relaunch: an external integration hold survives recovery, live refusal and launch failure"
 }
 
 test_relaunch_moves_a_drifted_item_back_in_flight() {
@@ -3010,6 +3437,241 @@ test_relaunch_keeps_profile_without_revalidating_category() {
   pass "relaunch and context handoff retain resolved profiles without revalidating dispatch categories"
 }
 
+review_relay_fixture() {
+  local home=$1 id=$2 revision=$3 status rev
+  rev=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.status | jq -er '.rev') || fail 'read plan revision'
+  jq -nc --arg rev "$rev" --arg revision "$revision" '{expected_rev:$rev, source:"Relay fixture", revision:$revision}' |
+    FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.set | jq -e '.state == "applied"' >/dev/null ||
+    fail 'register current plan'
+  status=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.status --task "$id") || fail 'read relay task revision'
+  jq -c --arg id "$id" \
+    '{expected_rev:.rev, task:$id, task_revision, aligned:true, reason:"Work matches the active plan"}' <<< "$status" |
+    FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.review | jq -e '.state == "applied"' >/dev/null ||
+    fail 'record current alignment'
+}
+
+check_relay_alignment_refusal() {
+  local timing=$1 dir home state id="relay-plan-$1" gen=old-relay out key wake
+  dir=$(new_case "$id" "$id")
+  add_ship_task "$dir" "$id" claude
+  home="$dir/home"; state="$home/state"
+  printf '# Backlog\n\n## In flight\n\n- [ ] %s - Legacy relay work (kind: ship) (since 2000-01-01)\n\n## Queued\n\n## Done\n' \
+    "$id" > "$home/data/backlog.md"
+  printf 'spawn_gen=original\nbusy_gen=%s\nprocess_scope=%s/%s:original\nsessions_file=%s/%s/sessions.jsonl\n' \
+    "$gen" "$state" "$id" "$home/data" "$id" >> "$state/$id.meta"
+  printf '{"launch":"original","harness":"claude","session":"%s/chat.jsonl","status":"active"}\n' \
+    "$dir" > "$home/data/$id/sessions.jsonl"
+  if [ "$timing" = early ]; then
+    printf 'paused: waiting for an independent input until 2099-01-01T00:00Z\n' > "$state/$id.status"
+  else
+    printf 'working: keep the relay edits\n' > "$state/$id.status"
+  fi
+  printf 'uncommitted relay work\n' > "$dir/wt/changes"
+  printf 'handoff for the next worker\n' > "$home/data/$id/relay-note-$gen.md"
+  printf requested > "$home/data/$id/relay-request-$gen"
+  printf '["%s","checker",0]\n' "$gen" > "$state/$id.relay-ready"
+  if [ "$timing" = late ]; then
+    review_relay_fixture "$home" "$id" current-v1
+    jq '.current_plan.revision = "replacement-plan"' "$home/data/work-structure.json" > "$dir/fake/plan-on-exit" ||
+      fail 'stage the plan change at the stop boundary'
+  else
+    printf zsh > "$dir/fake/command"
+  fi
+  relay_control_fixture "$dir" "$id" "$gen"
+
+  assert_contains "$(cat "$home/data/$id/relay-control-$gen.log")" plan_alignment 'reach the native plan refusal'
+  assert_contains "$(cat "$state/$id.relay-result")" 'parked for plan alignment' 'report the parked result'
+  [ -f "$state/$id.parked" ] && [ ! -s "$dir/fake/windows" ] || fail 'the refused relay kept its pane'
+  grep -Fxq 'park_phase=parked' "$state/$id.parked" || fail 'parking did not finish'
+  grep -Fq "work dispatch-check --task $id --relaunch" "$state/$id.parked" || fail 'no checkable resume condition'
+  grep -Fq 'handoff for the next worker' "$home/data/$id/park-note.md" || fail 'resume checkpoint lost handoff'
+  [ "$(cat "$dir/wt/changes")" = 'uncommitted relay work' ] || fail 'parking changed the worktree'
+  [ "$(cat "$home/data/$id/relay-note-$gen.md")" = 'handoff for the next worker' ] || fail 'parking changed the handoff'
+  key="primary-wait-relay-$gen"
+  out=$(FM_HOME="$home" bash "$ROOT/bin/fm-primary-action.sh" pending) || fail 'primary actions unavailable'
+  assert_contains "$out" $'eligible\ttask='"$id"$'\tkey='"$key"$'\towner=primary' 'alignment decision is immediately eligible for the primary'
+  wake=$(cat "$state/.wake-queue") || fail 'primary was not notified in the same control call'
+  assert_contains "$wake" "primary-action:$id:$key" 'native check for the alignment decision'
+  [ -f "$state/primary-actions/$id/.check-published-$key" ] || fail 'native check has no receipt'
+  cp "$state/$id.parked" "$dir/parked-before-resume"
+  if out=$(run_control "$dir" "$id" resume); then fail "resume bypassed plan alignment: $out"; fi
+  assert_contains "$out" plan_alignment 'resume observes the same native refusal'
+  cmp -s "$state/$id.parked" "$dir/parked-before-resume" || fail 'refused resume changed the parking checkpoint'
+  printf '["%s","checker",0]\n' "$gen" > "$state/$id.relay-ready"
+  relay_control_fixture "$dir" "$id" "$gen"
+  [ "$(cat "$state/.wake-queue")" = "$wake" ] && [ ! -s "$dir/fake/windows" ] ||
+    fail 'retry duplicated the decision or recreated the pane'
+
+  review_relay_fixture "$home" "$id" reviewed-v2
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-check --task "$id" --relaunch |
+    jq -e '.allowed == true' >/dev/null || fail 'the recorded condition did not clear after native review'
+  pass "relay plan refusal ($timing) parks, preserves the handoff and publishes one immediately checkable primary decision"
+}
+
+relay_control_fixture() {
+  local dir=$1 id=$2 gen=$3
+  env -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH \
+    -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
+    PATH="$dir/fakebin:$PATH" FM_FAKE_DIR="$dir/fake" FM_CONFIG_OVERRIDE="$dir/home/config" \
+    HOME="$dir/user-home" CLAUDE_CONFIG_DIR='' FM_SPAWN_NO_GUARD=1 \
+    python3 "$ROOT/bin/fm-worker-relay.py" "$dir/home" "$dir/home/state" "$id" "$gen" checker --control 0
+}
+
+test_relay_parks_on_plan_alignment() {
+  check_relay_alignment_refusal early
+  check_relay_alignment_refusal late
+}
+
+# Real incident (10 Dec): a worker waiting on an independent review reached
+# its context threshold. Its In-flight row was blocked by that review, so the
+# relaunch was refused and the relay failed every half hour for two hours,
+# waking the primary each time while the worker's pane stood idle.
+test_relay_parks_a_blocked_row() {
+  local dir home state id=relay-blocked gen=old-relay backlog
+  fm_tasks_axi_compatible || { pass "skipped: compatible tasks-axi is unavailable"; return 0; }
+  dir=$(new_case "$id" "$id")
+  add_ship_task "$dir" "$id" claude
+  home="$dir/home"; state="$home/state"; backlog="$home/data/backlog.md"
+  seed_backlog "$dir" "$id" in_flight
+  tasks-axi add rl-review "independent review" --kind scout --file "$backlog" >/dev/null
+  tasks-axi block "$id" --by rl-review --file "$backlog" >/dev/null || fail 'could not block the In-flight row'
+  printf 'spawn_gen=original\nbusy_gen=%s\nprocess_scope=%s/%s:original\nsessions_file=%s/%s/sessions.jsonl\n' \
+    "$gen" "$state" "$id" "$home/data" "$id" >> "$state/$id.meta"
+  printf '{"launch":"original","harness":"claude","session":"%s/chat.jsonl","status":"active"}\n' \
+    "$dir" > "$home/data/$id/sessions.jsonl"
+  printf 'working: keep the relay edits\n' > "$state/$id.status"
+  printf 'uncommitted relay work\n' > "$dir/wt/changes"
+  printf 'handoff for the next worker\n' > "$home/data/$id/relay-note-$gen.md"
+  printf requested > "$home/data/$id/relay-request-$gen"
+  printf '["%s","checker",0]\n' "$gen" > "$state/$id.relay-ready"
+  printf zsh > "$dir/fake/command"
+  relay_control_fixture "$dir" "$id" "$gen"
+
+  assert_contains "$(cat "$home/data/$id/relay-control-$gen.log")" 'not dispatchable' 'reach the blocked-row refusal'
+  assert_contains "$(cat "$state/$id.relay-result")" 'parked until its backlog blockers clear' 'report the parked result'
+  [ -f "$state/$id.parked" ] && [ ! -s "$dir/fake/windows" ] || fail 'the blocked relay kept its pane'
+  grep -Fxq 'park_phase=parked' "$state/$id.parked" || fail 'parking did not finish'
+  grep -Fxq 'park_cause=backlog-blocked' "$state/$id.parked" || fail 'no resume condition on the backlog blockers'
+  [ "$(cat "$dir/wt/changes")" = 'uncommitted relay work' ] || fail 'parking changed the worktree'
+  [ "$(cat "$home/data/$id/relay-note-$gen.md")" = 'handoff for the next worker' ] || fail 'parking changed the handoff'
+  pass 'a relay whose task waits on open backlog blockers parks it until they clear instead of failing'
+}
+
+# The fixture starts its background commands and reads their PIDs in the same shell.
+# shellcheck disable=SC2031
+check_lifecycle_waits_for_work_controls() {
+  local flow=$1 id="work-busy-$1" dir home state gen=relay-fixture rc=0 holder attempt log
+  dir=$(new_case "$id" "$id")
+  add_ship_task "$dir" "$id" claude
+  home="$dir/home"; state="$home/state"
+  log="$dir/control.out"
+  [ "$flow" != relay ] || log="$home/data/$id/relay-control-$gen.log"
+  seed_backlog "$dir" "$id" in_flight || fail 'could not seed the lifecycle backlog row'
+  review_relay_fixture "$home" "$id" work-controls
+  mkdir -p "$dir/user-home"
+  rm -f -- "$dir/fakebin/sleep"
+  ln -s "$(command -v python3)" "$dir/fakebin/real-python3"
+  cat > "$dir/fakebin/python3" <<'SH'
+#!/usr/bin/env bash
+real=${0%/*}/real-python3
+case "$1:${2:-}" in
+  */fm_work.py:dispatch-check|*/fm_work.py:dispatch-plan)
+    rc=0
+    output=$("$real" "$@") || rc=$?
+    if [ "$rc" != 0 ] && jq -e '.state == "rejected" and .code == "busy"' <<< "$output" >/dev/null; then
+      : > "$FM_FAKE_DIR/lifecycle-busy"
+    fi
+    printf '%s\n' "$output"
+    exit "$rc"
+    ;;
+esac
+exec "$real" "$@"
+SH
+  chmod +x "$dir/fakebin/python3"
+  printf 'spawn_gen=original\nbusy_gen=%s\nsessions_file=%s/%s/sessions.jsonl\n' \
+    "$gen" "$home/data" "$id" >> "$state/$id.meta"
+  printf '{"launch":"original","harness":"claude","session":"fixture-session","status":"active"}\n' \
+    > "$home/data/$id/sessions.jsonl"
+  printf 'working: continue the preserved task\n' > "$state/$id.status"
+  cat > "$dir/fake/hold-work.py" <<'PY'
+import fcntl
+from pathlib import Path
+import sys
+import time
+
+directory = Path(sys.argv[1])
+with (directory.parent / 'home' / 'data' / '.work.lock').open('a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    (directory / 'held').touch()
+    for _ in range(900):
+        if (directory / 'release').exists():
+            break
+        time.sleep(.1)
+PY
+  if [ "$flow" = relay ]; then
+    printf requested > "$home/data/$id/relay-request-$gen"
+    printf 'Continue from the relay handoff.\n' > "$home/data/$id/relay-note-$gen.md"
+    printf '["%s","checker",0]\n' "$gen" > "$state/$id.relay-ready"
+    # Contend only after the old worker is already down. A successful control
+    # preflight cannot mask a failed preflight in the replacement spawn.
+    cat > "$dir/fake/on-exit" <<'SH'
+#!/usr/bin/env bash
+D=$FM_FAKE_DIR
+fixture_home="$D/../home"
+python3 "$D/hold-work.py" "$D" </dev/null >"$D/holder.out" 2>&1 &
+holder=$!
+until [ -e "$D/held" ]; do
+  kill -0 "$holder" 2>/dev/null || exit 1
+  /bin/sleep .05
+done
+SH
+    chmod +x "$dir/fake/on-exit"
+    relay_control_fixture "$dir" "$id" "$gen" > "$dir/control.out" 2>&1 &
+  else
+    printf zsh > "$dir/fake/command"
+    { cat "$state/$id.meta"; printf 'park_phase=parked\n'; } > "$state/$id.parked"
+    printf 'Continue from the park note.\n' > "$home/data/$id/park-note.md"
+    python3 "$dir/fake/hold-work.py" "$dir/fake" >"$dir/fake/holder.out" 2>&1 &
+    holder=$!
+    for ((attempt=0; attempt<300; attempt++)); do
+      [ -e "$dir/fake/held" ] && break
+      /bin/sleep .05
+    done
+    [ -e "$dir/fake/held" ] || fail "the resume writer did not acquire the lock: $(cat "$dir/fake/holder.out")"
+    run_control "$dir" "$id" resume > "$dir/control.out" 2>&1 &
+  fi
+  local control_pid=$!
+  for ((attempt=0; attempt<1200; attempt++)); do
+    [ -e "$dir/fake/held" ] && break
+    kill -0 "$control_pid" 2>/dev/null || break
+    /bin/sleep .05
+  done
+  [ -e "$dir/fake/held" ] ||
+    fail "the $flow writer did not acquire the lock: $(cat "$dir/control.out" "$log" "$dir/fake/holder.out" 2>/dev/null)"
+  # Wait until the lifecycle command itself has received a busy verdict.
+  # A separate probe could see the lock before a slower controller gets there.
+  for ((attempt=0; attempt<1200; attempt++)); do
+    [ -e "$dir/fake/lifecycle-busy" ] && break
+    /bin/sleep .05
+  done
+  [ -e "$dir/fake/lifecycle-busy" ] || fail "lifecycle did not reach the contended admission: $(cat "$log")"
+  [ "$(cat "$dir/fake/command")" = zsh ] || fail 'agent started while work controls were held'
+  : > "$dir/fake/release"
+  wait "$control_pid" || rc=$?
+  if [ -n "${holder:-}" ]; then wait "$holder"; fi
+  [ "$rc" = 0 ] && [ "$(cat "$dir/fake/command")" = claude ] ||
+    fail "$flow left no successor (exit $rc): $(cat "$log")"
+  [ "$(journal_field "$dir" "$id" phase)" = complete ] || fail "$flow did not complete its lifecycle transaction"
+  [ "$(cat "$dir/fake/launches")" = started ] || fail "$flow did not launch exactly once"
+  [ ! -e "$state/$id.parked" ] || fail "$flow left the task parked"
+  pass "$flow launches exactly one successor after real work-controls contention"
+}
+
+test_lifecycle_waits_for_work_controls() {
+  check_lifecycle_waits_for_work_controls relay
+  check_lifecycle_waits_for_work_controls resume
+}
+
 # FM_TEST_ONLY runs one case, such as the host lifecycle regressions under
 # real stock Bash 3.2. The rest of this file is not a 3.2 snapshot suite.
 if [ -n "${FM_TEST_ONLY:-}" ]; then
@@ -3018,9 +3680,14 @@ if [ -n "${FM_TEST_ONLY:-}" ]; then
 fi
 
 test_automatic_relaunch_refuses_a_live_agent
+test_parked_task_recovers_without_tasktmp
 test_automatic_relaunch_refuses_agent_recovered_after_gate
 test_relaunch_keeps_profile_without_revalidating_category
+test_relay_parks_on_plan_alignment
+test_relay_parks_a_blocked_row
+test_lifecycle_waits_for_work_controls
 
+test_resume_restores_the_parked_profile
 test_exit_and_relaunch_remove_the_dialog_file
 test_exit_removes_the_dialog_file_before_releasing_the_lock
 test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint
@@ -3033,6 +3700,7 @@ test_relaunch_preserves_durable_task_metadata
 test_relaunch_serializes_concurrent_durable_metadata_publication
 test_disabled_relaunch_clears_prior_trace_context
 test_relaunch_appends_the_progress_note_to_the_instructions
+test_relaunch_keeps_each_claude_delivery
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox
 test_relaunch_requires_a_note_for_a_ship_task
 test_harness_switch_moves_the_record_and_clears_prior_wiring
@@ -3045,6 +3713,8 @@ test_secondmate_account_pin_follows_relaunch_and_refuses_before_stop
 test_exclude_tools_refusals_happen_before_the_agent_stops
 test_host_relaunch_preserves_scratch
 test_host_park_and_resume_preserves_scratch
+test_host_scope_survives_park_and_resume
+test_interrupted_park_finishes_the_original_checkpoint
 test_expired_parked_pause_retries_after_enqueue
 test_explicit_model_wins_over_the_recorded_one
 test_control_relaunch_explicitly_resets_profile
@@ -3094,6 +3764,7 @@ test_tmux_refuses_a_window_missing_from_its_session
 test_tmux_refuses_a_session_that_cannot_be_found
 test_tmux_refuses_when_the_server_is_gone
 test_reclaim_refuses_an_unreadable_endpoint
+test_pause_confirms_already_absent_herdr_pane
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server
 test_herdr_rebind_stays_in_the_recorded_session
@@ -3102,5 +3773,6 @@ test_herdr_reclaim_keeps_the_task_whole
 test_herdr_reclaim_of_a_secondmate_names_its_own_owner
 test_herdr_rebind_failure_from_a_plain_shell_names_the_real_cause
 test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it
+test_relaunch_preserves_an_external_hold_on_an_in_flight_task
 test_relaunch_moves_a_drifted_item_back_in_flight
 test_away_branch_relaunch_accepts_existing_dispatchable_items

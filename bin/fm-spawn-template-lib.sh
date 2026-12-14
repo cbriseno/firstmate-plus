@@ -40,6 +40,8 @@ launch_template() {
   # busy hooks share that value, in state/<id>.claude-settings.json, and the
   # file also carries feedbackDrafts and attribution so those session keys
   # stay in force.
+  # DISABLE_AUTO_COMPACT disables automatic and idle compaction for this
+  # process even if managed settings take precedence over the launch JSON.
   # __CLAUDEPERMFLAG__ is the permission flag config/claude-permission-mode
   # selects (header above): --dangerously-skip-permissions by default, or
   # --permission-mode auto when configured.
@@ -59,15 +61,13 @@ launch_template() {
   # project without riding the brief. A persistent secondmate receives its own
   # supervisor contract instead, so the worker contract does not apply.
   claude)
-    printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ __CLAUDEADDDIRS__--settings __CLAUDESETTINGS__ '
+    printf '%s' 'DISABLE_AUTO_COMPACT=1 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ __CLAUDEADDDIRS__--settings __CLAUDESETTINGS__ '
     if [ "$kind" != secondmate ]; then
       printf '%s' '--append-system-prompt "$(cat __WORKERCONTRACT__)" '
     fi
     # Claude Code strips invisible characters, U+2063 included, from the
     # launch-prompt argument, so the brief rides the operational-input owner's
-    # record-backed doorbell: the full envelope is published into the receiving
-    # home's state/operational-inbox before launch and only a printable doorbell
-    # naming it is passed. A record that cannot be published stops the spawn.
+    # record-backed doorbell. Only the printable doorbell is passed.
     printf '%s' '__MODELFLAG____EFFORTFLAG____BRIEFDOORBELL__'
     ;;
   # Preserve Codex's normal hook layers for ship and scout workers. Project and
@@ -87,10 +87,10 @@ launch_template() {
   # secondmate launch deliberately keeps hooks on but shares this approval posture.
   codex)
     if [ "$kind" = secondmate ]; then
-      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ __CODEXCONTEXTFLAGS__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
     else
       # developer_instructions takes a TOML value; a JSON string with raw UTF-8 is a valid TOML basic string.
-      printf '%s' '__CODEXACTIVITY__codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ -c "developer_instructions=$(python3 -c '\''import json,sys; print(json.dumps(open(sys.argv[1], encoding="utf-8").read(), ensure_ascii=False))'\'' __WORKERCONTRACT__)" -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__; __CODEXLEDGER__; __WORKERRELAY__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      printf '%s' '__CODEXACTIVITY__codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ __CODEXCONTEXTFLAGS__-c "developer_instructions=$(python3 -c '\''import json,sys; print(json.dumps(open(sys.argv[1], encoding="utf-8").read(), ensure_ascii=False))'\'' __WORKERCONTRACT__)" -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__; __CODEXLEDGER__; __WORKERRELAY__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
     fi
     ;;
   *) return 1 ;;

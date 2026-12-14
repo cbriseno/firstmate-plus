@@ -2,25 +2,36 @@
 # Path-confined remote file transfer for fm-on.sh.
 #
 # Usage:
-#   fm-remote-file.sh get <relative-path> [max-bytes]
+#   fm-remote-file.sh get <relative-path> [max-bytes] [--distinguish-absent]
 #   fm-remote-file.sh put state/handoff/<id>.outbox.md <max-bytes> <bytes> <sha256> <generation>
+#   fm-remote-file.sh send-task-sources <reviewed-manifest.json>
+#   fm-remote-file.sh check-task-sources <secondmate-id> <task-id>
+#   fm-remote-file.sh receive-task-sources <secondmate-id> <task-id> <sha256>
 #
 # A get path is relative to FM_HOME, must resolve through ordinary directories
 # to one non-symlink regular file inside that home, and is bounded before output.
+# With --distinguish-absent, exit 3 means the validated parent exists but the
+# named file is absent. Unsafe paths, read failures and SSH failures stay errors.
 # Put is deliberately narrower: it atomically replaces only a backlog handoff
-# scratch file under state/handoff. There is no delete operation and no generic
-# write path; the receiving command owns scratch cleanup after committed ingest.
+# scratch file under state/handoff. Its receiver owns cleanup after ingest.
+# The task-source operations copy reviewed text to an existing remote task.
+# Run send-task-sources --help for the manifest, limits and retry contract.
 set -eu
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+case "${1:-}" in
+  send-task-sources|check-task-sources|receive-task-sources)
+    exec python3 "$SCRIPT_DIR/fm-remote-task-sources.py" "$@"
+    ;;
+esac
 FM_HOME=${FM_HOME:?FM_HOME is required}
 MAX_DEFAULT=262144
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'; else sha256sum "$1" | awk '{print $1}'; fi
 }
@@ -36,6 +47,10 @@ resolve_file() { # <relative-path>
   parent_real=$(CDPATH='' cd -- "$FM_HOME/$parent" 2>/dev/null && pwd -P) || die "file parent is unavailable: $rel"
   case "$parent_real" in "$home_real"|"$home_real"/*) ;; *) die "file escapes FM_HOME: $rel" ;; esac
   path="$parent_real/$base"
+  if [ "${2:-}" = --distinguish-absent ] && [ ! -e "$path" ] && [ ! -L "$path" ] &&
+     [ -r "$parent_real" ] && [ -x "$parent_real" ]; then
+    exit 3
+  fi
   [ -f "$path" ] && [ ! -L "$path" ] || die "file is not a non-symlink regular file: $rel"
   printf '%s\n' "$path"
 }
@@ -177,8 +192,8 @@ case "$MAX" in ''|*[!0-9]*|0) die "max-bytes must be a positive integer" ;; esac
 [ "$MAX" -le 1048576 ] || die "max-bytes exceeds the 1048576-byte safety bound"
 case "$COMMAND" in
   get)
-    [ "$#" -le 3 ] || usage
-    FILE=$(resolve_file "$REL")
+    [ "$#" -le 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --distinguish-absent ]; } || usage
+    FILE=$(resolve_file "$REL" "${4:-}")
     TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-remote-file.XXXXXX") \
       || die "cannot create file staging directory"
     trap 'rm -rf -- "$TMP"' EXIT

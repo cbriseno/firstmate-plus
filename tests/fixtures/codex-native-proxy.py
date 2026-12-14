@@ -137,11 +137,16 @@ while True:
         count = len(calls) + 1
         # Decode the generated operational envelope in memory, never log text.
         message = params["input"][0]["text"]
-        kind = subprocess.run(["bash", str(home / "bin/fm-operational-input.sh"), "kind"],
-                              input=message, text=True, capture_output=True, check=True).stdout.strip()
+        raw = (home / "raw-input").exists()
+        if raw:
+            metadata = {"sha256": hashlib.sha256(message.encode()).hexdigest()}
+        else:
+            kind = subprocess.run(["bash", str(home / "bin/fm-operational-input.sh"), "kind"],
+                                  input=message, text=True, capture_output=True, check=True).stdout.strip()
+            metadata = {"kind": kind, "fresh_recovery": "Do not repeat already ACKed actions" in message,
+                        "upgrade_notice": "bin/fm-primary-launch.sh codex" in message and "drain the durable queue" not in message}
         with (home / "calls").open("a") as log:
-            log.write(json.dumps({"client_id": params["clientUserMessageId"], "kind": kind,
-                                 "fresh_recovery": "Do not repeat already ACKed actions" in message}) + "\n")
+            log.write(json.dumps({"client_id": params["clientUserMessageId"], **metadata}) + "\n")
         if (home / "block-queue").exists() or (count > 1 and (home / "block-retry").exists()):
             (home / "queue-pid").write_text(str(os.getpid()))
             (home / "queue-started").touch()
@@ -151,12 +156,15 @@ while True:
             continue
         turn_id = "turn-two" if count == 1 else "turn-three" if count == 2 else "turn-four"
         previous = json.loads((home / "turns").read_text()) if (home / "turns").exists() else []
-        write("turns", [{"id": turn_id, "client_id": params["clientUserMessageId"]}] + previous)
+        write("turns", [{"id": turn_id, "client_id": params["clientUserMessageId"],
+                         "input": params["input"] if raw else []}] + previous)
+        if (home / "drop-queue-response").exists():
+            break
         result = {"queuedSubmission": {"id": "submission-" + str(count),
                   "clientUserMessageId": params["clientUserMessageId"], "input": params["input"]}}
     elif method == "thread/turns/list":
         assert params["threadId"] == thread
-        assert params["itemsView"] in ("summary", "notLoaded")
+        assert params["itemsView"] in ("summary", "notLoaded", "full")
         assert params["limit"] == 1 and params["sortDirection"] == "desc"
         with (home / "views").open("a") as log:
             log.write(params["itemsView"] + "\n")
@@ -186,6 +194,9 @@ while True:
             items = [{"type": "userMessage", "id": "item-id-distinct-from-client",
                       "clientId": client_id, "content": "PRIVATE_CONTENT_CANARY"},
                      {"type": "agentMessage", "text": "PRIVATE_AGENT_CANARY"}] if params["itemsView"] == "summary" else []
+            if params["itemsView"] == "full":
+                items = [{"type": "userMessage", "id": "item-id-distinct-from-client",
+                          "clientId": client_id, "content": row["input"]}]
             data = [{"id": row["id"], "status": status, "error": error, "items": items}]
         result = {"data": data, "nextCursor": str(index + 1) if index + 1 < len(turns) else None}
     else:

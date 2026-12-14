@@ -33,20 +33,25 @@
 #                              so later polls suppress another escalation
 #   <task>.inbox/.retry-ring   name of a fire-and-forget record still owed its
 #                              one retry ring (fm_task_inbox_mark_retry)
+#   steering-history/<task>.inbox/  closed records, with handled/ preserved.
 #
 # Record format (fm_task_inbox_write / fm_task_inbox_body):
 #   schema=fm-task-inbox.v1
 #   at=<utc timestamp>
 #   delivery=fire-and-forget   present only when the re-ring ladder must ignore it
 #                              (it still gets one retry ring; see below)
+#   sender=firstmate          present on home-local steering from fm-send
+#   task-kind=<kind>          phase sampled under the task metadata lock
+#   scope-authority=<id>      present on a verified scope change
+#   promotion-authority=<id>  present on the verified ship contract
 #   --
 #   <exact message text; newlines are legal; a marked secondmate request keeps
 #    its from-firstmate marker and corr token verbatim in this body>
 #
-# Sequence numbers are never reused within a task: allocation scans both the
-# inbox root and handled/, so a message is processed at most once per worker
-# lifetime even if every doorbell is duplicated. Concurrent writers serialize
-# on .seq.lock; the worst racing outcome is ordering, never loss.
+# Allocation scans the active and historical inboxes, including handled/ in
+# each, so a citation never changes meaning when a task ID is reused.
+# Concurrent writers serialize on .seq.lock; duplicate doorbells cannot
+# recreate a handled record.
 #
 # Re-ring ladder (fm_task_inbox_due_action): an unhandled message older than
 # FM_TASK_INBOX_GRACE_SECS is due one delivery attempt per grace period; an
@@ -54,7 +59,9 @@
 # composer; an unsubmitted copy of this doorbell is retried. After
 # FM_TASK_INBOX_RING_MAX attempts without an acknowledgement it escalates. The
 # caller owns the busy and recovery-grade endpoint checks: a busy pane defers
-# delivery without spending the attempt budget or escalating unread input.
+# delivery without spending the attempt budget. Once the message has waited
+# the ordinary ladder's 270-second default allowance, a busy or decision-held
+# receiver still owes an acknowledgement and the watcher escalates without typing.
 # Consecutive busy deferrals are recorded in .busy-state; a non-busy due check
 # or acknowledgement resets that count. Pane staleness and completed-turn age
 # own wedge detection. Fire-and-forget retries remain outside escalation. A positively
@@ -92,7 +99,7 @@
 #   FM_TASK_INBOX_RING_MAX     default 3; delivery attempts before escalation
 #   FM_TASK_INBOX_BUSY_MAX     legacy helper setting; the watcher does not use it
 
-_FM_TASK_INBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_FM_TASK_INBOX_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
 # Both dependencies are canonical lint roots in their own right. Keep them as
 # analysis boundaries here so ShellCheck's external-source traversal does not
 # recursively duplicate the full backend graph for every inbox consumer.
@@ -119,6 +126,12 @@ fm_task_inbox_ring_max() {
   printf '%s' "$m"
 }
 
+fm_task_inbox_ack_overdue() {  # <record-path>
+  local age
+  age=$(fm_path_age "$1") || return 1
+  [ "$age" -ge "$((FM_TASK_INBOX_GRACE_DEFAULT * FM_TASK_INBOX_RING_MAX_DEFAULT))" ]
+}
+
 fm_task_inbox_busy_max() {
   local m=${FM_TASK_INBOX_BUSY_MAX:-$FM_TASK_INBOX_BUSY_MAX_DEFAULT}
   case "$m" in ''|*[!0-9]*) m=$FM_TASK_INBOX_BUSY_MAX_DEFAULT ;; esac
@@ -135,7 +148,7 @@ fm_task_inbox_record_busy() {  # <state-dir> <task-id> <record-path>
   local dir base previous count
   dir=$(fm_task_inbox_dir "$1" "$2")
   base=${3##*/}
-  { IFS=$(printf '\t') read -r previous count < "$dir/.busy-state"; } 2>/dev/null || true
+  { IFS=$'\t' read -r previous count < "$dir/.busy-state"; } 2>/dev/null || true
   [ "${previous:-}" = "$base" ] || count=0
   case "${count:-}" in ''|*[!0-9]*) count=0 ;; esac
   [ -f "$3" ] || { printf '0'; return 0; }
@@ -161,6 +174,34 @@ fm_task_inbox_handled_dir() {  # <state-dir> <task-id>
   printf '%s/%s.inbox/handled' "$1" "$2"
 }
 
+fm_task_inbox_history_dir() {  # <active-inbox-dir>
+  printf '%s/steering-history/%s' "${1%/*}" "${1##*/}"
+}
+
+fm_task_inbox_retire() (  # <state-dir> <task-id>; caller holds task metadata lock
+  local dir archive lock sub record name
+  dir=$(fm_task_inbox_dir "$1" "$2")
+  [ -e "$dir" ] || [ -L "$dir" ] || return 0
+  [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$dir/handled" ] || return 1
+  lock="$dir/.seq.lock"
+  fm_task_inbox_lock_acquire "$lock" || return 1
+  trap 'fm_lock_release "$lock" || true' EXIT
+  archive=$(fm_task_inbox_history_dir "$dir")
+  for sub in '' /handled; do
+    for record in "$dir$sub"/*.msg; do
+      [ -e "$record" ] || [ -L "$record" ] || continue
+      name=${record##*/}
+      fm_task_inbox_seq_of "$name" >/dev/null || continue
+      [ -f "$record" ] && [ ! -L "$record" ] || return 1
+      [ ! -L "${archive%/*}" ] && [ ! -L "$archive" ] && [ ! -L "$archive$sub" ] || return 1
+      (umask 077; mkdir -p -- "$archive$sub") || return 1
+      [ ! -e "$archive$sub/$name" ] && [ ! -L "$archive$sub/$name" ] || return 1
+      mv -- "$record" "$archive$sub/$name" || return 1
+    done
+  done
+  rm -rf -- "$dir"
+)
+
 # Numeric sequence of one record basename, or fail for a non-record name.
 fm_task_inbox_seq_of() {  # <basename>
   local n=${1%.msg}
@@ -169,11 +210,11 @@ fm_task_inbox_seq_of() {  # <basename>
   printf '%s' "$((10#$n))"
 }
 
-# Next unused sequence, scanning the inbox root AND handled/ so an
-# acknowledged sequence is never reissued. Caller must hold .seq.lock.
+# Next unused sequence. Caller must hold .seq.lock.
 fm_task_inbox_next_seq() {  # <inbox-dir>
-  local dir=$1 max=0 d f n
-  for d in "$dir" "$dir/handled"; do
+  local dir=$1 max=0 d f n history
+  history=$(fm_task_inbox_history_dir "$dir")
+  for d in "$dir" "$dir/handled" "$history" "$history/handled"; do
     for f in "$d"/*.msg; do
       [ -e "$f" ] || continue
       n=$(fm_task_inbox_seq_of "${f##*/}") || continue
@@ -185,24 +226,20 @@ fm_task_inbox_next_seq() {  # <inbox-dir>
 
 fm_task_inbox_lock_acquire() {  # <lock-path>
   local lock=$1 wait=${FM_TASK_INBOX_LOCK_WAIT_SECS:-$FM_TASK_INBOX_LOCK_WAIT_DEFAULT}
-  local deadline probe
+  local probe
   case "$wait" in ''|*[!0-9]*) wait=$FM_TASK_INBOX_LOCK_WAIT_DEFAULT ;; esac
   probe=$(mktemp "${lock%/*}/.lock-probe.XXXXXX") || return 1
   rm -f "$probe" || return 1
   if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then
     fm_lock_try_create "$lock" && return 0
   fi
-  deadline=$(( $(date +%s) + wait ))
-  while ! fm_lock_try_acquire "$lock"; do
-    [ "$(date +%s)" -lt "$deadline" ] || return 1
-    sleep 0.1
-  done
+  fm_lock_acquire_wait_max "$lock" "$wait"
 }
 
 # Write one record into the next sequence slot: temp-write, then atomic
 # rename. Prints the record path. Caller must hold .seq.lock.
-_fm_task_inbox_write_record_locked() {  # <inbox-dir> <text> [delivery-mode]
-  local dir=$1 text=$2 delivery_mode=${3:-} seq tmp rec status=0
+_fm_task_inbox_write_record_locked() {  # <inbox-dir> <text> [delivery-mode] [provenance]
+  local dir=$1 text=$2 delivery_mode=${3:-} provenance=${4:-} seq tmp rec status=0
   seq=$(fm_task_inbox_next_seq "$dir")
   rec="$dir/$seq.msg"
   tmp=$(mktemp "$dir/.staging.XXXXXX") || return 1
@@ -210,6 +247,7 @@ _fm_task_inbox_write_record_locked() {  # <inbox-dir> <text> [delivery-mode]
     printf 'schema=%s\n' "$FM_TASK_INBOX_SCHEMA"
     printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     [ "$delivery_mode" != fire-and-forget ] || printf 'delivery=fire-and-forget\n'
+    [ -z "$provenance" ] || printf '%s\n' "$provenance"
     printf -- '--\n'
     printf '%s' "$text"
   } > "$tmp" && mv "$tmp" "$rec" || status=1
@@ -219,13 +257,13 @@ _fm_task_inbox_write_record_locked() {  # <inbox-dir> <text> [delivery-mode]
 
 # Durably enqueue one steer: temp-write, then atomic rename into the next
 # sequence slot. Prints the record path. Fails without a partial record.
-fm_task_inbox_write() {  # <state-dir> <task-id> <text> [delivery-mode]
-  local state=$1 task=$2 text=$3 delivery_mode=${4:-} dir lock rec status=0
+fm_task_inbox_write() {  # <state-dir> <task-id> <text> [delivery-mode] [provenance]
+  local state=$1 task=$2 text=$3 delivery_mode=${4:-} provenance=${5:-} dir lock rec status=0
   dir=$(fm_task_inbox_dir "$state" "$task")
   mkdir -p "$dir/handled" || return 1
   lock="$dir/.seq.lock"
   fm_task_inbox_lock_acquire "$lock" || return 1
-  rec=$(_fm_task_inbox_write_record_locked "$dir" "$text" "$delivery_mode") || status=1
+  rec=$(_fm_task_inbox_write_record_locked "$dir" "$text" "$delivery_mode" "$provenance") || status=1
   fm_lock_release "$lock"
   [ "$status" -eq 0 ] || return 1
   printf '%s' "$rec"
@@ -234,6 +272,8 @@ fm_task_inbox_write() {  # <state-dir> <task-id> <text> [delivery-mode]
 # Durably enqueue one steer at most once: when a record with the exact same
 # body already exists - unhandled or already acknowledged in handled/ - no new
 # record is written and the existing record's path is printed instead.
+# Dependency publications may additionally match the same origin and status
+# across the addressed and observer message formats, including handled records.
 # This is the enqueue primitive for a transport that can fail with completion
 # unknown (the remote steer leg over ssh): the caller's safe recovery is to run
 # the same enqueue again, and this dedup is what makes the re-run land on the
@@ -242,70 +282,115 @@ fm_task_inbox_write() {  # <state-dir> <task-id> <text> [delivery-mode]
 # secondmate request embeds a per-request correlation token in its body. The
 # local plane keeps plain fm_task_inbox_write: its outcome is synchronous, so
 # a repeated identical local steer is a deliberate new instruction.
-fm_task_inbox_write_idempotent() {  # <state-dir> <task-id> <text> [delivery-mode]
-  local state=$1 task=$2 text=$3 delivery_mode=${4:-} dir lock want have f rec='' status=0
-  dir=$(fm_task_inbox_dir "$state" "$task")
+fm_task_inbox_write_idempotent() {  # <state-dir> <task-id> <text> [delivery-mode] [origin] [publication] [provenance]
+  local dir lock rec status=0
+  dir=$(fm_task_inbox_dir "$1" "$2")
   mkdir -p "$dir/handled" || return 1
   lock="$dir/.seq.lock"
   fm_task_inbox_lock_acquire "$lock" || return 1
-  if want=$(mktemp "$dir/.dedup.XXXXXX") && have=$(mktemp "$dir/.dedup.XXXXXX"); then
-    if printf '%s' "$text" > "$want"; then
-      for f in "$dir"/*.msg "$dir/handled"/*.msg; do
-        if [ ! -e "$f" ]; then
-          case "$f" in
-            "$dir"/*.msg)
-              f="$dir/handled/${f##*/}"
-              [ -e "$f" ] || continue
-              ;;
-            *) continue ;;
-          esac
-        fi
-        if [ "$delivery_mode" = fire-and-forget ]; then
-          fm_task_inbox_is_fire_and_forget "$f" || continue
-        elif fm_task_inbox_is_fire_and_forget "$f"; then
-          continue
-        fi
-        if ! fm_task_inbox_body "$f" > "$have" 2>/dev/null; then
-          case "$f" in
-            "$dir"/*.msg)
-              f="$dir/handled/${f##*/}"
-              fm_task_inbox_body "$f" > "$have" 2>/dev/null || continue
-              ;;
-            *) continue ;;
-          esac
-        fi
-        cmp -s "$want" "$have" || continue
-        [ ! -e "$dir/handled/${f##*/}" ] || f="$dir/handled/${f##*/}"
-        rec=$f
-        break
-      done
-    else
-      status=1
-    fi
-    rm -f "$want" "$have"
-  else
-    rm -f "${want:-}" 2>/dev/null || true
-    status=1
-  fi
-  if [ "$status" -eq 0 ] && [ -z "$rec" ]; then
-    rec=$(_fm_task_inbox_write_record_locked "$dir" "$text" "$delivery_mode") || status=1
+  rec=$(fm_task_inbox_find_message "$@") || status=$?
+  if [ "$status" -eq 1 ]; then
+    status=0
+    rec=$(_fm_task_inbox_write_record_locked "$dir" "$3" "${4:-}" "${7:-}") || status=1
   fi
   fm_lock_release "$lock"
   [ "$status" -eq 0 ] || return 1
   printf '%s' "$rec"
 }
 
-# The exact enqueued text back out of a record.
-fm_task_inbox_body() {  # <record-path>
-  local line
-  [ -f "$1" ] || return 1
-  while IFS= read -r line; do
-    if [ "$line" = -- ]; then
-      cat
-      return 0
+# Read-only lookup of a durable receipt, pending or acknowledged.
+# Returns 1 for no matching record and 2 when the inbox cannot be inspected.
+fm_task_inbox_find_line_prefix() {  # <state-dir> <task-id> <literal prefix at the start of a body line>
+  [ -n "$3" ] || return 2
+  fm_task_inbox_find_message "$1" "$2" "$3" '' '' '' '' line-prefix
+}
+
+fm_task_inbox_find_message() {  # <state-dir> <task-id> <text> [delivery-mode] [origin] [publication] [provenance] [line-prefix]
+  local dir text=$3 delivery_mode=${4:-} origin=${5:-} publication=${6:-} f body header previous identity mate child
+  local request_header="Task ${5:-} is waiting for your response. Its current status:" request_identity=''
+  local read_status result=1
+  if [[ "$text" = "$request_header"$'\n'*$'\n''Wait identity: '* ]]; then
+    request_identity=${text##*$'\n'}
+  fi
+  dir=$(fm_task_inbox_dir "$1" "$2")
+  [ -e "$dir" ] || return 1
+  [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || return 2
+  if [ -e "$dir/handled" ] && ! { [ -d "$dir/handled" ] && [ -r "$dir/handled" ] && [ -x "$dir/handled" ]; }; then
+    return 2
+  fi
+  for f in "$dir"/*.msg "$dir/handled"/*.msg; do
+    [ -e "$f" ] || f="$dir/handled/${f##*/}"
+    [ -e "$f" ] || continue
+    # Preserve trailing newlines in the exact message and tolerate an
+    # acknowledgement that moves its file while this lookup is reading.
+    read_status=0
+    body=$(fm_task_inbox_body "$f" "$delivery_mode" 2>/dev/null && printf '.') || read_status=$?
+    if [ "$read_status" -eq 2 ] && [ "${f%/*}" = "$dir" ]; then
+      f="$dir/handled/${f##*/}"
+      read_status=0
+      body=$(fm_task_inbox_body "$f" "$delivery_mode" 2>/dev/null && printf '.') || read_status=$?
     fi
-  done < "$1"
-  return 1
+    case "$read_status" in
+      0) ;;
+      1) continue ;;
+      *) result=2; continue ;;
+    esac
+    if [ "${8:-}" = line-prefix ]; then
+      [[ $'\n'"${body%.}" == *$'\n'"$text"* ]] || continue
+    elif [ "${body%.}" != "$text" ]; then
+      [ -n "$origin" ] && [ -n "$publication" ] || continue
+      { IFS= read -r header; IFS= read -r previous; IFS= read -r identity; } <<< "${body%.}" || true
+      case "$header" in
+        "Task $origin sent you this status:"|"Your dependency $origin published this status:") ;;
+        "$request_header")
+          if [ -n "$request_identity" ] && [[ "$identity" = 'Wait identity: '* ]]; then
+            # A retry can carry a reworded status. A reopened wait can carry
+            # the same status as before, but must get its own request.
+            [ "$identity" = "$request_identity" ] || continue
+            previous=$publication
+          fi
+          ;;
+        'Your declared pause condition has been reached.'*)
+          [ "$previous" = "Task $origin: $publication" ] || continue
+          previous=$publication
+          ;;
+        *)
+          [[ "$origin" = *:* ]] || continue
+          mate=${origin%%:*}; child=${origin#*:}
+          [ "$header" = "Task $mate sent you this status:" ] || continue
+          [[ "$previous" = *" [from=$child]" ]] || continue
+          previous=${previous%" [from=$child]"}
+          previous=${previous//"data/remote-secondmates/$mate/data/"/data/}
+          ;;
+      esac
+      [ "$previous" = "$publication" ] || continue
+    fi
+    [ ! -e "$dir/handled/${f##*/}" ] || f="$dir/handled/${f##*/}"
+    printf '%s' "$f"
+    return 0
+  done
+  return "$result"
+}
+
+# The exact enqueued text back out of a record.
+# An optional delivery mode filters the same open record. Return 1 for a mode
+# mismatch, or 2 if the record could not be read completely.
+fm_task_inbox_body() {  # <record-path> [delivery-mode]
+  local line mode=''
+  [ -f "$1" ] || return 2
+  {
+    while IFS= read -r line; do
+      case "$line" in
+        delivery=fire-and-forget) mode=fire-and-forget ;;
+        --)
+          if [ "$#" -gt 1 ] && [ "$mode" != "$2" ]; then return 1; fi
+          cat || return 2
+          return 0
+          ;;
+      esac
+    done
+  } < "$1" || return 2
+  return 2
 }
 
 # The constant self-describing doorbell line for the inbox containing a record.
@@ -479,7 +564,7 @@ fm_task_inbox_due_action() {  # <state-dir> <task-id>
   count=0
   last=0
   ladder=$(cat "$dir/.ring-state" 2>/dev/null || true)
-  IFS=$(printf '\t') read -r rec_base count last <<EOF
+  IFS=$'\t' read -r rec_base count last <<EOF
 $ladder
 EOF
   if [ -n "$rec_base" ] && [ "$rec_base" != "$base" ]; then
@@ -518,7 +603,7 @@ fm_task_inbox_record_ring() {  # <state-dir> <task-id> <record-path>
   base=${3##*/}
   count=0
   ladder=$(cat "$dir/.ring-state" 2>/dev/null || true)
-  IFS=$(printf '\t') read -r rec_base count last <<EOF
+  IFS=$'\t' read -r rec_base count last <<EOF
 $ladder
 EOF
   [ "$rec_base" = "$base" ] || count=0
@@ -542,4 +627,12 @@ fm_task_inbox_record_escalated() {  # <state-dir> <task-id> <record-path>
     [ -d "$dir" ] || return 0
     return 1
   fi
+}
+
+fm_task_inbox_escalation_pending() {  # <inbox-directory> -> unacknowledged record name
+  local dir=$1 base
+  [ -f "$dir/.escalated" ] && [ ! -L "$dir/.escalated" ] || return 1
+  IFS= read -r base < "$dir/.escalated" && fm_task_inbox_seq_of "$base" >/dev/null || return 1
+  [ -f "$dir/$base" ] && [ ! -L "$dir/$base" ] || return 1
+  printf '%s\n' "$base"
 }

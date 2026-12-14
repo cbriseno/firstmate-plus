@@ -6,21 +6,33 @@
 #        fm-control.sh <task-id> exit
 #        fm-control.sh <task-id> park [--when-idle]
 #        fm-control.sh <task-id> resume [--harness <chosen>] [--model <name>] [--effort <level>]
+#        fm-control.sh <task-id> resume --record-for <spawn-gen> --harness <chosen> --model <name> --effort <level>
 #        fm-control.sh <task-id> relaunch [--harness <name>] [--model <name>]
 #                                         [--effort <level>]
 #                                         (--note <text> | --note-file <path>) [--if-dead]
+#        fm-control.sh <task-id> relaunch --relay-generation <busy-gen>
+#                                         [--harness <name>] [--model <name>] [--effort <level>]
 #
-# park requires a declared wait and an idle agent; saves metadata, progress and
+# park requires a declared wait, or for a manual park open backlog blockers, and
+# an idle agent; saves metadata, progress and
 # wait in state/<id>.parked and data/<id>/park-note.md, then stops and closes
 # only its endpoint. --when-idle, for an automatic caller no supervisor
 # watches, refuses (retryably) unless the agent reads positively idle; a
 # relaunch's unconfirmed seed or an unknown activity is never stopped. resume reuses the native chat from sessions.jsonl when
 # readable, otherwise reports the reason and relaunches with that saved note.
+# An archived worktree is restored before launch. A capacity wait, including
+# a resource governor deferral, exits 75 and retains the request alongside
+# the parked record.
 # A changed usage-policy harness resumes with the current verified adapter.
 # After recording the answer, Firstmate passes its chosen profile explicitly.
 # Same-harness choices reuse the chat; a takeover uses the saved progress note.
 # Mixed dispatch profiles require Firstmate to resolve the policy and choice.
 # Failed resume retains the parked record and all pending inbox messages.
+# --record-for saves an explicit choice for a later ordinary resume. It
+# never interrupts work, starts an agent, reserves a lane or clears a wait.
+# An automatic relay reads its generation's handoff from task data. If native
+# work controls require plan alignment, it opens a checked action for this
+# home's primary and parks the idle worker under the same lifecycle lock.
 #
 # Why this exists, and how it differs from fm-send.sh. bin/fm-send.sh is the
 # DATA plane: conversational text for the agent to read, always routing-marked
@@ -78,6 +90,11 @@
 #              a tmux `missing` cannot be proven absent from a task record, so
 #              it refuses.
 #              Placement restoration belongs to fm-spawn.sh --relaunch.
+#              For a projected Herdr task, reserve the session's presentation
+#              lock with a bounded wait before changing the brief or stopping
+#              the worker; a lock still held by another relaunch exits 75
+#              with a `deferred:` line and the worker untouched. The launch
+#              half takes over that same reservation.
 #              An explicit `default` model or effort clears that
 #              axis for the replacement. With no explicit axis, a secondmate
 #              re-resolves its durable config/secondmate-harness pin (harness
@@ -211,18 +228,31 @@ die() {  # <message>
 
 CONTROL_LOCK=
 CONTROL_LOCK_HELD=0
+CONTROL_ARCHIVE_PROJECT_LOCK=
+CONTROL_ARCHIVE_RECLAIM=
+CONTROL_REQUEST=("$@")
+PAUSE_ORDER_LOCK=
 RELAUNCH_ACTIVE=0
 RELAUNCH_PHASE=start
+RELAUNCH_PRESENTATION_LOCK=
+
+release_relaunch_presentation() {
+  [ -n "$RELAUNCH_PRESENTATION_LOCK" ] || return 0
+  fm_lock_release "$RELAUNCH_PRESENTATION_LOCK" || return 1
+  RELAUNCH_PRESENTATION_LOCK=
+}
 
 control_cleanup() {
-  local status=$?
+  local status=$? released=1
   if [ "$RELAUNCH_ACTIVE" = 1 ] \
      && declare -F relaunch_rollback >/dev/null 2>&1; then
-    relaunch_rollback || true
+    relaunch_rollback "$status" || true
   fi
+  release_relaunch_presentation || true
   if [ -n "${PARK_META_LOCK:-}" ]; then
     fm_lock_release "$PARK_META_LOCK" || true
   fi
+  if [ -n "$PAUSE_ORDER_LOCK" ]; then fm_lock_release "$PAUSE_ORDER_LOCK" || true; fi
   # Remove the dialog file while the lock is still held: once it is released,
   # the next lifecycle command for this task writes the same path.
   if [ -n "${FM_COMPOSER_DIALOG_SINK:-}" ]; then
@@ -230,10 +260,22 @@ control_cleanup() {
   fi
   if [ "$CONTROL_LOCK_HELD" = 1 ]; then
     CONTROL_LOCK_HELD=0
-    fm_lock_release "$CONTROL_LOCK" || true
+    fm_lock_release "$CONTROL_LOCK" || released=0
+  fi
+  if [ -n "$CONTROL_ARCHIVE_PROJECT_LOCK" ]; then
+    fm_lock_release "$CONTROL_ARCHIVE_PROJECT_LOCK" || released=0
   fi
   if declare -F fm_lease_guard_release >/dev/null 2>&1; then
-    fm_lease_guard_release || true
+    fm_lease_guard_release || released=0
+  fi
+  # The allocator and the other task's lifecycle use the same lock order.
+  # Reclaim capacity only after releasing every lock of this resume attempt.
+  if [ "$status" = 75 ] && [ "$released" = 1 ] && [ -n "$CONTROL_ARCHIVE_RECLAIM" ] &&
+     [ "${FM_ARCHIVE_RECLAIM_ATTEMPT:-0}" != 1 ] &&
+     FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
+       bash "$SCRIPT_DIR/fm-worktree-archive.sh" oldest "$CONTROL_ARCHIVE_RECLAIM" "$ID" >&2; then
+    trap - EXIT
+    FM_ARCHIVE_RECLAIM_ATTEMPT=1 exec bash "$SCRIPT_DIR/fm-control.sh" "${CONTROL_REQUEST[@]}"
   fi
   return "$status"
 }
@@ -264,6 +306,8 @@ NOTE=
 NOTE_SET=0
 PARK_WHEN_IDLE=0
 RELAUNCH_IF_DEAD=0
+RELAY_GENERATION=
+RESUME_RECORD_FOR=
 control_want_value=
 for control_arg in "$@"; do
   if [ -n "$control_want_value" ]; then
@@ -274,6 +318,12 @@ for control_arg in "$@"; do
       harness) NEW_HARNESS=$control_arg; HARNESS_SET=1 ;;
       model) NEW_MODEL=$control_arg; MODEL_SET=1 ;;
       effort) NEW_EFFORT=$control_arg; EFFORT_SET=1 ;;
+      record_for)
+        [[ "$control_arg" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid launch generation"
+        RESUME_RECORD_FOR=$control_arg ;;
+      relay_generation)
+        [[ "$control_arg" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die 'invalid relay generation'
+        RELAY_GENERATION=$control_arg ;;
       note) NOTE=$control_arg; NOTE_SET=1 ;;
       note_file)
         [ -f "$control_arg" ] || die "--note-file '$control_arg' is not a readable file"
@@ -295,7 +345,9 @@ for control_arg in "$@"; do
     --note=*) NOTE=${control_arg#--note=}; NOTE_SET=1 ;;
     --note-file) control_want_value=note_file ;;
     --when-idle) PARK_WHEN_IDLE=1 ;;
+    --record-for) control_want_value=record_for ;;
     --if-dead) RELAUNCH_IF_DEAD=1 ;;
+    --relay-generation) control_want_value=relay_generation ;;
     --note-file=*)
       [ -f "${control_arg#--note-file=}" ] || die "--note-file '${control_arg#--note-file=}' is not a readable file"
       NOTE=$(cat "${control_arg#--note-file=}")
@@ -314,8 +366,18 @@ if [ "$VERB" != relaunch ] && [ "$VERB" != resume ]; then
     || die "--harness, --model and --effort apply to 'relaunch' or 'resume'; --note applies to 'relaunch' only"
 fi
 [ "$VERB" != resume ] || [ "$NOTE_SET" = 0 ] || die "resume uses the saved progress note"
+if [ -n "$RESUME_RECORD_FOR" ]; then
+  [ "$VERB:$HARNESS_SET:$MODEL_SET:$EFFORT_SET" = resume:1:1:1 ] ||
+    die "--record-for requires resume with a complete explicit profile"
+  fm_control_harness_supported "$NEW_HARNESS" || die "unverified target harness"
+  [[ "$NEW_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9_.:+/-]*$ ]] || die "invalid model name"
+fi
 [ "$VERB" = park ] || [ "$PARK_WHEN_IDLE" = 0 ] || die "--when-idle applies to 'park' only"
 [ "$VERB" = relaunch ] || [ "$RELAUNCH_IF_DEAD" = 0 ] || die "--if-dead applies to 'relaunch' only"
+if [ -n "$RELAY_GENERATION" ]; then
+  [ "$VERB:$RELAUNCH_IF_DEAD:$NOTE_SET" = relaunch:0:0 ] ||
+    die "--relay-generation applies to relaunch and uses its own handoff note"
+fi
 [ "$HARNESS_SET" = 0 ] || [ -n "$NEW_HARNESS" ] || die "--harness requires a non-empty value"
 [ "$MODEL_SET" = 0 ] || [ -n "$NEW_MODEL" ] || die "--model requires a non-empty value"
 [ "$EFFORT_SET" = 0 ] || [ -n "$NEW_EFFORT" ] || die "--effort requires a non-empty value"
@@ -339,9 +401,47 @@ ID=$RAW_ID
 # shellcheck source=bin/fm-lease-lib.sh
 . "$SCRIPT_DIR/fm-lease-lib.sh"
 fm_lease_guard "$ID" "lifecycle control (fm-control)"
+# shellcheck source=bin/fm-autodispatch-pause-lib.sh
+. "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
+case "$VERB" in
+  resume|relaunch)
+    if [ "$(fm_meta_get "$STATE/$ID.meta" kind)" != secondmate ]; then
+      fm_general_pause_admit "$STATE" "$ID" || exit $?
+    fi
+    if [ -z "$RESUME_RECORD_FOR" ] && [ "$(fm_meta_get "$STATE/$ID.meta" kind)" != secondmate ] && [ "${FM_USAGE_PROFILE:-}" != off ]; then
+      # A resume or dead-agent relaunch adds an agent session to the machine;
+      # a relay or live relaunch replaces one. Both ask the resource governor
+      # (bin/fm-governor.py), which defers them (75) under its usage profile.
+      governor_kind=session
+      [ "$VERB:$RELAUNCH_IF_DEAD" != relaunch:0 ] || governor_kind=replacement
+      governor_rc=0
+      governor_verdict=$(FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" \
+        python3 -B "$SCRIPT_DIR/fm-governor.py" admit "$governor_kind" --owner "$ID") || governor_rc=$?
+      if [ "$governor_rc" -eq 75 ]; then
+        echo "deferred: machine: ${governor_verdict#defer }; task $ID stays parked and will be retried" >&2
+        exit 75
+      fi
+      [ "$governor_rc" -eq 0 ] || echo "fm-control: resource governor unavailable (exit $governor_rc); continuing" >&2
+    fi
+    ;;
+esac
 CONTROL_LOCK="$STATE/.control-$ID.lock"
+FM_COMPOSER_DIALOG_SINK=
 trap control_cleanup EXIT
-if [ "$VERB" = resume ]; then
+if [ "$VERB" = resume ] && [ -z "$RESUME_RECORD_FOR" ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" archive_ref)" ] &&
+   [ -z "$(fm_meta_get "$STATE/$ID.meta" worktree)" ]; then
+  archive_project=$(fm_meta_get "$STATE/$ID.meta" project)
+  archive_lock=$(fm_treehouse_project_lock_path "$archive_project") || exit 1
+  if ! fm_lock_try_acquire "$archive_lock"; then
+    echo "deferred: another Treehouse allocation or return is in progress for $archive_project" >&2
+    exit 75
+  fi
+  CONTROL_ARCHIVE_PROJECT_LOCK=$archive_lock
+fi
+if [ "$VERB" = park ] && [ -n "${FM_GENERAL_PAUSE_EPOCH:-}" ]; then
+  # The foreground order and watcher may reach the same worker together.
+  fm_lock_acquire_wait_max "$CONTROL_LOCK" 280 || die "task $ID is still under lifecycle control"
+elif [ "$VERB" = resume ]; then
   # A response can arrive during park's stop/close; let that action finish.
   fm_lock_acquire_wait_max "$CONTROL_LOCK" 60 \
     || die "another lifecycle action is still running for task $ID"
@@ -354,7 +454,9 @@ CONTROL_LOCK_HELD=1
 # EXIT trap, so the parent has to hold the path the trap removes. Set it
 # only once the lock is held: a process that loses the lock runs the same
 # trap, and would remove the file the lock holder is reading.
-FM_COMPOSER_DIALOG_SINK=$STATE/$ID.composer-dialog
+if [ -z "$RESUME_RECORD_FOR" ]; then
+  FM_COMPOSER_DIALOG_SINK=$STATE/$ID.composer-dialog
+fi
 META="$STATE/$ID.meta"
 if [ ! -f "$META" ]; then
   case "$RAW_ID" in
@@ -380,7 +482,9 @@ if [ -n "$(fm_meta_get "$META" remote_host)" ]; then
   die "task $ID is a remotely placed secondmate on $(fm_meta_get "$META" remote_host); its agent runs outside this home, so no lifecycle action here could verify that it interrupted, stopped, or came back. Drive its lifecycle on that host, and reconcile it through the secondmate recovery path rather than this plane"
 fi
 
-fm_backend_validate_task_endpoint "$META" "$ID" || exit 1
+control_endpoint_scope=
+[ "$VERB" != resume ] || control_endpoint_scope='parked-archive'
+fm_backend_validate_task_endpoint "$META" "$ID" "$control_endpoint_scope" || exit 1
 BACKEND=$FM_BACKEND_VALIDATED_BACKEND
 T=$FM_BACKEND_VALIDATED_TARGET
 LABEL="fm-$ID"
@@ -397,6 +501,22 @@ HARNESS=$(fm_control_harness_family "$RECORDED_HARNESS") \
 fm_control_harness_supported "$HARNESS" \
   || die "task $ID records harness '${RECORDED_HARNESS:-none}', which has no verified control mechanics; fm-control refuses to guess an interrupt key or exit command"
 
+if [ -n "$RESUME_RECORD_FOR" ]; then
+  case "$KIND" in ship|scout|host) ;; *) die "cannot select a worker profile for $KIND" ;; esac
+  generation=$(fm_backend_meta_exact_value "$META" spawn_gen) || die "no unique launch generation for $ID"
+  [ "$generation" = "$RESUME_RECORD_FOR" ] || die "the launch of $ID changed before profile selection"
+  choice="$STATE/$ID.next-resume"
+  [ ! -L "$choice" ] && [ ! -d "$choice" ] || die "invalid resume record for $ID"
+  staged=$(mktemp "$choice.XXXXXX") || exit 1
+  if ! printf '%s\t%s\t%s\t%s\n' "$generation" "$NEW_HARNESS" "$NEW_MODEL" "$NEW_EFFORT" > "$staged" ||
+    ! mv -f "$staged" "$choice"; then
+    rm -f -- "$staged"
+    die "could not record the resume choice for $ID"
+  fi
+  printf 'recorded next resume for %s launch %s\n' "$ID" "$generation"
+  exit 0
+fi
+
 fm_backend_validate "$BACKEND" || exit 1
 
 # --- shared helpers ---------------------------------------------------------
@@ -409,25 +529,54 @@ busy_verdict() {
   fm_busy_classify_meta "$META" "$ID" "$STATE"
 }
 
-# wait_agent_state <wanted...> <timeout>: poll until agent_state prints one of
-# the wanted values. Prints the final observed state; returns 0 on a match.
-wait_agent_state() {  # <timeout> <wanted>...
-  local timeout=$1 state want elapsed=0
-  shift
+# Charge the whole polling round, including terminal reads, to a monotonic
+# deadline. Finish an in-flight observation so a slow read can still prove
+# the transition. Python provides fractional seconds on stock macOS Bash.
+wait_deadline() {  # <timeout>
+  python3 -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "$1"
+}
+
+wait_poll() {  # <deadline> [maximum poll interval]
+  python3 - "$1" "$POLL" "${2:-$POLL}" <<'PY'
+import sys
+import time
+
+deadline, poll, maximum = map(float, sys.argv[1:])
+remaining = deadline - time.monotonic()
+if remaining <= 0:
+    sys.exit(1)
+time.sleep(min(poll, maximum, remaining))
+PY
+}
+
+# Read the viewport with the same dialog classifier as the submit guard,
+# without a full composer/identity probe on every stop observation.
+read_exit_dialog() {
+  local screen
+  fm_backend_source "$BACKEND" || return 1
+  screen=$(fm_backend_visible_capture "$BACKEND" "$T" "$LABEL" 2>/dev/null) || return 1
+  fm_composer_blocking_dialog "$screen"
+}
+
+# Print the last state and return 124 when the wait expires. In Claude's
+# post-submit wait, read the dialog first so an alive check follows that
+# snapshot before any key is sent to it.
+wait_agent_state() {  # <timeout> <wanted> [exit harness]
+  local deadline state dialog watching=${3:-}
+  deadline=$(wait_deadline "$1") || die "could not start the agent-state wait"
   while :; do
+    dialog=
+    if [ "$watching" = claude ]; then dialog=$(read_exit_dialog) || dialog=; fi
     state=$(agent_state)
-    for want in "$@"; do
-      if [ "$state" = "$want" ]; then
-        printf '%s' "$state"
-        return 0
-      fi
-    done
-    awk -v e="$elapsed" -v t="$timeout" 'BEGIN{exit !(e < t)}' || break
-    sleep "$POLL"
-    elapsed=$(awk -v e="$elapsed" -v p="$POLL" 'BEGIN{printf "%.3f", e + p}')
+    if [ "$state" = "$2" ]; then
+      printf '%s' "$state"
+      return 0
+    fi
+    if [ "$state" = alive ] && [ -n "$dialog" ]; then answer_blocking_prompt "$dialog"; fi
+    wait_poll "$deadline" || break
   done
   printf '%s' "$state"
-  return 1
+  return 124
 }
 
 require_state_verified_backend() {  # <verb>
@@ -449,22 +598,50 @@ refuse_blocking_prompt() {  # <dialog-name>
 # picker closed, and exit 75 so a caller retries after the work finishes.
 # Every other recognised dialog is refused untouched.
 answer_blocking_prompt() {  # <dialog-name>
-  local elapsed=0
+  local deadline dialog
   [ "$1" = 'Claude background-task exit picker' ] || refuse_blocking_prompt "$1"
   fm_backend_send_key "$BACKEND" "$T" Escape "$LABEL" \
     || die "task $ID shows the $1 and the cancel key could not be sent"
+  deadline=$(wait_deadline "$SETTLE_WAIT") || die "could not start the picker dismissal wait"
   while :; do
-    : > "$FM_COMPOSER_DIALOG_SINK" || true
-    fm_backend_composer_state "$BACKEND" "$T" "$LABEL" >/dev/null 2>&1 || true
-    [ -s "$FM_COMPOSER_DIALOG_SINK" ] || break
-    awk -v e="$elapsed" -v t="$SETTLE_WAIT" 'BEGIN{exit !(e < t)}' \
+    dialog=$(read_exit_dialog) || dialog=
+    [ "$dialog" = "$1" ] || break
+    wait_poll "$deadline" \
       || die "task $ID is blocked on a prompt: $1, which stayed open after its cancel key"
-    sleep "$POLL"
-    elapsed=$(awk -v e="$elapsed" -v p="$POLL" 'BEGIN{printf "%.3f", e + p}')
   done
   [ "$(agent_state)" = alive ] || die "task $ID's agent is no longer alive after cancelling the $1"
   echo "error: exit-deferred $ID: background work is still running; the exit was cancelled and the agent and its tasks keep running. Retry after that work finishes" >&2
   exit 75
+}
+
+# Return the live composer after leaving Claude's task viewer. The details
+# close with Escape. If focus remains on the task chip, Up returns it to
+# the composer.
+# The exit picker continues to defer while background work is running.
+exit_composer_state() {
+  local composer dialog previous='' key deadline
+  deadline=$(wait_deadline "$SETTLE_WAIT") || die "could not start the composer wait"
+  while :; do
+    : > "$FM_COMPOSER_DIALOG_SINK" || die "task $ID's dialog check could not be recorded"
+    composer=$(fm_backend_composer_state "$BACKEND" "$T" "$LABEL" 2>/dev/null) || composer=unknown
+    dialog=$(cat "$FM_COMPOSER_DIALOG_SINK") || die "task $ID's dialog check could not be read"
+    if [ -z "$dialog" ]; then
+      printf '%s' "$composer"
+      return 0
+    fi
+    case "$HARNESS:$dialog" in
+      'claude:Claude background-task details') key=Escape ;;
+      'claude:Claude background-task focus') key=Up ;;
+      *) answer_blocking_prompt "$dialog" ;;
+    esac
+    if [ "$dialog" != "$previous" ]; then
+      fm_backend_send_key "$BACKEND" "$T" "$key" "$LABEL" ||
+        die "task $ID shows the $dialog and its navigation key could not be sent"
+      previous=$dialog
+    fi
+    wait_poll "$deadline" ||
+      die "task $ID is blocked on a prompt: $dialog, which stayed open after its navigation key"
+  done
 }
 
 # rendered_matches <ere>: whether any row of the visible viewport matches.
@@ -477,13 +654,11 @@ rendered_matches() {  # <ere>
 
 # wait_rendered <ere> <timeout>: poll the viewport until a row matches.
 wait_rendered() {  # <ere> <timeout>
-  local elapsed=0 step
-  step=$(awk -v p="$POLL" 'BEGIN{printf "%s", (p < 0.1 ? p : 0.1)}')
+  local deadline
+  deadline=$(wait_deadline "$2") || die "could not start the viewport wait"
   while :; do
     rendered_matches "$1" && return 0
-    awk -v e="$elapsed" -v t="$2" 'BEGIN{exit !(e < t)}' || return 1
-    sleep "$step"
-    elapsed=$(awk -v e="$elapsed" -v p="$step" 'BEGIN{printf "%.3f", e + p}')
+    wait_poll "$deadline" 0.1 || return 1
   done
 }
 
@@ -649,7 +824,7 @@ retire_busy_incarnation() {
 # do_exit: stop the running agent, preserving endpoint and worktree. Prints
 # `already-stopped`, `endpoint-gone`, or `stopped`.
 do_exit_agent() {
-  local state cmd hazard verdict composer_state cancel absence interrupt_result=not-needed dialog
+  local state cmd hazard verdict composer_state cancel absence interrupt_result=not-needed dialog activity failure
   require_state_verified_backend exit
   state=$(agent_state)
   case "$state" in
@@ -698,8 +873,28 @@ do_exit_agent() {
   # An automatic recovery may have observed a dead endpoint just before this
   # check. Never turn that stale observation into an exit of a live agent.
   [ "$RELAUNCH_IF_DEAD" != 1 ] || die "task $ID is no longer confirmed dead"
-  # A busy agent is interrupted first before the exit command is submitted.
-  case "$(busy_verdict)" in
+  # An ordinary explicit exit may interrupt. Automatic retirement must
+  # instead yield if a new turn started after its earlier idle observation.
+  if [ -n "${park_failure:-}" ]; then
+    if ! failure=$(fm_busy_turn_failure "$META" "$ID" "$STATE") ||
+      [ "${failure%%$'\t'*}" != "$park_failure" ]; then
+      printf 'deferred: worker %s failure changed before exit\n' "$ID" >&2
+      return 75
+    fi
+    activity='failed codex-turn'
+  else
+    activity=$(busy_verdict)
+  fi
+  if [[ "$activity" != idle* ]] && [ -z "${park_failure:-}" ]; then
+    if [ "$PARK_WHEN_IDLE" = 1 ] ||
+       { [ -n "$RELAY_GENERATION" ] &&
+         { [ "${FM_BACKLOG_WORK_BUSY_WAITED:-0}" = 1 ] ||
+           [ -f "$DATA/$ID/relay-deferred-$RELAY_GENERATION" ]; }; }; then
+      printf 'deferred: worker %s activity changed before automatic exit (%s)\n' "$ID" "$activity" >&2
+      return 75
+    fi
+  fi
+  case "$activity" in
     busy*)
       cancel=$(deliver_interrupt) || return $?
       state=$(agent_state)
@@ -720,16 +915,7 @@ do_exit_agent() {
   if [ -n "$hazard" ] && rendered_matches "$hazard"; then
     die "task $ID shows the $HARNESS revert picker, where typed text becomes a search and Enter reverts file changes; refusing to type the $cmd exit command. Close it with $(fm_control_interrupt_key "$HARNESS"), never Enter, then retry '$VERB'"
   fi
-  : > "$FM_COMPOSER_DIALOG_SINK" \
-    || die "task $ID's dialog check could not be recorded"
-  composer_state=$(fm_backend_composer_state "$BACKEND" "$T" "$LABEL" 2>/dev/null) \
-    || composer_state=unknown
-  # The classify that filled the sink ran in a subshell, so read the file
-  # rather than a function that subshell sourced.
-  if [ -s "${FM_COMPOSER_DIALOG_SINK:-}" ]; then
-    dialog=$(cat "$FM_COMPOSER_DIALOG_SINK")
-    answer_blocking_prompt "$dialog"
-  fi
+  composer_state=$(exit_composer_state) || return $?
   case "$composer_state" in
     empty) ;;
     pending)
@@ -762,10 +948,8 @@ do_exit_agent() {
       fi
       ;;
     *)
-      verdict=$(fm_backend_send_text_submit "$BACKEND" "$T" "$cmd" "$EXIT_RETRIES" "$POLL" 1.2 "$LABEL") \
-        || die "the exit command could not be sent to task $ID on $BACKEND"
-      [ "$verdict" != send-failed ] \
-        || die "the exit command could not be sent to task $ID on $BACKEND"
+      verdict=$(FM_SEND_REQUIRE_EMPTY=1 fm_backend_send_text_submit "$BACKEND" "$T" "$cmd" "$EXIT_RETRIES" "$POLL" 1.2 "$LABEL") \
+        || verdict=send-failed
       # The submitting Enter can open the picker. The agent is still alive, and
       # another Enter would confirm the selected row. A dead agent may leave the
       # same text behind; that is not a prompt still waiting.
@@ -775,16 +959,15 @@ do_exit_agent() {
           answer_blocking_prompt "$dialog"
         fi
       fi
+      [ "$verdict" != send-failed ] \
+        || die "the exit command could not be sent to task $ID on $BACKEND"
       ;;
   esac
-  state=$(wait_agent_state "$EXIT_WAIT" dead) || {
-    # A submit can return before any read sees the picker: a native busy
-    # verdict needs no composer read, and a cleared composer can be read
-    # before the picker renders. Read the screen once more here.
-    : > "$FM_COMPOSER_DIALOG_SINK" || true
-    fm_backend_composer_state "$BACKEND" "$T" "$LABEL" >/dev/null 2>&1 || true
-    if [ -s "$FM_COMPOSER_DIALOG_SINK" ]; then
-      answer_blocking_prompt "$(cat "$FM_COMPOSER_DIALOG_SINK")"
+  state=$(wait_agent_state "$EXIT_WAIT" dead "$HARNESS") || {
+    failure=$?
+    [ "$failure" = 124 ] || return "$failure"
+    if [ "$HARNESS" != claude ] && dialog=$(read_exit_dialog); then
+      answer_blocking_prompt "$dialog"
     fi
     die "exit-delivered $ID interrupt=$interrupt_result exit-command=delivered agent-state=$state exit=unconfirmed; the agent did not stop within ${EXIT_WAIT}s"
   }
@@ -814,10 +997,10 @@ do_exit() {
   local result status
   result=$(do_exit_agent) || {
     status=$?
-    report_agent_screen
+    [ "$status" -eq 75 ] || report_agent_screen
     return "$status"
   }
-  python3 "$SCRIPT_DIR/fm-worker-processes.py" cleanup-meta "$META" >&2 || return $?
+  python3 "$SCRIPT_DIR/fm-worker-processes.py" cleanup-meta "$META" "$@" >&2 || return $?
   printf '%s' "$result"
 }
 
@@ -832,7 +1015,6 @@ do_exit() {
 
 JOURNAL="$STATE/$ID.control-relaunch"
 META_PRIOR="$JOURNAL.meta-prior"
-BRIEF_PRIOR="$JOURNAL.brief-prior"
 NOTE_FILE="$JOURNAL.note"
 RELAUNCH_META_PUBLISHED=0
 RELAUNCH_AGENT_CONFIRMED=0
@@ -879,17 +1061,13 @@ journal_write() {  # <phase> [extra-line]...
 }
 
 relaunch_rollback() {
-  local state
+  local state stop_status=${1:-1}
   [ "$RELAUNCH_ACTIVE" = 1 ] || return 0
   [ "$RELAUNCH_PHASE" != complete ] || return 0
   RELAUNCH_ACTIVE=0
   case "$RELAUNCH_PHASE" in
     checkpoint|noted)
-      # The old agent was never touched. Restore the instructions byte-exact so
-      # a refused relaunch leaves nothing behind.
-      if [ -n "$RELAUNCH_BRIEF" ] && [ -f "$BRIEF_PRIOR" ]; then
-        cp -p "$BRIEF_PRIOR" "$RELAUNCH_BRIEF" 2>/dev/null || true
-      fi
+      # The source instructions are never changed by the note.
       journal_write "failed:$RELAUNCH_PHASE" "rollback=instructions-restored" || true
       echo "error: relaunch of $ID was refused before its agent was touched; nothing changed" >&2
       ;;
@@ -897,25 +1075,20 @@ relaunch_rollback() {
       state=$(agent_state 2>/dev/null || printf unknown)
       case "$state" in
         alive)
-          if [ -n "$RELAUNCH_BRIEF" ] && [ -f "$BRIEF_PRIOR" ]; then
-            cp -p "$BRIEF_PRIOR" "$RELAUNCH_BRIEF" 2>/dev/null || true
+          if [ "$stop_status" -eq 75 ]; then
+            journal_write deferred:stopping "rollback=instructions-restored-agent-alive" || true
+          else
+            journal_write "failed:$RELAUNCH_PHASE" "rollback=instructions-restored-agent-alive" || true
+            echo "error: relaunch of $ID failed while stopping the old agent, which is still running; its original instructions were restored" >&2
           fi
-          journal_write "failed:$RELAUNCH_PHASE" "rollback=instructions-restored-agent-alive" || true
-          echo "error: relaunch of $ID failed while stopping the old agent, which is still running; its original instructions were restored" >&2
           ;;
         dead)
           journal_write "failed:$RELAUNCH_PHASE" "rollback=prior-record-kept-agent-dead" || true
           echo "error: $ID's agent stopped but relaunch did not reach replacement launch; no agent is running, and its work plus progress note are preserved at $WT" >&2
           ;;
         *)
-          # The old agent was NOT proven stopped, so no replacement is coming
-          # and the agent that may still be reading these instructions is the
-          # original one. The note exists to brief a replacement; leaving it in
-          # a possibly-live agent's brief would be an unrequested edit to a
-          # running task. Restore byte-exact, exactly as the alive case does.
-          if [ -n "$RELAUNCH_BRIEF" ] && [ -f "$BRIEF_PRIOR" ]; then
-            cp -p "$BRIEF_PRIOR" "$RELAUNCH_BRIEF" 2>/dev/null || true
-          fi
+          # The source instructions remain byte-identical even if the old
+          # agent was not proven stopped.
           journal_write "failed:$RELAUNCH_PHASE" "rollback=instructions-restored-agent-state-$state" || true
           echo "error: relaunch of $ID failed while stopping the old agent and its state is '$state', so it was not proven stopped; its original instructions were restored and the durable record was retained for recovery" >&2
           ;;
@@ -1113,21 +1286,18 @@ safe_checkpoint() {
   fi
 }
 
-# record_note: put the required progress note somewhere durable, and - for a
-# ship or scout, whose only record of the interrupted reasoning is the
-# conversation about to be discarded - into the instructions the replacement
-# actually reads. A secondmate's charter is a durable standing document and is
-# never rewritten: a secondmate reconciles its own home's records at startup,
-# so the note stays parent-side audit evidence.
+# A resume delivers progress in the launch overlay without editing the durable
+# brief, which may already have pending authority receipts bound to its bytes.
+# A deliberate relaunch saves its progress separately from the authority-bound
+# brief, or in the parent-side journal for a secondmate whose charter stays untouched.
 record_note() {
-  local stamp inbox_q
+  local stamp inbox_q instructions
   [ -n "$NOTE" ] || return 0
   stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  printf '%s\n' "$NOTE" > "$NOTE_FILE"
   case "$KIND" in
     ship|scout|host)
-      cp -p "$RELAUNCH_BRIEF" "$BRIEF_PRIOR" \
-        || die "could not preserve task $ID's instructions before recording the progress note"
+      instructions=$NOTE_FILE
+      : > "$instructions" || die "could not prepare task $ID's progress note"
       {
         echo
         echo "## Progress note ($stamp)"
@@ -1168,16 +1338,52 @@ PYJOBS
         echo "or this relaunch is satisfied by the replacement now running."
         echo "Do not wait for another handoff request before continuing."
         echo "Keep all other explicit task holds and unresolved decisions in force."
-      } >> "$RELAUNCH_BRIEF" \
-        || die "could not append the progress note to task $ID's instructions"
+      } >> "$instructions" \
+        || die "could not prepare task $ID's progress note"
+      cat "$instructions" >> "$DATA/$ID/progress-notes.md" \
+        || die "could not preserve task $ID's progress note history"
       ;;
+    *) printf '%s\n' "$NOTE" > "$NOTE_FILE" ;;
   esac
 }
 
+control_backlog_preflight() {
+  local FM_BACKLOG_WAIT_ON_WORK_BUSY=0
+  case "$VERB" in resume|relaunch) FM_BACKLOG_WAIT_ON_WORK_BUSY=1 ;; esac
+  # shellcheck source=bin/fm-tasks-axi-lib.sh
+  . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+  # shellcheck source=bin/fm-backlog-transition-lib.sh
+  . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+  fm_backlog_dispatch_preflight "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" "$DATA" "$STATE" "$KIND" "$ID" 1
+}
+
+reserve_relaunch_presentation() {
+  local session lock_path
+  [ "$BACKEND" = herdr ] && [ "$KIND" != secondmate ] || return 0
+  fm_backend_source herdr || return 1
+  session=${T%%:*}
+  fm_backend_herdr_relaunch_uses_projection "$session" "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" "$STATE" "$ID" || return 0
+  # A stopped server can still restore the recorded pane on relaunch.
+  fm_backend_herdr_server_ensure "$session" || return 1
+  lock_path=$(fm_backend_herdr_presentation_session_lock_path "$session") || return 1
+  # Another relaunch holds the lock through its whole replacement, minutes on
+  # a loaded host, so contention is a retry rather than a failure.
+  fm_lock_acquire_wait_max "$lock_path" 5 || return 75
+  RELAUNCH_PRESENTATION_LOCK=$lock_path
+  [ "$(fm_backend_herdr_presentation_session_lock_path "$session")" = "$lock_path" ]
+}
+
 do_relaunch() {
-  local exit_result state note_line
+  local exit_result state note_line presentation_rc
+  local FM_BACKLOG_WORK_BUSY_WAITED=0
   local -a spawn_args
 
+  if [ "$VERB" = relaunch ]; then
+    case "$(fm_meta_get "$STATE/$ID.parked" park_cause)" in
+      codex-weekly-quota) die "task $ID is parked for Codex weekly quota; use resume when the balance recovers" ;;
+      work-plan-alignment) die "task $ID is parked for plan alignment; use resume after checking alignment" ;;
+    esac
+  fi
   require_state_verified_backend relaunch
   resolve_relaunch_profile
 
@@ -1205,12 +1411,24 @@ do_relaunch() {
     note_line="note=none"
   fi
   # Refuse a replacement that cannot be dispatched before stopping its owner.
-  # shellcheck source=bin/fm-tasks-axi-lib.sh
-  . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
-  # shellcheck source=bin/fm-backlog-transition-lib.sh
-  . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
-  fm_backlog_dispatch_preflight "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" "$DATA" "$STATE" "$KIND" "$ID" 1 || return 1
+  if ! control_backlog_preflight; then
+    if relay_plan_refused; then
+      park_relay_alignment
+      return $?
+    fi
+    relay_blocked_refused || return 1
+    park_relay_blocked
+    return $?
+  fi
   safe_checkpoint
+  presentation_rc=0
+  reserve_relaunch_presentation || presentation_rc=$?
+  if [ "$presentation_rc" -eq 75 ]; then
+    echo "deferred: Herdr relaunch could not acquire its presentation lock for $ID before stopping the agent; another relaunch holds it and the agent keeps running" >&2
+    exit 75
+  fi
+  [ "$presentation_rc" -eq 0 ] ||
+    die "Herdr relaunch could not acquire its presentation lock for $ID before stopping the agent; retry when the session is available"
   cp -p "$META" "$META_PRIOR" || die "could not preserve task $ID's durable record before relaunching"
   RELAUNCH_ACTIVE=1
   journal_write checkpoint ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line"
@@ -1231,7 +1449,9 @@ do_relaunch() {
   RELAUNCH_TX="${BASHPID:-$$}.$(date -u +%Y%m%dT%H%M%SZ).$RANDOM"
   journal_write launching ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line" "relaunch_tx=$RELAUNCH_TX"
   spawn_args=("$ID" --relaunch --harness "$TARGET_HARNESS" --model "$TARGET_MODEL" --effort "$TARGET_EFFORT")
-  if FM_CONTROL_RESUME_SESSION="${RESUME_SESSION:-}" FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" \
+  if FM_CONTROL_RESUME_SESSION="${RESUME_SESSION:-}" FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" FM_CONTROL_RELAUNCH_VERB="$VERB" \
+      FM_CONTROL_QUOTA_RESUME="${FM_CONTROL_QUOTA_RESUME:-0}" \
+      FM_CONTROL_RELAUNCH_PRESENTATION="${RELAUNCH_PRESENTATION_LOCK:-off}" \
       "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1
     # $T was resolved from the record before the launch. When the recorded
@@ -1252,8 +1472,25 @@ do_relaunch() {
       die "the replacement agent for $ID was launched, but task $ID's republished record no longer passes endpoint validation (the refusal above names the row), so this transaction cannot say which endpoint to confirm it on; reconcile $META before any further control action"
     fi
   else
+    local launch_rc=$?
     [ "$(fm_meta_get "$META" control_relaunch_tx)" != "$RELAUNCH_TX" ] \
       || RELAUNCH_META_PUBLISHED=1
+    # Work controls run again before delivery. If the plan changed after
+    # the old agent stopped, reconcile only an unpublished replacement.
+    if [ -n "$RELAY_GENERATION" ] && [ "$RELAUNCH_META_PUBLISHED" = 0 ] &&
+       ! control_backlog_preflight && relay_plan_refused; then
+      relaunch_rollback
+      park_relay_alignment
+      return $?
+    fi
+    if [ "${FM_CONTROL_QUOTA_RESUME:-0}" = 1 ] && [ "$RELAUNCH_META_PUBLISHED" = 0 ]; then
+      case "$launch_rc" in
+        75|78)
+          journal_write deferred "parked=retained" || return 1
+          RELAUNCH_ACTIVE=0
+          return "$launch_rc" ;;
+      esac
+    fi
     die "the replacement agent for $ID could not be launched on $TARGET_HARNESS"
   fi
 
@@ -1300,6 +1537,15 @@ case "$VERB" in
     echo "$result $ID harness=$HARNESS backend=$BACKEND endpoint=$T worktree=$WT"
     ;;
   relaunch)
+    if [ -n "$RELAY_GENERATION" ]; then
+      [ ! -e "$STATE/$ID.parked" ] && [ "$(fm_meta_get "$META" busy_gen)" = "$RELAY_GENERATION" ] ||
+        die 'relay generation is no longer eligible'
+      [ -f "$DATA/$ID/relay-request-$RELAY_GENERATION" ] ||
+        die 'relay handoff was not requested for this generation'
+      NOTE=$(cat "$DATA/$ID/relay-note-$RELAY_GENERATION.md") || die 'relay handoff note is unavailable'
+      [[ "$NOTE" =~ [^[:space:]] ]] || die 'relay handoff note is empty'
+      NOTE_SET=1
+    fi
     if [ "$RELAUNCH_IF_DEAD" = 1 ]; then
       # Recheck under the control lock so a recovered agent is never stopped.
       case "$(agent_state)" in dead|missing) ;; *) die "task $ID is no longer confirmed dead" ;; esac

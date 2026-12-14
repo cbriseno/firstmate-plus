@@ -342,6 +342,12 @@ fm_backend_herdr_presentation_enabled() {  # <config-dir> [<state-dir>]
   fm_backend_herdr_presentation_default_supported "$state_dir"
 }
 
+fm_backend_herdr_relaunch_uses_projection() {  # <session> <config-dir> <state-dir> <task-id>
+  local session=$1 config_dir=$2 state_dir=$3 journal="$3/$4.herdr-presentation"
+  { [ -e "$journal" ] || [ -L "$journal" ]; } &&
+    HERDR_SESSION="$session" fm_backend_herdr_presentation_enabled "$config_dir" "$state_dir"
+}
+
 # fm_backend_herdr_workspace_label: the per-firstmate-HOME herdr workspace
 # label (docs/herdr-backend.md "Default task container shape"). The PRIMARY home (no
 # secondmate marker) resolves to the constant "firstmate", byte-identical to
@@ -357,7 +363,7 @@ fm_backend_herdr_presentation_enabled() {  # <config-dir> [<state-dir>]
 # names the primary at that point) - see fm-spawn.sh's herdr case arm.
 fm_backend_herdr_workspace_label() {
   local marker="$FM_HOME/$FM_BACKEND_HERDR_SECONDMATE_MARKER" id
-  # A caller that owns a workspace of its own (the overseer) names it here.
+  # A caller that owns a workspace of its own names it here.
   if [ -n "${FM_BACKEND_HERDR_WORKSPACE_LABEL:-}" ]; then
     printf '%s' "$FM_BACKEND_HERDR_WORKSPACE_LABEL"
     return 0
@@ -771,7 +777,7 @@ fm_backend_herdr_projection_journal_replace_endpoint() {  # <journal> <task-id> 
 # Removes firstmate/, 2ndmate-<id>/, and a presentation-level fm- owner
 # prefix when present. The ordinary task tab remains fm-<id> and is not
 # built by this helper.
-fm_backend_herdr_projection_concise_task_label() {  # <task-id>
+fm_backend_herdr_projection_concise_task_label() {  # <task-id> [output-variable]
   local task=$1
   case "$task" in
     firstmate/*) task=${task#firstmate/} ;;
@@ -780,7 +786,11 @@ fm_backend_herdr_projection_concise_task_label() {  # <task-id>
   case "$task" in
     fm-*) task=${task#fm-} ;;
   esac
-  printf '%s' "$task"
+  if [ -n "${2:-}" ]; then
+    printf -v "$2" '%s' "$task"
+  else
+    printf '%s' "$task"
+  fi
 }
 
 # fm_backend_herdr_projection_workspace_label: presentation-only child label.
@@ -2111,6 +2121,22 @@ fm_backend_herdr_pane_presence_state() {  # <session> <pane_id>
   [ "$pid" = "$pane_id" ] && printf 'present' || printf 'unknown'
 }
 
+# Read the terminal and the foreground directory from the same pane snapshot.
+fm_backend_herdr_worker_pane_sample() {  # <session> <pane> <canonical worktree>
+  local session=$1 pane=$2 worktree=$3 out code terminal
+  out=$(fm_backend_herdr_cli "$session" pane get "$pane" 2>&1) || :
+  code=$(jq -r '.error.code // empty' <<< "$out" 2>/dev/null) || return 1
+  if [ "$code" = pane_not_found ]; then
+    printf 'dead\t-\n'
+    return 0
+  fi
+  terminal=$(jq -er --arg pane "$pane" --arg tree "$worktree" '
+    .result.pane | select(.pane_id == $pane and $tree != "" and .foreground_cwd == $tree)
+    | .terminal_id | select(type == "string" and test("^[a-zA-Z0-9_.:-]+$"))
+  ' <<< "$out" 2>/dev/null) || return 1
+  printf 'present\t%s\n' "$terminal"
+}
+
 fm_backend_herdr_workspace_presence_state() {  # <session> <workspace_id>
   local session=$1 workspace_id=$2 out matches
   out=$(fm_backend_herdr_cli "$session" workspace list 2>&1)
@@ -3319,7 +3345,9 @@ fm_backend_herdr_rendered_busy_state() {  # <target> [harness] -> busy|idle|unkn
 # A missing read, a shorter suffix, or a paste placeholder followed by a
 # literal remainder does not press Enter: the composer is cleared back to
 # empty and the verdict is send-failed, or unknown when the clear cannot be
-# verified. Other harnesses skip this proof. Verified hazard
+# verified. A failed RPC may have written input before the connection failed.
+# Once a write or Enter has been attempted, an RPC failure cannot prove no
+# input remains. Other harnesses skip the Claude payload proof. Verified hazard
 # (herdr-verification-p2.md "slash/$ autocomplete popup"): a `/`- or
 # `$`-prefixed send opens a completion popup within ~0.1s, exactly like tmux's
 # claude/codex popups, so the caller's <settle> before the first Enter matters
@@ -3507,7 +3535,7 @@ fm_backend_herdr_composer_clear() {  # <target> <text>
 fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep> <settle>
   local target=$1 text=$2 retries=$3 sleep_s=$4 settle=$5 i=0 verdict baseline confirm_sleep
   local raw_status footer_baseline='' allow_rendered=0 enter_sent=0 identity proof=0 content busy_harness=''
-  fm_backend_herdr_parse_target "$target" || { printf 'unknown'; return 0; }
+  fm_backend_herdr_parse_target "$target" || { printf 'send-failed'; return 0; }
   # Claude on Herdr is the live-verified truncation shape: Enter is withheld
   # unless the composer, empty before the send, shows this payload. A suffix
   # that then starts a turn must not report empty. Codex uses its paste-aware
@@ -3522,10 +3550,10 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
   if [ "${identity%%$'\t'*}" = codex ]; then
     # Preserve the paste boundary when Codex consumes buffered input at once.
     fm_backend_herdr_cli "$FM_BACKEND_HERDR_SESSION" agent prompt "$FM_BACKEND_HERDR_PANE" "$text" >/dev/null \
-      || { printf 'send-failed'; return 0; }
+      || { printf 'unknown'; return 0; }
     enter_sent=1
   else
-    fm_backend_herdr_send_literal "$target" "$text" || { printf 'send-failed'; return 0; }
+    fm_backend_herdr_send_literal "$target" "$text" || { printf 'unknown'; return 0; }
   fi
   sleep "$settle"
   if [ "$proof" = 1 ]; then
@@ -3557,7 +3585,7 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
     elif [ "$enter_sent" -eq 0 ]; then
       i=$((i + 1))
       if [ "$i" -ge "$retries" ]; then
-        printf 'send-failed'
+        printf 'unknown'
         return 0
       fi
       sleep "$sleep_s"
@@ -3604,7 +3632,7 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
     i=$((i + 1))
     if [ "$i" -ge "$retries" ]; then
       if [ "$enter_sent" -eq 0 ]; then
-        printf 'send-failed'
+        printf 'unknown'
       else
         fm_composer_queued_enter_verdict "$verdict" \
           "$(fm_backend_herdr_queued_enter_busy "$target" "$allow_rendered" "$busy_harness")"

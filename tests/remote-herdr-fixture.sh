@@ -78,13 +78,13 @@ case "${1:-} ${2:-}" in
   "tab close")
     jq_state --arg t "${3:-}" '.tabs |= [.[]|select(.tab_id != $t)]' | save ;;
   "pane list")
-    jq_state --arg w "$ws" '{result:{panes:[.tabs[]|select(.workspace_id==$w)|{pane_id:.pane_id, tab_id:.tab_id}]}}' ;;
+    jq_state --arg w "$ws" '{result:{panes:[.tabs[]|select($w == "" or .workspace_id==$w)|{pane_id, tab_id, workspace_id}]}}' ;;
   "pane get")
     pane=${3:-}
     if [ "$(jq_state -r --arg p "$pane" '[.tabs[]|select(.pane_id==$p)]|length')" = 0 ]; then
       printf '{"error":{"code":"pane_not_found","message":"%s"}}\n' "$pane"
     else
-      printf '{"result":{"pane":{"pane_id":"%s"}}}\n' "$pane"
+      jq_state --arg p "$pane" '{result:{pane:(.tabs[]|select(.pane_id==$p)|{pane_id, tab_id, workspace_id})}}'
     fi
     ;;
   "pane close")
@@ -102,9 +102,11 @@ case "${1:-} ${2:-}" in
   "pane process-info")
     process=bash
     [ "$(jq_state -r --arg p "$pane" '.typed[$p] // false')" != true ] || process=codex
+    shell_pid=$(jq_state -r --arg p "$pane" '.shell_pids[$p] // empty')
+    shell_pid=${shell_pid:-$SHELL_PID}
     # The fixture owner remains alive while the adapter checks its descendants.
     printf '{"result":{"type":"pane_process_info","process_info":{"pane_id":"%s","shell_pid":%s,"foreground_process_group_id":%s,"foreground_processes":[{"pid":%s,"name":"%s","argv0":"%s","argv":["%s"],"cmdline":"%s"}]}}}\n' \
-      "$pane" "$SHELL_PID" "$SHELL_PID" "$SHELL_PID" "$process" "$process" "$process" "$process" ;;
+      "$pane" "$shell_pid" "$shell_pid" "$shell_pid" "$process" "$process" "$process" "$process" ;;
   "agent get")
     pane=${3:-}
     if [ "$(jq_state -r --arg p "$pane" '.working[$p] // false')" = true ]; then

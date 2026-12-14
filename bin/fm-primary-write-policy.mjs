@@ -16,7 +16,7 @@
 import { Lexer, splitProgram, commandPosition } from "./fm-arm-command-policy.mjs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { realpathSync, appendFileSync, statSync, lstatSync } from "node:fs";
+import { realpathSync, appendFileSync, statSync, lstatSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const FILE_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
@@ -93,6 +93,31 @@ function canonical(target) {
   return target;
 }
 
+// A projects folder, its registered clones and their linked worktrees. A
+// folder entry that is not itself a repository top never inherits an
+// enclosing checkout's worktrees.
+function projectRootsIn(projectDir) {
+  const roots = [projectDir];
+  let names = [];
+  try { names = readdirSync(projectDir).filter((name) => !name.startsWith(".")).sort(); } catch { return roots; }
+  for (const name of names) {
+    const clone = path.join(projectDir, name);
+    try { if (!statSync(clone).isDirectory()) continue; } catch { continue; }
+    roots.push(clone);
+    let top;
+    let real;
+    try {
+      top = execFileSync("git", ["-C", clone, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).replace(/\n$/, "");
+      real = realpathSync(clone);
+    } catch { continue; }
+    if (top !== real) continue;
+    let listing = "";
+    try { listing = execFileSync("git", ["-C", clone, "worktree", "list", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { /* none */ }
+    for (const line of listing.split("\n")) if (line.startsWith("worktree ")) roots.push(line.slice(9));
+  }
+  return roots;
+}
+
 function within(target, root) {
   return target === root || target.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
@@ -106,7 +131,9 @@ class Judge {
     this.env = options.env;
     this.host = options.hostMode === "host";
     this.userHome = canonical(path.resolve(options.env.HOME || "/nonexistent"));
-    this.projectRoots = (options.projectRoots || []).map((root) => canonical(path.resolve(root)));
+    this.listedRoots = (options.projectRoots || []).map((root) => canonical(path.resolve(root)));
+    this.rootSources = options.projectsFrom || [];
+    this.roots = null;
     this.log = options.auditLog;
     this.staleIndexLock = options.staleIndexLock;
     this.tool = options.tool;
@@ -122,15 +149,34 @@ class Judge {
     this.allowPrefixes = options.allowPrefixes.map((prefix) => path.join(canonical(path.dirname(path.resolve(prefix))), path.basename(prefix)));
     this.projects = options.projects ? canonical(path.resolve(options.projects)) : "";
     this.homeCheckouts = [...new Set(options.homeCheckouts.map((root) => canonical(path.resolve(root))))];
-    this.trackedFiles = [];
+    this.tracked = null;
+  }
+
+  // The home checkouts' tracked files, listed on first use: a call that never
+  // judges a write target, such as a Read, never pays for git ls-files.
+  get trackedFiles() {
+    if (this.tracked) return this.tracked;
+    this.tracked = [];
     if (this.host) {
       for (const root of this.homeCheckouts) {
         try {
           const names = execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-          this.trackedFiles.push(...names.split("\0").filter(Boolean).map((name) => canonical(path.join(root, name))));
+          this.tracked.push(...names.split("\0").filter(Boolean).map((name) => canonical(path.join(root, name))));
         } catch { /* A non-repository operational home has no tracked files. */ }
       }
     }
+    return this.tracked;
+  }
+
+  // Every --project-root plus, for each --projects-from folder, the folder,
+  // its registered clones and their linked worktrees, listed on first use:
+  // a call that never judges a project path starts no git process.
+  get projectRoots() {
+    if (this.roots) return this.roots;
+    const found = [];
+    for (const dir of this.rootSources) found.push(...projectRootsIn(dir));
+    this.roots = [...this.listedRoots, ...found.map((root) => canonical(path.resolve(root)))];
+    return this.roots;
   }
 
   isProject(target) {
@@ -856,8 +902,8 @@ function decision(input) {
 }
 
 function parseArguments(argv) {
-  const result = { tool: "", cwd: "", command: "", paths: [], allow: [], allowFiles: [], allowPrefixes: [], grants: [], protect: [], projects: "", homeCheckouts: [], projectRoots: [] };
-  const repeated = { "--project-root": "projectRoots", "--path": "paths", "--allow": "allow", "--allow-file": "allowFiles", "--allow-prefix": "allowPrefixes", "--grant": "grants", "--protect": "protect", "--home-checkout": "homeCheckouts" };
+  const result = { tool: "", cwd: "", command: "", paths: [], allow: [], allowFiles: [], allowPrefixes: [], grants: [], protect: [], projects: "", homeCheckouts: [], projectRoots: [], projectsFrom: [] };
+  const repeated = { "--project-root": "projectRoots", "--projects-from": "projectsFrom", "--path": "paths", "--allow": "allow", "--allow-file": "allowFiles", "--allow-prefix": "allowPrefixes", "--grant": "grants", "--protect": "protect", "--home-checkout": "homeCheckouts" };
   const single = { "--stale-index-lock": "staleIndexLock", "--system-root": "systemRoot", "--host-mode": "hostMode", "--audit-log": "auditLog", "--tool": "tool", "--cwd": "cwd", "--command": "command", "--projects": "projects" };
   for (let i = 0; i < argv.length; i += 1) {
     const name = argv[i];

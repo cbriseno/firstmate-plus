@@ -46,7 +46,7 @@ CHECKED=0
 cleanup() {
   local rc=$?
   trap - EXIT
-  if ! PATH="$ORIGINAL_PATH" "$LAB_HELPER" teardown "$SESSION"; then
+  if ! PATH="$ORIGINAL_PATH" herdr_test_fleet "$LAB_HELPER" teardown "$SESSION"; then
     rc=1
   fi
   fm_test_remove_tree "$TMP_ROOT"
@@ -66,17 +66,17 @@ else
   echo "wrapper requires trailing --session $SESSION" >&2
   exit 98
 fi
-exec env PATH="$ORIGINAL_PATH" "$LAB_HELPER" run "$SESSION" "\${args[@]}"
+exec env HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" PATH="$ORIGINAL_PATH" "$LAB_HELPER" run "$SESSION" "\${args[@]}"
 EOF
 chmod +x "$FAKEBIN/herdr"
 
-"$LAB_HELPER" provision "$SESSION" || fail "could not provision the isolated Herdr lab"
+herdr_test_fleet "$LAB_HELPER" provision "$SESSION" || fail "could not provision the isolated Herdr lab"
 export PATH="$FAKEBIN:$ORIGINAL_PATH"
 
 # shellcheck source=/dev/null
 . "$ROOT/bin/backends/herdr.sh"
 
-lab() { env PATH="$ORIGINAL_PATH" "$LAB_HELPER" run "$SESSION" "$@"; }
+lab() { PATH="$ORIGINAL_PATH" herdr_test_fleet "$LAB_HELPER" run "$SESSION" "$@"; }
 WS_JSON=$(lab workspace create --cwd "$ROOT" --label fm-submitlive --no-focus) \
   || fail "could not create the isolated submit-confirm workspace"
 PANE=$(printf '%s' "$WS_JSON" | jq -er '.result.root_pane.pane_id') \

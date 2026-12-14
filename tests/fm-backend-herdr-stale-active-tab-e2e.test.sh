@@ -9,6 +9,8 @@ HERDR_LAB_HELPER=${HERDR_LAB_HELPER:-$ROOT/bin/fm-herdr-lab.sh}
 
 # shellcheck source=tests/reporter.sh
 . "$(dirname "${BASH_SOURCE[0]}")/reporter.sh"
+# shellcheck source=tests/herdr-test-safety.sh
+. "$ROOT/tests/herdr-test-safety.sh"
 fail() { fm_test_fail "$1"; }
 pass() { printf 'ok - %s\n' "$1"; }
 
@@ -47,7 +49,7 @@ set -- "${args[@]}"
 for arg in "$@"; do
   case "$arg" in --session|--session=*) exit 9 ;; esac
 done
-exec env PATH="$HERDR_ORIGINAL_PATH" "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "$@"
+exec env HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" PATH="$HERDR_ORIGINAL_PATH" "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "$@"
 SH
 chmod +x "$FAKEBIN/herdr"
 

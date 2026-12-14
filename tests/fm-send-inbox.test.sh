@@ -120,6 +120,398 @@ record_body() { # <record>
   bash -c '. "$1"; fm_task_inbox_body "$2"' _ "$ROOT/bin/fm-task-inbox-lib.sh" "$2"
 }
 
+test_primary_assignment_keeps_the_original_key() (
+  local dir home state output
+  dir=$(setup_case primary-assignment); home="$dir/home"; state="$home/state"
+  action_home() {
+    env PATH="$dir/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$state" \
+      FM_ROOT_OVERRIDE="$home" FM_TASK_ID= FM_SEND_LOG="$dir/send.log" FM_SEND_SETTLE=0 \
+      "$@"
+  }
+  action() { action_home bash "$ROOT/bin/fm-primary-action.sh" "$@"; }
+  # shellcheck disable=SC2016 # The watcher and wait declaration are child arguments.
+  ready() { action_home bash -c '. "$1"; pause_primary_action_ready origin "$2" inspect' _ \
+    "$ROOT/bin/fm-watch.sh" 'paused [at=1]: Verify [wait-action=inspect]'; }
+  action open origin inspect 'Verify the result' || fail 'cannot record primary action'
+  printf 'park_phase=parked\n' > "$state/t1.parked"
+  if action assign origin inspect worker t1; then fail 'assignment relaunched a parked worker'; fi
+  [ -f "$state/primary-actions/origin/inspect" ] || fail 'a refused assignment lost its original action'
+  rm -f -- "$state/t1.parked"
+  output=$(printf 'origin\tinspect\tworker\tt1\n' | action reconcile) || fail 'could not assign the open key'
+  assert_contains "$output" 't1.inbox/001.msg' 'the assignment did not retain its durable inbox evidence'
+  assert_contains "$(record_body _ "$state/t1.inbox/001.msg")" 'Acceptance: record a verified result for origin/inspect.' \
+    'the assigned worker lost the original task and key'
+  [ ! -e "$state/primary-actions/origin/inspect" ] || fail 'the assigned action stayed open'
+  action assign origin inspect worker t1 >/dev/null || fail 'retry did not reuse the assignment receipt'
+  [ ! -e "$state/t1.inbox/002.msg" ] || fail 'retry duplicated the assignment'
+  if ready; then fail 'assignment alone released the origin worker'; fi
+  action open origin inspect 'Verify the result' || fail 'producer retry failed'
+  [ ! -e "$state/primary-actions/origin/inspect" ] || fail 'producer retry reopened an active assignment'
+  output=$(action_home env FM_TASK_ID=t1 bash "$ROOT/bin/fm-primary-action.sh" resolve origin inspect \
+    --evidence 'Tip abc1234 passed its focal suites') || fail 'the assigned worker could not report its result'
+  assert_contains "$output" 'returned origin/inspect to the owning primary' 'the worker result did not return to the primary'
+  assert_contains "$(cat "$state/primary-actions/origin/inspect")" 'Tip abc1234 passed its focal suites' \
+    'the returned action lost the worker evidence'
+  assert_contains "$(cat "$state/primary-actions/origin/.settled-inspect")" 'assigned-worker' 'a worker closed the assignment'
+  if ready; then fail 'a worker result released the origin worker before the primary verified it'; fi
+  action resolve origin inspect --evidence 'Verified result in report.md' >/dev/null || fail 'cannot complete assignment'
+  [ ! -e "$state/primary-actions/origin/inspect" ] || fail 'completing the assignment left the returned action open'
+  ready || fail 'the completed assignment did not release the origin worker'
+  assert_contains "$(cat "$state/primary-actions/origin/.assignment-inspect")" 't1.inbox/001.msg' 'resolution lost the delegation receipt'
+  assert_contains "$(cat "$state/primary-actions/origin/.settled-inspect")" 'Verified result in report.md' 'resolution lost its evidence'
+  pass 'primary assignment records the original key in the worker inbox before closing it'
+)
+
+if [ "${FM_TEST_ONLY:-}" = test_primary_assignment_keeps_the_original_key ]; then
+  test_primary_assignment_keeps_the_original_key
+  exit $?
+fi
+
+test_primary_assignment_batches_durable_delivery() (
+  local dir home state number key count real_mv legacy_message
+  dir=$(setup_case assignment-batch); home="$dir/home"; state="$home/state"
+  printf 'spawn_gen=first\n' >> "$state/t1.meta"
+  fm_write_meta "$state/t2.meta" 'window=sess:fm-t2' 'kind=ship' 'harness=claude' 'spawn_gen=other'
+  sed 's/fm-t1\\nwin/fm-t1\\nfm-t2\\nwin/' "$dir/fakebin/tmux" > "$dir/tmux"
+  mv "$dir/tmux" "$dir/fakebin/tmux"
+  chmod +x "$dir/fakebin/tmux"
+  action() {
+    env PATH="$dir/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$state" \
+      FM_ROOT_OVERRIDE="$home" FM_TASK_ID= FM_SEND_LOG="$dir/send.log" FM_SEND_SETTLE=0 \
+      bash "$ROOT/bin/fm-primary-action.sh" "$@"
+  }
+  for number in {1..26}; do
+    printf -v key 'item-%02d' "$number"
+    action open origin "$key" "Verify result $number" || fail 'cannot prepare the assignment fixture'
+    printf 'origin\t%s\tworker\tt1\n' "$key" >> "$dir/batch.tsv"
+    if [ "$number" = 13 ]; then
+      action open origin other 'Verify the other result' || fail 'cannot prepare the second destination'
+      action open origin documented 'Verify the documented result' || fail 'cannot prepare the independent resolution'
+      printf '%s\n' $'origin\tother\tworker\tt2' $'origin\tdocumented\tresolve\tVerified in the report' \
+        $'origin\titem-01\tworker\tt1' >> "$dir/batch.tsv"
+    fi
+  done
+  real_mv=$(command -v mv)
+  cat > "$dir/fakebin/mv" <<'FAULT'
+#!/usr/bin/env bash
+case "${4:-}" in
+  */.settled-item-02) [ "${ASSIGNMENT_INTERRUPT:-0}" != 1 ] || exit 1 ;;
+  */.worker-assignment-before-send)
+    if [ "${ASSIGNMENT_SWAP_META:-0}" = 1 ]; then
+      "$ASSIGNMENT_REAL_MV" "$ASSIGNMENT_NEXT_META" "$ASSIGNMENT_CURRENT_META" || exit 1
+    fi ;;
+esac
+exec "$ASSIGNMENT_REAL_MV" "$@"
+FAULT
+  chmod +x "$dir/fakebin/mv"
+  export ASSIGNMENT_REAL_MV="$real_mv"
+  if ASSIGNMENT_INTERRUPT=1 action reconcile < "$dir/batch.tsv" >/dev/null; then
+    fail 'the per-key receipt fault did not interrupt settlement'
+  fi
+  count=$(find "$state/t1.inbox" -name '*.msg' | wc -l | tr -d ' ')
+  [ "$count" = 1 ] || fail "26 actions for the same worker produced $count inbox messages"
+  assert_contains "$(cat "$state/primary-actions/origin/.settled-other")" 't2.inbox/001.msg' 'partial failure blocked the other recipient'
+  assert_contains "$(cat "$state/primary-actions/origin/.settled-documented")" 'Verified in the report' 'partial failure blocked an independent resolution'
+  [ -f "$state/primary-actions/origin/.settled-item-01" ] || fail 'the interrupted batch did not settle its first action'
+  [ -f "$state/primary-actions/origin/item-02" ] || fail 'the interrupted action was lost without a receipt'
+  # A successor must recover the original durable receipt even if the worker
+  # already moved it to handled and only the missing action is retried.
+  mv "$state/t1.inbox/001.msg" "$state/t1.inbox/handled/"
+  sed 's/^spawn_gen=first$/spawn_gen=second/' "$state/t1.meta" > "$dir/next.meta"
+  mv "$dir/next.meta" "$state/t1.meta"
+  printf 'origin\titem-02\tworker\tt1\n' | action reconcile >/dev/null || fail 'cannot recover the partial batch'
+  action reconcile < "$dir/batch.tsv" >/dev/null || fail 'cannot replay the complete batch'
+  [ ! -e "$state/t1.inbox/002.msg" ] || fail 'retry sent a duplicate to the replacement generation'
+  count=$(record_body _ "$state/t1.inbox/handled/001.msg" | awk '/^\[action=item-/ { count++ } END { print count+0 }')
+  [ "$count" = 26 ] || fail "shared message contains $count action keys"
+  for number in {1..26}; do
+    printf -v key 'item-%02d' "$number"
+    [ ! -e "$state/primary-actions/origin/$key" ] || fail "action $key remained open"
+    assert_contains "$(cat "$state/primary-actions/origin/.settled-$key")" 't1.inbox/001.msg' "action $key lost its receipt"
+  done
+  pass '26 primary actions share one durable message and recover partial settlement across a generation change'
+
+  action open origin before-send 'Verify a result before delivery' || fail 'cannot prepare the generation fence'
+  sed 's/^spawn_gen=second$/spawn_gen=third/' "$state/t1.meta" > "$dir/next.meta"
+  if ASSIGNMENT_SWAP_META=1 ASSIGNMENT_CURRENT_META="$state/t1.meta" ASSIGNMENT_NEXT_META="$dir/next.meta" \
+    action assign origin before-send worker t1 >/dev/null; then
+    fail 'delivery crossed a recipient generation change'
+  fi
+  [ ! -e "$state/t1.inbox/002.msg" ] && [ -f "$state/primary-actions/origin/before-send" ] ||
+    fail 'the fenced delivery wrote to the replacement or lost its action'
+  if action assign origin before-send worker t1 >/dev/null; then
+    fail 'retry silently retargeted an undelivered intent'
+  fi
+  [ ! -e "$state/t1.inbox/002.msg" ] || fail 'retry crossed the generation fence'
+  action assign origin before-send worker t1 >/dev/null || fail 'cannot explicitly assign to the current generation'
+  assert_contains "$(cat "$state/primary-actions/origin/.settled-before-send")" 't1.inbox/002.msg' 'the fresh assignment lost its receipt'
+  pass 'a changed generation fences delivery and leaves the action available for a fresh assignment'
+
+  action open origin legacy 'Verify the previous delivery' || fail 'cannot prepare the legacy action'
+  legacy_message='[action=legacy] origin/legacy: Verify the previous delivery. Acceptance: record a verified result for origin/legacy.'
+  FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_task_inbox_write_idempotent "$2" t1 "$3"' _ \
+    "$ROOT/bin/fm-task-inbox-lib.sh" "$state" "$legacy_message" >/dev/null || fail 'cannot deposit the legacy message'
+  action assign origin legacy worker t1 >/dev/null || fail 'cannot recover a legacy single-action delivery'
+  assert_contains "$(cat "$state/primary-actions/origin/.settled-legacy")" 't1.inbox/003.msg' 'legacy delivery lost its original receipt'
+  [ ! -e "$state/t1.inbox/004.msg" ] || fail 'the upgrade duplicated the legacy delivery'
+  pass 'an interrupted single-action delivery from the previous format keeps its message'
+)
+
+if [ "${FM_TEST_ONLY:-}" = test_primary_assignment_batches_durable_delivery ]; then
+  test_primary_assignment_batches_durable_delivery
+  exit $?
+fi
+
+test_local_review_returns_changes_to_the_owner() (
+  local dir home state repo head
+  dir=$(setup_case review-changes); home="$dir/home"; state="$home/state"; repo="$dir/repo"
+  mkdir -p "$repo" "$home/data"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  cat > "$home/data/backlog.md" <<'BACKLOG'
+## In flight
+
+- [ ] t1 - Local delivery (kind: ship)
+- [ ] reviewer - Independent review (kind: scout)
+
+## Queued
+
+## Done
+BACKLOG
+  git -C "$repo" init -q || fail 'cannot initialize review fixture'
+  git -C "$repo" -c user.email=example@example.invalid -c user.name=Fixture commit -qm delivery --allow-empty ||
+    fail 'cannot prepare reviewed revision'
+  head=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" branch fm/t1 "$head" || fail 'cannot name head for review'
+  printf 'mode=local-only\nproject=%s\nspawn_gen=delivery-1\n' "$repo" >> "$state/t1.meta"
+  printf 'kind=scout\nspawn_gen=reviewer-1\n' > "$state/reviewer.meta"
+  run() {
+    env PATH="$dir/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$state" \
+      FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" FM_ROOT_OVERRIDE="$home" \
+      FM_SEND_LOG="$dir/send.log" FM_SEND_SETTLE=0 "$@"
+  }
+  review() { run bash "$ROOT/bin/fm-local-review.sh" "$@"; }
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Pending review' >/dev/null || fail 'cannot hold delivery'
+  FM_TASK_ID='' review link t1 "$head" reviewer first || fail 'cannot link review'
+  FM_TASK_ID=reviewer review verdict t1 "$head" first changes 'First review evidence.' || fail 'cannot save changes verdict'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" unhold t1 >/dev/null || fail 'cannot retire first review'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Pending review' >/dev/null || fail 'cannot recreate review hold'
+  review --reconcile t1 || fail 'cannot reconcile replaced hold'
+  [ ! -e "$state/t1.inbox/001.msg" ] || fail 'the old changes verdict returned the newly held delivery'
+  FM_TASK_ID='' review link t1 "$head" reviewer second || fail 'cannot link second review'
+  if FM_TASK_ID=reviewer review verdict t1 "$head" first changes 'First review evidence.'; then
+    fail 'a late changes verdict reached the second review'
+  fi
+  FM_TASK_ID=reviewer review verdict t1 "$head" second changes 'Fix the observed data loss.' || fail 'cannot save current changes verdict'
+  review --reconcile t1 || fail 'cannot reconcile changes verdict'
+  assert_contains "$(record_body _ "$state/t1.inbox/001.msg")" "Independent review requested changes for $head." \
+    'the owner did not get a durable return for the correct revision'
+  if review approved t1 "$head"; then fail 'the rejected revision became eligible for landing'; fi
+  review --reconcile t1 || fail 'cannot replay changes verdict'
+  [ ! -e "$state/t1.inbox/002.msg" ] || fail 'the changes verdict was sent again'
+  mv "$state/t1.inbox/001.msg" "$state/t1.inbox/handled/" || fail 'cannot acknowledge second review'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Pending review' >/dev/null || fail 'cannot hold for third review'
+  FM_TASK_ID='' review link t1 "$head" reviewer third || fail 'cannot link third review'
+  FM_TASK_ID=reviewer review verdict t1 "$head" third changes 'Fix the observed data loss.' || fail 'cannot save identical evidence for third review'
+  review --reconcile t1 || fail 'cannot reconcile third review'
+  assert_contains "$(record_body _ "$state/t1.inbox/002.msg")" 'Review instance: third.' 'the third review reused the acknowledged message'
+  review --reconcile t1 || fail 'cannot replay third review'
+  [ ! -e "$state/t1.inbox/003.msg" ] || fail 'the third review was sent again'
+  pass 'a changes verdict reaches the delivery owner once and leaves automatic landing gated'
+
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Review before the outage' >/dev/null ||
+    fail 'cannot hold the delivery before the inbox outage'
+  FM_TASK_ID='' review link t1 "$head" reviewer fourth || fail 'cannot link the review before the outage'
+  FM_TASK_ID=reviewer review verdict t1 "$head" fourth changes 'Evidence from the released revision.' ||
+    fail 'cannot record the return before the outage'
+  mv "$state/t1.inbox" "$dir/inbox-before-outage" || fail 'cannot simulate an unwritable inbox'
+  printf 'not a directory\n' > "$state/t1.inbox"
+  if review --reconcile t1; then fail 'the reconciliation ignored the failed inbox write'; fi
+  assert_contains "$(run bash "$ROOT/bin/fm-tasks-axi.sh" show t1)" 'held: no' 'the failed send did not follow release'
+  local record="$state/local-reviews/t1.json"
+  jq 'del(.returns)' "$record" > "$dir/old-review.json" || fail 'cannot prepare the previous record format'
+  mv "$dir/old-review.json" "$record" || fail 'cannot install the previous record format'
+  git -C "$repo" -c user.email=example@example.invalid -c user.name=Fixture commit -qm successor --allow-empty ||
+    fail 'cannot prepare the next revision'
+  local next_head
+  next_head=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" branch -f fm/t1 "$next_head" || fail 'cannot update the delivery tip'
+  mv "$state/t1.inbox" "$dir/inbox-fault" || fail 'cannot remove the simulated outage'
+  mv "$dir/inbox-before-outage" "$state/t1.inbox" || fail 'cannot recover the inbox'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Review of the next revision' >/dev/null ||
+    fail 'cannot hold the next revision'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer fifth || fail 'cannot link the next revision while a return is pending'
+  # shellcheck disable=SC2016 # The isolated watcher gets its path as an argument.
+  run bash -c '. "$1"; local_review_tick; wait' _ "$ROOT/bin/fm-watch.sh" || fail 'cannot retry returns from the watcher'
+  review --reconcile t1 || fail 'cannot reconcile the same return twice'
+  local returned
+  returned=$(record_body _ "$state/t1.inbox/003.msg")
+  assert_contains "$returned" "requested changes for $head." 'the old tip was lost from the return'
+  assert_contains "$returned" 'Review instance: fourth. Evidence: Evidence from the released revision.' 'the accepted return was lost'
+  [ ! -e "$state/t1.inbox/004.msg" ] || fail 'a recovered return was duplicated'
+  assert_contains "$(run bash "$ROOT/bin/fm-tasks-axi.sh" show t1)" 'fm-review=fifth' 'the old return modified the new hold'
+  pass 'a failed return survives a different review and is delivered once to the same worker'
+
+  FM_TASK_ID=reviewer review verdict t1 "$next_head" fifth changes 'Evidence before approval.' ||
+    fail 'cannot record a return before approval'
+  mv "$state/t1.inbox" "$dir/inbox-before-outage" || fail 'cannot simulate a second inbox outage'
+  printf 'not a directory\n' > "$state/t1.inbox"
+  if review --reconcile t1; then fail 'the second inbox failure did not defer the return'; fi
+  git -C "$repo" -c user.email=example@example.invalid -c user.name=Fixture commit -qm corrected --allow-empty ||
+    fail 'cannot prepare a different revision for approval'
+  next_head=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" branch -f fm/t1 "$next_head" || fail 'cannot publish the corrected revision'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Review before landing' >/dev/null ||
+    fail 'cannot hold the delivery before approval'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer sixth || fail 'cannot link the approval after a return'
+  FM_TASK_ID=reviewer review verdict t1 "$next_head" sixth approve 'Approval evidence.' || fail 'cannot approve the next review'
+  if review --reconcile t1; then fail 'the approval hid the failed return'; fi
+  if review approved t1 "$next_head"; then fail 'an undelivered return allowed the delivery to land'; fi
+  mv "$state/t1.inbox" "$dir/second-inbox-fault" || fail 'cannot remove the second simulated outage'
+  mv "$dir/inbox-before-outage" "$state/t1.inbox" || fail 'cannot recover the second inbox outage'
+  review --reconcile t1 || fail 'cannot retry the return after approval'
+  assert_contains "$(record_body _ "$state/t1.inbox/004.msg")" 'Review instance: fifth.' 'the approval lost the previous return'
+  review approved t1 "$next_head" || fail 'the confirmed return still prevented landing'
+  pass 'automatic landing waits for accepted returns while their recipient can still receive them'
+
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Review before relaunch' >/dev/null ||
+    fail 'cannot hold the delivery before relaunch'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer seventh || fail 'cannot link the review before relaunch'
+  FM_TASK_ID=reviewer review verdict t1 "$next_head" seventh changes 'Evidence for the previous generation.' ||
+    fail 'cannot record the return before relaunch'
+  mv "$state/t1.inbox" "$dir/inbox-before-outage" || fail 'cannot simulate the inbox outage before relaunch'
+  printf 'not a directory\n' > "$state/t1.inbox"
+  if review --reconcile t1; then fail 'the inbox failure before relaunch did not defer the return'; fi
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Replacement before relaunch' >/dev/null ||
+    fail 'cannot hold the replacement before relaunch'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer eighth || fail 'cannot link the replacement before relaunch'
+  mv "$state/t1.inbox" "$dir/relaunch-inbox-fault" || fail 'cannot remove the relaunch inbox outage'
+  mv "$dir/inbox-before-outage" "$state/t1.inbox" || fail 'cannot recover the relaunch inbox outage'
+  sed 's/^spawn_gen=delivery-1$/spawn_gen=delivery-2/' "$state/t1.meta" > "$dir/relaunched.meta" ||
+    fail 'cannot prepare the new recipient generation'
+  mv "$dir/relaunched.meta" "$state/t1.meta" || fail 'cannot update the recipient generation'
+  # shellcheck disable=SC2016 # The isolated watcher gets fixture paths as arguments.
+  run bash -c '
+    . "$1"
+    attempts=$2
+    review_bin=$3
+    local_review_reconcile() {
+      printf "%s\n" "$1" >> "$attempts"
+      bash "$review_bin" --reconcile "$1"
+    }
+    local_review_tick
+    wait
+    local_review_tick
+    wait
+  ' _ "$ROOT/bin/fm-watch.sh" "$dir/reconcile-attempts" "$ROOT/bin/fm-local-review.sh" ||
+    fail 'cannot run the watcher after relaunch'
+  [ "$(cat "$dir/reconcile-attempts")" = t1 ] || fail 'a second pass retried the same ineligible return'
+  [ ! -e "$state/t1.inbox/005.msg" ] || fail 'the previous return went to the replacement generation'
+  local receipt
+  receipt=$(jq -ec '.undelivered_returns[] | select(.instance == "seventh")' "$record") ||
+    fail 'the previous return has no undelivered receipt'
+  jq -e --arg head "$next_head" '
+    .head == $head and .generation == "delivery-1" and .observed_generation == "delivery-2" and
+    .evidence == "Evidence for the previous generation." and .result == "recipient-generation-changed"
+  ' <<< "$receipt" >/dev/null || fail 'the receipt lost the original recipient, revision or evidence'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Review after relaunch' >/dev/null ||
+    fail 'cannot hold the delivery after relaunch'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer ninth || fail 'cannot link the review after relaunch'
+  [ "$(jq -ec '.undelivered_returns[] | select(.instance == "seventh")' "$record")" = "$receipt" ] ||
+    fail 'the new link did not keep the undelivered receipt'
+  assert_contains "$(run bash "$ROOT/bin/fm-tasks-axi.sh" show t1)" 'fm-review=ninth' 'the previous return changed the new hold'
+  pass 'a replacement recipient leaves one durable result without repeating the attempt'
+
+  FM_TASK_ID=reviewer review verdict t1 "$next_head" ninth changes 'Evidence before a direct replacement.' ||
+    fail 'cannot record the return before a direct replacement'
+  mv "$state/t1.inbox" "$dir/inbox-before-outage" || fail 'cannot simulate the direct replacement inbox outage'
+  printf 'not a directory\n' > "$state/t1.inbox"
+  if review --reconcile t1; then fail 'the direct replacement fixture did not defer the return'; fi
+  mv "$state/t1.inbox" "$dir/direct-inbox-fault" || fail 'cannot remove the direct replacement inbox outage'
+  mv "$dir/inbox-before-outage" "$state/t1.inbox" || fail 'cannot recover the direct replacement inbox outage'
+  sed 's/^spawn_gen=delivery-2$/spawn_gen=delivery-3/' "$state/t1.meta" > "$dir/relaunched.meta" ||
+    fail 'cannot prepare the next recipient generation'
+  mv "$dir/relaunched.meta" "$state/t1.meta" || fail 'cannot replace the recipient generation again'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Next review after relaunch' >/dev/null ||
+    fail 'cannot hold the delivery before the direct replacement'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer tenth || fail 'cannot link before the watcher sees the relaunch'
+  jq -e '
+    .returns == [] and
+    (.undelivered_returns | map(.instance) == ["seventh", "ninth"]) and
+    (.undelivered_returns[1] |
+      .generation == "delivery-2" and .observed_generation == "delivery-3" and
+      .evidence == "Evidence before a direct replacement." and .result == "recipient-generation-changed")
+  ' "$record" >/dev/null || fail 'the direct replacement lost the undelivered return'
+  [ ! -e "$state/t1.inbox/005.msg" ] || fail 'the direct replacement received a superseded return'
+  pass 'a new link settles a superseded return before the watcher polls'
+
+  local real_mv
+  real_mv=$(command -v mv)
+  cat > "$dir/fakebin/mv" <<'FAULT'
+#!/usr/bin/env bash
+if [ "${REVIEW_FAIL_SAVE:-0}" = 1 ] && [ "${4:-}" = "$REVIEW_RECORD" ] &&
+  jq -e '.processed == true' "$3" >/dev/null; then
+  exit 1
+fi
+exec "$REVIEW_REAL_MV" "$@"
+FAULT
+  chmod +x "$dir/fakebin/mv"
+  export REVIEW_RECORD="$record" REVIEW_REAL_MV="$real_mv"
+  FM_TASK_ID=reviewer review verdict t1 "$next_head" tenth changes 'Evidence already in the inbox.' ||
+    fail 'cannot record the return before a failed review save'
+  if REVIEW_FAIL_SAVE=1 review --reconcile t1; then fail 'the review save fault did not occur'; fi
+  assert_contains "$(record_body _ "$state/t1.inbox/005.msg")" 'Review instance: tenth.' 'the inbox write did not precede the fault'
+  sed 's/^spawn_gen=delivery-3$/spawn_gen=delivery-4/' "$state/t1.meta" > "$dir/relaunched.meta" ||
+    fail 'cannot prepare relaunch with a pending message'
+  mv "$dir/relaunched.meta" "$state/t1.meta" || fail 'cannot relaunch with a pending message'
+  review --reconcile t1 || fail 'cannot recover the release with a pending message'
+  jq -e '.processed == true and (.undelivered_returns | map(.instance) == ["seventh", "ninth"])' "$record" >/dev/null ||
+    fail 'the pending inbox receipt was misclassified as an undelivered return'
+  [ ! -e "$state/t1.inbox/006.msg" ] || fail 'reconciliation duplicated a pending message'
+  pass 'the pending inbox receipt survives a failed review save and recipient change'
+
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Review before acknowledging the return' >/dev/null ||
+    fail 'cannot hold the delivery before the acknowledgement case'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer eleventh || fail 'cannot link the acknowledgement case'
+  FM_TASK_ID=reviewer review verdict t1 "$next_head" eleventh changes 'Evidence acknowledged before relaunch.' ||
+    fail 'cannot record the acknowledged return'
+  if REVIEW_FAIL_SAVE=1 review --reconcile t1; then fail 'the acknowledged review save fault did not occur'; fi
+  assert_contains "$(record_body _ "$state/t1.inbox/006.msg")" 'Review instance: eleventh.' 'the acknowledged case did not write its message'
+  mv "$state/t1.inbox/006.msg" "$state/t1.inbox/handled/" || fail 'cannot acknowledge before relaunch'
+  sed 's/^spawn_gen=delivery-4$/spawn_gen=delivery-5/' "$state/t1.meta" > "$dir/relaunched.meta" ||
+    fail 'cannot prepare relaunch with an acknowledged message'
+  mv "$dir/relaunched.meta" "$state/t1.meta" || fail 'cannot relaunch with an acknowledged message'
+  local handled_receipt="$state/t1.inbox/handled/006.msg"
+  chmod 000 "$handled_receipt" || fail 'cannot induce a receipt read error'
+  if [ -r "$handled_receipt" ]; then
+    # A privileged test runner can bypass mode bits. Keep the same directory
+    # entry present but unopenable as a receipt in that environment.
+    mv "$handled_receipt" "$dir/receipt-before-outage" || fail 'cannot stage the privileged receipt fixture'
+    mkdir "$handled_receipt" || fail 'cannot induce a receipt read error for a privileged test runner'
+  fi
+  review --reconcile t1 || fail 'cannot defer a review with an unreadable receipt'
+  jq -e '.processed != true and (.undelivered_returns | map(.instance) == ["seventh", "ninth"])' "$record" >/dev/null ||
+    fail 'an unreadable receipt was classified as absent instead of waiting'
+  if [ -d "$handled_receipt" ]; then
+    rmdir "$handled_receipt" || fail 'cannot remove the receipt fixture directory'
+    mv "$dir/receipt-before-outage" "$handled_receipt" || fail 'cannot restore the receipt'
+  fi
+  chmod 600 "$handled_receipt" || fail 'cannot restore receipt permissions'
+  run bash "$ROOT/bin/fm-tasks-axi.sh" hold t1 --kind external --reason 'Review after acknowledging the return' >/dev/null ||
+    fail 'cannot hold the delivery after acknowledgement'
+  FM_TASK_ID='' review link t1 "$next_head" reviewer twelfth || fail 'cannot link before the watcher checks the acknowledged message'
+  review --reconcile t1 || fail 'cannot check the link after recovering the acknowledged receipt'
+  jq -e '.returns == [] and (.undelivered_returns | map(.instance) == ["seventh", "ninth"])' "$record" >/dev/null ||
+    fail 'the new link misclassified the acknowledged receipt as undelivered'
+  [ ! -e "$state/t1.inbox/007.msg" ] || fail 'the acknowledged return was enqueued again'
+  assert_contains "$(run bash "$ROOT/bin/fm-tasks-axi.sh" show t1)" 'fm-review=twelfth' 'the acknowledged message changed the new hold'
+  pass 'the new link keeps the acknowledged inbox receipt after a failed review save'
+)
+
+if [ "${FM_TEST_ONLY:-}" = test_local_review_returns_changes_to_the_owner ]; then
+  test_local_review_returns_changes_to_the_owner
+  exit $?
+fi
+
 test_parked_record_with_live_agent_still_rings() {
   local dir err phase
   for phase in stopping parked; do
@@ -445,17 +837,21 @@ SH
 }
 
 test_meta_lock_contention_fails_bounded() {
-  local dir err rc holder marker lock i
+  local dir err rc holder marker release lock i
   dir=$(setup_case meta-lock)
   err="$dir/send.err"
   marker="$dir/meta-lock-held"
+  release="$dir/meta-lock-release"
   lock="$dir/home/state/.meta-t1.lock"
+  # Held until the send returns: on a loaded host the send reaches the lock
+  # more than 30 s after it starts, past a fixed hold.
   bash -c '
     . "$1"
     fm_lock_acquire_wait "$2"
     touch "$3"
-    sleep 30
-  ' _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$marker" &
+    i=0
+    while [ ! -e "$4" ] && [ "$i" -lt 6000 ]; do sleep 0.1; i=$((i + 1)); done
+  ' _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$marker" "$release" &
   holder=$!
   i=0
   while [ ! -e "$marker" ] && [ "$i" -lt 100 ]; do
@@ -468,7 +864,7 @@ test_meta_lock_contention_fails_bounded() {
   }
   run_send "$dir" "$err" FM_TASK_INBOX_LOCK_WAIT_SECS=0 -- t1 "must not hang"
   rc=$?
-  kill "$holder" 2>/dev/null
+  : > "$release"
   wait "$holder" 2>/dev/null
   [ "$rc" -ne 0 ] || fail "metadata lock contention should fail after the bounded wait"
   [ ! -d "$dir/home/state/t1.inbox" ] || fail "a lock refusal must not enqueue a record"
@@ -542,19 +938,50 @@ test_empty_message_refused() {
 # A steer that corrects or pushes a worker is recorded under its general cause
 # in the correction ledger after delivery; a malformed cause sends nothing.
 test_correction_steer_is_recorded() {
-  local dir err
+  local dir err ledger
   dir=$(setup_case correction)
   err="$dir/send.err"
+  ledger="$dir/home/state/nudges.jsonl"
   if run_send "$dir" "$err" -- t1 --correction 'Not A Slug' 'resume now'; then
     fail 'a malformed correction cause was accepted'
   fi
   [ ! -e "$dir/home/state/t1.inbox/001.msg" ] || fail 'a refused correction still delivered the steer'
   run_send "$dir" "$err" -- t1 --correction expired-wait 'resume: your wait expired' || fail "correction steer failed: $(cat "$err")"
   [ "$(record_body _ "$dir/home/state/t1.inbox/001.msg")" = 'resume: your wait expired' ] || fail 'the flag leaked into the steer'
-  jq -e '.level == "primary" and .cause == "expired-wait" and .target == "t1" and .text == "resume: your wait expired"' \
-    "$dir/home/state/nudges.jsonl" >/dev/null || fail 'the correction was not recorded'
+  jq -e '.level == "primary" and .cause == "expired-wait" and .target == "t1"
+      and .text == "resume: your wait expired" and .source == "fm-send" and (.event_id | length > 0)' \
+    "$ledger" >/dev/null || fail 'the correction was not recorded with its provenance'
   assert_contains "$(cat "$err")" 'has no root task' 'an unlinked cause was not reported'
+  run_send "$dir" "$err" -- t1 --correction expired-wait 'resume: your wait expired' || fail 'distinct correction with identical text failed'
+  jq -se 'length == 2 and (map(.event_id) | unique | length == 2)' "$ledger" >/dev/null ||
+    fail 'two ordinary sends with the same text collapsed into one correction'
+
+  fm_write_meta "$dir/home/state/fm-domain.meta" "window=sess:fm-domain" "kind=secondmate" "harness=claude"
+  run_send "$dir" "$err" -- fm-domain --fire-and-forget 0123456789abcdef --correction expired-wait 'resume now' ||
+    fail "correction with idempotent delivery failed: $(cat "$err")"
+  run_send "$dir" "$err" -- fm-domain --fire-and-forget 0123456789abcdef --correction expired-wait 'resume now' ||
+    fail "idempotent delivery retry failed: $(cat "$err")"
+  jq -se 'length == 3 and (last | .event_id == "delivery:fm-domain:0123456789abcdef")' "$ledger" >/dev/null ||
+    fail 'an idempotent delivery retry duplicated the correction'
   pass 'fm-send: a correction steer is delivered and recorded under its cause'
+}
+
+test_revision_during_pause() {
+  local dir state
+  dir=$(setup_case pause-order codex)
+  state=$dir/home/state
+  printf '123\nhold queue\n' > "$state/.pause-general"
+  printf 'park_phase=parked\npark_cause=general-pause\n' > "$state/t1.parked"
+  if run_send "$dir" "$dir/err" FM_TASK_ID=t1 -- t1 --during-pause 'self grant'; then fail 'worker self-authorized'; fi
+  if run_send "$dir" "$dir/err" -- t1 --during-pause '/status'; then fail 'harness command authorized work'; fi
+  [ ! -f "$state/t1.inbox/001.msg" ] || fail 'refused order reached the inbox'
+  run_send "$dir" "$dir/err" -- t1 'ordinary note' || fail 'could not queue ordinary note'
+  [ "$(wc -l < "$state/.pause-general")" -eq 2 ] && [ ! -s "$dir/send.log" ] || fail 'ordinary note woke a covered worker'
+  run_send "$dir" "$dir/err" -- t1 --during-pause 'revise the report' || fail "$(cat "$dir/err")"
+  [ "$(cat "$state/.pause-general")" = $'123\nhold queue\nt1' ] || fail 'revision granted the wrong scope'
+  assert_contains "$(record_body _ "$state/t1.inbox/002.msg")" 'revise the report' 'missing durable revision'
+  [ ! -s "$dir/send.log" ] || fail 'rang a parked worker before capacity admission'
+  pass 'a directed revision grants only its task and queues for admitted resume'
 }
 
 test_parked_resume_failure_keeps_response_pending() {
@@ -572,6 +999,267 @@ test_parked_resume_failure_keeps_response_pending() {
   pass 'fm-send: failed resume retains the response and never rings an absent endpoint'
 }
 
+record_material_grant() { # <case-dir> <action> [project-scope]
+  local home="$1/home"
+  mkdir -p "$home/data"
+  printf '%s\n' 'The operator approves this scoped delivery.' > "$home/decision.txt"
+  python3 "$ROOT/bin/fm-standing-grants.py" add "$home/data/standing-grants.json" \
+    "$2" "${3-firstmate}" "$home/decision.txt" 'Only for the configured Firstmate worker'
+}
+
+set_material_target() { # <case-dir> <harness> <mode> [project]
+  fm_write_meta "$1/home/state/t1.meta" "window=sess:fm-t1" 'kind=ship' \
+    "harness=$2" "approval_mode=$3" "project=${4:-$ROOT}"
+}
+
+test_task_material_uses_scoped_grants() {
+  local dir err state body harness mode
+  dir=$(setup_case material-existing codex)
+  err="$dir/send.err"
+  state="$dir/home/state"
+  set_material_target "$dir" codex approve-for-me
+  record_material_grant "$dir" send-internal-review-verdict-to-codex || fail 'legacy grant fixture'
+  body=$'Verdict for the author\nThe reproduction is attached.'
+  run_send "$dir" "$err" -- t1 --task-material verdict "$body" ||
+    fail "existing scoped verdict grant should permit the send: $(cat "$err")"
+  [ "$(record_body _ "$state/t1.inbox/001.msg")" = "$body" ] ||
+    fail 'the legacy verdict must reach the author unchanged'
+  assert_contains "$(cat "$dir/send.log")" 'Firstmate instruction waiting' 'the authored verdict should ring only its inbox'
+
+  for harness in codex claude; do
+    case "$harness" in codex) mode=approve-for-me ;; claude) mode=auto ;; esac
+    dir=$(setup_case "material-$harness" "$harness")
+    err="$dir/send.err"
+    state="$dir/home/state"
+    set_material_target "$dir" "$harness" "$mode"
+    record_material_grant "$dir" "send-internal-task-material-to-$harness" || fail 'material grant fixture'
+    run_send "$dir" "$err" -- t1 --task-material brief $'/brief\nFollow these instructions.' ||
+      fail "the scoped brief should be delivered: $(cat "$err")"
+    [ "$(record_body _ "$state/t1.inbox/001.msg")" = $'/brief\nFollow these instructions.' ] ||
+      fail 'slash-prefixed brief should remain literal inbox material'
+    printf '%s\n' '$diff' '+updated behavior' > "$dir/diff.txt"
+    run_send "$dir" "$err" -- t1 --task-material diff < "$dir/diff.txt" ||
+      fail "the scoped diff should be delivered: $(cat "$err")"
+    record_body _ "$state/t1.inbox/002.msg" > "$dir/received-diff.txt"
+    cmp -s "$dir/diff.txt" "$dir/received-diff.txt" ||
+      fail 'dollar-prefixed diff should remain literal inbox material'
+    run_send "$dir" "$err" -- t1 --task-material verdict 'Review complete' ||
+      fail "the scoped verdict should be delivered: $(cat "$err")"
+    [ "$(record_body _ "$state/t1.inbox/003.msg")" = 'Review complete' ] ||
+      fail 'the scoped grant must apply to steering the author with a verdict'
+    case "$(cat "$dir/send.log")" in
+      *'Review complete'*) fail 'task material leaked into the terminal' ;;
+    esac
+  done
+  pass 'fm-send: existing verdict authority and scoped grants deliver task material through the inbox'
+}
+
+assert_material_refused() { # <case-dir> <reason> <target> <kind>
+  local dir=$1 reason=$2 target=$3 kind=$4 rc=0
+  run_send "$dir" "$dir/send.err" -- "$target" --task-material "$kind" 'private task material' || rc=$?
+  [ "$rc" -ne 0 ] || fail "expected refusal for $reason"
+  assert_contains "$(cat "$dir/send.err")" "$reason" 'the refusal should explain the failed check'
+  [ ! -d "$dir/home/state/t1.inbox" ] && [ ! -s "$dir/send.log" ] ||
+    fail "refused material was delivered for $reason"
+}
+
+test_task_material_checks_authority_and_destination() {
+  local dir grant_file
+  dir=$(setup_case material-deny codex)
+  set_material_target "$dir" codex approve-for-me
+  assert_material_refused "$dir" 'no current scoped standing grant' t1 verdict
+  record_material_grant "$dir" send-internal-review-verdict-to-codex || fail 'legacy grant fixture'
+  assert_material_refused "$dir" 'no current scoped standing grant' t1 brief
+  set_material_target "$dir" claude auto
+  assert_material_refused "$dir" 'no current scoped standing grant' t1 verdict
+  set_material_target "$dir" codex approve-for-me
+  record_material_grant "$dir" send-internal-task-material-to-codex '' || fail 'unscoped grant fixture'
+  assert_material_refused "$dir" 'no current scoped standing grant' t1 diff
+  record_material_grant "$dir" send-internal-task-material-to-codex other || fail 'wrong project grant fixture'
+  assert_material_refused "$dir" 'no current scoped standing grant' t1 diff
+
+  record_material_grant "$dir" send-internal-task-material-to-codex || fail 'scoped grant fixture'
+  if printf 'text\000data' | run_send "$dir" "$dir/send.err" -- t1 --task-material diff; then
+    fail 'NUL-containing stdin must be refused before delivery'
+  fi
+  assert_contains "$(cat "$dir/send.err")" 'without NUL bytes' 'invalid stdin refusal'
+  assert_material_refused "$dir" 'exact home-local task ID' 'sess:fm-t1' diff
+  assert_material_refused "$dir" 'exact home-local task ID' fm-t1 diff
+  printf 'remote_host=elsewhere\n' >> "$dir/home/state/t1.meta"
+  assert_material_refused "$dir" 'exact home-local task ID' t1 diff
+  fm_write_meta "$dir/home/state/t1.meta" 'window=sess:fm-t1' 'kind=secondmate' \
+    'harness=codex' 'approval_mode=approve-for-me' "project=$ROOT"
+  assert_material_refused "$dir" 'configured native ship or scout worker' t1 diff
+  [ ! -d "$dir/home/state/pending-replies" ] || fail 'refused material created a parent reply expectation'
+  mkdir -p "$dir/outside/firstmate"
+  git -C "$dir/outside/firstmate" init -q || fail 'unrelated project fixture'
+  set_material_target "$dir" codex approve-for-me "$dir/outside/firstmate"
+  assert_material_refused "$dir" 'outside the Firstmate project' t1 diff
+  set_material_target "$dir" codex ''
+  assert_material_refused "$dir" 'configured native worker' t1 diff
+  set_material_target "$dir" claude auto
+  assert_material_refused "$dir" 'no current scoped standing grant' t1 diff
+  set_material_target "$dir" codex approve-for-me
+
+  grant_file="$dir/home/data/standing-grants.json"
+  printf '{"version":1,"grants":[]}\n' > "$grant_file"
+  assert_material_refused "$dir" 'no current scoped standing grant' t1 verdict
+  printf '{\n' > "$grant_file"
+  assert_material_refused "$dir" 'cannot verify the standing grant' t1 verdict
+  pass 'fm-send: absent, revoked, malformed and out-of-scope grants or destinations refuse before delivery'
+}
+
+test_declared_scope_change_requires_authority() {
+  local dir state err status
+  dir=$(setup_case declared-scope-change codex)
+  state="$dir/home/state"
+  err="$dir/send.err"
+  status='needs-decision [key=scope-authority] [at=100]: Confirm the current scope.'
+  printf '%s\n' "$status" >"$state/t1.status"
+
+  if run_send "$dir" "$err" -- t1 --resolve-key scope-authority --scope-change \
+    'Continue the existing work and require a new fail-closed coordinator.'; then
+    fail 'a declared scope change reached the worker without a decision'
+  fi
+  assert_contains "$(cat "$err")" 'requires --authority' 'the refusal did not explain how to declare authority'
+  assert_absent "$state/t1.inbox" 'the refused scope change created an inbox'
+  [ ! -s "$dir/send.log" ] || fail 'the refused scope change rang the worker'
+  [ "$(cat "$state/t1.status")" = "$status" ] || fail 'the refused scope change closed the decision'
+
+  run_send "$dir" "$err" -- t1 --resolve-key scope-authority --correction scope-authority \
+    'Continue only with the existing brief.' || fail "in-scope correction failed: $(cat "$err")"
+  [ "$(record_body _ "$state/t1.inbox/001.msg")" = 'Continue only with the existing brief.' ] ||
+    fail 'the correction did not take the first record with its original text'
+  assert_grep 'resolved [key=scope-authority]' "$state/t1.status" 'the accepted correction did not close its key'
+  [ -s "$dir/send.log" ] || fail 'the accepted correction did not ring the worker'
+  pass 'fm-send rejects a declared scope change before creating an inbox, ringing or closing its key'
+}
+
+test_scope_and_phase_delivery() {
+  local dir home meta brief record source authority out harness old_source
+  for harness in claude codex; do
+    dir=$(setup_case "scope-$harness" "$harness")
+    home="$dir/home"
+    meta="$home/state/t1.meta"
+    brief="$home/data/t1/brief.md"
+    mkdir -p "$home/data/t1"
+    fm_write_meta "$meta" 'window=sess:fm-t1' 'kind=scout' "harness=$harness" 'spawn_gen=first'
+    cat > "$brief" <<'EOF'
+# Task
+## Captain's intent
+Diagnostica el atasco.
+
+## Firstmate spec
+Plan y revisión ciega.
+EOF
+    run_send "$dir" "$dir/send.err" -- t1 'Encarga la revisión ciega del plan.' ||
+      fail "$harness: authorized method did not reach the inbox"
+    record="$home/state/t1.inbox/001.msg"
+    grep -Fxq 'task-kind=scout' "$record" || fail "$harness: review did not retain the sending phase"
+    grep -Fxq 'sender=firstmate' "$record" || fail "$harness: review did not retain the sender"
+    assert_contains "$(record_body _ "$record")" 'revisión ciega' "$harness: review body changed"
+    if out=$(FM_HOME="$home" bash "$ROOT/bin/fm-promote.sh" t1 --mode local-only --yolo off 2>&1); then
+      fail "$harness: a plan with only historical intent was promoted"
+    fi
+    assert_contains "$out" 'requires --authority' "$harness: missing implementation authority"
+    assert_absent "$home/data/t1/ship-instructions.md" "$harness: refusal wrote ship instructions"
+    grep -Fxq 'kind=scout' "$meta" || fail "$harness: refusal changed the phase"
+
+    old_source=$(printf '%s' 'Implementa los cambios aprobados en su momento.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --record-source t1 captain 'chat/old' --retrospective) ||
+      fail "$harness: retrospective attribution could not be retained"
+    if printf '%s' 'Implementar el nuevo plan.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 promotion "$old_source" >"$dir/refusal" 2>&1; then
+      fail "$harness: retrospective evidence granted new authority"
+    fi
+    if printf '%s' 'Implementar el nuevo plan.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 promotion grant:task >"$dir/refusal" 2>&1; then
+      fail "$harness: a missing standing grant authorized a promotion"
+    fi
+    source=$(printf '%s' 'Repara el atasco y conserva las claves explícitas.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --record-source t1 captain 'chat/decision-17') ||
+      fail "$harness: current source could not be recorded"
+    authority=$(printf '%s' 'Reparar el atasco con claves explícitas.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 promotion "$source") ||
+      fail "$harness: scoped promotion authority could not be recorded"
+    FM_HOME="$home" bash "$ROOT/bin/fm-promote.sh" t1 --mode local-only --yolo off --authority "$authority" >/dev/null ||
+      fail "$harness: authorized promotion refused"
+    grep -Fxq 'kind=ship' "$meta" || fail "$harness: authorized promotion did not change the phase"
+    assert_grep 'Reparar el atasco con claves explícitas.' "$brief" "$harness: promoted scope was not retained"
+    run_send "$dir" "$dir/send.err" -- t1 "$(cat "$home/data/t1/ship-instructions.md")" ||
+      fail "$harness: promoted instructions did not reach the inbox"
+    grep -Fxq "promotion-authority=$authority" "$home/state/t1.inbox/002.msg" ||
+      fail "$harness: promotion lost its authority reference"
+    FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 002.msg promotion >/dev/null ||
+      fail "$harness: worker could not verify the exact ship contract"
+    if run_send "$dir" "$dir/send.err" -- t1 --scope-change --authority "$authority" "$(cat "$home/data/t1/ship-instructions.md")"; then
+      fail "$harness: a promotion decision authorized a scope change"
+    fi
+    assert_absent "$home/state/t1.inbox/003.msg" "$harness: the wrong type of decision reached the inbox"
+
+    if printf '%s' 'Conserva la clave explícita en la ruta de integración.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 scope-change "$source" >"$dir/refusal" 2>&1; then
+      fail "$harness: authorized scope did not have to appear in the durable brief"
+    fi
+    awk '{print} $0 == "## Firstmate spec" {print "Conserva la clave explícita en la ruta de integración."}' "$brief" >"$dir/amended.md"
+    awk -v source="$old_source" '$0 == "## Firstmate spec" {print "## Captain\047s sources\n" source "\n"} {print}' \
+      "$dir/amended.md" >"$brief"
+    if printf '%s' 'Conserva la clave explícita en la ruta de integración.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 scope-change "$source" >"$dir/refusal" 2>&1; then
+      fail "$harness: an amendment accepted a mismatched source citation"
+    fi
+    assert_contains "$(cat "$dir/refusal")" 'absent from the recorded captain sources' "$harness: wrong source refusal"
+    mv "$dir/amended.md" "$brief"
+    authority=$(printf '%s' 'Conserva la clave explícita en la ruta de integración.' |
+      FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 scope-change "$source") ||
+      fail "$harness: scope decision could not be recorded"
+    if run_send "$dir" "$dir/send.err" -- t1 --scope-change --authority "$authority" 'Agrega identificación automática de claves.'; then
+      fail "$harness: different guarantee accepted under the recorded scope"
+    fi
+    assert_absent "$home/state/t1.inbox/003.msg" "$harness: refused guarantee reached the inbox"
+    [ ! -s "$dir/send.log" ] || fail "$harness: refused guarantee rang the worker"
+    run_send "$dir" "$dir/send.err" -- t1 --scope-change --authority "$authority" 'Conserva la clave explícita en la ruta de integración.' ||
+      fail "$harness: exact authorized instruction refused"
+    grep -Fxq "scope-authority=$authority" "$home/state/t1.inbox/003.msg" ||
+      fail "$harness: scope decision reference was dropped"
+    FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 003.msg scope-change >/dev/null ||
+      fail "$harness: exact scope could not be verified by the worker"
+    if FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 003.msg promotion >"$dir/refusal" 2>&1; then
+      fail "$harness: a scope change was accepted as a promotion"
+    fi
+    mv "$home/state/t1.inbox/002.msg" "$home/state/t1.inbox/handled/002.msg"
+    printf '\n# Updated contract\n' >>"$brief"
+    if run_send "$dir" "$dir/send.err" -- t1 --scope-change --authority "$authority" 'Conserva la clave explícita en la ruta de integración.'; then
+      fail "$harness: a scope decision for an older brief was sent"
+    fi
+    assert_absent "$home/state/t1.inbox/004.msg" "$harness: a stale decision reached the inbox"
+    if FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 003.msg scope-change >"$dir/refusal" 2>&1; then
+      fail "$harness: the worker accepted scope from a stale brief"
+    fi
+    if FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 001.msg promotion >"$dir/refusal" 2>&1; then
+      fail "$harness: the earlier blind-review steer acquired implementation authority"
+    fi
+    run_send "$dir" "$dir/send.err" -- t1 'Agrega identificación automática de claves.' ||
+      fail "$harness: ordinary text could not be delivered"
+    if FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 004.msg scope-change >"$dir/refusal" 2>&1; then
+      fail "$harness: a steer without a decision authorized a new guarantee"
+    fi
+  done
+  pass 'scoped steering preserves phase, blind review and exact promotion and scope decisions for Claude and Codex'
+}
+
+case "${FM_TEST_ONLY:-}" in
+  test_declared_scope_change_requires_authority|test_scope_and_phase_delivery) "$FM_TEST_ONLY"; exit ;;
+esac
+
+test_declared_scope_change_requires_authority
+test_scope_and_phase_delivery
+test_task_material_uses_scoped_grants
+test_task_material_checks_authority_and_destination
+test_primary_assignment_keeps_the_original_key
+test_primary_assignment_batches_durable_delivery
+test_local_review_returns_changes_to_the_owner
+test_revision_during_pause
 test_parked_record_with_live_agent_still_rings
 test_text_steer_rides_inbox
 test_inbox_does_not_confirm_a_swallowed_enter
