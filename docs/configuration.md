@@ -165,6 +165,7 @@ An unavailable source or inconclusive check leaves the last warning state in pla
 
 Put the absolute path of the trusted Extensions checkout in `config/extensions-source`.
 Firstmate then runs that checkout's `bin/fm-extension doctor`.
+If the doctor compared the installation with a different checkout, Firstmate asks the configured installer to verify the files and update the recorded source.
 When the runtime differs from that checkout, the startup check first runs the checkout's installer with the recorded home and harness, which upgrades the runtime in place.
 The warning remains for a runtime with changes the installer does not recognize.
 Each remote route sync also pushes the checkout's head to the checkout named by the remote home's own `config/extensions-source` and fast-forwards it there.
@@ -573,6 +574,9 @@ The optional, gitignored `config/budgets.json` overrides a limit or silences one
 `FM_BUDGETS=0` disables the check.
 
 Run `python3 bin/fm-budgets.py autonomy` for a read-only view of the current autonomy invariants, including the recorded causes and ages of Firstmate-owned waits.
+The `home_git_index` entry covers the home checkout and its own index when it is a linked worktree.
+The watcher asks Firstmate to investigate a persistent `index.lock` after ten minutes or the configured wait limit, whichever comes first.
+Age alone cannot establish that a writer has exited. This check leaves the lock and pending work intact.
 
 ## Firstmate role (config/firstmate-role)
 
@@ -1172,8 +1176,13 @@ Blank lines and `#` comments stay legal anywhere, and a mate line is honored whe
 In a file that declares an override, a second default line, two overrides for one id, an override with no tokens or more than three, or a `mate` keyword naming an invalid secondmate id is an actionable error: resolution exits nonzero naming the file's line number and prints no token, so malformed pin config cannot resolve to a fallback in silence.
 In a file that declares no override, none of that applies: the legacy first-line rule governs, so an existing, already-valid file is read exactly as it was before this grammar existed.
 
-A bare `<harness>` preserves the previous behavior: harness only, with no model or effort launch flag.
+A bare `<harness>` selects only the harness on a fresh launch.
 When the harness token is absent or `default`, secondmate launch falls back through `config/crew-harness` and then the primary's own harness, and no model or effort is read from that file.
+
+Automatic recovery of a dead or missing endpoint preserves its recorded profile.
+Current settings for the mate take precedence. Recovery keeps the previous adapter if neither configuration file names one.
+On the same adapter, omitted model and effort fields keep their recorded values independently. Changing adapters drops both old values.
+This applies to both local and remote recovery. Explicit choices for a deliberate launch still win.
 
 [`fm-harness.sh`](../bin/fm-harness.sh)'s header owns the resolver commands and optional secondmate-id argument.
 Without an id they select the default line only; model and effort output is empty when no token applies.

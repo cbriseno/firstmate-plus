@@ -4,8 +4,8 @@ Some projects review code through a tool that uploads its own snapshot of the au
 On such a project a worker never needs to push a branch, and must never push a task branch to the project's shared origin, where colleagues would see firstmate's delivery branches.
 This document is the design for that rail; `bin/fm-project-mode.sh`'s header owns the registry binding, `bin/fm-dod-lib.sh` owns what it changes for a worker, and [configuration.md](configuration.md#external-review-tool-configexternal-reviewmd-configexternal-review-url-configexternal-review-backup) owns the home configuration schema.
 
-The [publication gate](public-export.md#publication-gate) currently refuses a free-form external snapshot uploader before launch because its upload payload has no inspectable adapter.
-Use a local-only project posture until that boundary is implemented.
+Keep the project local-only while its external uploader lacks an adapter that can inspect the snapshot before launch.
+The private distribution's publication gate refuses these uploads.
 The configuration and protocol below describe the external-review contract retained for that adapter.
 
 ## Why it is a forge value

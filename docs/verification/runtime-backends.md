@@ -147,6 +147,11 @@ Use the current affected regression tests to refresh this compatibility topic.
 
 ## Outgoing primary lock release
 
+Before opening a new successor pane, run `bin/fm-lock.sh transfer --check-owner`
+as an ordinary foreground command of the outgoing primary. This verifies
+the caller's ancestry without changing the lock. The transfer checks it again
+under the claim after the successor starts.
+
 For a direct primary relay, run `bin/fm-lock.sh transfer START_FILE SUCCESSOR_PID`
 from the outgoing session after its fleet work has settled. Use the existing
 relay start file and the live harness PID of its successor. The successor must

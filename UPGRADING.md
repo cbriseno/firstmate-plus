@@ -13,6 +13,16 @@ A remote suite uses capacity on its execution host, and a local fallback still w
 The new launch settings and factory defaults are documented below.
 Review the [upgrade steps](#updating-an-existing-checkout) before restarting a primary from a November installation.
 
+If you use the optional Firstmate Extensions relay, update Firstmate Plus first.
+The new launcher checks the outgoing primary's ownership before opening a pane.
+Verify that `bash bin/fm-lock.sh transfer --help` lists `--check-owner` before updating Extensions.
+Keep the original handoff information if a relay is already in progress.
+See [Extensions runtime checks](docs/configuration.md#firstmate-extensions-runtime-checks) for how the configured checkout updates an existing installation.
+
+Automatic secondmate recovery preserves the recorded model and effort when the harness stays the same and no replacement is configured.
+The primary can now distinguish checkable job waits from questions about the main branch.
+The optional [local dispatcher](bin/fm-dispatch-local.py) requires a separate home and explicit task registration. Updating an existing installation leaves it inactive.
+
 Primary setup preserves existing Codex approval and sandbox settings and leaves absent permission keys to the installed client.
 A Claude primary uses its client's permissions unless you supply a launch option or set `config/claude-permission-mode`.
 Review existing local permission choices on a managed computer before starting a primary or delegating to a worker.
