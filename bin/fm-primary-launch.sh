@@ -5,8 +5,8 @@
 # when needed. Pick a Codex model with --model/-m or -c model=NAME to use
 # its managed window.
 # Caller-supplied Codex -c overrides follow the managed defaults.
-# A Claude primary gets the permission mode config/claude-permission-mode gives
-# workers (absent means bypass) unless the caller chose one.
+# Use an explicit config/claude-permission-mode unless the caller chose a mode.
+# Otherwise let the installed Claude client use its own policy.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -67,7 +67,7 @@ case "$harness" in
   claude)
     export DISABLE_AUTO_COMPACT=${DISABLE_AUTO_COMPACT-1}
     if [ "$claude_permission" = 0 ]; then
-      mode=bypass
+      mode=
       [ ! -f "$config/claude-permission-mode" ] ||
         mode=$(tr -d '[:space:]' <"$config/claude-permission-mode" 2>/dev/null) || mode=
       case "$mode" in

@@ -24,9 +24,7 @@ test_limits_independent_of_effort() {
     bash "$SCRIPT" "$h" >/dev/null
     jq -e '.env.BASH_DEFAULT_TIMEOUT_MS == "5000" and .env.BASH_MAX_TIMEOUT_MS == "5000" and (has("effortLevel") | not)' \
       "$h/.claude/settings.local.json" >/dev/null || fail "Claude timeout defaults missing with effort '$v'"
-    assert_equals 'background_terminal_max_timeout = 30000
-approval_policy = "never"
-sandbox_mode = "danger-full-access"' "$(cat "$h/.codex/config.toml")" "Codex timeout missing with effort '$v'"
+    assert_equals 'background_terminal_max_timeout = 30000' "$(cat "$h/.codex/config.toml")" "Codex timeout missing with effort '$v'"
   done
   pass "sets both limits without changing an absent or invalid effort"
 }
@@ -48,8 +46,6 @@ test_writes_both_harnesses_keeping_other_keys() {
 model_reasoning_effort = "low"
 background_terminal_max_timeout = 30000
 
-approval_policy = "never"
-sandbox_mode = "danger-full-access"
 [projects]
 x = 1' "$(cat "$h/.codex/config.toml")" "codex toml wrong"
   pass "applies the level to Claude and Codex and keeps other settings"
@@ -74,8 +70,6 @@ test_toml_key_after_table_is_inserted_on_top() {
   bash "$SCRIPT" "$h" >/dev/null
   assert_equals 'background_terminal_max_timeout = 30000
 model_reasoning_effort = "high"
-approval_policy = "never"
-sandbox_mode = "danger-full-access"
 [projects]
 model_reasoning_effort = "low"' "$(cat "$h/.codex/config.toml")" "table key was touched or top key missing"
   pass "only the top-level keys are managed"
@@ -94,9 +88,7 @@ test_linked_worker_stands_down_and_secondmate_applies() {
   assert_absent "$worktree/.codex/config.toml" "linked worker got Codex primary limits"
   printf '%s\n' mate >"$worktree/.fm-secondmate-home"
   bash "$SCRIPT" "$worktree" >/dev/null
-  assert_equals 'background_terminal_max_timeout = 30000
-approval_policy = "never"
-sandbox_mode = "danger-full-access"' "$(cat "$worktree/.codex/config.toml")" "linked secondmate did not get primary limit"
+  assert_equals 'background_terminal_max_timeout = 30000' "$(cat "$worktree/.codex/config.toml")" "linked secondmate did not get primary limit"
   pass "applies to linked secondmate homes and excludes linked workers"
 }
 
@@ -109,7 +101,13 @@ test_explicit_codex_approval_choice_is_kept() {
   assert_equals 'approval_policy = "on-request"
 sandbox_mode = "workspace-write"
 background_terminal_max_timeout = 30000' "$(cat "$h/.codex/config.toml")" "an explicit approval or sandbox choice was replaced"
-  pass "the primary runs without the sandbox and reviewer unless the project chose otherwise"
+  printf 'approval_policy = "on-request"\n' > "$h/.codex/config.toml"
+  bash "$SCRIPT" "$h" >/dev/null
+  assert_not_contains "$(cat "$h/.codex/config.toml")" "sandbox_mode" "a partial config gained a sandbox policy"
+  printf 'sandbox_mode = "workspace-write"\n' > "$h/.codex/config.toml"
+  bash "$SCRIPT" "$h" >/dev/null
+  assert_not_contains "$(cat "$h/.codex/config.toml")" "approval_policy" "a partial config gained an approval policy"
+  pass "primary settings preserve the host approval and sandbox choices"
 }
 
 test_claude_primary_keeps_auto_compaction_off_without_the_launcher() {
@@ -245,8 +243,12 @@ SH
 
   out=$(bash "$checkout/bin/fm-primary-launch.sh" claude --resume "$uuid" --model 'sonnet[1m]') ||
     fail "could not launch Claude"
-  assert_contains "$out" "$(printf '\n1\n--settings\n{"autoCompactEnabled":false}\n--dangerously-skip-permissions\n--resume\n%s\n--model\nsonnet[1m]' "$uuid")" \
-    "Claude lost the session setting, the workers' bypass, extended-context selection or resume"
+  assert_contains "$out" "$(printf '\n1\n--settings\n{"autoCompactEnabled":false}\n--resume\n%s\n--model\nsonnet[1m]' "$uuid")" \
+    "Claude lost the session setting, extended-context selection or resume"
+  assert_not_contains "$out" "skip-permissions" "a new primary changed the local permission policy"
+  printf 'bypass\n' > "$home/config/claude-permission-mode"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" claude) || fail "could not read the explicit permission mode"
+  assert_contains "$out" "--dangerously-skip-permissions" "the explicit mode was ignored"
   printf 'auto\n' > "$home/config/claude-permission-mode"
   out=$(bash "$checkout/bin/fm-primary-launch.sh" claude) || fail "could not launch Claude in auto mode"
   assert_contains "$out" $'--permission-mode\nauto' "the configured worker permission mode did not reach the primary"
@@ -258,7 +260,7 @@ SH
   rm -f "$home/config/claude-permission-mode"
   out=$(DISABLE_AUTO_COMPACT=0 bash "$checkout/bin/fm-primary-launch.sh" claude --settings '{"autoCompactEnabled":true}') ||
     fail "could not launch Claude with explicit settings"
-  assert_contains "$out" $'\n0\n--dangerously-skip-permissions\n--settings\n{"autoCompactEnabled":true}' "Claude explicit launch override changed"
+  assert_contains "$out" $'\n0\n--settings\n{"autoCompactEnabled":true}' "Claude explicit launch override changed"
   assert_absent "$HOME/.codex/config.toml" "launcher wrote to the Codex profile"
   assert_absent "$HOME/.claude/settings.json" "launcher wrote to the Claude profile"
   pass "managed primary launches use argv and preserve choices without editing harness profiles"

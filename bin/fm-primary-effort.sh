@@ -78,11 +78,7 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 # Codex: replace or insert only top-level keys, before the first table.
-# The primary runs like its workers, without the sandbox or the approval
-# reviewer (captain, 8 Dec 2026): under on-request every command outside the
-# workspace waited for a review that reread the conversation. It is not charged
-# to the usage limit, but it delayed every such command of the primary.
-# An explicit project choice is kept.
+# Keep approval and sandbox decisions in the local harness policy.
 toml=$root/.codex/config.toml
 tmp=$(mktemp "$root/.codex/.config.toml.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
@@ -92,12 +88,8 @@ awk -v level="$level" '
   function insert_missing() {
     if (!cap++) print "background_terminal_max_timeout = 30000"
     if (level != "" && !effort++) print "model_reasoning_effort = \"" level "\""
-    if (!approval++) print "approval_policy = \"never\""
-    if (!sandbox++) print "sandbox_mode = \"danger-full-access\""
   }
   !intable && /^[[:space:]]*\[/ { insert_missing(); intable = 1 }
-  !intable && /^[[:space:]]*approval_policy[[:space:]]*=/ { approval++ }
-  !intable && /^[[:space:]]*sandbox_mode[[:space:]]*=/ { sandbox++ }
   !intable && /^[[:space:]]*background_terminal_max_timeout[[:space:]]*=/ {
     if (!cap++) print "background_terminal_max_timeout = 30000"
     next

@@ -13,6 +13,11 @@ A remote suite uses capacity on its execution host, and a local fallback still w
 The new launch settings and factory defaults are documented below.
 Review the [upgrade steps](#updating-an-existing-checkout) before restarting a primary from a November installation.
 
+Primary setup preserves existing Codex approval and sandbox settings and leaves absent permission keys to the installed client.
+A Claude primary uses its client's permissions unless you supply a launch option or set `config/claude-permission-mode`.
+Review existing local permission choices on a managed computer before starting a primary or delegating to a worker.
+The [worker permission settings](docs/configuration.md#claude-permission-mode-configclaude-permission-mode) remain separate from this upgrade.
+
 Managed macOS verification is still in progress.
 The Bash 3.2 compatibility checks cover selected paths on Linux.
 After updating, check the installed tools and launch the primary in the same home.
