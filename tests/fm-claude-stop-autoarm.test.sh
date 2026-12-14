@@ -508,6 +508,40 @@ assert confirmed.read_bytes() == manifest.read_bytes()
 assert call("prepare").returncode == 0
 assert call("confirm").returncode != 0, "earlier event or an old receipt"
 
+# Claude Code 2.1.318 recorded a native user event with neither optional
+# field. Rebuild the reported batch and envelope sizes without transcript data.
+batch = [dict(sequence=str(i), row_sha256=f"{i:064x}", body=f"Test notice {i}") for i in range(1, 22)]
+write_manifest(*batch)
+batch[-1]["body"] += "." * (17431 - len(call("prepare").stdout.rstrip(b"\n")))
+write_manifest(*batch)
+message = call("prepare").stdout.removesuffix(b"\n").decode()
+assert len(message.encode()) == 17431 and "Notice 21\n" in message
+prefix = text.split("watcher summary\n")[0]
+suffix = "\n\n</system-reminder>"
+framed = prefix + ("x" * (18159 - len((prefix + message + suffix).encode()) - 1)) + "\n" + message + suffix
+assert len(framed.encode()) == 18159
+compact = {key: value for key, value in event.items() if key not in ("rowSource", "turnPromptId")}
+compact.update(uuid=str(uuid.uuid4()), message={"role": "user", "content": framed})
+for change in (dict(sessionId=other), dict(isSidechain=True), dict(promptSource="user"),
+               dict(turnOrigin="human"), dict(origin={"kind": "task-notification", "producer": "other"}),
+               dict(rowSource="recorded"), dict(turnPromptId=str(uuid.uuid4())),
+               dict(rowSource=None, turnPromptId=None), dict(rowSource="replayed", turnPromptId=other),
+               dict(rowSource="recorded", turnPromptId="bad"), dict(uuid="bad"), dict(parentUuid="bad"),
+               dict(message={"role": "assistant", "content": framed}),
+               dict(message={"role": "user", "content": framed.replace("Test notice 21", "wrong")}),
+               dict(message={"role": "user", "content": framed[:-1]})):
+    append(dict(compact, **change))
+for field in ("uuid", "parentUuid", "origin", "turnOrigin", "promptSource", "isSidechain"):
+    append({k: v for k, v in compact.items() if k != field})
+proof = root / "compact-receipt"
+assert call("confirm", options=("--receipt", proof)).returncode == 1 and not proof.exists()
+append(compact)
+assert call("confirm", generation="4").returncode == 1
+result = call("confirm", options=("--receipt", proof))
+assert result.returncode == 0 and result.stdout.decode().strip() == compact["uuid"], "missing 2.1.318 receipt"
+assert json.loads(proof.read_text())["event"] == compact["uuid"]
+assert confirmed.read_bytes() == manifest.read_bytes()
+
 large = dict(rows[-1], body="á🙂" * 40000 + "FIN GRANDE\nOpen decisions: [key=A] first")
 later = dict(sequence="10", row_sha256="a" * 64, body="AVISO NUEVO [key=B]")
 write_manifest(large)
@@ -547,7 +581,7 @@ write_manifest(later)
 next_piece = call("prepare", "20", options=("--previous", receipt))
 assert next_piece.returncode == 0 and later["body"] in next_piece.stdout.decode()
 PY
-  pass "auto-arm: exact native Stop events verify a nine-notice batch and every part of a notice despite changing context"
+  pass "auto-arm: both native Stop schemas verify full batches and every part of a notice despite changing context"
 }
 
 # A later Stop can advance the owner ledger before the rewake body of the
@@ -604,9 +638,9 @@ text = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-noti
         '<system-reminder>\nStop hook blocking error from command "Stop": '
         f'watcher summary\n{output[start:end]}\n\n</system-reminder>')
 event = {"type": "user", "sessionId": session, "isSidechain": False, "promptSource": "system",
-         "rowSource": "recorded", "turnOrigin": "task_notification",
+         "turnOrigin": "task_notification",
          "origin": {"kind": "task-notification", "producer": "session-task"},
-         "uuid": str(uuid.uuid4()), "parentUuid": str(uuid.uuid4()), "turnPromptId": str(uuid.uuid4()),
+         "uuid": str(uuid.uuid4()), "parentUuid": str(uuid.uuid4()),
          "timestamp": stamp, "message": {"role": "user", "content": text}}
 with open(path, "a", encoding="utf-8") as stream:
     stream.write(json.dumps(event) + "\n")

@@ -150,13 +150,18 @@ def notification_text(event, session):
         and event.get("sessionId") == session
         and event.get("isSidechain") is False
         and event.get("promptSource") == "system"
-        and event.get("rowSource") == "recorded"
         and event.get("turnOrigin") == "task_notification"
         and event.get("origin") == TASK_NOTIFICATION
     ):
         return None
-    if any(str(uuid.UUID(event[field])) != event[field]
-           for field in ("uuid", "parentUuid", "turnPromptId")):
+    # Claude Code 2.1.318 omits both fields on a native session-task
+    # notification. If either is present, require the entire recorded form.
+    identifiers = ("uuid", "parentUuid")
+    if "rowSource" in event or "turnPromptId" in event:
+        if event.get("rowSource") != "recorded" or "turnPromptId" not in event:
+            return None
+        identifiers += ("turnPromptId",)
+    if any(str(uuid.UUID(event[field])) != event[field] for field in identifiers):
         return None
     if event["message"]["role"] != "user":
         return None
