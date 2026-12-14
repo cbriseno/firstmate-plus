@@ -905,7 +905,7 @@ PY
   assert_equals "$before" "$after" 'query must not create state or governor locks'
   jq -e '.invariants | keys == [
       "closed_workers_with_processes", "disk_trend", "eligible_work_unattended",
-      "governor_freshness", "governor_queue_age", "hook_timeouts", "idle_panes",
+      "governor_freshness", "governor_queue_age", "home_git_index", "hook_timeouts", "idle_panes",
       "parked_work_ready", "processes_per_second_at_rest", "remote_host_use", "watcher_round"
     ]' <<< "$out" >/dev/null || fail 'autonomy returned an unexpected set of invariants'
   jq -e '.invariants | .idle_panes.tasks == ["legacy", "live", "tmux-live"] and

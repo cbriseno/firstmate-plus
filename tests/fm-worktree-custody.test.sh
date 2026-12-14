@@ -183,6 +183,17 @@ printf 'same\n' > "$filtered/invisible"
 assert_equals '' "$(git -C "$filtered" status --porcelain -- invisible)" 'fixture did not hide the raw change from Git status'
 filter_oid=$(python3 "$custody" archive "$filtered" "$ref-filter") || fail 'capture filtered bytes'
 git -C "$filtered" worktree add -q --detach "$filter_copy" HEAD || fail 'filtered replacement'
+filter_head=$(git -C "$filter_copy" rev-parse HEAD)
+python3 "$custody" verify-clean-copy "$filter_copy" "$filter_head" || fail 'clean detached copy was not releasable'
+printf 'same\n' > "$filter_copy/invisible"
+assert_equals '' "$(git -C "$filter_copy" status --porcelain)" 'release fixture must look clean to Git'
+if python3 "$custody" verify-clean-copy "$filter_copy" "$filter_head" 2> "$tmp/filtered.err"; then
+  fail 'cleanup would discard bytes hidden by the filter'
+fi
+assert_grep 'working bytes differ' "$tmp/filtered.err" 'release was not refused on the raw content difference'
+assert_equals 'same' "$(cat "$filter_copy/invisible")" 'verification rewrote hidden bytes'
+printf 'SAME\n' > "$filter_copy/invisible"
+pass 'a clean filter cannot authorize release of a changed worker copy'
 python3 "$custody" restore "$filter_copy" "$filter_oid" || fail 'restore filtered bytes'
 assert_equals 'index:staged' "$(git -C "$filter_copy" show :filtered)" 'clean filter affected restored index'
 assert_equals 'work:unstaged' "$(cat "$filter_copy/filtered")" 'restored bytes passed through clean filter'

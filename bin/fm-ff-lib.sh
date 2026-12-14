@@ -269,10 +269,11 @@ remote_inherit_failure_reason() { # <output>
 
 dirty_status() {
   local dir=$1 ignore_seed_marker=${2:-no}
+  # An interrupted inspection must not strand a refresh lock in this home.
   if [ "$ignore_seed_marker" = yes ]; then
-    git -C "$dir" status --porcelain 2>/dev/null | awk -v marker="?? $SUB_HOME_MARKER" '$0 != marker { print; exit }'
+    GIT_OPTIONAL_LOCKS=0 git -C "$dir" status --porcelain 2>/dev/null | awk -v marker="?? $SUB_HOME_MARKER" '$0 != marker { print; exit }'
   else
-    git -C "$dir" status --porcelain 2>/dev/null | head -1
+    GIT_OPTIONAL_LOCKS=0 git -C "$dir" status --porcelain 2>/dev/null | head -1
   fi
 }
 

@@ -1,6 +1,7 @@
 """Read the current admission queues without refreshing or pruning them."""
 import os
 from pathlib import Path
+import stat
 
 import fm_governor
 from fm_owned_wait import rows
@@ -33,7 +34,36 @@ def governor_waits(state, now, live=None):
         yield "governor", unit["id"], wait
 
 
+def home_index_wait(home):
+    # A linked worktree owns the index in its own admin directory. Inspect
+    # only metadata, never the pending index contents or a lock's target.
+    admin = home / ".git"
+    try:
+        mode = admin.lstat().st_mode
+        if stat.S_ISREG(mode):
+            with admin.open("rb") as f:
+                pointer = f.readline(8193).rstrip(b"\r\n")
+            if not pointer.startswith(b"gitdir: ") or not 8 < len(pointer) <= 8192:
+                return
+            admin = home / os.fsdecode(pointer[8:])
+        elif not stat.S_ISDIR(mode):
+            return
+        lock = (admin / "index.lock").lstat()
+    except (OSError, ValueError):
+        return
+    # Age indicates a blockage, not abandonment. Git may still be running.
+    # The same lock survives a watcher restart. A replacement gets a new page.
+    yield "git-index", "home", {
+        "since": lock.st_mtime, "cause_since": lock.st_mtime,
+        "revision": f"{lock.st_dev}:{lock.st_ino}:{lock.st_ctime_ns}",
+        "cause": ("home index.lock is still present, owner=firstmate. "
+                  "Check for a live Git writer and retry the home update after the lock clears. "
+                  "Preserve the lock if ownership is uncertain"),
+    }
+
+
 def observed_waits(state, now, remote=None, live=None):
+    yield from home_index_wait(Path(os.environ.get("FM_HOME") or state.parent))
     yield from rows(state)
     yield from governor_waits(state, now, live)
     if remote is None:

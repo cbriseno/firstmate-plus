@@ -135,7 +135,7 @@ def raw_file_oid(path, algorithm):
     return digest.hexdigest()
 
 
-def snapshot(git, saved_branch=None, version=None):
+def require_visible_work(git):
     for marker in ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                    "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"):
         if git_path_present(git, marker):
@@ -146,6 +146,37 @@ def snapshot(git, saved_branch=None, version=None):
     if git.read("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"):
         raise ValueError("ignored local data may need custody; leaving this copy intact")
 
+
+def verify_clean_copy(git, revision):
+    """Refuse to release a detached checkout with any local-only file bytes."""
+    require_visible_work(git)
+    if (git.run("symbolic-ref", "--quiet", "HEAD", check=False).returncode != 1
+            or git.oid("rev-parse", "--verify", "HEAD^{commit}") != revision
+            or git.status() or git.read("ls-files", "--resolve-undo", "-z")):
+        raise ValueError("checkout is not a clean detached copy of the delivery")
+    # Status can be clean after normalization or a clean filter. Compare raw
+    # contents too, without writing blobs or letting filters hide local edits.
+    algorithm = git.oid("rev-parse", "--show-object-format")
+    for row in filter(None, git.read("ls-tree", "-r", "-z", revision).split(b"\0")):
+        fields, name = row.split(b"\t", 1)
+        mode, kind, oid = fields.split()
+        item = entry(git.worktree, os.fsdecode(name))
+        if not item or kind != b"blob":
+            raise ValueError("unavailable path or submodule in delivery checkout")
+        path, actual = item
+        if stat.S_ISREG(actual) and mode in (b"100644", b"100755"):
+            digest = raw_file_oid(path, algorithm)
+        elif stat.S_ISLNK(actual) and mode == b"120000":
+            target = os.fsencode(os.readlink(path))
+            digest = hashlib.new(algorithm, f"blob {len(target)}\0".encode("ascii") + target).hexdigest()
+        else:
+            raise ValueError("unexpected file type in delivery checkout")
+        if digest != oid.decode("ascii"):
+            raise ValueError("working bytes differ from the delivered object")
+
+
+def snapshot(git, saved_branch=None, version=None):
+    require_visible_work(git)
     head = git.oid("rev-parse", "--verify", "HEAD^{commit}")
     if saved_branch is None:
         branch = git.run("symbolic-ref", "--quiet", "HEAD", check=False)
@@ -408,7 +439,8 @@ def restore(git, oid):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     operations = {"archive": archive, "verify": verify, "return-progress": return_progress,
-                  "detach": detach, "restore": restore, "recover-index-lock": recover_index_lock}
+                  "detach": detach, "restore": restore, "recover-index-lock": recover_index_lock,
+                  "verify-clean-copy": verify_clean_copy}
     parser.add_argument("operation", choices=operations)
     parser.add_argument("worktree")
     parser.add_argument("reference")

@@ -164,7 +164,7 @@ def inspect(state, config, now, cache, events, working):
         items = [wait for wait in waits if wait["kind"] in kinds]
         ages = [wait["age_s"] - wait["bound_s"] for wait in items if wait["overdue"]]
         return metric(len(items), bool(ages), now, now - max(ages) if ages else None,
-                      bound_s=bound(), waits=items)
+                      bound_s=min(map(bound, kinds)), waits=items)
 
     def tracked(name, value, violation, **detail):
         return metric(value, violation, now, prior.get(name), **detail)
@@ -173,6 +173,7 @@ def inspect(state, config, now, cache, events, working):
         "eligible_work_unattended": wait_metric("dispatch", "dispatch-view"),
         "parked_work_ready": wait_metric("resume"),
         "governor_queue_age": wait_metric("governor"),
+        "home_git_index": wait_metric("git-index"),
     }
 
     idle, unknown = idle_workers(state, now)

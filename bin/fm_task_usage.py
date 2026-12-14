@@ -229,16 +229,20 @@ def session_paths(session, index=None):
     return []
 
 
-def calculate(folder, sessions=None, force=False):
+def calculate(folder, sessions=None, force=False, *, index=None):
     folder = Path(folder)
     source = folder / 'sessions.jsonl'
-    cacheable = sessions is None and not force
-    if sessions is None:
+    source_sessions = sessions is None
+    cacheable = source_sessions and not force
+    if source_sessions:
         if not source.exists():
             return None
         sessions = list(records(source))
     inputs, unknown, seen = [], [], set()
-    index = RolloutIndex(folder.parent / '.codex-rollout-index.json')
+    # A preview supplies candidate sessions. Keep it read-only even when a
+    # caller has no shared index. Ordinary refreshes retain the on-disk cache.
+    if index is None:
+        index = RolloutIndex(folder.parent / '.codex-rollout-index.json' if source_sessions else None)
     for session in sorted(sessions, key=lambda s: s.get('status') != 'active'):
         if not session.get('session'):
             unknown.append('no-session')
@@ -305,11 +309,11 @@ def calculate(folder, sessions=None, force=False):
     return result
 
 
-def refresh(folder, force=False):
+def refresh(folder, force=False, *, index=None):
     folder = Path(folder)
     target = folder / 'usage.json'
     # Backfill previews without writes; forced apply retains pinned prices.
-    result = calculate(folder, force=force)
+    result = calculate(folder, force=force, index=index)
     if result is None or read(target) == result:
         return
     with tempfile.NamedTemporaryFile(mode='w', dir=folder, delete=False) as stream:

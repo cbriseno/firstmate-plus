@@ -17,9 +17,12 @@ import time
 import uuid
 
 
-def bound():
+def bound(kind=None):
     value = os.environ.get("FM_OWNED_WAIT_SECS", os.environ.get("FM_READY_STALL_SECS", "900"))
-    return int(value) if re.fullmatch(r"[0-9]{1,9}", value) else 900
+    seconds = int(value) if re.fullmatch(r"[0-9]{1,9}", value) else 900
+    # A home index lock can block every delivery. Leave time for triage
+    # inside the usual 15-minute response window.
+    return min(seconds, 600) if kind == "git-index" else seconds
 
 
 def read(path, default=None):
@@ -141,8 +144,9 @@ def snapshot(state, waits, now, *, previous_keys=None):
             paged = (receipts / previous_key).is_file()
             if previous_keys is not None:
                 previous_keys[key] = previous_key
+        limit = bound(kind)
         result.append({"kind": kind, "id": task, "cause": item["cause"], "age_s": age,
-                       "cause_age_s": cause_age, "bound_s": bound(), "overdue": age >= bound(),
+                       "cause_age_s": cause_age, "bound_s": limit, "overdue": age >= limit,
                        "page_key": key, "paged": paged})
     return result
 

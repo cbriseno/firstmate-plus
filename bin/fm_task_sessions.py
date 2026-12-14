@@ -237,7 +237,7 @@ def session_rows(folder):
     return rows
 
 
-def diagnose(home, claude, codex, selected=None):
+def diagnose(home, claude, codex, selected=None, *, index):
     from fm_delivery import task_creation
     from fm_task_usage import calculate
     contract = re.compile(r"Your steering inbox is `([^`]+)/state/([A-Za-z0-9._-]+)\.inbox`; this exact path belongs to your current task")
@@ -309,21 +309,21 @@ def diagnose(home, claude, codex, selected=None):
             candidates.append(dict(session=session, confidence=confidence, evidence=evidence,
                                    decision="pending", corroboration="",
                 missing_fields=[k for k in ("model", "effort", "started_at") if session[k] is None],
-                proposed_usage=calculate(home / "data" / task, [session])))
+                proposed_usage=calculate(home / "data" / task, [session], index=index)))
         inferred = [c for c in candidates if c["confidence"] == "inferred"]
         if len(inferred) > 1:
             for candidate in inferred:
                 candidate["confidence"] = "ambiguous"
         reason = None if candidates else "no-nearby-transcript" if value["anchors"] else "no-recorded-anchor-or-explicit-link"
         # Preview is local and read-only. Unaccepted candidates are not charged.
-        usage = calculate(home / "data" / task, value["starts"])
+        usage = calculate(home / "data" / task, value["starts"], index=index)
         results.append(dict(task_id=task, confidence="explicit" if any(c["confidence"] == "explicit" for c in candidates)
             else "ambiguous" if len(inferred) > 1 else "inferred" if inferred else "unknown",
             missing_reason=reason, candidates=candidates, current_usage=usage))
     return dict(home=str(home), basis="estimate at list price, not a bill", tasks=results, errors=errors)
 
 
-def recover(home, review, backup, live):
+def recover(home, review, backup, live, *, index):
     from fm_task_usage import refresh, read_usage
     if review.get("home") != str(home):
         raise ValueError("review belongs to another home")
@@ -379,7 +379,7 @@ def recover(home, review, backup, live):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "sessions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         # Recompute while retaining P08's pinned price snapshot and provenance.
-        refresh(folder, force=True)
+        refresh(folder, force=True, index=index)
     return dict(applied=list(changes), backup=str(backup),
                 usage={name: read_usage(home / "data" / name / "usage.json") for name in changes})
 
@@ -420,9 +420,13 @@ def backfill_cli(args):
     else:
         review = json.loads(opts.apply.read_text()) if opts.apply else None
         selected = [t["task_id"] for t in review["tasks"]] if review else opts.tasks
-        result = diagnose(home, *roots, selected)
+        # One transient index covers the reviewed roots. Neither preview nor
+        # apply owns the normal cache, which is outside the backup contract.
+        from fm_task_usage import RolloutIndex
+        index = RolloutIndex()
+        result = diagnose(home, *roots, selected, index=index)
         if review:
-            result = recover(home, review, opts.backup, result)
+            result = recover(home, review, opts.backup, result, index=index)
     print(json.dumps(result, indent=2))
 
 
