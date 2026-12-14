@@ -4506,6 +4506,46 @@ worker_review_herdr_pane() {
   fi
 }
 
+# Pane evidence has a freshness deadline even when a completion owns its
+# lifecycle lock for a long teardown. This producer only observes workers.
+# A replacement watcher can continue the rotation after the last sample.
+worker_inventory_tick() {
+  local WORKER_COMPLETION_OWNER=$WATCHER_STAGE_OWNER WORKER_COMPLETION_OWNER_IDENTITY=$FM_WATCH_DELIVERY_IDENTITY
+  local meta task kind backend remote_host generation last verb previous='' first=0 i count
+  local cursor="$STATE/.watch-worker-inventory.cursor"
+  local -a roster
+  # shellcheck source=/dev/null # Canonical lint root.
+  . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+  roster=("$STATE"/*.meta)
+  count=${#roster[@]}
+  if [ -f "$cursor" ] && [ ! -L "$cursor" ]; then
+    IFS= read -r previous < "$cursor" || :
+    for ((i=0; i<count; i++)); do
+      if [[ "${roster[i]##*/}" > "$previous" ]]; then first=$i; break; fi
+    done
+  fi
+  for ((i=0; i<count; i++)); do
+    meta=${roster[(first+i)%count]}
+    [ -f "$meta" ] && [ ! -L "$meta" ] || continue
+    fm_meta_get "$meta" backend backend
+    [ "$backend" = herdr ] || continue
+    fm_meta_get "$meta" remote_host remote_host
+    [ -z "$remote_host" ] || continue
+    fm_meta_get "$meta" kind kind
+    case "$kind" in host|scout|ship) ;; *) continue ;; esac
+    worker_completion_owner_current || return 0
+    fm_backlog_meta_spawn_gen_optional "$meta" "$STATE" || continue
+    generation=$FM_BACKLOG_META_SPAWN_GEN
+    task=${meta##*/}; task=${task%.meta}
+    status_current_line "$STATE/$task.status" "$kind" last
+    status_line_verb "$last" verb
+    worker_review_herdr_pane "$task" "$meta" "$generation" "$verb" || continue
+    watcher_write_memo "$cursor" "${meta##*/}"
+  done
+  worker_completion_owner_current || return 0
+  watcher_write_memo "$STATE/.watch-worker-inventory.done" "$WORKER_COMPLETION_OWNER"
+}
+
 # A worker whose record changed after its own last visit (a result, a turn
 # end, a park) is visited first, so a finished worker no longer waits behind a
 # whole rotation of slower checks, up to ten minutes under load, to release
@@ -4725,9 +4765,6 @@ worker_completion_tick() {
     task=${meta##*/}; task=${task%.meta}
     status_current_line "$STATE/$task.status" "$kind" last
     status_line_verb "$last" last_verb
-    if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
-      worker_review_herdr_pane "$task" "$meta" "$generation" "$last_verb" || continue
-    fi
     finished=0; [ "$last_verb" != 'done' ] || finished=1
     landed=0
     if [ "$kind" = ship ]; then
@@ -5002,7 +5039,9 @@ worker_completion_cleanup() {
   local rc=$? elapsed=$((SECONDS - WORKER_COMPLETION_STARTED)) ended
   fm_diag_emit operation.stage operation=worker-completion stage=pass run="$WORKER_COMPLETION_RUN_PID" \
     ms="$((elapsed * 1000))" rc="$rc"
-  ended=${EPOCHSECONDS:-$(fm_platform_epoch)} && printf '%s %s\n' "$ended" "$elapsed" > "$STATE/.watch-worker-completion.done" 2>/dev/null || :
+  if [ "$rc" = 0 ] && worker_completion_owner_current; then
+    ended=${EPOCHSECONDS:-$(fm_platform_epoch)} && printf '%s %s\n' "$ended" "$elapsed" > "$STATE/.watch-worker-completion.done" 2>/dev/null || :
+  fi
   fm_lock_release "$WORKER_COMPLETION_LOCK"
 }
 
@@ -5029,9 +5068,8 @@ worker_completion_run() {
 
 # Back to back, the pass kept one process chain busy all the time. A worker
 # record changed since the last pass ends at once; with no such change the pass
-# rests as long as it last ran, at least FM_WORKER_COMPLETION_REST_SECS (30),
-# so outside changes (a landed branch, a pane gone) wait at most that long and
-# the sweep slows down with the machine instead of adding to its load.
+# rests at least FM_WORKER_COMPLETION_REST_SECS (30). Cap the contribution
+# from elapsed time, including old receipts left by interrupted passes.
 worker_completion_rested() {
   local mark="$STATE/.watch-worker-completion.done" ended='' took='' rest=${FM_WORKER_COMPLETION_REST_SECS:-30} now record task signature checked due remaining
   { read -r ended took < "$mark"; } 2>/dev/null || return 0
@@ -5040,6 +5078,7 @@ worker_completion_rested() {
     "$STATE"/*.inbox "$STATE"/*.inbox/*.msg "$STATE"/*.jobs "$STATE"/*.jobs/*.json; do
     [ "$record" -nt "$mark" ] && return 0
   done
+  [ "$took" -le 60 ] || took=60
   [ "$took" -gt "$rest" ] && rest=$took
   now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 0
   if [ -f "$STATE/.watch-scan-completion" ] && [ ! -L "$STATE/.watch-scan-completion" ]; then
@@ -5053,6 +5092,10 @@ worker_completion_rested() {
 
 WORKER_COMPLETION_PID=
 worker_completion_start() {
+  # Run before both the active-pass and the adaptive rest checks.
+  if [ "$(age_of "$STATE/.watch-worker-inventory.done")" -ge 60 ]; then
+    watcher_stage_start inventory worker_inventory_tick
+  fi
   if [ -n "$WORKER_COMPLETION_PID" ]; then
     fm_pid_alive "$WORKER_COMPLETION_PID" && return 0
     wait "$WORKER_COMPLETION_PID" 2>/dev/null || true

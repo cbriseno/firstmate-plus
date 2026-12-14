@@ -98,12 +98,12 @@ def worker_review_gaps(state, max_age, defer_to_pass=False):
     """Return current-home Herdr workers without a fresh, matching observation."""
     now = int(time.time())
     gaps = []
-    # The watcher's worker pass rewrites its cursor at each worker it visits.
+    # The inventory producer advances its cursor after each published sample.
     # While that pass advances, a sample a loaded host has not reached yet is
     # still being renewed; only a pass that stalled, or a worker it keeps
     # skipping, leaves the observation expired.
     try:
-        renewing = 0 <= now - int((state / '.watch-worker-completion.cursor').stat().st_mtime) <= max_age
+        renewing = 0 <= now - int((state / '.watch-worker-inventory.cursor').stat().st_mtime) <= max_age
     except OSError:
         renewing = False
     home = Path(os.environ.get('FM_HOME') or state.parent)

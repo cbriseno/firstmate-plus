@@ -265,7 +265,7 @@ def completion_inputs(state, config, data, now):
         if not status_path.is_file() or (sample.exists() and not sample.is_file()):
             continue
         try:
-            # Its timestamp is refreshed by this pass; the remaining fields
+            # Its timestamp is refreshed by the inventory producer. Other fields
             # carry the observed generation, endpoint and verdict.
             sample_fields = sample.read_text().split("\t")[1:]
         except FileNotFoundError:

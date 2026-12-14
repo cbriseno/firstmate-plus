@@ -2268,7 +2268,7 @@ test_primary_owned_work_continues_on_both_harnesses() (
   gaps=$(inventory) || fail 'worker inventory read'
   assert_contains "$gaps" 'missing observation' 'unreviewed worker omitted'
   # A running worker pass samples a fresh launch itself; the turn is not held for it.
-  touch "$dir/state/.watch-worker-completion.cursor"
+  touch "$dir/state/.watch-worker-inventory.cursor"
   gaps=$(FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900 --defer-to-pass) ||
     fail 'deferred worker inventory read'
   assert_not_contains "$gaps" 'example' 'a fresh launch the running pass will sample held the turn'
@@ -2278,11 +2278,11 @@ test_primary_owned_work_continues_on_both_harnesses() (
     fail 'deferred worker inventory read'
   assert_contains "$gaps" 'missing observation' 'a launch the pass keeps skipping was deferred'
   touch "$dir/state/example.meta"
-  touch -t 202001010000 "$dir/state/.watch-worker-completion.cursor"
+  touch -t 202001010000 "$dir/state/.watch-worker-inventory.cursor"
   gaps=$(FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$dir/state" 900 --defer-to-pass) ||
     fail 'deferred worker inventory read'
   assert_contains "$gaps" 'missing observation' 'a stalled pass was trusted to sample the launch'
-  rm -f "$dir/state/.watch-worker-completion.cursor"
+  rm -f "$dir/state/.watch-worker-inventory.cursor"
   for harness in codex claude; do
     rc=0
     output=$(native_stop "$harness" 2>&1) || rc=$?
@@ -2295,11 +2295,11 @@ test_primary_owned_work_continues_on_both_harnesses() (
   [ -z "$(inventory)" ] || fail 'fresh pane observation was refused'
   printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$((now - 1000))" > "$dir/state/worker-inventory/example"
   assert_contains "$(inventory)" 'observation expired' 'an old sample without a running worker pass'
-  : > "$dir/state/.watch-worker-completion.cursor"
+  : > "$dir/state/.watch-worker-inventory.cursor"
   [ -z "$(inventory)" ] || fail 'a sample the advancing worker pass had not reached yet blocked the turn'
   printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$((now - 2800))" > "$dir/state/worker-inventory/example"
   assert_contains "$(inventory)" 'observation expired' 'a sample the worker pass keeps skipping'
-  rm -f -- "$dir/state/.watch-worker-completion.cursor"
+  rm -f -- "$dir/state/.watch-worker-inventory.cursor"
   printf '%s\texample\tlab:w1:p2\tpresent\tworking\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
   printf '# Backlog\n\n## In flight\n\n- [ ] example - Preserved worker (kind: ship) (hold: Waiting on input) (hold-kind: parked)\n\n## Queued\n\n## Done\n' \
     > "$dir/data/backlog.md"

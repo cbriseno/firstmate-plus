@@ -5850,7 +5850,7 @@ WORKER_COMPLETION_OWNER_IDENTITY=
 worker_completion_owner_current() { :; }
 fm_backlog_meta_spawn_gen_optional() { FM_BACKLOG_META_SPAWN_GEN=g1; }
 fm_epoch_seconds_to() { read -r "$1" < "$FM_HOME/now"; }
-worker_review_herdr_pane() {
+worker_completion_visit_stamp() {
   printf 'visit\n' >> "$FM_HOME/visits"
   if [ -f "$FM_HOME/sample-mode" ]; then
     mkdir -p "$STATE/worker-inventory"
@@ -5939,6 +5939,67 @@ if [ "${FM_TEST_ONLY:-}" = codex-provider-failure ]; then
   exit $?
 fi
 
+test_inventory_survives_blocked_completion() {
+  local dir state
+  dir=$(make_case blocked-completion); state="$dir/state"
+  printf 'kind=scout\nbackend=herdr\nwindow=default:w9:p2\nspawn_gen=g1\n' > "$state/w.meta"
+  printf 'working: fixture\n' > "$state/w.status"
+  printf 'kind=scout\nbackend=herdr\nremote_host=remote\nspawn_gen=g1\n' > "$state/remote.meta"
+  cat > "$dir/check.sh" <<'SH'
+. "$1"
+WATCHER_STAGE_OWNER=$$
+FM_WATCH_DELIVERY_IDENTITY=
+mkdir -p "$WATCH_LOCK"
+echo "$$" > "$WATCH_LOCK/pid"
+fm_backend_source() { :; }
+fm_backend_herdr_target_observable() { :; }
+fm_backend_validate_task_endpoint() { FM_BACKEND_VALIDATED_TARGET=default:w9:p2; FM_BACKEND_HERDR_SESSION=default; FM_BACKEND_HERDR_PANE=w9:p2; }
+fm_backend_herdr_worker_pane_sample() { printf "present\ttty-first\n"; }
+watcher_stage_start() {
+  [ "$1" = inventory ] || exit 1
+  ( "$2" ) || exit 1
+}
+mkfifo "$STATE/release"
+(
+  fm_lock_try_acquire "$STATE/.watch-worker-completion.lock" || exit 1
+  touch "$STATE/closing"
+  read -r _ < "$STATE/release"
+  fm_lock_release "$STATE/.watch-worker-completion.lock"
+) &
+WORKER_COMPLETION_PID=$!
+trap 'kill "$WORKER_COMPLETION_PID" 2>/dev/null || :' EXIT
+for ((i=0; i<100; i++)); do [ ! -f "$STATE/closing" ] || break; sleep 0.05; done
+[ -f "$STATE/closing" ] || exit 1
+worker_completion_start || exit 1
+[ -d "$STATE/.watch-worker-completion.lock" ] && kill -0 "$WORKER_COMPLETION_PID" || exit 1
+[ "$(cut -f2-4 "$STATE/worker-inventory/w")" = "$(printf "g1\tdefault:w9:p2\tpresent")" ] || exit 1
+[ ! -e "$STATE/worker-inventory/remote" ] && [ -s "$STATE/.watch-worker-inventory.cursor" ] || exit 1
+echo done > "$STATE/release"
+wait "$WORKER_COMPLETION_PID" || exit 1
+trap - EXIT
+for variant in interrupted replaced; do
+  (
+    WORKER_COMPLETION_LOCK="$STATE/.watch-worker-completion.lock"
+    fm_lock_try_acquire "$WORKER_COMPLETION_LOCK" || exit 1
+    WORKER_COMPLETION_OWNER=$$
+    WORKER_COMPLETION_OWNER_IDENTITY=
+    WORKER_COMPLETION_STARTED=$((SECONDS - 4224))
+    WORKER_COMPLETION_RUN_PID=$$
+    trap worker_completion_cleanup EXIT
+    [ "$variant" = replaced ] || exit 143
+    echo 1 > "$WATCH_LOCK/pid"
+    exit 0
+  )
+  rc=$?
+  [ "$variant:$rc" = interrupted:143 ] || [ "$variant:$rc" = replaced:0 ] || exit 1
+  [ ! -e "$STATE/.watch-worker-completion.lock" ] && [ ! -e "$STATE/.watch-worker-completion.done" ] || exit 1
+done
+SH
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" bash "$dir/check.sh" "$WATCH" ||
+    fail 'a stalled or replaced completion prevented independent worker evidence'
+  pass 'a blocked close leaves the inventory live and stale passes impose no rest'
+}
+
 test_worker_completion_pass_rests_without_record_changes() {
   local dir state out
   dir=$(make_case completion-rest); state="$dir/state"
@@ -5962,6 +6023,8 @@ test_worker_completion_pass_rests_without_record_changes() {
     expect 0 "a pass waited past its rest"
     printf "%s 40\n" "$((now - 31))" > "$mark"
     expect 1 "a slow pass rested less than it ran"
+    printf "%s 4224\n" "$((now - 61))" > "$mark"
+    expect 0 "a stalled pre-upgrade teardown delayed the next pass for over an hour"
     printf "%s 5\n" "$now" > "$mark"
     old "$mark"
     printf "done: fixture\n" > "$STATE/w.status"
@@ -7128,6 +7191,7 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_worker_completion_reuses_parked_visit
     test_parked_resolution_needs_an_owner
     test_parked_action_reused_after_resolution
+    test_inventory_survives_blocked_completion
     test_worker_completion_pass_rests_without_record_changes
     test_worker_completion_visits_changed_workers_first
     test_deferred_close_is_retried_first
