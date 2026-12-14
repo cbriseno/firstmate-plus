@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Behavioral coverage for bin/fm-capacity.sh: lane counting from task metadata,
-# the optional config/lane-capacity target and keyed limits, host-constraint
+# the factory policy, optional local cap and keyed limits, host-constraint
 # verdicts from faked probes, beat pressure files (fresh, late, stale, missing,
-# malformed, foreign, several), the --json document, --publish (opt-in, atomic,
+# malformed, foreign, several), the --json document, --publish (atomic,
 # throttled, boots, invalid config), --admit exit codes, captain presence and
 # quota runway from fakes, graceful degradation, and a real-host smoke.
 set -u
@@ -75,6 +75,13 @@ test_configured_load_admission() {
   rc=0
   PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit >/dev/null 2>&1 || rc=$?
   expect_code 0 "$rc" "configured load and available lanes must admit above core count"
+  printf '12\nmax-load1 6\nmax-load5-per-core 4\nmin-avail-gb 1\n' > "$home/config/lane-capacity"
+  printf '1\nFleet pause\n' > "$home/state/.pause-general"
+  local constrained
+  constrained=$(run_capacity "$home" "$fakebin") || fail 'combined capacity report failed'
+  assert_contains "$constrained" 'free_lanes=0 reason=load,pause' 'a new launch stays deferred'
+  assert_contains "$constrained" 'review_existing=true' 'the existing worker stays visible to the primary'
+  rm -f -- "$home/state/.pause-general"
   printf '12\nmax-load5-per-core 4\nmin-avail-gb 1\n' > "$home/config/lane-capacity"
   rc=0
   PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit >/dev/null 2>&1 || rc=$?
@@ -121,20 +128,29 @@ def hold(name, record):
 def capacity(flag):
     return subprocess.run(["bash", sys.argv[1], flag], capture_output=True, text=True)
 
-with hold("1.lock", "101"), hold("run-active", f"101 1 {time.time()} 0"):
+def admit_work(flag):
+    home = pathlib.Path(os.environ["FM_HOME"])
+    for role in ("scout", "ship"):
+        brief = home / "data" / role / "brief.md"
+        brief.parent.mkdir(parents=True, exist_ok=True)
+        brief.write_text(f"# {role}\nDispatch CPU: light\n")
+        result = subprocess.run(["bash", sys.argv[1], flag, "--task-brief", str(brief)],
+                                capture_output=True, text=True)
+        assert result.returncode == 0, (role, result)
+
+with hold("1.lock", "101"), hold("2.lock", "104 6e6577"), hold("run-active", f"101 2 {time.time()} 0"):
     assert capacity("--admit").returncode == 0, "full slots with no queue"
-    with hold("run-waiting", f"102 1 {time.time()} 0"):
+    with hold("run-waiting", f"102 2 {time.time()} 0 0 6e6577"):
         for flag in ("--admit", "--admit-notice"):
-            verdict = capacity(flag)
-            assert verdict.returncode == 75 and "1 runs waiting" in verdict.stderr, verdict
+            admit_work(flag)
         verdict = json.loads(capacity("--json").stdout)
-        assert verdict["test_slots"] == dict(slots=1, occupied=1, waiting_runs=1), verdict
-        assert verdict["verdict"]["free_lanes"] == 0, verdict
+        assert verdict["test_slots"] == dict(slots=2, occupied=2, waiting_runs=1), verdict
+        assert verdict["verdict"]["free_lanes"] > 0, verdict
     assert capacity("--admit").returncode == 0, "released wait record"
-    with hold("run-nested-held", f"103 1 {time.time()} 0 1"):
+    with hold("run-nested-held", f"103 2 {time.time()} 0 1"):
         assert capacity("--admit").returncode == 0, "borrowed slot already executing"
-        with hold("run-nested-waiting", f"103 1 {time.time()} 0 0"):
-            assert capacity("--admit").returncode == 75, "active run with another turn waiting"
+        with hold("run-nested-waiting", f"103 2 {time.time()} 0 0"):
+            assert capacity("--admit").returncode == 0, "nested wait blocked worker admission"
 
 marker = pathlib.Path(os.environ["FM_HOME"]) / "state" / ".last-lane-launch"
 marker.touch()
@@ -142,21 +158,70 @@ def started(minutes_ago):
     stamp = time.time() - 60 * minutes_ago
     os.utime(marker, (stamp, stamp))
 
-started(2)
-assert capacity("--admit").returncode == 0, "one-minute load window passed with no tests"
 with hold("1.lock", "101"), hold("run-active", f"101 4 {time.time()} 0 1"):
-    # Free slots and a clear wait queue still leave tests actively using CPU.
+    started(0)
     for flag in ("--admit", "--admit-notice"):
         verdict = capacity(flag)
         assert verdict.returncode == 75 and "observing load" in verdict.stderr, verdict
+    started(2)
+    assert capacity("--admit").returncode == 0, "one-minute load window passed with tests running"
     verdict = json.loads(capacity("--json").stdout)
     assert verdict["test_slots"] == dict(slots=4, occupied=1, waiting_runs=0), verdict
-    assert verdict["verdict"]["free_lanes"] == 0, verdict
-    started(6)
-    assert capacity("--admit").returncode == 0, "five-minute load window passed with active tests"
+    assert verdict["verdict"]["free_lanes"] > 0, verdict
 PY
-    fail "test demand must control admission and its load sampling window"
-  pass "test demand defers new lanes with a full queue or during the load observation window"
+    fail "test demand must be observable without controlling worker admission"
+  pass "a full test queue stays visible and leaves work admission subject to its own limits"
+}
+
+test_governor_replaces_hand_set_thresholds() {
+  local home fakebin fixture pool rc out doc
+  home=$(make_home governor 0 0)
+  fakebin=$(make_probes "$TMP_ROOT/p-governor" 7.00 65 4 20971520 7.00)
+  printf '12\nmax-load1 6\nmax-load5-per-core 1\nmin-avail-gb 21\n' > "$home/config/lane-capacity"
+  fixture="$TMP_ROOT/governor-fixture.json" pool="$TMP_ROOT/governor-pool"
+  printf '{"hardware":{"cores":8,"memory":17179869184,"swap":0},"sample":{"outside":0.5,"runnable":2,"available":12884901888,"swapin":0,"psi_some":null,"psi_full":null,"pressure_level":1}}\n' > "$fixture"
+  governed() {
+    PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_USAGE_PROFILE=dedicated FM_GOVERNOR_DIR="$pool" \
+      FM_GOVERNOR_FIXTURE="$fixture" FM_GOVERNOR_TIME_SCALE=0.1 "$@"
+  }
+  rc=0
+  out=$(governed "$CAPACITY" --admit 2>&1) || rc=$?
+  expect_code 0 "$rc" "the governor's verdict must replace max-load1 and min-avail-gb: $out"
+  doc=$(governed "$CAPACITY" --json 2>/dev/null)
+  if [ "$(jq -r '.governor.profile' <<< "$doc")" != dedicated ] ||
+    ! jq -e '.governor.superseded_limits | index("max_load1")' <<< "$doc" >/dev/null; then
+    fail "the capacity document must name the profile and the superseded limits: $doc"
+  fi
+  rc=0
+  out=$(governed "$CAPACITY" --check-load-wait 10 2>/dev/null) || rc=$?
+  expect_code 0 "$rc" "a load wait below the governor's contention line (8 cores x 2) is refused"
+  [ "$out" = 16 ] || fail "the refused load wait must name the governor's line, not max-load5-per-core: $out"
+  rc=0
+  governed "$CAPACITY" --check-load-wait 20 >/dev/null 2>&1 || rc=$?
+  expect_code 1 "$rc" "a load wait above the governor's contention line is accepted"
+  rc=0
+  FM_GOVERNOR_OWNER=ship-new governed "$CAPACITY" --admit >/dev/null 2>&1 || rc=$?
+  expect_code 0 "$rc" "an owned launch is admitted"
+  governed python3 -B "$ROOT/bin/fm-governor.py" status --json | jq -e '.units[] | select(.owner == "ship-new")' >/dev/null ||
+    fail "an owned admitted launch must hold its place in the governor's pool"
+  # A session mostly waits on its model: critical CPU contention beside the
+  # held launch still admits the next one while memory has room.
+  printf '{"hardware":{"cores":8,"memory":17179869184,"swap":0},"sample":{"outside":0.5,"runnable":40,"available":12884901888,"swapin":0,"psi_some":null,"psi_full":null,"pressure_level":1}}\n' > "$fixture"
+  sleep 1
+  rc=0
+  out=$(governed "$CAPACITY" --admit 2>&1) || rc=$?
+  expect_code 0 "$rc" "critical CPU contention must not defer a launch while memory has room: $out"
+  printf '{"hardware":{"cores":8,"memory":17179869184,"swap":0},"sample":{"outside":0.5,"runnable":40,"available":268435456,"swapin":0,"psi_some":null,"psi_full":null,"pressure_level":1}}\n' > "$fixture"
+  sleep 1
+  rc=0
+  out=$(governed "$CAPACITY" --admit 2>&1) || rc=$?
+  [ "$rc" -eq 75 ] && [[ "$out" == *"machine: critical memory contention"* ]] ||
+    fail "critical memory contention must defer a launch through the governor: rc=$rc $out"
+  printf '12\nmax-load1 6\n' > "$home/config/lane-capacity"
+  rc=0
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_USAGE_PROFILE=off "$CAPACITY" --admit >/dev/null 2>&1 || rc=$?
+  expect_code 75 "$rc" "profile off keeps the hand-set thresholds (the way back)"
+  pass "a usage profile hands load and memory admission to the governor; off restores the thresholds"
 }
 
 test_parked_worker_releases_lane() {
@@ -180,33 +245,110 @@ test_parked_worker_releases_lane() {
   printf 'spawn_gen=other\npark_phase=parked\n' > "$home/state/ship-0.parked"
   out=$(run_capacity "$home" "$fakebin")
   assert_contains "$out" 'free_lanes=0 reason=full lanes=1' "an old parking record must not free a new worker's lane"
+  fm_write_meta "$home/state/ship-0.meta" "kind=ship" "window=test:fm-ship-0" "worktree=" "project=$home" \
+    "spawn_gen=one" "archive_gen=one" "archive_source=$home" "archive_ref=refs/firstmate/archive/ship-0"
+  fm_write_meta "$home/state/ship-0.parked" "window=test:fm-ship-0" "worktree=$home" "spawn_gen=one" "park_phase=parked"
+  out=$(run_capacity "$home" "$fakebin")
+  assert_contains "$out" 'free_lanes=1 reason=ok lanes=0' "an archived park retains just the source, and must release its lane"
   pass "only the current fully parked worker releases its lane"
 }
 
-test_no_target_prints_counts_only() {
+test_no_target_does_not_limit_running_lanes() {
   local home fakebin out rc
-  home=$(make_home no-target 3 1)
+  home=$(make_home no-target 40 1)
   fakebin=$(make_probes "$TMP_ROOT/p-no-target" 0.50 60 8 20971520)
+  printf '34359738368\n' > "$fakebin/memsize"
   out=$(run_capacity "$home" "$fakebin"); rc=$?
   expect_code 0 "$rc" "absent target"
   assert_contains "$(printf '%s\n' "$out" | head -1)" \
-    'capacity: free_lanes=unknown reason=no-target lanes=3 target=none secondmates=1 load1=0.50 cores=8 mem_free_pct=60 disk_free_mb=20480' \
-    "absent target must report counts without inventing one"
-  pass "absent config/lane-capacity reports counts and no target"
+    'capacity: free_lanes=32 reason=ok lanes=40 target=none secondmates=1 load1=0.50 cores=8 mem_free_pct=60 disk_free_mb=20480' \
+    "an uncapped home must report the new lanes that fit in memory"
+  pass "running lanes do not impose an artificial ceiling on an uncapped home"
 }
 
-test_no_target_never_prints_constrained_line() {
+test_no_target_applies_host_constraints() {
   local home fakebin out rc
   home=$(make_home no-target-constrained 1 0)
-  fakebin=$(make_probes "$TMP_ROOT/p-no-target-constrained" 9.50 9 8 1048576)
+  fakebin=$(make_probes "$TMP_ROOT/p-no-target-constrained" 70.00 9 8 1048576)
   out=$(run_capacity "$home" "$fakebin"); rc=$?
   expect_code 0 "$rc" "absent target on a constrained host"
-  assert_contains "$out" 'free_lanes=unknown reason=no-target '     "constrained host without a target must still report no-target"
-  assert_not_contains "$out" 'Constrained:'     "the hold-dispatch line is opt-in on config/lane-capacity"
-  printf '6\n' > "$home/config/lane-capacity"
-  out=$(run_capacity "$home" "$fakebin")
-  assert_contains "$out" 'Constrained: cpu,memory,disk'     "the hold-dispatch line appears once config/lane-capacity exists"
-  pass "the Constrained line is printed only when config/lane-capacity exists"
+  assert_contains "$out" 'free_lanes=0 reason=cpu,memory,disk ' "an uncapped home still enforces the host safeguards"
+  assert_contains "$out" 'Constrained: cpu,memory,disk' "the report shows why admission is held"
+  pass "an uncapped home still applies CPU, memory and disk safeguards"
+}
+
+test_factory_load_per_core() {
+  local home fakebin os cores load expected rc
+  home=$(make_home factory-load 2 0)
+  while IFS='|' read -r os cores load expected; do
+    fakebin=$(make_probes "$TMP_ROOT/p-factory-load" "$load" 65 "$cores" 20971520)
+    if [ "$os" = Linux ]; then
+      printf '#!/usr/bin/env bash\necho Linux\n' > "$fakebin/uname"
+      printf '#!/usr/bin/env bash\necho %s\n' "$cores" > "$fakebin/getconf"
+      cat > "$fakebin/cat" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = /proc/loadavg ]; then
+  echo "$load 1.00 1.00 1/200 1"
+else
+  exec /bin/cat "\$@"
+fi
+SH
+      cat > "$fakebin/awk" <<'SH'
+#!/usr/bin/env bash
+if [ "${!#}" = /proc/meminfo ]; then
+  echo '75 24.00 32.00'
+else
+  exec /usr/bin/awk "$@"
+fi
+SH
+      chmod +x "$fakebin/cat" "$fakebin/awk"
+    fi
+    rc=0
+    PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit >/dev/null 2>&1 || rc=$?
+    expect_code "$expected" "$rc" "$os with $cores cores at load $load"
+  done <<'ROWS'
+Darwin|4|31.99|0
+Darwin|4|32.00|75
+Linux|1|8.00|75
+Linux|16|127.99|0
+Linux|16|128.00|75
+ROWS
+  fakebin=$(make_probes "$TMP_ROOT/p-factory-notice" 31.99 65 4 20971520)
+  rc=0
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit-notice >/dev/null 2>&1 || rc=$?
+  expect_code 75 "$rc" "notice must apply its margin to the scaled threshold"
+  assert_equals 32 "$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --check-load-wait 25)" \
+    "a load wait must receive the scaled threshold"
+  fakebin=$(make_probes "$TMP_ROOT/p-factory-missing" 100 "" "" "")
+  capacity_doc "$home" "$fakebin" | jq -e '
+    .cap.target == null and .limits.max_load1_per_core == 8 and
+    .verdict.admit and .verdict.free_lanes == null' >/dev/null ||
+    fail "unknown measurements should keep the count unknown and allow admission"
+  fakebin=$(make_probes "$TMP_ROOT/p-factory-no-load" "" "" 4 "")
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit ||
+    fail "unavailable load with a known core count must allow admission"
+  pass "Darwin and Linux admission enforce eight times the online CPU count and tolerate unreadable probes"
+}
+
+test_local_policy_override() {
+  local home fakebin out rc=0
+  home=$(make_home local-policy 1 0)
+  fakebin=$(make_probes "$TMP_ROOT/p-local-policy" 32.00 65 4 20971520)
+  : > "$home/config/lane-capacity-policy"
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit ||
+    fail "an empty local policy must override the bundle"
+  printf 'max-load1-per-core 7\n' > "$home/config/lane-capacity-policy"
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit >/dev/null 2>&1 || rc=$?
+  expect_code 75 "$rc" "a deliberate local policy overrides the factory threshold"
+  printf '2\nmax-load1 40\n' > "$home/config/lane-capacity"
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit ||
+    fail "an existing raw load threshold must still take precedence"
+  chmod 000 "$home/config/lane-capacity-policy"
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --admit 2>&1) || rc=$?
+  expect_code 1 "$rc" "unreadable local policy must be reported"
+  assert_contains "$out" 'config/lane-capacity-policy: unreadable' 'policy diagnostic must identify the setting'
+  pass "local cap, legacy thresholds and local policy keep their precedence"
 }
 
 test_target_yields_open_lanes_and_full() {
@@ -230,14 +372,17 @@ test_host_constraints_close_lanes() {
   local home fakebin out
   home=$(make_home constrained 1 0)
   printf '6\n' > "$home/config/lane-capacity"
-  fakebin=$(make_probes "$TMP_ROOT/p-cpu" 8.00 60 8 20971520)
+  fakebin=$(make_probes "$TMP_ROOT/p-busy" 8.00 60 8 20971520)
   out=$(run_capacity "$home" "$fakebin")
-  assert_contains "$out" 'free_lanes=0 reason=cpu ' "load at core count must constrain"
-  fakebin=$(make_probes "$TMP_ROOT/p-all" 9.50 9 8 1048576)
+  assert_contains "$out" 'free_lanes=5 reason=ok ' "load at core count must not hold agent lanes"
+  fakebin=$(make_probes "$TMP_ROOT/p-cpu" 64.00 60 8 20971520)
+  out=$(run_capacity "$home" "$fakebin")
+  assert_contains "$out" 'free_lanes=0 reason=cpu ' "a saturated host must constrain"
+  fakebin=$(make_probes "$TMP_ROOT/p-all" 70.00 9 8 1048576)
   out=$(run_capacity "$home" "$fakebin")
   assert_contains "$out" 'free_lanes=0 reason=cpu,memory,disk ' "every constraint must be named"
   assert_contains "$out" 'Constrained: cpu,memory,disk' "human summary must name constraints"
-  fakebin=$(make_probes "$TMP_ROOT/p-edge" 7.99 10 8 5242880)
+  fakebin=$(make_probes "$TMP_ROOT/p-edge" 63.99 10 8 5242880)
   out=$(run_capacity "$home" "$fakebin")
   assert_contains "$out" 'free_lanes=5 reason=ok ' "values just inside thresholds must not constrain"
   printf '6\nmax-load1 12\n' > "$home/config/lane-capacity"
@@ -290,7 +435,7 @@ test_real_host_smoke() {
   out=$(FM_HOME="$home" "$CAPACITY" 2>&1); rc=$?
   expect_code 0 "$rc" "real host"
   case "$(printf '%s\n' "$out" | head -1)" in
-    'capacity: free_lanes=unknown reason=no-target lanes=0 target=none secondmates=0 load1='*' cores='*' mem_free_pct='*' disk_free_mb='*) : ;;
+    'capacity: free_lanes='*' reason='*' lanes=0 target=none secondmates=0 load1='*' cores='*' mem_free_pct='*' disk_free_mb='*) : ;;
     *) fail "real host line malformed: $out" ;;
   esac
   pass "real host probes produce a well-formed report"
@@ -532,6 +677,65 @@ test_lane_footprint_is_measured_from_live_lanes() {
   pass "the lane footprint is measured from the resident memory of live lanes"
 }
 
+# Shared pages count once, and one heavy lane does not set every lane's cost.
+test_lane_footprint_counts_shared_memory_once() {
+  local home fakebin doc state pids=() i lane line
+  command -v python3 >/dev/null 2>&1 || { printf 'ok - skipped shared footprint (python3 absent)\n'; return; }
+  [ -r /proc/self/smaps_rollup ] || { printf 'ok - skipped shared footprint (no proportional memory on this platform)\n'; return; }
+  home=$(make_home shared 0 0)
+  state=$(cd "$home/state" && pwd -P)
+  fakebin=$(make_probes "$TMP_ROOT/p-shared" 0.50 50 8 20971520)
+  printf '%s\n' 8589934592 > "$fakebin/memsize"
+  printf '16\n' > "$home/config/lane-capacity"
+  for lane in s1 s2 s3 heavy; do
+    fm_write_meta "$home/state/$lane.meta" "kind=ship" "process_scope=$state/$lane:g1"
+  done
+  for lane in s1 s2 s3; do
+    FM_WORKER_PROCESS_SCOPE="$state/$lane:g1" sleep 60 & pids+=("$!")
+  done
+  FM_WORKER_PROCESS_SCOPE="$state/heavy:g1" python3 -c 'import os, time; b = b"x" * (400 << 20); os.fork(); time.sleep(60)' & pids+=("$!")
+  i=0
+  until [ "$(python3 "$ROOT/bin/fm-worker-processes.py" footprint "$state" | awk '$1 == "heavy" {print $2}')" -gt 300000 ] 2>/dev/null || [ "$i" -ge 100 ]; do sleep 0.1; i=$((i + 1)); done
+  line=$(python3 "$ROOT/bin/fm-worker-processes.py" footprint "$state" | awk '$1 == "heavy" {print $2}')
+  doc=$(capacity_doc "$home" "$fakebin")
+  pkill -P "${pids[3]}" 2>/dev/null; kill "${pids[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null
+  [ "${line:-0}" -gt 300000 ] && [ "$line" -lt 600000 ] ||
+    fail "a parent and child sharing 400 MB must count it once, not twice: ${line:-none} KB"
+  assert_equals 'measured|4|0.3' "$(printf '%s\n' "$doc" | jq -r '.memory | "\(.footprint_basis)|\(.measured_lanes)|\(.lane_footprint_gb)"')" \
+    "one heavy lane among four must not set every new lane's footprint"
+  pass "the lane footprint counts shared memory once and ignores a lone heavy lane"
+}
+
+test_herdr_lanes_read_one_pane_listing() {
+  local home fakebin out doc id
+  home=$(make_home herdr-listing 0 0)
+  for id in live gone parked; do
+    printf '%s\n' "kind=ship" "backend=herdr" "endpoint_task_id=$id" "herdr_session=default" \
+      "herdr_workspace_id=w1" "herdr_tab_id=w1:t1" "herdr_pane_id=w1:p-$id" "window=default:w1:p-$id" \
+      "worktree=$home/wt-$id" "project=$home" "spawn_gen=g-$id" > "$home/state/$id.meta"
+  done
+  printf '%s\n' "spawn_gen=g-parked" "park_phase=stopping" "park_phase=parked" > "$home/state/parked.parked"
+  fakebin=$(make_probes "$TMP_ROOT/p-herdr-listing" 1.00 60 8 20971520)
+  cat > "$fakebin/herdr" <<SH
+#!/usr/bin/env bash
+if [ "\$1 \$2" = "pane list" ]; then
+  printf 'list\n' >> "$fakebin/listings"
+  printf '%s\n' '{"result":{"panes":[{"pane_id":"w1:p-live","agent_status":"working"}]}}'
+  exit 0
+fi
+printf '%s\n' "\$*" >> "$fakebin/slow-path"
+exit 1
+SH
+  chmod +x "$fakebin/herdr"
+  out=$(run_capacity_jq "$home" "$fakebin" --json) || fail "capacity failed: $out"
+  doc=$(jq -c . <<< "$out") || fail "capacity emitted diagnostics alongside its JSON: $out"
+  assert_equals "$(jq -c '.lanes.ids' <<< "$doc")" '["gone","live"]' \
+    "a working pane counts, an absent unparked pane counts, and an absent parked pane does not"
+  [ ! -e "$fakebin/slow-path" ] || fail "listed lanes still took a per-pane Herdr read: $(cat "$fakebin/slow-path")"
+  assert_equals list "$(cat "$fakebin/listings")" "all three records share one pane listing"
+  pass "Herdr lanes are counted from one pane listing"
+}
+
 test_limits_and_admit() {
   local home fakebin out rc
   home=$(make_home limits 1 0)
@@ -567,6 +771,8 @@ CFG
   printf '1\nbogus 1\n' > "$home/config/lane-capacity"
   out=$(run_capacity_jq "$home" "$fakebin" --admit); rc=$?
   expect_code 1 "$rc" "admit with invalid config"
+  capacity_doc "$home" "$fakebin" | jq -e '.verdict.review_existing == false' >/dev/null ||
+    fail 'an invalid capacity configuration advertised an admitted lane'
   pass "limits close lanes with named reasons, and --admit exits 0, 75, or 1"
 }
 
@@ -582,7 +788,8 @@ test_publish_document() {
   touch "$home/state/.last-watcher-beat"
   run_capacity_jq "$home" "$fakebin" --publish >/dev/null; rc=$?
   expect_code 0 "$rc" "publish without config"
-  assert_absent "$home/state/lane-capacity.json" "no config must publish nothing"
+  jq -e '.cap.target == null and .limits.max_load1_per_core == 8' "$home/state/lane-capacity.json" >/dev/null ||
+    fail "default capacity must be published without a lane cap"
   printf '6\nmin-avail-gb 4\n' > "$home/config/lane-capacity"
   FM_LANE_CAPACITY_PUBLISH_INTERVAL=0 run_capacity_jq "$home" "$fakebin" --publish >/dev/null; rc=$?
   expect_code 0 "$rc" "publish"
@@ -599,6 +806,11 @@ test_publish_document() {
   printf '%s\n' 1791500000 > "$fakebin/boottime"
   run_capacity_jq "$home" "$fakebin" --publish >/dev/null
   assert_equals '[1791484127]' "$(jq -c .boots "$home/state/lane-capacity.json")" "a young document must not be republished"
+  # The default interval is minutes: one publication costs about a hundred processes.
+  fm_touch_epoch "$(($(date +%s) - 120))" "$home/state/lane-capacity.json"
+  run_capacity_jq "$home" "$fakebin" --publish >/dev/null
+  assert_equals '[1791484127]' "$(jq -c .boots "$home/state/lane-capacity.json")" \
+    "a two-minute-old document must not be republished under the default interval"
   i=1
   while [ "$i" -le 11 ]; do
     printf '%s\n' "$((1791500000 + i))" > "$fakebin/boottime"
@@ -618,7 +830,7 @@ test_publish_document() {
   assert_equals 'config/lane-capacity: line 2: unknown key' "$(jq -r '.verdict.reasons | join(",")' "$home/state/lane-capacity.json")" \
     "an invalid config line must be published by its line and a fixed reason"
   assert_no_grep fm-reserved "$home/state/lane-capacity.json" "a config line's raw text must never be published"
-  pass "publish is opt-in, private, throttled, records boots, and publishes an invalid config as invalid"
+  pass "publish is private, throttled, records boots, and publishes an invalid config as invalid"
 }
 
 test_captain_and_quota() {
@@ -669,7 +881,7 @@ stop_watcher() {  # <home>
   FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" "$ROOT/bin/fm-watch-arm.sh" --stop >/dev/null 2>&1 || true
 }
 
-test_watcher_publishes_only_when_opted_in() {
+test_watcher_publishes_with_or_without_a_cap() {
   local on off i
   on=$(make_home watch-on 1 0)
   off=$(make_home watch-off 1 0)
@@ -677,27 +889,51 @@ test_watcher_publishes_only_when_opted_in() {
   start_watcher "$on"
   start_watcher "$off"
   i=0
-  while [ "$i" -lt 150 ] && { [ ! -s "$on/state/lane-capacity.json" ] || [ ! -e "$off/state/.last-watcher-beat" ]; }; do
+  while [ "$i" -lt 150 ] && { [ ! -s "$on/state/lane-capacity.json" ] || [ ! -s "$off/state/lane-capacity.json" ]; }; do
     sleep 0.1
     i=$((i + 1))
   done
   sleep 2
   stop_watcher "$on"
   stop_watcher "$off"
-  assert_present "$off/state/.last-watcher-beat" "the unconfigured watcher must have polled"
-  assert_absent "$off/state/lane-capacity.json" "an unconfigured home must publish nothing"
+  jq -e '.cap.target == null and .limits.max_load1_per_core == 8' "$off/state/lane-capacity.json" >/dev/null ||
+    fail "the watcher must publish the uncapped factory policy"
   # The verdict depends on this real host's probes, so only its presence is asserted.
   assert_equals 'fm-lane-capacity.v1|3|true' \
     "$(jq -r '"\(.schema)|\(.cap.target)|\(.verdict.admit | type == "boolean")"' "$on/state/lane-capacity.json" 2>/dev/null)" \
     "the opted-in watcher must publish this home's facts"
-  pass "the watcher publishes lane facts only for an opted-in home"
+  pass "the watcher publishes lane facts for default and capped homes"
 }
 
+test_treehouse_wait_during_pause() {
+  local home fakebin output doc state
+  home=$(make_home pool-wait 0 0)
+  state="$home/state"
+  fakebin=$(make_probes "$TMP_ROOT/p-pool-wait" 0.50 60 8 20971520)
+  printf '3\n' > "$home/config/lane-capacity"
+  printf '1\nFleet pause\n' > "$state/.pause-general"
+  printf '/private/projects/example\n%s\0' ready > "$state/ready.spawn-deferred"
+  printf 'capacity\tcapacity\ttreehouse-slot-available\t1-1\t0\t0\tTreehouse pool is full\n' > "$state/ready.dispatch-wait"
+  output=$(run_capacity "$home" "$fakebin")
+  assert_contains "$output" 'example (ready): Treehouse pool is full' 'the report lost the project blocker during a pause'
+  doc=$(capacity_doc "$home" "$fakebin")
+  assert_equals 'ready|example|treehouse-pool' "$(jq -r '.project_waits[] | [.task,.project,.reason] | join("|")' <<< "$doc")" \
+    "published capacity lost the deferred task's pool diagnosis"
+  rm -f -- "$state/ready.spawn-deferred"
+  doc=$(capacity_doc "$home" "$fakebin")
+  assert_equals 0 "$(jq '.project_waits | length' <<< "$doc")" 'a finished dispatch left a stale project blocker'
+  pass 'capacity reports the observed project blocker alongside home admission'
+}
+
+test_treehouse_wait_during_pause
 test_configured_load_admission
 test_test_queue_admission
+test_governor_replaces_hand_set_thresholds
 test_parked_worker_releases_lane
-test_no_target_prints_counts_only
-test_no_target_never_prints_constrained_line
+test_no_target_does_not_limit_running_lanes
+test_no_target_applies_host_constraints
+test_factory_load_per_core
+test_local_policy_override
 test_target_yields_open_lanes_and_full
 test_host_constraints_close_lanes
 test_unavailable_probes_degrade
@@ -709,10 +945,12 @@ test_several_pressure_files
 test_beat_with_missing_fields
 test_memory_counts_the_lanes_that_fit
 test_lane_footprint_is_measured_from_live_lanes
+test_lane_footprint_counts_shared_memory_once
+test_herdr_lanes_read_one_pane_listing
 test_limits_and_admit
 test_publish_document
 test_captain_and_quota
-test_watcher_publishes_only_when_opted_in
+test_watcher_publishes_with_or_without_a_cap
 test_real_host_smoke
 
 echo '# all fm-capacity tests passed'

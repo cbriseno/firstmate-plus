@@ -16,6 +16,13 @@ esac
 if [ "${FM_HEAVY_SKIP_HOST_LOCK:-0}" = 1 ] || [ "${FM_HEAVY_HOST_LOCKED:-0}" = 1 ]; then
   exec "$@"
 fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# The whole heavy session is one lab unit of the machine's resource governor
+# (bin/fm-governor.py), which passes straight through when the profile is off.
+if [ "${FM_USAGE_PROFILE:-}" != off ] && [ "${FM_GOVERNOR_LAB_STAGE:-0}" != 1 ]; then
+  FM_GOVERNOR_LAB_STAGE=1 exec python3 -B "$SCRIPT_DIR/fm-governor.py" run lab -- bash "${BASH_SOURCE[0]}" "$@"
+fi
+unset FM_GOVERNOR_LAB_STAGE
 # Preserve the caller's stdin while Python reads its program from the heredoc.
 exec python3 - "$@" 3<&0 <<'PYHEAVY'
 import fcntl

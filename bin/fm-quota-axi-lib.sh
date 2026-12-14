@@ -142,6 +142,136 @@ fm_quota_json_valid() {
   ' >/dev/null 2>&1
 }
 
+# Read the same native account as the dispatch selectors. The account-wide
+# bound identifies the weekly allowance shared by new Codex launches, even
+# when another window is currently limiting or code review has its own week.
+fm_quota_codex_weekly_sample() {  # <snapshot on stdin>; outputs low|available balance refreshedAt|- credits|-
+  local snapshot floor=${FM_QUOTA_WEEKLY_FLOOR:-6}
+  [[ $floor =~ ^[0-9]{1,3}([.][0-9]+)?$ ]] || floor=6
+  snapshot=$(cat) || return 1
+  fm_quota_json_valid <<< "$snapshot" || return 1
+  jq -e --argjson floor "$floor" "$FM_QUOTA_ROW_JQ"'
+    quota_row(.; "codex"; quota_lane("codex"; "")) as $account |
+    ([$account.quotaSemantics.effectiveAvailability[]?
+      | select(.scope == "all_models") | .boundedBy[]?]) as $bounds |
+    select($account.state.status == "fresh" and $account.state.stale != true) |
+    [$account.windows[]? |
+      select(
+        .kind == "weekly" and (.percentRemaining | type == "number") and
+        (.id as $id | ($bounds | index($id)) != null)) | .percentRemaining] |
+    min | select(. != null) |
+    [if . <= $floor then "low" else "available" end, .,
+     ($account.state.refreshedAt // $account.refreshedAt //
+       (if $account.state.reused == true then "unavailable" else "-" end)),
+     ($account.credits.remaining | if type == "number" and . >= 0 then floor else "-" end)] | @tsv
+  ' -r <<< "$snapshot" 2>/dev/null
+}
+
+# Fresh worker admission treats unknown quota as neutral.
+fm_quota_codex_weekly_low() {  # <schema 5 or 6 snapshot on stdin>
+  local sample
+  sample=$(fm_quota_codex_weekly_sample) && [[ "$sample" = low$'\t'* ]]
+}
+
+# The watcher's completion lock owns writes. The attempt and last known
+# verdict survive watcher handovers, including failed reads. Consumers only
+# act on the current unexpired observation.
+fm_codex_weekly_read() {  # <state-dir>; outputs through FM_CODEX_WEEKLY_* variables
+  FM_CODEX_WEEKLY_ATTEMPT=0 FM_CODEX_WEEKLY_STATE=unknown FM_CODEX_WEEKLY_BALANCE=-
+  FM_CODEX_WEEKLY_OBSERVED=0 FM_CODEX_WEEKLY_EPISODE=0 FM_CODEX_WEEKLY_LAST=unknown
+  local file="$1/.codex-weekly-quota"
+  [ -f "$file" ] && [ ! -L "$file" ] &&
+    read -r FM_CODEX_WEEKLY_ATTEMPT FM_CODEX_WEEKLY_STATE FM_CODEX_WEEKLY_BALANCE \
+      FM_CODEX_WEEKLY_OBSERVED FM_CODEX_WEEKLY_EPISODE FM_CODEX_WEEKLY_LAST < "$file" &&
+    [[ "$FM_CODEX_WEEKLY_ATTEMPT:$FM_CODEX_WEEKLY_OBSERVED:$FM_CODEX_WEEKLY_EPISODE" =~ ^[0-9]{1,11}:[0-9]{1,11}:[0-9]{1,11}$ ]] || return 1
+  case "$FM_CODEX_WEEKLY_LAST" in low|available|unknown) ;; *) return 1 ;; esac
+}
+
+# A captain's order to keep working through the current low episode reads as
+# available, so dispatch, parking and resume all follow it until the next episode.
+fm_codex_weekly_is() {  # <state-dir> <low|available>
+  local now state
+  # Parking follows the floor's own verdict. Its reading is often older than
+  # one recheck: quota-axi reuses a sample for that long and the watcher reads
+  # once per recheck. On 11 Dec a worker the floor interrupted every ten
+  # minutes was never parked by the stricter test and kept spending credits.
+  if [ "$2" = low ]; then
+    fm_quota_floor_quiet "$1" && [[ "$FM_CODEX_WEEKLY_BALANCE" =~ ^[0-9]{1,3}([.][0-9]+)?$ ]]
+    return
+  fi
+  fm_codex_weekly_read "$1" &&
+    [[ "$FM_CODEX_WEEKLY_BALANCE" =~ ^[0-9]{1,3}([.][0-9]+)?$ ]] || return 1
+  state=$FM_CODEX_WEEKLY_STATE
+  [ "$state" != low ] || ! fm_quota_floor_ordered "$1" || state=available
+  [ "$state" = "$2" ] || return 1
+  now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 1
+  [ "$FM_CODEX_WEEKLY_OBSERVED" -le "$now" ] &&
+    [ "$((now - FM_CODEX_WEEKLY_OBSERVED))" -lt "$FM_DISPATCH_QUOTA_RECHECK_SECONDS" ]
+}
+
+# bin/fm-quota-floor.sh records the captain's order as the episode it covers,
+# optionally with a reserve of additional credits the order must not spend:
+# the order holds only while the watcher's last credit reading, under an hour
+# old, stays above that reserve.
+fm_quota_floor_ordered() {  # <state-dir>; after fm_codex_weekly_read
+  local order='' reserve='' observed='' credits='' now
+  [ "$FM_CODEX_WEEKLY_EPISODE" != 0 ] || return 1
+  { IFS= read -r order; IFS= read -r reserve || :; } 2>/dev/null < "$1/.quota-floor-order" || return 1
+  [ "$order" = "$FM_CODEX_WEEKLY_EPISODE" ] || return 1
+  reserve=${reserve#keep_credits=}
+  [ -n "$reserve" ] || return 0
+  [[ "$reserve" =~ ^[0-9]{1,12}$ ]] || return 1
+  read -r observed credits 2>/dev/null < "$1/.codex-credits" || return 1
+  [[ "$observed:$credits" =~ ^[0-9]{1,11}:[0-9]{1,12}$ ]] || return 1
+  now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 1
+  [ "$((now - observed))" -lt 3600 ] && [ "$credits" -gt "$reserve" ]
+}
+
+# The floor keeps the home quiet: no Codex launch or resume, and no wake for its
+# primary except the floor's own notice. A stale low reading does not start it.
+# A read in progress or failed keeps the last verdict, so only a balance above
+# the floor, a watcher that stopped checking or the captain's order ends it.
+fm_quota_floor_quiet() {  # <state-dir>
+  local now
+  fm_codex_weekly_read "$1" && [ "$FM_CODEX_WEEKLY_LAST" = low ] || return 1
+  fm_quota_floor_ordered "$1" && return 1
+  now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 1
+  [ "$((now - FM_CODEX_WEEKLY_ATTEMPT))" -lt 3600 ] || return 1
+  case "$FM_CODEX_WEEKLY_STATE" in
+    low) [ "$((now - FM_CODEX_WEEKLY_OBSERVED))" -lt 3600 ] ;;
+    unknown) ;;
+    *) return 1 ;;
+  esac
+}
+
+# The floor protects Codex usage. A primary that holds the session lock on
+# another harness keeps its wakes; an unknown owner stays quiet as before.
+fm_quota_floor_quiets_primary() {  # <state-dir>
+  local pid='' comm args
+  fm_quota_floor_quiet "$1" || return 1
+  { IFS= read -r pid; } 2>/dev/null < "$1/.lock" || return 0
+  [[ "$pid" =~ ^[0-9]{1,10}$ ]] || return 0
+  comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
+  case "${comm##*/}" in
+    *codex*) return 0 ;;
+    *claude*) return 1 ;;
+    node*|python*)
+      args=$(ps -o args= -p "$pid" 2>/dev/null) || return 0
+      case "$args" in *codex*) return 0 ;; *claude*) return 1 ;; esac ;;
+  esac
+  return 0
+}
+
+fm_codex_weekly_write() {  # <state-dir> <attempt> <verdict> <balance> <observed> <episode> <last-known>
+  local file="$1/.codex-weekly-quota" temp
+  shift
+  temp=$(mktemp "$file.XXXXXX") || return 1
+  if ! printf '%s %s %s %s %s %s\n' "$@" > "$temp" || ! _fm_atomic_replace "$temp" "$file"; then
+    rm -f -- "$temp"
+    return 1
+  fi
+}
+
 fm_quota_single_provider_table() {
   printf '%s\n' \
     'claude claude' \

@@ -4,10 +4,19 @@
 Usage: python3 bin/fm-budgets.py table    compute and print; writes nothing
        python3 bin/fm-budgets.py check    compute, publish, alarm (watcher tick)
        python3 bin/fm-budgets.py limits   print the effective limits as JSON
+       python3 bin/fm-budgets.py autonomy report the autonomy invariants as read-only JSON
+
+Autonomy reads current waits, diagnostics and the latest budget sample. The
+wait limit is FM_OWNED_WAIT_SECS (900 seconds by default, with the older
+FM_READY_STALL_SECS accepted for compatibility). The result gives each
+invariant a current value and a violation age. Unknown means that the source
+cannot prove a value. The idle process-rate limit is
+FM_AUTONOMY_IDLE_PROCESSES_PER_SEC (60 machine-wide forks per second).
 
 It implements a manual procedure, in order: read the records the system already
 writes, compute each measure over its window, and compare it with its limit.
-It only reads those records. `check` additionally writes STATE/budgets.json
+`check` samples registered home ledgers through the bounded summary reader, then
+writes STATE/budgets.json
 (the current table, read by the Deck), appends one line per measure and hour to
 STATE/budgets-history.jsonl (35 days kept), and for a measure over its limit
 writes STATE/budget-<measure>.budget-alarm, a one-line reason that the watcher
@@ -18,8 +27,8 @@ A measure with no samples is null ("unmeasured"), never within its limit.
 
 Limits: the defaults below, overridden per installation by CONFIG/budgets.json
 {"measures": {"<measure>": {"limit": N, "alarm": false}}}; tests read them
-with `limits`, so tests and monitoring use the same numbers. A null limit means
-the p90 of that measure's last 14 days of history, once 72 hourly points exist.
+with `limits`, so tests and monitoring use the same numbers. A null limit keeps
+the measure visible without a threshold or alarm.
 Skip: FM_BUDGETS=0 disables `check`; "alarm": false keeps a measure measured.
 Delivery and test-slot observations are included in the current snapshot.
 The watcher routes overdue work and slot pressure as operational work and
@@ -27,9 +36,11 @@ rechecks it even if an earlier wake was acknowledged.
 
 Paths follow FM_HOME (default: this checkout), FM_STATE_OVERRIDE,
 FM_CONFIG_OVERRIDE and FM_DATA_OVERRIDE. Diagnostic-log measures come from
-bin/fm-diag.sh's per-user log and are machine-wide; the rest are this home's.
+bin/fm-diag.sh's per-user log; wake presentation is filtered by home.
 """
 import calendar
+import datetime
+import fcntl
 import glob
 import json
 import os
@@ -39,16 +50,18 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
+
 from fm_integration import DEADLINE, snapshot as delivery_snapshot
 from fm_test_slots import sample as slot_snapshot
-from fm_nudge import CATEGORIES, cause_of, rows as nudge_rows, unrooted
+from fm_nudge import budget as correction_budget, cause_of, corrections_on, rows as nudge_rows
 
 # key: family, unit, window seconds, default limit, scope, meaning
 MEASURES = {
     'primary_quiet_wakes_per_h': ('rate', 'wakes', 3600, 4, 'home', 'heartbeat and informational-summary wakes delivered to the primary; limit_idle applies while no worker is working'),
     'obligations_overdue_per_day': ('rate', 'obligations', 86400, 0, 'machine', 'mechanical obligations still unresolved after their deadline'),
     'worker_messages_per_h_max': ('rate', 'messages', 3600, 6, 'home', 'inbox messages to the busiest single worker; the first notice of a wait it declared is its own requested wake, not counted'),
-    'wake_attention_p95_s': ('latency', 's', 3600, 600, 'machine', 'p95 wait of acknowledged wake rows'),
+    'wake_attention_p95_s': ('latency', 's', 3600, 600, 'home', 'p95 eligible wait until first presentation of wake rows'),
     'hook_run_p95_ms': ('latency', 'ms', 3600, 2000, 'machine', 'p95 of blocking hook runs'),
     'work_snapshot_p95_ms': ('latency', 'ms', 3600, 10000, 'machine', 'p95 of work snapshots'),
     'worker_zombies_sustained_max': ('accumulation', 'zombies', 900, 2, 'machine', 'fewest unreaped zombies a worker kept across 15 min, worst worker'),
@@ -56,15 +69,14 @@ MEASURES = {
     'home_summary_age_s': ('freshness', 's', 0, 900, 'home', 'age of the home summary when last read'),
     'task_usd_per_h_max': ('spend', 'USD', 3600, None, 'home', 'list-price spend of the costliest task in the last hour'),
     'usd_per_day': ('spend', 'USD', 86400, None, 'home', 'list-price spend of all tasks in the last 24 h'),
+    'supervisor_interventions_per_day': ('rate', 'nudges', 86400, 0, 'home', 'corrections recorded today at every level'),
+    'correction_causes_unrooted': ('accumulation', 'causes', 0, 0, 'home', 'correction causes with pending root-cause work'),
+    'correction_causes_retired': ('accumulation', 'causes', 0, None, 'home', 'correction causes with all observations retired'),
+    'correction_causes_total': ('accumulation', 'causes', 0, None, 'home', 'all recorded correction causes'),
 }
-for category in CATEGORIES:
-    MEASURES[f'nudges_{category}_per_day'] = ('rate', 'nudges', 86400, 0 if CATEGORIES[category] else None, 'home', f'supervisor nudges today: {category}')
-MEASURES['nudges_unclassified'] = ('accumulation', 'nudges', 0, 0, 'home', 'historical nudges needing category review')
-MEASURES['supervisor_interventions_per_day'] = ('rate', 'nudges', 86400, 0, 'home', 'corrections recorded today at every level')
-MEASURES['correction_causes_unrooted'] = ('accumulation', 'causes', 0, 0, 'home', 'correction causes without an open root task, or recurred after it closed')
 DEFAULT_EXTRA = {'primary_quiet_wakes_per_h': {'limit_idle': 1},
-                 'nudges_new-orders_per_day': {'alarm': False},
-                 'supervisor_interventions_per_day': {'alarm': False}}
+                 'supervisor_interventions_per_day': {'alarm': False},
+                 'wake_attention_p95_s': {'basis': 'eligible-to-first-presentation'}}
 ALARM_EVERY = 86400
 NOTIFY_AFTER = 7200
 RELAPSE_WINDOW = 14 * 86400
@@ -106,8 +118,6 @@ def limits():
         item.update(DEFAULT_EXTRA.get(key, {}))
         if isinstance(over.get(key), dict):
             item.update({k: v for k, v in over[key].items() if k in ('limit', 'limit_idle', 'alarm')})
-        if key == 'nudges_new-orders_per_day':
-            item.update(limit=None, alarm=False)
         out[key] = item
     return out
 
@@ -134,8 +144,8 @@ def lines_newest_first(path, block=1 << 20):
             yield rest
 
 
-def diag_events(since):
-    """Diagnostic events newer than `since` (epoch), from the live and rotated log."""
+def diag_events(since, retain):
+    """Read recent events and any retained event type from both log files."""
     cutoff = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(since))
     out = []
     for name in ('events.jsonl', 'events.1.jsonl'):
@@ -144,15 +154,101 @@ def diag_events(since):
                 event = json.loads(raw)
             except ValueError:
                 continue
-            if str(event.get('t', '')) < cutoff:
-                return out
-            out.append(event)
+            if not isinstance(event, dict):
+                continue
+            if str(event.get('t', '')) >= cutoff or event.get('e') == retain:
+                out.append(event)
     return out
 
 
 def p95(values):
     values = sorted(v for v in values if isinstance(v, (int, float)))
     return values[max(0, -(-len(values) * 95 // 100) - 1)] if len(values) >= 5 else None
+
+
+def pending_wake_attention(now, limit):
+    if limit is None:
+        return ''
+    try:
+        clocks = (STATE / '.wake-presented').read_text(encoding='utf-8').splitlines()
+        queue = (STATE / '.wake-queue').read_bytes().splitlines()
+    except (OSError, ValueError):
+        return ''
+    waiting = {}
+    for line in clocks:
+        fields = line.split()
+        if (len(fields) == 3 and fields[1] == '0' and len(fields[2]) <= 11
+                and fields[2].isascii() and fields[2].isdigit()):
+            age = now - int(fields[2])
+            if int(fields[2]) > 0 and age > limit:
+                waiting[fields[0].encode('ascii', errors='ignore')] = age
+    if not waiting:
+        return ''
+    pending = {}
+    for line in queue:
+        fields = line.split(b'\t', 4)
+        if len(fields) >= 5:
+            row = b'-'.join(fields[:2])
+            if row in waiting:
+                pending[row] = waiting[row]
+    if not pending:
+        return ''
+    oldest = max(pending, key=pending.get)
+    return (f'; {len(pending)} queued past {limit} s since last known eligibility'
+            f' (oldest row {oldest.decode("ascii")}, {pending[oldest]} s)')
+
+
+def wake_attention(events, now, window, limit):
+    try:
+        home_id = subprocess.check_output(
+            ['bash', str(ROOT / 'bin/fm-diag.sh'), 'id', f'home:{HOME.resolve()}'],
+            stderr=subprocess.DEVNULL, text=True, timeout=5).strip() if (diag_dir() / '.salt').is_file() else ''
+    except (OSError, subprocess.SubprocessError):
+        home_id = ''
+    first = {}
+    for event in events:
+        row = event.get('row')
+        if not home_id or event.get('home') != home_id or not isinstance(row, str):
+            continue
+        presented = event.get('presented_at')
+        if type(presented) is not int:
+            stamp = event.get('t')
+            if not isinstance(stamp, str):
+                continue
+            try:
+                presented = datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+            except ValueError:
+                continue
+        if presented > now + 1:
+            continue
+        # An actor or generation may prove the same row again. Select the
+        # first evidence before applying the presentation window.
+        if row not in first or presented < first[row][0]:
+            first[row] = (presented, event)
+    local = [event for presented, event in first.values() if presented >= now - window]
+    samples = []
+    legacy = 0
+    for event in local:
+        age = event.get('eligible_age_s')
+        if 'presented_at' not in event and event.get('held') != 1:
+            age = event.get('age_s')
+            legacy += type(age) is int and age >= 0
+        if type(age) is int and age >= 0:
+            samples.append((age, event))
+    value = p95(age for age, _ in samples)
+    detail = f'{len(local)} first presentations; {len(samples)} timed'
+    if legacy:
+        detail += f'; {legacy} legacy samples from enqueue'
+    if len(local) > len(samples):
+        detail += f'; {len(local) - len(samples)} without an eligibility clock'
+    if value is not None:
+        sample = next(event for age, event in samples if age == value)
+        statistic = 'maximum' if len(samples) < 20 else 'p95'
+        detail += (f'; {statistic} at presentation in {home_id}, actor {sample.get("actor")},'
+                   f' row {sample.get("row")}, proof {sample.get("proof", "legacy")},'
+                   f' total age {sample.get("age_s", "unknown")} s')
+    detail += pending_wake_attention(now, limit)
+    return value, detail
 
 
 def fleet_working():
@@ -287,9 +383,61 @@ def day_ago(rows, key, now):
     return old[0] if old else None
 
 
-def compute(now, cache, rows):
+def collect_home_summaries(now):
+    env = dict(os.environ, FM_SNAPSHOT_SECONDMATES='0')
+    try:
+        result = subprocess.run([str(ROOT / 'bin/fm-fleet-snapshot.sh'), '--home-summary-observation'],
+                                env=env, capture_output=True, text=True, check=True)
+        observation = json.loads(result.stdout)
+        if observation['schema'] == 'fm-home-summary-observation.v1':
+            return observation
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        pass
+    return dict(schema='fm-home-summary-observation.v1', observed_epoch=now, complete=False,
+                registry_complete=False, registered_count=None, routes=[], error='summary collection failed')
+
+
+def summary_measure(row, observation):
+    row['observation'] = observation
+    if observation is None:
+        legacy = load_json(STATE / '.home-summary-read.json', {})
+        age = legacy.get('age_seconds') if isinstance(legacy, dict) else None
+        if type(age) is int and age >= 0:
+            row.update(value=age, exceeded=None, detail='legacy age sample without route evidence')
+        return
+    routes = observation['routes']
+    ages = [route for route in routes if route['age_seconds'] is not None]
+    oldest = max(ages, key=lambda route: route['age_seconds'], default=None)
+    complete = observation['complete']
+    if not routes and complete:
+        row['detail'] = 'no registered home summaries'
+        return
+    detail = observation.get('error', '')
+    if oldest is not None:
+        age = oldest['age_seconds']
+        detail = f'{oldest["id"]} via {oldest["source"]} ({oldest["outcome"]})'
+        if oldest['host']:
+            detail += f' on {oldest["host"]}'
+        if row['limit'] is not None and age > row['limit']:
+            row.update(value=age, exceeded=True)
+        elif complete:
+            row.update(value=age, exceeded=False if row['limit'] is not None else None)
+    if not complete:
+        unavailable = [f'{route["id"]} ({route["outcome"]})' for route in routes if route['outcome'] != 'read']
+        if not observation['registry_complete'] or observation['registered_count'] != len(routes):
+            unavailable.append('incomplete registry coverage')
+        detail = f'{detail}; ' if detail else ''
+        detail += 'coverage unknown: ' + ', '.join(unavailable)
+    row['detail'] = detail
+
+
+def compute(now, cache, rows, summary=None):
     lim = limits()
-    events = diag_events(now - 3600)
+    # The first proof may be outside the reporting window or in the rotated
+    # log. Keep it while deciding whether a recent proof is a replay.
+    diagnostic_events = diag_events(now - 86400, retain='wake.present')
+    hour_cutoff = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(now - 3600))
+    events = [event for event in diagnostic_events if str(event.get('t', '')) >= hour_cutoff]
     values = {}
 
     def by(name):
@@ -300,14 +448,15 @@ def compute(now, cache, rows):
     values['primary_quiet_wakes_per_h'] = (value, detail + ('; fleet working' if working else '; fleet idle or paused'))
     # An open obligation is re-paged every period; count obligations, not pages.
     # Pages written before they carried an identity count one each.
-    overdue = [e for e in diag_events(now - 86400) if e.get('e') == 'obligation.overdue']
+    overdue = [e for e in diagnostic_events if e.get('e') == 'obligation.overdue']
     distinct = len({e.get('obligation') or i for i, e in enumerate(overdue)})
     diagnosed = any((diag_dir() / name).is_file() for name in ('events.jsonl', 'events.1.jsonl'))
     values['obligations_overdue_per_day'] = (distinct if diagnosed else None,
                                              f'{distinct} overdue obligations ({len(overdue)} pages)' if diagnosed else 'no diagnostic log')
     values['worker_messages_per_h_max'] = worker_messages(now - 3600)
-    acks = [e.get('age_s') for e in by('wake.ack')]
-    values['wake_attention_p95_s'] = (p95(acks), f'{len(acks)} acknowledged wakes')
+    wake_limit = lim['wake_attention_p95_s']
+    presentations = [e for e in diagnostic_events if e.get('e') == 'wake.present']
+    values['wake_attention_p95_s'] = wake_attention(presentations, now, wake_limit['window_s'], wake_limit['limit'])
     hooks = [e.get('ms') for e in by('hook.run')]
     values['hook_run_p95_ms'] = (p95(hooks), f'{len(hooks)} hook runs')
     snaps = [e.get('ms') for e in by('work.snapshot')]
@@ -322,60 +471,44 @@ def compute(now, cache, rows):
     state_bytes = dir_bytes(STATE)
     old = day_ago(rows, 'state_bytes', now)
     values['state_growth_mb_per_day'] = (None if old is None else round((state_bytes - old) / 1e6, 2), f'state is {state_bytes / 1e6:.1f} MB')
-    read = load_json(STATE / '.home-summary-read.json', {})
-    age = read.get('age_seconds') if isinstance(read, dict) else None
-    values['home_summary_age_s'] = (age if isinstance(age, int) and not isinstance(age, bool) and age >= 0 else None,
-                                    'age observed when the home summary was read')
+    values['home_summary_age_s'] = (None, 'no home summary observation')
     worst, detail, usd_total = spend(cache, now)
     values['task_usd_per_h_max'] = (worst, detail)
     old = day_ago(rows, 'usd_total', now)
     values['usd_per_day'] = (None if old is None else round(max(0.0, usd_total - old), 2), f'{usd_total:.0f} USD recorded in total')
 
-    today = time.strftime('%Y-%m-%d', time.localtime(now))
+    today = datetime.date.fromtimestamp(now)
     ledger = nudge_rows(STATE / 'nudges.jsonl')
-    all_nudges = [r for r in ledger if r.get('time') and not r.get('link')]
-    nudges = [r for r in all_nudges if str(r.get('time', '')).startswith(today)]
-    gaps = Counter(str(cause_of(r) or 'historical unmapped') for r in nudges
-                   if CATEGORIES.get(r.get('category'), True))
+    gaps = Counter(str(cause_of(row) or 'historical unmapped') for row in corrections_on(ledger, today))
     values['supervisor_interventions_per_day'] = (
         sum(gaps.values()), ', '.join(f'{gap}: {count}' for gap, count in sorted(gaps.items()))
         or 'no mechanical interventions today')
-    for category in (*CATEGORIES, 'unclassified'):
-        matching = ([r for r in all_nudges if 'legacy_category' in r and r.get('category') not in CATEGORIES]
-                    if category == 'unclassified' else [r for r in nudges if r.get('category') == category])
-        details = [(('[' + ' '.join(str(r.get('legacy_category', '')).split()) + '] ')
-                    if category == 'unclassified' else '') + ' '.join(str(r.get('text', '')).split()) +
-                   (' (task: ' + ' '.join(str(r.get('task') or 'create a root-cause task').split()) + ')'
-                    if category != 'new-orders' else '') for r in matching]
-        detail = '; '.join(details) or 'no nudges today'
-        if category == 'unclassified' and matching:
-            detail = 'classify historical categories; ' + detail
-        key = 'nudges_unclassified' if category == 'unclassified' else f'nudges_{category}_per_day'
-        values[key] = (len(matching), detail)
-    debt = unrooted(ledger)
-    bare = [f"{name} ({item['count']})" for name, item in sorted(debt.items()) if not item['recurred']]
-    back = [f"{name} ({item['count']}, after {item['root']} closed)" for name, item in sorted(debt.items()) if item['recurred']]
-    values['correction_causes_unrooted'] = (len(debt), '; '.join(
-        ([f"recurred: {', '.join(back)}"] if back else []) + ([f"no root task: {', '.join(bare)}"] if bare else []))
-        + '; link each to an open root task with bin/fm-nudge.sh link' if debt
-        else 'every cause has an open or verified root task')
+    pending, retired, total, detail = correction_budget(ledger, HOME)
+    values['correction_causes_unrooted'] = (
+        pending, detail + '; link each to an open root task with bin/fm-nudge.sh link' if pending
+        else 'no pending root-cause work')
+    values['correction_causes_retired'] = (retired, 'all observations have verified retirement evidence')
+    values['correction_causes_total'] = (total, 'including resolved and retired causes')
 
     table = {}
     for key, item in lim.items():
         value, detail = values[key]
         limit = item['limit_idle'] if key == 'primary_quiet_wakes_per_h' and not working else item['limit']
-        if limit is None and key != 'nudges_new-orders_per_day':
-            past = sorted(r['value'] for r in rows if r.get('key') == key and isinstance(r.get('value'), (int, float)) and r.get('t', 0) >= now - RELAPSE_WINDOW)
-            limit = past[len(past) * 9 // 10] if len(past) >= 72 else None
         exceeded = None if value is None or limit is None else value > limit
         table[key] = dict(item, value=value, limit=limit, exceeded=exceeded, detail=detail)
+    summary_measure(table['home_summary_age_s'], summary)
     return table, {'state_bytes': state_bytes, 'usd_total': usd_total}
 
 
 def print_table(table):
     print(f'{"measure":30} {"value":>10} {"limit":>8}  verdict    detail')
     for key, row in table.items():
-        verdict = 'unmeasured' if row['value'] is None else ('no limit' if row['limit'] is None else ('EXCEEDED' if row['exceeded'] else 'ok'))
+        if row['value'] is None:
+            verdict = 'unmeasured'
+        elif row['limit'] is None:
+            verdict = 'no limit'
+        else:
+            verdict = {True: 'EXCEEDED', False: 'ok', None: 'unknown'}[row['exceeded']]
         print(f'{key:30} {str(row["value"]):>10} {str(row["limit"]):>8}  {verdict:10} {row["detail"]}')
 
 
@@ -454,37 +587,14 @@ def check(now):
     cache = load_json(STATE / '.budgets-cache.json', {})
     hist_path = STATE / 'budgets-history.jsonl'
     rows = history(hist_path)
-    table, counters = compute(now, cache, rows)
-    if table['home_summary_age_s']['exceeded']:
-        # Re-read through the normal collector after allowing its bounded
-        # refresh to finish. Keep the old sample when no newer read succeeds.
-        env = os.environ.copy()
-        timeout = env.get('FM_HOME_SUMMARY_TIMEOUT', '60')
-        timeout = int(timeout) if timeout.isdigit() and int(timeout) > 0 else 60
-        env['FM_SNAPSHOT_BUDGET'] = str(timeout + 30)
-        env['FM_SNAPSHOT_SECONDMATES'] = '0'
-        env.setdefault('FM_SNAPSHOT_REGISTRY_TIMEOUT', '30')
-        try:
-            result = subprocess.run(
-                ['bash', '-c', '. "$1"; shift; fm_run_timed "$@"', 'budget-recheck',
-                 str(ROOT / 'bin/fm-timeout-lib.sh'), str(timeout * 2 + 60),
-                 str(ROOT / 'bin/fm-fleet-snapshot.sh'), '--json'],
-                env=env, capture_output=True, text=True)
-            current = json.loads(result.stdout)['secondmate_current']
-            records = current['records']
-            if (result.returncode == 0 and current['registry']['complete'] and not current['truncated']
-                    and records and all(r['provenance']['selected'] == 'structured-home'
-                                        and r['provenance']['summary_source'] in ('local-ledger', 'remote-ledger')
-                                        and isinstance(r['freshness']['age_seconds'], int) for r in records)):
-                row = table['home_summary_age_s']
-                row['value'] = max(r['freshness']['age_seconds'] for r in records)
-                row['exceeded'] = row['value'] > row['limit']
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+    table, counters = compute(now, cache, rows, collect_home_summaries(now))
+    cache.pop('summary_recheck', None)
     delivery, slots = capture_operations(now)
-    episodes = cache.setdefault('episodes', {})
+    episodes = cache['episodes'] = {key: episode for key, episode in cache.get('episodes', {}).items() if key in table}
     for key, row in table.items():
         ep = episodes.setdefault(key, {'alarms': []})
+        if ep.get('basis') != row.get('basis'):
+            ep = episodes[key] = dict(alarms=[], basis=row['basis'])
         ep['alarms'] = [a for a in ep.get('alarms', []) if a >= now - RELAPSE_WINDOW]
         if not row['exceeded']:
             ep.pop('since', None)
@@ -493,8 +603,8 @@ def check(now):
         ep.setdefault('since', now)
         row['since'] = ep['since']
         if row['alarm'] and not (ep['alarms'] and ep['alarms'][-1] > now - ALARM_EVERY):
-            relapse = (f'; relapse: {len(ep["alarms"])} earlier alarm(s) in 14 days - stop patching, have a fresh reviewer from the other'
-                       ' provider read every producer of this measure and propose what to delete or merge') if ep['alarms'] else ''
+            relapse = (f'; relapse: {len(ep["alarms"])} earlier alarm(s) in 14 days - stop patching, have a fresh reviewer, routed by'
+                       ' the dispatch matrix like any worker, read every producer of this measure and propose what to delete or merge') if ep['alarms'] else ''
             reason = (f'check: behavior budget exceeded: {key}={row["value"]} {row["unit"]} over limit {row["limit"]}'
                       f' since {time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(ep["since"]))} ({row["family"]}, {row["detail"]});'
                       f' commits in last 24h: {recent_commits()}{relapse}; review the listed task or create a root-cause task without asking the captain;'
@@ -513,7 +623,8 @@ def check(now):
     hour = time.strftime('%Y-%m-%dT%HZ', time.gmtime(now))
     if cache.get('history_hour') != hour:
         keep = [r for r in rows if r.get('t', 0) >= now - HISTORY_DAYS * 86400]
-        keep += [dict(hour=hour, t=now, key=k, value=r['value'], limit=r['limit']) for k, r in table.items()]
+        keep += [dict(hour=hour, t=now, key=k, value=r['value'], limit=r['limit'], basis=r.get('basis'))
+                 for k, r in table.items()]
         keep += [dict(hour=hour, t=now, key=k, value=v, limit=None) for k, v in counters.items()]
         tmp = Path(f'{hist_path}.tmp{os.getpid()}')
         tmp.write_text(''.join(json.dumps(r, sort_keys=True) + '\n' for r in keep), encoding='utf-8')
@@ -523,8 +634,16 @@ def check(now):
                                             generated=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
                                             measures=table, integration=delivery, test_slots=slots))
     operational_alarm(now, cache, delivery, slots)
+    _, cache['autonomy'] = autonomy(now, cache.get('autonomy'), events=[])
     write_json(STATE / '.budgets-cache.json', cache)
     return table
+
+
+def autonomy(now, previous, events=None):
+    from fm_autonomy import inspect
+    if events is None:
+        events = diag_events(now - 3600, retain=None)
+    return inspect(STATE, CONFIG, now, previous, events, fleet_working())
 
 
 def main():
@@ -533,12 +652,26 @@ def main():
     if command == 'limits':
         print(json.dumps(limits(), indent=1, sort_keys=True))
     elif command == 'table':
-        print_table(compute(now, load_json(STATE / '.budgets-cache.json', {}), history(STATE / 'budgets-history.jsonl'))[0])
+        previous = load_json(STATE / 'budgets.json', {}).get('measures', {}).get('home_summary_age_s', {})
+        print_table(compute(now, load_json(STATE / '.budgets-cache.json', {}),
+                            history(STATE / 'budgets-history.jsonl'), previous.get('observation'))[0])
         print_operations(*capture_operations(now))
+    elif command == 'autonomy':
+        cache = load_json(STATE / '.budgets-cache.json', {})
+        report, _ = autonomy(now, cache.get('autonomy'))
+        print(json.dumps(dict(schema='fm-autonomy.v1', generated_epoch=now, invariants=report),
+                         indent=2, sort_keys=True))
     elif command == 'check':
         if os.environ.get('FM_BUDGETS', '1') == '0':
             return 0
-        print_table(check(now))
+        # The ordinary tick is detached. Serialize it with manual checks so
+        # observation, history and alarm decisions advance together.
+        with (STATE / '.budgets-check.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            print_table(check(now))
     else:
         print(__doc__, file=sys.stderr)
         return 2

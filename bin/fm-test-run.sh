@@ -5,7 +5,7 @@
 # A suite fails if it exits nonzero or emits a line beginning with `not ok`.
 #
 # Machine test budget: every executing test script, serial or concurrent, holds
-# one of N host slots in /tmp shared by every run in every home and worktree, so the
+# one of N host slots in /tmp shared by the same OS user's homes and worktrees, so the
 # internal --jobs workers of simultaneous runs draw from one pool instead of
 # multiplying. N is two baseline slots plus one per available GiB above the
 # first, capped at half the CPU count (minimum one); unknown memory retains two before the CPU cap.
@@ -13,12 +13,34 @@
 # the bypass FM_TEST_SKIP_HOST_LOCK=1. Tests and nested runners execute inside
 # their script's slot; parallel nested scripts share it one at a time or acquire
 # another host slot. An inherited marker alone does not grant a slot.
+# Outside publication priority, freed slots go to the waiting task with the
+# fewest executing suites, then the fewest CPU reservations, then the oldest
+# request. A sole task can use all slots.
+# The runner lets active suites finish if its launcher exits and drops the rest.
 # FM_TEST_LOCK_DIR overrides /tmp for isolated regression fixtures only.
+# The watcher verifies live attempts via fm_test_progress.py using their PID
+# receipt, capture metadata, and remote admission/attachment state.
+# Each suite starts with a disposable home, profile and temporary directory.
+# tests/fm-test-home.sh owns the environment and refuses a child that
+# reselects the caller's operational destinations.
+#
+# Remote test host: when <config>/test-remote, or for every checkout of this user
+# ${XDG_CONFIG_HOME:-~/.config}/firstmate/test-remote, names one (bin/fm-test-remote.sh),
+# each suite outside the live-harness and real-Herdr families runs there first,
+# without taking a sender-side slot: the host shares its test slots with local
+# runs by the SSH account (bin/fm-test-remote.sh), not other host accounts.
+# Older senders use a separate pool: update all senders and let older runs
+# finish before relying on shared admission. A pass or a failure with a verdict there is the
+# suite's result; a gate skip, an exit without a verdict or an unreachable host
+# repeats the suite locally. FM_TEST_REMOTE=0
+# keeps a run local; suites and the runners they start always run locally.
 # A publication run (--publish or FM_TEST_PUBLISH=1) takes
 # the next free slot before every ordinary run: while one waits, ordinary runs
 # leave freed slots alone, so a publication is delayed only by scripts already
-# executing. Live-harness and real-Herdr suites additionally use
-# bin/fm-heavy-run.sh's single heavy-session host slot.
+# executing. That priority covers all but one slot: a publication task already
+# holding its share queues its next script as ordinary work. Live-harness and
+# real-Herdr suites additionally use bin/fm-heavy-run.sh's single heavy-session
+# host slot.
 #
 # Selection modes (exactly one of: --all, --family, --changed, --lane,
 # --proven-isolated, or script paths):
@@ -30,7 +52,9 @@
 #   fm-test-run.sh --proven-isolated
 #   fm-test-run.sh tests/<name>.test.sh [more scripts...]
 # A named or changed base script also selects sibling <name>-part<number>.test.sh
-# files; a numbered part inherits the base script's family.
+# files. A single named base that reads FM_TEST_ONLY or FM_TEST_SUITE_PART
+# runs the requested case or part once. Nested, multi-script, publication and
+# coverage selections ignore these two selectors. Parts inherit the base family.
 #
 # Inspection (no execution):
 #   fm-test-run.sh --list --all
@@ -43,13 +67,19 @@
 #   fm-test-run.sh --concurrent-safe-family-jobs-max <name>
 #   fm-test-run.sh --list-lanes
 #   fm-test-run.sh --check-coverage
+#   fm-test-run.sh --host-test-slots  (host admission capacity)
 #
 # Cancelling (the only sanctioned way to stop a run):
 #   fm-test-run.sh --cancel
 #   Stops the runs started from THIS copy of the repository, and no others.
 #   Every executing run registers itself in the lock directory under its own
-#   PID and physical checkout root; --cancel sends TERM only to registered
-#   runners whose root equals this copy's, and their cleanup stops their suites.
+#   PID and physical checkout root. On Linux and macOS, --cancel also finds
+#   unregistered runners holding this copy's script open. Fleet parking uses
+#   --cancel-copy <checkout> to cancel and verify an existing task copy with
+#   the installed runner, including copies created before this command existed.
+#   --cancel-run <checkout> <pid> <scratch> stops one registered run only.
+#   Supply the exact scratch path from the first line of its .activity file.
+#   A stale receipt or a process that no longer owns the script is refused.
 #   Never stop a run with pkill/pgrep by pattern: a pattern matches other
 #   copies' runs, which this command cannot reach.
 #
@@ -125,6 +155,9 @@
 #   FM_TEST_REQUEUE <iso8601> <script> reason=cpu-pressure
 #   FM_TEST_BEGIN <iso8601> <script> family=<family> expected_gate_skip=<class>
 #   FM_TEST_END <iso8601> <script> exit=<code> duration_ms=<n> gate_skip=<true|false>
+#   FM_TEST_KNOWN_RED <script> owner=<task> failure=<text>
+#       after a failing END when the output contains that suite's recorded
+#       pre-existing failure in tests/known-red.tsv; the failure still counts.
 #
 # After all scripts (stdout):
 #   FM_TEST_SUMMARY total=<n> failed=<n> skipped_gate=<n> duration_ms=<n>
@@ -177,11 +210,12 @@
 # Both are informational estimates; neither rejects a split or bounds execution.
 # Refresh growing files from measurements; actual execution bounds apply above.
 # --changed is conservative: it over-selects related families rather than
-# under-selecting, and never expands to the complete suite unless --all. The one
-# place it is deliberately narrow is a bin/ path with no curated family: a test
-# that names it is selected as that SCRIPT, because the reference is per-script
-# evidence. Consumer bin/ scripts still resolve through the curated map, so
-# recorded family-level coupling still expands to the whole family.
+# under-selecting, and never expands to the complete suite unless --all. A test
+# that names a changed bin/ path is selected as that SCRIPT, because the
+# reference is per-script evidence; a mapped path adds its curated families,
+# and an unmapped one is otherwise selected only that way. Consumer bin/
+# scripts still resolve through the curated map, so recorded family-level
+# coupling still expands to the whole family.
 # Documentation without a curated mapping selects the documentation audience
 # check. Other existing source paths still require a mapping or a test reader.
 # tests/lib.sh, tests/fixtures.sh, tests/*-helpers.sh and tests/*-fixture.sh are
@@ -189,6 +223,13 @@
 # tests/fixtures/<dir>/ is mapped by that directory instead. Curated family arms
 # above those also name individual tests/ files explicitly.
 set -eu
+
+# The job governor asks before deferring admission to this runner.  Older
+# checkouts that do not support per-suite admission do not answer this probe.
+if [ "${1:-}" = --governor-per-suite-capability ] && [ "$#" -eq 1 ]; then
+  printf '%s\n' 'firstmate-test-per-suite-governor-v1'
+  exit 0
+fi
 
 now_ms() {
   if command -v python3 >/dev/null 2>&1; then
@@ -211,6 +252,9 @@ LIST_FAMILIES=0
 LIST_CONCURRENT_SAFE_FAMILIES=0
 LIST_LANES=0
 CANCEL=0
+CANCEL_COPY=
+CANCEL_PID=
+CANCEL_SCRATCH=
 CHECK_COVERAGE=0
 AGGREGATE_OUT=
 FAMILY=
@@ -304,6 +348,38 @@ cpu_count() {
   printf '%s\n' "$n"
 }
 
+# Probe available memory in KiB; an unsupported or failed probe is unknown.
+available_memory_kb() {
+  local bytes level
+  case "$(uname -s 2>/dev/null)" in
+    Linux) awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null ;;
+    Darwin)
+      bytes=$(sysctl -n hw.memsize 2>/dev/null) || return
+      level=$(sysctl -n kern.memorystatus_level 2>/dev/null) || return
+      case "$bytes:$level" in *[!0-9:]*|:*) return ;; esac
+      [ -n "$level" ] && [ "$level" -le 100 ] || return
+      echo $((bytes * level / 102400)) ;;
+  esac
+}
+
+host_test_slots() {
+  local available_kb slots cpus cpu_slots
+  available_kb=$(available_memory_kb) || available_kb=
+  case "$available_kb" in ''|*[!0-9]*) slots=2 ;;
+    *) slots=$((2 + available_kb / 1048576 - 1)); [ "$slots" -ge 2 ] || slots=2 ;;
+  esac
+  cpus=$(cpu_count)
+  cpu_slots=$((cpus / 2))
+  [ "$cpu_slots" -ge 1 ] || cpu_slots=1
+  [ "$slots" -le "$cpu_slots" ] || slots=$cpu_slots
+  printf '%s\n' "$slots"
+}
+
+if [ "${1:-}" = --host-test-slots ] && [ "$#" -eq 1 ]; then
+  host_test_slots
+  exit 0
+fi
+
 # Primary family for one tests/*.test.sh basename. Unmapped scripts are
 # unclassified so new tests are still runnable and visible in summaries.
 #
@@ -340,11 +416,11 @@ family_for_basename() {
     fm-harness-adapter-references.test.sh|fm-project-mode.test.sh|\
     fm-send-popup-settle.test.sh|fm-send-settle.test.sh|\
     fm-host-task.test.sh|fm-pretool-check.test.sh|fm-primary-write-pretool-check.test.sh|fm-subagent-pretool-check.test.sh|\
-    fm-supervision-instructions.test.sh|fm-task-delivery.test.sh|\
+    fm-supervision-instructions.test.sh|fm-task-delivery.test.sh|fm-canonical-read-cache.test.sh|\
     fm-timeout-lib.test.sh|\
     fm-tmux-submit-busy.test.sh|fm-trace-context-lib.test.sh|\
     fm-transition-lib.test.sh|\
-    fm-test-run.test.sh|fm-test-isolation-proof.test.sh|fm-test-base-path-sans.test.sh)
+    fm-test-run.test.sh|fm-test-run-orphan.test.sh|fm-test-isolation-proof.test.sh|fm-test-base-path-sans.test.sh)
       printf '%s\n' pure-contract-unit
       ;;
     fm-daemon.test.sh|fm-guard-stale-banner.test.sh|\
@@ -378,7 +454,7 @@ family_for_basename() {
     fm-remote-transport-lanes.test.sh|\
     fm-remote-reply.test.sh|fm-remote-secondmate-lifecycle-e2e.test.sh|\
     fm-remote-secondmate-trace-context.test.sh|\
-    fm-secondmate-harness.test.sh|fm-secondmate-lifecycle-e2e.test.sh|\
+    fm-secondmate-effective-config.test.sh|fm-secondmate-harness.test.sh|fm-secondmate-lifecycle-e2e.test.sh|\
     fm-secondmate-liveness.test.sh|fm-secondmate-reconcile.test.sh|\
     fm-secondmate-restart.test.sh|fm-remote-secondmate-relaunch.test.sh|\
     fm-secondmate-safety.test.sh|fm-secondmate-sync.test.sh|\
@@ -394,7 +470,7 @@ family_for_basename() {
       ;;
     \
     fm-bearings-board-lavish-live-e2e.test.sh|\
-    fm-claude-stop-autoarm-live-e2e.test.sh|fm-claude-trust-live-e2e.test.sh|fm-claude-native-live-e2e.test.sh|\
+    fm-claude-stop-autoarm-live-e2e.test.sh|fm-claude-trust-live-e2e.test.sh|fm-claude-native-live-e2e.test.sh|fm-primary-effort-live.test.sh|\
     fm-composer-matrix-live-e2e.test.sh|\
     fm-composer-codex-idle-live-e2e.test.sh|\
     fm-codex-continuity-live-e2e.test.sh|fm-codex-hook-layer-live-e2e.test.sh|fm-codex-native-owner-live.test.sh|fm-lock-release-live.test.sh|\
@@ -404,7 +480,7 @@ family_for_basename() {
     fm-harness-liveness-drift-live-e2e.test.sh|\
     fm-launch-prompt-signals-live-e2e.test.sh|\
     \
-    fm-herdr-version-floor-live-e2e.test.sh|\
+    fm-herdr-lab-live.test.sh|fm-herdr-version-floor-live-e2e.test.sh|\
     \
     fm-worker-account-live-e2e.test.sh|fm-codex-activity-live-e2e.test.sh|fm-codex-title-notify-live-e2e.test.sh|fm-codex-session-bind-live-e2e.test.sh|fm-worker-parking-live-e2e.test.sh|fm-worker-relay-live-e2e.test.sh|\
     \
@@ -454,7 +530,7 @@ family_for_basename() {
       printf '%s\n' snapshot-bearings
       ;;
     fm-branch-supervision.test.sh|fm-busy-adapter-wiring.test.sh|\
-    fm-busy-state.test.sh|fm-capacity.test.sh|fm-pause-general.test.sh|fm-classify-corr-token.test.sh|\
+    fm-busy-state.test.sh|fm-capacity.test.sh|fm-pause-general.test.sh|fm-delegated-pause.test.sh|fm-classify-corr-token.test.sh|\
     fm-claude-stop-autoarm.test.sh|\
     fm-dispatch-resolve.test.sh|\
     fm-extension-binding.test.sh|fm-gitignore-config.test.sh|\
@@ -465,7 +541,7 @@ family_for_basename() {
     fm-project-origin.test.sh|fm-public-followup.test.sh|fm-quota-choose.test.sh|\
     fm-remote-entrypoint.test.sh|fm-remote-secondmate-parent-binding.test.sh|\
     fm-send-remote-delivery.test.sh|fm-spawn-pool-base-freshen.test.sh|fm-spawn-pool-recycle.test.sh|\
-    fm-test-fixture-cleanup.test.sh|fm-test-fixtures.test.sh|\
+    fm-cleanup.test.sh|fm-test-fixture-cleanup.test.sh|fm-test-fixtures.test.sh|\
     fm-voice-relay.test.sh|fm-wake-drain-open-decisions-cursor.test.sh|\
     fm-wake-drain-open-decisions.test.sh|fm-wake-drain-outcome-backstop.test.sh)
       printf '%s\n' standalone
@@ -1420,7 +1496,7 @@ families_for_changed_path() {
     bin/fm-busy-render-lib.sh)
       printf '%s\n' __script__:fm-busy-state.test.sh __script__:fm-busy-adapter-wiring.test.sh
       ;;
-    bin/fm-codex-activity.py)
+    bin/fm-codex-activity.py|bin/fm_codex_process.py)
       # Launch and activity subjects, without widening through shared consumers.
       printf '%s\n' \
         __script__:fm-codex-session-bind.test.sh \
@@ -1429,9 +1505,15 @@ families_for_changed_path() {
         __script__:fm-codex-hook-layer-live-e2e.test.sh \
         __script__:fm-codex-activity-live-e2e.test.sh
       ;;
-    bin/fm-lock-release.sh|bin/fm-lock-release.py|tests/fixtures/lock-release-*.py)
+    bin/fm-codex-primary.sh|bin/fm-codex-native-rpc.py|tests/fixtures/codex-native-*.py)
+      printf '%s\n' __script__:fm-codex-stop-autoarm.test.sh __script__:fm-codex-native-owner-live.test.sh
+      ;;
+    bin/fm-lock-release.sh|bin/fm-lock-release.py|bin/fm-lock-transfer*.sh|bin/fm-lock-transfer.py|tests/fixtures/lock-release-*.py)
       printf '%s\n' __script__:fm-lock-release.test.sh
       printf '%s\n' __script__:fm-lock-release-live.test.sh
+      ;;
+    bin/fm-test-remote.sh)
+      printf '%s\n' __script__:fm-test-run-part10.test.sh
       ;;
     bin/fm-test-run.sh)
       # Deliberately the WHOLE family, not just the two contract tests. This
@@ -1478,7 +1560,10 @@ families_for_changed_path() {
       printf '%s\n' watcher-wake-lock
       printf '%s\n' __script__:fm-pause-job-watch.test.sh
       ;;
-    bin/fm-pause-job.py|bin/fm-task-status.sh|bin/fm-worker-processes.py)
+    bin/fm_fleet_liveness.py)
+      printf '%s\n' __script__:fm-work-activity.test.sh __script__:fm-fleet-ledger.test.sh
+      ;;
+    bin/fm-pause-job.py|bin/fm-task-status.sh|bin/fm-task-dependency-lib.sh|bin/fm-worker-processes.py)
       printf '%s\n' __script__:fm-pause-job.test.sh __script__:fm-pause-job-watch.test.sh __script__:fm-wait-pid-own.test.sh
       ;;
     bin/fm-afk*)
@@ -1503,13 +1588,20 @@ families_for_changed_path() {
       printf '%s\n' secondmate
       printf '%s\n' session-bootstrap
       ;;
+    bin/fm-handoff-sources.py)
+      printf '%s\n' __script__:fm-remote-backlog-handoff.test.sh
+      ;;
+    bin/fm-hook-checkout-lib.sh)
+      printf '%s\n' __script__:fm-hook-checkout.test.sh
+      ;;
     bin/fm-remote-land.sh)
       printf '%s\n' secondmate
       printf '%s\n' __script__:fm-merge-local-autorebase.test.sh
+      printf '%s\n' __script__:fm-remote-land-extensions.test.sh
       ;;
     bin/fm-secondmate*|bin/fm-remote*|bin/fm-on.sh|bin/fm-home-seed.sh|\
     bin/fm-backlog-handoff.sh|bin/fm-backlog-receive.sh|bin/fm-procevent-remote-reply.sh|\
-    bin/fm-config-inherit-lib.sh|bin/fm-config-push.sh|bin/fm-shared*|\
+    bin/fm-config-inherit-lib.sh|bin/fm-config-inherit-managed.py|bin/fm-config-push.sh|bin/fm-shared*|\
     bin/fm-stow-cascade.sh)
       printf '%s\n' secondmate
       ;;
@@ -1521,6 +1613,14 @@ families_for_changed_path() {
     bin/fm-bootstrap.sh)
       printf '%s\n' session-bootstrap
       printf '%s\n' "__script__:fm-brief.test.sh"
+      ;;
+    defaults/config/*|bin/fm-config-defaults.py|bin/fm_config_defaults.py|bin/fm-primary-effort.sh)
+      printf '%s\n' __script__:fm-config-defaults.test.sh __script__:fm-configuration.test.sh \
+        __script__:fm-bootstrap.test.sh __script__:fm-update.test.sh __script__:fm-secondmate-sync.test.sh \
+        __script__:fm-secondmate-effective-config.test.sh __script__:fm-primary-effort.test.sh
+      if [ "$path" = defaults/config/relay-lite.json ]; then
+        families_for_changed_path bin/fm-worker-relay.py
+      fi
       ;;
     bin/fm-quota-axi-lib.sh)
       printf '%s\n' session-bootstrap
@@ -1543,14 +1643,14 @@ families_for_changed_path() {
     bin/fm-pause-general.sh|bin/fm-worker-parking-lib.sh)
       printf '%s\n' "__script__:fm-pause-general.test.sh" "__script__:fm-control.test.sh"
       ;;
-    bin/fm-overseer*)
-      printf '%s\n' __script__:fm-overseer.test.sh __script__:fm-overseer-watch.test.sh __script__:fm-overseer-primary.test.sh
+    bin/fm-overseer-primary.sh)
+      printf '%s\n' __script__:fm-overseer-primary.test.sh
       ;;
-    overseer/*)
-      printf '%s\n' pure-contract-unit __script__:fm-overseer.test.sh __script__:fm-overseer-watch.test.sh __script__:fm-overseer-primary.test.sh
+    bin/fm-overseer-observations.py)
+      printf '%s\n' __script__:fm-turnend-guard.test.sh
       ;;
     bin/fm-lavish-watch.sh)
-      printf '%s\n' __script__:fm-lavish-watch.test.sh __script__:fm-overseer-watch.test.sh
+      printf '%s\n' __script__:fm-lavish-watch.test.sh
       ;;
     bin/fm-env-lib.sh)
       # The one .env accessor, sourced by bin/fm-x-lib.sh (Relay token) and
@@ -1628,14 +1728,31 @@ families_for_changed_path() {
     bin/fm-claude-native-skills.sh)
       printf '%s\n' '__script__:fm-claude-native-skills.test.sh' live-harness-optin
       ;;
+    bin/fm-primary-launch.sh|bin/fm-codex-launch-config.py)
+      printf '%s\n' '__script__:fm-primary-effort.test.sh' '__script__:fm-spawn-dispatch-profile.test.sh' \
+        '__script__:fm-control-relaunch.test.sh' '__script__:fm-codex-stop-autoarm.test.sh' \
+        '__script__:fm-codex-native-owner-live.test.sh'
+      ;;
     bin/fm-task-job.py)
       printf '%s\n' '__script__:fm-control.test.sh'
       ;;
-    bin/fm-worker-relay.py)
-      printf '%s\n' '__script__:fm-control.test.sh' '__script__:fm-host-task.test.sh' '__script__:fm-worker-relay-live-e2e.test.sh'
+    bin/fm-cleanup.sh|bin/fm_task_scratch.py)
+      printf '%s\n' '__script__:fm-cleanup.test.sh' '__script__:fm-control-relaunch.test.sh' '__script__:fm-teardown.test.sh'
       ;;
-    bin/fm-treehouse-recycle.sh)
-      printf '%s\n' '__script__:fm-spawn-pool-recycle.test.sh' '__script__:fm-spawn-pool-base-freshen.test.sh'
+    bin/fm-task-authority.py)
+      printf '%s\n' '__script__:fm-task-delivery.test.sh' '__script__:fm-send-inbox.test.sh'
+      ;;
+    bin/fm-worker-relay.py|bin/fm_relay_check.py|bin/fm_relay_config.py)
+      printf '%s\n' '__script__:fm-control.test.sh' '__script__:fm-host-task.test.sh' \
+        '__script__:fm-spawn-dispatch-profile.test.sh' '__script__:fm-worker-relay-resume.test.sh' \
+        '__script__:fm-worker-relay-live-e2e.test.sh'
+      ;;
+    bin/fm-treehouse-diagnose.sh|bin/fm-treehouse-recycle.sh|bin/fm-treehouse-reuse-lib.sh)
+      printf '%s\n' '__script__:fm-spawn-pool-recycle.test.sh' '__script__:fm-spawn-pool-base-freshen.test.sh' '__script__:fm-autodispatch.test.sh'
+      ;;
+    bin/fm-worktree-archive*.sh|bin/fm-worktree-custody.py|bin/fm-treehouse-reservations-lib.sh)
+      printf '%s\n' '__script__:fm-worktree-archive.test.sh' '__script__:fm-worktree-custody.test.sh' \
+        '__script__:fm-spawn-pool-base-freshen.test.sh'
       ;;
     bin/fm-spawn.sh|bin/fm-spawn-remote-lib.sh|bin/fm-spawn-cleanup-lib.sh|bin/fm-spawn-template-lib.sh|bin/fm-send.sh|bin/fm-send-target-lib.sh|bin/fm-harness.sh|\
     bin/fm-peek.sh|bin/fm-composer*)
@@ -1677,6 +1794,9 @@ families_for_changed_path() {
       printf '%s\n' pure-contract-unit
       printf '%s\n' live-harness-optin
       ;;
+    bin/fm-configuration.py|.agents/skills/configuration/*)
+      printf '%s\n' __script__:fm-configuration.test.sh __script__:fm-session-start.test.sh
+      ;;
     .agents/skills/*/*)
       # Skill resources share the portable contract coverage of their owning
       # skills, including non-shell assets that cannot be found by shell refs.
@@ -1694,11 +1814,14 @@ families_for_changed_path() {
     docs/configuration.md|docs/supervision-protocols/*)
       printf '%s\n' pure-contract-unit
       ;;
-    tests/git-config-helpers.sh)
+    tests/git-config-helpers.sh|tests/fm-test-home.sh)
       # The reference scan is not transitive, so match the two helpers that
       # source this one as well: most suites inherit it only through them.
-      families_for_test_reference git-config-helpers.sh lib.sh herdr-test-safety.sh \
+      families_for_test_reference git-config-helpers.sh fm-test-home.sh lib.sh herdr-test-safety.sh \
         || printf '%s\n' "__unmapped__:$path"
+      ;;
+    bin/fm-lab-paths.py)
+      printf '%s\n' __script__:fm-cleanup.test.sh __script__:fm-gate-refuse.test.sh
       ;;
     bin/fm-platform-lib.sh|bin/fm-doctor.sh)
       printf '%s\n' __script__:fm-platform.test.sh
@@ -1711,6 +1834,16 @@ families_for_changed_path() {
       ;;
     bin/fm_progress.py)
       printf '%s\n' __script__:fm-progress-reporting.test.sh __script__:fm-progress-holds.test.sh __script__:fm-notification-command.test.sh
+      ;;
+    bin/fm-governor.py|bin/fm_governor.py|bin/fm-governor-controller.py)
+      printf '%s\n' __script__:fm-governor.test.sh __script__:fm-capacity.test.sh __script__:fm-test-run.test.sh
+      ;;
+    bin/fm_test_progress.py)
+      printf '%s\n' __script__:fm-pause-job-watch.test.sh
+      ;;
+    bin/fm_owned_wait.py|bin/fm_wait_sources.py|bin/fm_autonomy.py)
+      printf '%s\n' __script__:fm-autodispatch.test.sh __script__:fm-budgets.test.sh \
+        __script__:fm-governor.test.sh __script__:fm-watch-triage.test.sh
       ;;
     bin/fm_test_slots.py)
       printf '%s\n' __script__:fm-capacity.test.sh __script__:fm-budgets.test.sh \
@@ -1802,6 +1935,16 @@ select_changed() {
           ;;
       esac
     done < <(families_for_changed_path "$path")
+    # A mapped bin/ path also selects each test that names that path: the
+    # map records family coupling, not every direct reader. On 8 Dec
+    # fm-host-task and fm-pause-general sourced bin/fm-watch.sh outside its
+    # watcher family, and changes to it left both red unselected. The full
+    # path is the evidence; a bare file name also matches mere mentions.
+    if [[ $path == bin/* ]] && [ -e "$path" ]; then
+      while IFS= read -r entry; do
+        [ -n "$entry" ] && wanted_scripts+=("${entry#__script__:}")
+      done < <(scripts_for_test_reference "$path" || true)
+    fi
   done < <(git -C "$ROOT" diff --name-only -z "${base}...HEAD" 2>/dev/null; \
            git -C "$ROOT" diff --name-only -z HEAD 2>/dev/null; \
            git -C "$ROOT" ls-files --others --exclude-standard -z 2>/dev/null)
@@ -2006,6 +2149,22 @@ while [ "$#" -gt 0 ]; do
       CANCEL=1
       shift
       ;;
+    --cancel-copy)
+      [ -f "${2:-}/bin/fm-test-run.sh" ] && [ -n "${2:-}" ] || die '--cancel-copy requires a runner checkout'
+      CANCEL_COPY=$(cd "$2" && pwd -P) || exit 1
+      CANCEL=1
+      shift 2
+      ;;
+    --cancel-run)
+      [ "$CANCEL" = 0 ] && [ "$#" -eq 4 ] && [ -n "$2" ] &&
+        [ -f "$2/bin/fm-test-run.sh" ] && [[ "$3" =~ ^[1-9][0-9]*$ ]] &&
+        [ -d "$4" ] || die '--cancel-run requires a checkout, runner PID and exact scratch directory'
+      CANCEL_COPY=$(cd "$2" && pwd -P) || exit 1
+      CANCEL_PID=$3
+      CANCEL_SCRATCH=$4
+      CANCEL=1
+      shift 4
+      ;;
     --changed)
       [ -z "$MODE" ] || die "only one selection mode is allowed"
       MODE=changed
@@ -2149,26 +2308,98 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Print the PIDs of shells holding this exact copy of the runner open.
+test_runner_copy_pids() {
+  local checkout=$1 fd candidate listing
+  case "$(uname -s)" in
+    Linux)
+      [ -d /proc/self/fd ] || return 1
+      for fd in /proc/[0-9]*/fd/255; do
+        candidate=${fd#/proc/}
+        candidate=${candidate%%/*}
+        [ "/proc/$candidate/cwd" -ef "$checkout" ] || continue
+        [ "$fd" -ef "$checkout/bin/fm-test-run.sh" ] ||
+          [ "$(readlink "$fd" 2>/dev/null)" = "$checkout/bin/fm-test-run.sh (deleted)" ] || continue
+        printf '%s\n' "$candidate"
+      done
+      ;;
+    Darwin)
+      command -v lsof >/dev/null 2>&1 || return 1
+      listing=$(lsof -a -d 255 -Fpn -- "$checkout/bin/fm-test-run.sh" 2>&1) || {
+        # lsof exits 1 with empty output when the file has no holders.
+        [ -z "$listing" ] || return 1
+      }
+      printf '%s\n' "$listing" | sed -n 's/^p\([0-9][0-9]*\)$/\1/p'
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # Registry of live runners: one file per run in the lock directory, holding the
-# runner's physical checkout root. --cancel reads it; nothing else does.
+# runner's physical checkout root. A companion .activity names the scratch
+# directory and the runner's process start for the watcher.
 RUN_REGISTRY_DIR=${FM_TEST_LOCK_DIR:-/tmp}
 RUN_ROOT=$(pwd -P)
 
 if [ "$CANCEL" -eq 1 ]; then
   [ -z "$MODE" ] || die "--cancel cannot be combined with --$MODE"
+  RUN_ROOT=${CANCEL_COPY:-$RUN_ROOT}
   cancelled=0
-  for reg in "$RUN_REGISTRY_DIR"/firstmate-testrun-"$(id -u)"-*.root; do
-    [ -f "$reg" ] || continue
-    [ "$(cat "$reg" 2>/dev/null)" = "$RUN_ROOT" ] || continue
-    reg_pid=${reg##*-}
-    reg_pid=${reg_pid%.root}
-    case "$reg_pid" in '' | *[!0-9]*) continue ;; esac
-    if ! kill -0 "$reg_pid" 2>/dev/null; then
-      rm -f "$reg"
-      continue
-    fi
-    kill -s TERM "$reg_pid" 2>/dev/null && cancelled=$((cancelled + 1))
-  done
+  cancelled_pids=" "
+  # Bash holds its script on fd 255 even when its launcher has exited.
+  # Prefer current ownership to a stale registration whose PID may be reused.
+  if ! candidates=$(test_runner_copy_pids "$RUN_ROOT"); then
+    echo "fm-test-run: cannot verify unregistered runners in $RUN_ROOT" >&2
+    [ -z "$CANCEL_COPY" ] || exit 1
+    candidates=
+    for reg in "$RUN_REGISTRY_DIR"/firstmate-testrun-"$(id -u)"-*.root; do
+      [ -f "$reg" ] && [ "$(cat "$reg" 2>/dev/null)" = "$RUN_ROOT" ] || continue
+      reg_pid=${reg##*-}; reg_pid=${reg_pid%.root}
+      case "$reg_pid" in ''|*[!0-9]*) continue ;; esac
+      candidates="$candidates $reg_pid"
+    done
+  fi
+  if [ -n "$candidates" ]; then
+    ancestors=" $$ "
+    parent=$$
+    while :; do
+      parent=$(ps -o ppid= -p "$parent" 2>/dev/null | tr -d '[:space:]')
+      case "$parent" in ''|0|*[!0-9]*) break ;; esac
+      case "$ancestors" in *" $parent "*) break ;; esac
+      ancestors="$ancestors$parent "
+    done
+    for candidate in $candidates; do
+      case "$ancestors" in *" $candidate "*) continue ;; esac
+      if [ -n "$CANCEL_PID" ]; then
+        [ "$candidate" = "$CANCEL_PID" ] || continue
+        reg="$RUN_REGISTRY_DIR/firstmate-testrun-$UID-$candidate"
+        [ -f "$reg.root" ] && [ ! -L "$reg.root" ] && [ -O "$reg.root" ] &&
+          [ -f "$reg.activity" ] && [ ! -L "$reg.activity" ] && [ -O "$reg.activity" ] &&
+          IFS= read -r registered < "$reg.root" && [ "$registered" = "$RUN_ROOT" ] &&
+          { IFS= read -r scratch && IFS= read -r started; } < "$reg.activity" &&
+          [ "$scratch" = "$CANCEL_SCRATCH" ] && [ -n "$started" ] &&
+          actual=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$candidate") &&
+          [ "$actual" = "$started" ] || die "cannot verify runner $candidate in $RUN_ROOT"
+      fi
+      if kill -s TERM "$candidate" 2>/dev/null; then
+        cancelled=$((cancelled + 1))
+        cancelled_pids="$cancelled_pids$candidate "
+      fi
+    done
+  fi
+  if [ -n "$CANCEL_PID" ] && [ "$cancelled" -ne 1 ]; then
+    die "no matching live run $CANCEL_PID in $RUN_ROOT"
+  fi
+  if [ -n "$CANCEL_COPY" ]; then
+    deadline=$((SECONDS + 20))
+    for candidate in $cancelled_pids; do
+      while state=$(ps -o stat= -p "$candidate" 2>/dev/null); do
+        case "$state" in *Z*) break ;; esac
+        [ "$SECONDS" -lt "$deadline" ] || die "test runner $candidate is still active in $RUN_ROOT"
+        sleep 0.2
+      done
+    done
+  fi
   echo "fm-test-run: cancelled $cancelled run(s) of this copy ($RUN_ROOT)"
   exit 0
 fi
@@ -2268,9 +2499,24 @@ case "${MODE:-}" in
     ;;
 esac
 
-# A named or changed base suite includes its numbered parts. Lane and family
-# selections already enumerate their members and must keep their partitioning.
-if [ "$MODE" = scripts ] || [ "$MODE" = changed ]; then
+# Numbered wrappers re-enter the base, overriding a requested part or running
+# the same case again. Only focus a single explicit suite that reads the
+# selector. Some suites use their own part variable. A nested runner inherits
+# the enclosing suite's selectors, which must not narrow its own coverage.
+focused=0
+if [ "$MODE" != scripts ] || [ "${#SCRIPTS[@]}" -ne 1 ] ||
+   [ "${FM_TEST_PUBLISH:-0}" = 1 ] || [ "${FM_TEST_HOST_LOCKED:-0}" = 1 ]; then
+  unset FM_TEST_ONLY FM_TEST_SUITE_PART
+elif [ -f "${SCRIPTS[0]}" ]; then
+  if { [ -n "${FM_TEST_ONLY:-}" ] && grep -Fq "\${FM_TEST_ONLY" < "${SCRIPTS[0]}"; } ||
+     { [ -n "${FM_TEST_SUITE_PART:-}" ] && grep -Fq "\${FM_TEST_SUITE_PART" < "${SCRIPTS[0]}"; }; then
+    focused=1
+    SELECTION_DESC="${SELECTION_DESC};focused"
+  fi
+fi
+
+# Lane and family selections already enumerate their members.
+if { [ "$MODE" = scripts ] && [ "$focused" = 0 ]; } || [ "$MODE" = changed ]; then
   raw=("${SCRIPTS[@]+"${SCRIPTS[@]}"}")
   for s in "${raw[@]+"${raw[@]}"}"; do
     [[ "$s" =~ -part[0-9]+\.test\.sh$ ]] && continue
@@ -2350,33 +2596,12 @@ if [ "${#SCRIPTS[@]}" -eq 0 ]; then
   exit "$empty_rc"
 fi
 
-# Probe available memory in KiB; an unsupported or failed probe is unknown.
-available_memory_kb() {
-  local bytes level
-  case "$(uname -s 2>/dev/null)" in
-    Linux) awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null ;;
-    Darwin)
-      bytes=$(sysctl -n hw.memsize 2>/dev/null) || return
-      level=$(sysctl -n kern.memorystatus_level 2>/dev/null) || return
-      case "$bytes:$level" in *[!0-9:]*|:*) return ;; esac
-      [ -n "$level" ] && [ "$level" -le 100 ] || return
-      echo $((bytes * level / 102400)) ;;
-  esac
-}
-
 # One slot per executing script (see header). A holder process owns the lock,
 # so no test or background child can retain it after the script's turn.
 TEST_SLOTS=0
 [ "${FM_TEST_HOST_LOCKED:-0}" = 1 ] || unset FM_TEST_SLOT_TOKEN
 if [ "${FM_TEST_SKIP_HOST_LOCK:-0}" != 1 ]; then
-  available_kb=$(available_memory_kb) || available_kb=
-  case "$available_kb" in ''|*[!0-9]*) TEST_SLOTS=2 ;;
-    *) TEST_SLOTS=$((2 + available_kb / 1048576 - 1)); [ "$TEST_SLOTS" -ge 2 ] || TEST_SLOTS=2 ;;
-  esac
-  cpus=$(cpu_count)
-  cpu_slots=$((cpus / 2))
-  [ "$cpu_slots" -ge 1 ] || cpu_slots=1
-  [ "$TEST_SLOTS" -le "$cpu_slots" ] || TEST_SLOTS=$cpu_slots
+  TEST_SLOTS=$(host_test_slots)
   # Suites have always inherited SIGPIPE ignored (once from the Python lock
   # wrapper that exec'd this runner); keep it, so a suite stopped together with
   # its output pipe still reaches its own cleanup trap. Nested runs inherit it.
@@ -2384,105 +2609,50 @@ if [ "${FM_TEST_SKIP_HOST_LOCK:-0}" != 1 ]; then
 fi
 export FM_TEST_HOST_LOCKED=1
 case "${FM_TEST_PUBLISH:-0}" in 1) export FM_TEST_PUBLISH ;; *) FM_TEST_PUBLISH=0 ;; esac
-# Holder: <slots> <ready-file> <notice-file> <runner-pid> <owner-pid> <priority>.
-# While a priority holder waits it keeps a marker file in the lock directory and
-# ordinary holders do not take freed slots, so the next free slot is its own.
-# Takes the first free slot, creates <ready-file>, and keeps the slot until killed or the
-# owner shell exits. <notice-file> makes the waiting line print once per run.
-# The holder is never a child of its owner: a shell wait that has lost its own
-# child would otherwise block on the holder, which waits for that shell.
-# shellcheck disable=SC2016
-TEST_SLOT_HOLDER_PY='
-import atexit, fcntl, os, signal, sys, tempfile, time
-slots, ready, notice, runner, owner = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
-priority = sys.argv[6] == "1"
-def owner_alive():
-    try:
-        os.kill(owner, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
-lock_dir = os.environ.get("FM_TEST_LOCK_DIR", "/tmp")
-# Demand follows the holder lock even when the waiting shell is interrupted.
-# An abrupt exit releases the lock and makes the record invisible to budgets.
-demand_state_offset = None
-try:
-    demand, demand_path = tempfile.mkstemp(prefix=f"firstmate-test-{os.getuid()}-run-", dir=lock_dir)
-    atexit.register(os.unlink, demand_path)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    fcntl.flock(demand, fcntl.LOCK_EX)
-    priority_run = int(os.environ.get("FM_TEST_PUBLISH") == "1")
-    record = f"{runner} {slots} {time.time():.3f} {priority_run} 0\n".encode()
-    os.write(demand, record)
-    demand_state_offset = len(record) - 2
-except OSError:
-    pass  # Demand observations never govern test admission.
-# A nested script may borrow the parent slot once; further scripts acquire
-# host slots. Each admitted script exposes a fresh token for deeper nesting.
-inherited = os.environ.get("FM_TEST_SLOT_TOKEN")
-inherited_fd = os.open(inherited, os.O_RDWR | os.O_NOFOLLOW) if inherited else None
-fds = [os.open(os.path.join(lock_dir, f"firstmate-test-{os.getuid()}-{slot}.lock"),
-               os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600) for slot in range(1, slots + 1)]
-prefix = f"firstmate-test-{os.getuid()}-prio-"
-marker = os.path.join(lock_dir, prefix + str(os.getpid()))
-def priority_waiting():
-    for name in os.listdir(lock_dir):
-        if not name.startswith(prefix) or name == os.path.basename(marker):
-            continue
-        try:
-            os.kill(int(name[len(prefix):]), 0)
-            return True
-        except (ValueError, ProcessLookupError):
-            continue
-        except PermissionError:
-            return True
-    return False
-if priority:
-    os.close(os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600))
-held = None
-while held is None:
-    candidates = ([inherited_fd] if inherited_fd is not None else [])
-    candidates += [] if not priority and priority_waiting() else fds
-    for fd in candidates:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            continue
-        held = fd
-        break
-    if held is not None:
-        break
-    if not owner_alive():
-        if priority:
-            os.unlink(marker)
-        sys.exit(1)
-    try:
-        os.close(os.open(notice, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        holders = []
-        for fd in fds:
-            os.lseek(fd, 0, os.SEEK_SET)
-            holders.append(os.read(fd, 32).decode(errors="replace") or "unknown")
-        print("fm-test-run.sh: waiting for host test slots held by PIDs " +
-              ", ".join(holders) + "; skip: FM_TEST_SKIP_HOST_LOCK=1", file=sys.stderr, flush=True)
-    except FileExistsError:
-        pass
-    time.sleep(0.1)
-if priority:
-    os.unlink(marker)
-os.ftruncate(held, 0)
-os.lseek(held, 0, os.SEEK_SET)
-os.write(held, runner.encode())
-if demand_state_offset is not None:
-    try:
-        os.pwrite(demand, b"1", demand_state_offset)
-    except OSError:
-        pass  # A failed observation must not prevent the script from starting.
-os.close(os.open(ready, os.O_CREAT | os.O_WRONLY, 0o600))
-while owner_alive():
-    time.sleep(0.2)
-'
+# Nested runners keep the identity of the suite that lent them a slot.
+if [ -z "${FM_TEST_SLOT_TOKEN:-}" ] || [ -z "${FM_TEST_OWNER:-}" ]; then
+  FM_TEST_OWNER=${FM_LOAD_ROOT_TASK:-${FM_TASK_ID:-$RUN_ROOT}}
+fi
+FM_TEST_LAUNCHER=$PPID
+export FM_TEST_OWNER FM_TEST_LAUNCHER
+TEST_LOAD_CONFIG=${FM_CONFIG_OVERRIDE:-${FM_HOME:-$ROOT}/config}
+# Each local suite is one unit of the machine's resource governor
+# (bin/fm-governor.py) unless the usage profile is off.
+TEST_LOAD=0
+if [ "${FM_USAGE_PROFILE:-}" != off ]; then
+  TEST_PROFILE=$(python3 -B "$ROOT/bin/fm-governor.py" profile) || die "usage profile unreadable"
+  [ "${TEST_PROFILE%% *}" = off ] || TEST_LOAD=1
+fi
+
+launcher_alive() {
+  local parent
+  parent=$(ps -o ppid= -p "$$" 2>/dev/null) || return 1
+  [ "${parent//[[:space:]]/}" = "$FM_TEST_LAUNCHER" ]
+}
+
+# nap <seconds>: pause without starting a process where Bash can. Bash 4+
+# reads with a fractional timeout from a private FIFO no one writes; Bash 3.2
+# (macOS) keeps sleep. Three waiting runners with ten slot waiters forked
+# about 35 sleeps a second polling with sleep 0.25 and 0.5.
+NAP_FD=
+nap() {
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+    if [ -z "$NAP_FD" ]; then
+      local fifo="$RUN_TMP/nap.$BASHPID"
+      if mkfifo -m 600 "$fifo" 2>/dev/null && exec {NAP_FD}<>"$fifo"; then
+        rm -f "$fifo"
+      else
+        NAP_FD=
+        rm -f "$fifo"
+        sleep "$1"
+        return 0
+      fi
+    fi
+    read -r -t "$1" -u "$NAP_FD" _ || :
+    return 0
+  fi
+  sleep "$1"
+}
 
 # acquire_test_slot <ready-file>: block until this shell holds a slot; sets
 # TEST_SLOT_PID. A no-op only when the caller explicitly bypassed the budget.
@@ -2490,15 +2660,19 @@ acquire_test_slot() {
   TEST_SLOT_PID=
   [ "$TEST_SLOTS" -gt 0 ] || return 0
   local owner
-  rm -f "$1"
   # $$ is the runner even in a worker subshell; the child's PPID is this shell.
   owner=$(exec sh -c 'echo "$PPID"')
   # Started inside a command substitution, the holder is reparented when it exits.
-  TEST_SLOT_PID=$(python3 -c "$TEST_SLOT_HOLDER_PY" "$TEST_SLOTS" "$1" \
-    "$RUN_TMP/slot-wait-noticed" "$$" "$owner" "${FM_TEST_PUBLISH:-0}" </dev/null >/dev/null & echo "$!")
+  TEST_SLOT_PID=$(python3 -B "$ROOT/bin/fm_test_slots.py" "$TEST_SLOTS" "$1" \
+    "$RUN_TMP/slot-wait-noticed" "$$" "$owner" "$TEST_LOAD" </dev/null >/dev/null & echo "$!")
+  local pause=0.05
   while [ ! -e "$1" ]; do
+    [ ! -e "$1.abandoned" ] || return 130
     kill -0 "$TEST_SLOT_PID" 2>/dev/null || die "test slot holder exited before acquiring a slot"
-    sleep 0.05
+    nap "$pause"
+    # A slot can take minutes under load; polling every 0.05 s forked twenty
+    # sleeps a second for the whole wait.
+    case "$pause" in 0.05) pause=0.1 ;; 0.1) pause=0.2 ;; *) pause=0.5 ;; esac
   done
 }
 
@@ -2663,7 +2837,9 @@ stop_live_suites() {
 # shellcheck disable=SC2329
 cleanup_run() {
   stop_live_suites
-  rm -f "$RUN_REGISTRY_FILE"
+  [ -z "${REMOTE_RUN:-}" ] ||
+    bash "$ROOT/bin/fm-test-remote.sh" cleanup "$REMOTE_CONFIG" "$REMOTE_RUN" >/dev/null 2>&1 || true
+  rm -f "$RUN_ACTIVITY_FILE" "$RUN_REGISTRY_FILE"
   # A timed-out test can leave its fixture directories read-only.
   find "$RUN_TMP" -type d -exec chmod u+rwx {} + 2>/dev/null || true
   rm -rf "$RUN_TMP"
@@ -2671,9 +2847,19 @@ cleanup_run() {
 
 RUN_REGISTRY_FILE="$RUN_REGISTRY_DIR/firstmate-testrun-$(id -u)-$$.root"
 printf '%s\n' "$RUN_ROOT" >"$RUN_REGISTRY_FILE" 2>/dev/null || true
+RUN_ACTIVITY_FILE="${RUN_REGISTRY_FILE%.root}.activity"
 trap cleanup_run EXIT
+if RUN_PROCESS_START=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$$") \
+  && activity_tmp=$(mktemp "$RUN_ACTIVITY_FILE.XXXXXX"); then
+  if ! printf '%s\n%s\n' "$RUN_TMP" "$RUN_PROCESS_START" >"$activity_tmp" \
+    || ! mv -f "$activity_tmp" "$RUN_ACTIVITY_FILE"; then
+    rm -f "$activity_tmp"
+  fi
+fi
 
 RUN_ID="fm-test-run-${RUN_STARTED_MS}-$$"
+REMOTE_RUN=''
+
 TOTAL=0
 FAILED=0
 SKIPPED_GATE=0
@@ -2710,8 +2896,26 @@ family_bump() {
   mv "$tmp" "$FAMILIES_TSV"
 }
 
+# known_red_match <script> <output-file>: print "owner=<task> failure=<text>"
+# for the first tests/known-red.tsv row (suite TAB failure text TAB owner
+# task) whose suite is SCRIPT and whose text appears in the output. A failure
+# recorded there was shown on the base once; workers cite this line instead
+# of rerunning the base, which on 12 Dec cost one worker 13 base runs.
+known_red_match() {
+  local file="$ROOT/tests/known-red.tsv" suite text owner
+  [ -f "$file" ] && [ -f "$2" ] || return 1
+  while IFS=$'\t' read -r suite text owner || [ -n "$suite" ]; do
+    case "$suite" in ''|'#'*) continue ;; esac
+    [ "$suite" = "$1" ] && [ -n "$text" ] || continue
+    grep -Fq -- "$text" "$2" || continue
+    printf 'owner=%s failure=%s\n' "${owner:-unknown}" "$text"
+    return 0
+  done < "$file"
+  return 1
+}
+
 record_script_result() {
-  local script=$1 rc=$2 duration=$3 out=$4 end_iso=$5
+  local script=$1 rc=$2 duration=$3 out=$4 end_iso=$5 known
   local base family expected gate_skip gate_reason fail_delta
   base=$(basename "$script")
   family=$(family_for_basename "$base")
@@ -2735,6 +2939,9 @@ record_script_result() {
 
   printf 'FM_TEST_END %s %s exit=%s duration_ms=%s gate_skip=%s\n' \
     "$end_iso" "$script" "$rc" "$duration" "$gate_skip"
+  if [ "$rc" -ne 0 ] && known=$(known_red_match "$script" "$out"); then
+    printf 'FM_TEST_KNOWN_RED %s %s\n' "$script" "$known"
+  fi
 
   fail_delta=0
   if [ "$rc" -ne 0 ]; then
@@ -2749,20 +2956,88 @@ record_script_result() {
   TOTAL=$((TOTAL + 1))
 }
 
+# The suite's path inside the remote copy, for a suite directly under tests/.
+remote_suite_path() {  # <script>
+  local dir
+  dir=$(CDPATH='' cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
+  [ "$dir" = "$ROOT_PHYSICAL/tests" ] || return 1
+  printf 'tests/%s\n' "${1##*/}"
+}
+
+# The suite's path in the remote copy when it runs there first: never for the
+# live-harness and real-Herdr families, which stay on this machine.
+remote_attempt_path() {  # <script>
+  [ -n "$REMOTE_RUN" ] || return 1
+  case "$(family_for_basename "$(basename "$1")")" in live-harness-optin|real-herdr-gated) return 1 ;; esac
+  remote_suite_path "$1"
+}
+
+# One attempt on the remote test host. A clean pass, or a failure that reached
+# a verdict ("not ok"), is the suite's result: its output becomes the suite's
+# and REMOTE_RC its exit. Tests must hold on any machine, so a failure there is
+# fixed rather than retried here. A gate skip, an exit without a verdict or an
+# unreachable host leaves <out> to the local run.
+run_script_remote() {  # <suite path in the copy> <out> <stream> <ready-file> <begin-suffix>
+  local rc command
+  printf '%s\n' "${1##*/}" >"$2.suite" || true
+  printf '%s\n' connecting >"$2.remote-phase.since" || return 1
+  printf '%s\n' connecting >"$2.remote-phase" || return 1
+  # shellcheck disable=SC2016 # Expanded by the child bash passed to -c.
+  command=(bash -c 'printf "%s\n" "$$" > "$1" && shift && exec "$@"' fm-test-suite \
+    "$2.pid" env FM_TEST_REMOTE_PHASE_FILE="$2.remote-phase" \
+    bash "$ROOT/bin/fm-test-remote.sh" run "$REMOTE_CONFIG" "$REMOTE_RUN" "$1")
+  if [ "$TEST_LOAD" -eq 1 ]; then
+    touch "$4.running" || return 1
+    [ -z "$5" ] || printf 'FM_TEST_BEGIN %s %s\n' "$(now_iso)" "$5"
+  fi
+  if [ "$PER_SCRIPT_TIMEOUT_SECS" -gt 0 ]; then
+    FM_TIMEOUT_ACTIVE_RESULT="$2.bound" fm_run_timed "$PER_SCRIPT_TIMEOUT_SECS" "${command[@]}" >"$2.remote" 2>&1
+  else
+    "${command[@]}" >"$2.remote" 2>&1
+  fi
+  rc=$?
+  rm -f "$2.pid" "$2.bound"
+  REMOTE_RC=$rc
+  if LC_ALL=C grep -Eq '^not ok([[:space:]]|$)' "$2.remote"; then
+    [ "$rc" -ne 0 ] || REMOTE_RC=1
+  elif [ "$rc" -ne 0 ] || LC_ALL=C grep -Eq '^skip:([[:space:]]|$)' "$2.remote"; then
+    printf 'FM_TEST_REMOTE_REPEAT %s %s exit=%s\n' "$(now_iso)" "$1" "$rc" >&2
+    rm -f "$2.remote"
+    return 1
+  fi
+  mv "$2.remote" "$2" || return 1
+  [ "$3" -eq 0 ] || cat "$2"
+  return 0
+}
+
 # Run <script>, capturing output to <out>. <stream> 1 also echoes it live.
-run_script_bounded() (  # <script> <out> <stream>
-  local script=$1 out=$2 stream=$3
+run_script_bounded() (  # <script> <out> <stream> <ready-file> <begin-suffix>
+  local script=$1 out=$2 stream=$3 ready=$4 begin=$5
   local command=(bash "$script")
+  printf '%s\n' "${script##*/}" >"$out.suite" || true
   case "$(family_for_basename "$(basename "$script")")" in
     live-harness-optin|real-herdr-gated)
       command=(bash "$ROOT/bin/fm-heavy-run.sh" "${command[@]}") ;;
   esac
+  # Suites, and the runners they start, run here.
+  # shellcheck disable=SC2030 # Scoped to this suite's subshell on purpose.
+  export FM_TEST_REMOTE=0
   # Declaring the variables local first keeps the helper's export scoped to this
   # call and its child script, so the runner's own environment is left as the
   # caller had it.
   local GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
   # shellcheck source=tests/git-config-helpers.sh
   . "$ROOT/tests/git-config-helpers.sh" || return
+  # Prepare every attempt at this common launch point, after the runner and
+  # remote transport have read their own host configuration.
+  local suite_root
+  suite_root=$(mktemp -d "${out}.suite.XXXXXX") || return
+  # shellcheck disable=SC2016 # Expanded under the suite's CPU grant.
+  command=(bash -c '
+    . "$1/tests/fm-test-home.sh" && fm_test_home_init "$1" "$2" || exit 1
+    shift 2
+    exec "$@"
+  ' fm-test-home "$ROOT" "$suite_root" "${command[@]}")
   # Record the suite's pid beside its output for stop_live_suites. Expansion is
   # intentionally deferred to the child bash passed to -c.
   # shellcheck disable=SC2016
@@ -2770,7 +3045,33 @@ run_script_bounded() (  # <script> <out> <stream>
     "$out.pid" "${command[@]}")
   local rc
   set +e
-  if [ "$stream" -eq 1 ]; then
+  if [ "$TEST_LOAD" -eq 1 ]; then
+    if [ "$PER_SCRIPT_TIMEOUT_SECS" -gt 0 ]; then
+      # Start the suite's watchdog only after the CPU grant.
+      # shellcheck disable=SC2016
+      command=(env FM_TIMEOUT_ACTIVE_RESULT="$out.bound" bash -c \
+        '. "$1"; shift; fm_run_timed "$@"' fm-test-suite-timeout \
+        "$ROOT/bin/fm-timeout-lib.sh" "$PER_SCRIPT_TIMEOUT_SECS" "${command[@]}")
+    fi
+    # Publish actual execution only after governor admission. The numbered
+    # slot still protects the host while this attempt is queued.
+    # shellcheck disable=SC2016
+    command=(bash -c '
+      unset FM_TEST_READY FM_TEST_RUNNER
+      touch "$1.running" || exit 1
+      [ -z "$2" ] || printf "FM_TEST_BEGIN %s %s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2"
+      shift 2
+      exec "$@"
+    ' fm-test-begin "$ready" "$begin" "${command[@]}")
+    export FM_TEST_READY=$ready FM_TEST_RUNNER=$$
+    if [ "$stream" -eq 1 ]; then
+      python3 -B "$ROOT/bin/fm-governor.py" run test --owner "$FM_TEST_OWNER" -- "${command[@]}" 2>&1 | tee "$out"
+      rc=${PIPESTATUS[0]}
+    else
+      python3 -B "$ROOT/bin/fm-governor.py" run test --owner "$FM_TEST_OWNER" -- "${command[@]}" >"$out" 2>&1
+      rc=$?
+    fi
+  elif [ "$stream" -eq 1 ]; then
     if [ "$PER_SCRIPT_TIMEOUT_SECS" -gt 0 ]; then
       # Expansion is intentionally deferred to the child bash passed to -c.
       # shellcheck disable=SC2016
@@ -2788,6 +3089,11 @@ run_script_bounded() (  # <script> <out> <stream>
     "${command[@]}" >"$out" 2>&1
     rc=$?
   fi
+  if [ -s "$suite_root/escape" ]; then
+    cat "$suite_root/escape" >> "$out"
+    [ "$stream" -eq 0 ] || cat "$suite_root/escape"
+    rc=1
+  fi
   if [ "$rc" -eq 0 ] && LC_ALL=C grep -Eq '^not ok([[:space:]]|$)' "$out"; then
     rc=1
   fi
@@ -2799,20 +3105,49 @@ run_script_bounded() (  # <script> <out> <stream>
 # pressure-bound attempt, and record only the final outcome of this script.
 run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expected>
   local script=$1 out=$2 stream=$3 ready=$4 family=$5 expected=$6
-  local begin_ms elapsed rc retry=1
+  local begin begin_ms elapsed rc suite_token retry=1 remote
   SUITE_DURATION_MS=0
-  while :; do
-    acquire_test_slot "$ready"
-    begin_ms=$(now_ms)
-    if [ "$retry" -eq 1 ]; then
-      printf 'FM_TEST_BEGIN %s %s family=%s expected_gate_skip=%s\n' \
-        "$(now_iso)" "$script" "$family" "$expected"
+  begin="$script family=$family expected_gate_skip=$expected"
+  # A suite bound for the remote test host spends no CPU here, so it does not
+  # wait for one of this machine's slots: the host admits it by its own CPUs
+  # (bin/fm-test-remote.sh). Only a local repeat takes a slot here.
+  if remote=$(remote_attempt_path "$script"); then
+    rm -f "$ready" "$ready.abandoned" "$ready.running"
+    if ! launcher_alive; then
+      touch "$ready.abandoned"
+      return 130
     fi
-    FM_TEST_SLOT_TOKEN="${TEST_SLOT_PID:+$ready}" run_script_bounded "$script" "$out" "$stream"
+    [ "$TEST_LOAD" -eq 1 ] || printf 'FM_TEST_BEGIN %s %s\n' "$(now_iso)" "$begin"
+    begin_ms=$(now_ms)
+    run_script_remote "$remote" "$out" "$stream" "$ready" "$begin"
+    rc=$?
+    elapsed=$(($(now_ms) - begin_ms))
+    [ "$elapsed" -le 0 ] || SUITE_DURATION_MS=$elapsed
+    [ "$rc" -ne 0 ] || return "$REMOTE_RC"
+    # The attempt published this suite's start; a repeat does not again.
+    begin=''
+  fi
+  while :; do
+    rm -f "$ready" "$ready.abandoned" "$ready.running"
+    if ! launcher_alive; then
+      touch "$ready.abandoned"
+      return 130
+    fi
+    [ "$retry" -eq 1 ] || begin=''
+    acquire_test_slot "$ready" || return $?
+    if [ "$TEST_LOAD" -eq 0 ] && [ -n "$begin" ]; then
+      printf 'FM_TEST_BEGIN %s %s\n' "$(now_iso)" "$begin"
+    fi
+    suite_token=${FM_TEST_SLOT_TOKEN:-}
+    [ -z "$TEST_SLOT_PID" ] || suite_token=$ready
+    begin_ms=$(now_ms)
+    FM_TEST_SLOT_TOKEN="$suite_token" \
+      run_script_bounded "$script" "$out" "$stream" "$ready" "$begin"
     rc=$?
     release_test_slot
     elapsed=$(($(now_ms) - begin_ms))
     [ "$elapsed" -le 0 ] || SUITE_DURATION_MS=$((SUITE_DURATION_MS + elapsed))
+    [ "$TEST_LOAD" -eq 0 ] || break
     [ "$retry" -eq 1 ] && [ "$rc" -eq 124 ] && [ -f "$out.bound" ] && [ "$(cat "$out.bound")" = pressure ] || break
     printf 'FM_TEST_REQUEUE %s %s reason=cpu-pressure\n' "$(now_iso)" "$script"
     rm -f "$out.bound"
@@ -2837,11 +3172,36 @@ run_one_serial() {
   run_test_with_slot "$script" "$out" 1 "$RUN_TMP/slot.serial" "$family" "$expected"
   rc=$?
   set -e
-  record_script_result "$script" "$rc" "$SUITE_DURATION_MS" "$out" "$(now_iso)"
+  [ -e "$RUN_TMP/slot.serial.abandoned" ] ||
+    record_script_result "$script" "$rc" "$SUITE_DURATION_MS" "$out" "$(now_iso)"
 }
+
+# Copy this checkout to the remote test host once, when a selected suite can
+# run there (see the header); any failure keeps the whole run local.
+# The host belongs to the machine like the test slots, so a worker's checkout,
+# which has no home config of its own, finds the user's.
+REMOTE_CONFIG="$TEST_LOAD_CONFIG/test-remote"
+[ -f "$REMOTE_CONFIG" ] || REMOTE_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/firstmate/test-remote"
+REMOTE_RUN=''
+ROOT_PHYSICAL=$(cd "$ROOT" && pwd -P)
+# shellcheck disable=SC2031 # The suites' value is theirs; the run reads its own.
+if [ "${FM_TEST_REMOTE:-1}" != 0 ] && [ -f "$REMOTE_CONFIG" ]; then
+  for s in "${SCRIPTS[@]}"; do
+    case "$(family_for_basename "$(basename "$s")")" in live-harness-optin|real-herdr-gated) continue ;; esac
+    remote_suite_path "$s" >/dev/null || continue
+    if bash "$ROOT/bin/fm-test-remote.sh" prepare "$REMOTE_CONFIG" "$ROOT" "$RUN_ID" >"$RUN_TMP/remote.prepare" 2>&1; then
+      REMOTE_RUN=$RUN_ID
+      log "suites run first on the remote test host in $REMOTE_CONFIG; its verdicts count, and only a skip or a run without a verdict repeats locally"
+    else
+      log "remote test host unavailable, running locally: $(tail -n 1 "$RUN_TMP/remote.prepare")"
+    fi
+    break
+  done
+fi
 
 if [ "$JOBS" -eq 1 ]; then
   for script in "${SCRIPTS[@]}"; do
+    launcher_alive || break
     run_one_serial "$script"
   done
 else
@@ -2878,6 +3238,7 @@ else
     out="$work/output"
     end_iso=$(now_iso)
     # Replay captured output after the worker finishes so markers stay ordered.
+    [ ! -e "$work/slot.abandoned" ] || return 0
     if [ -s "$out" ]; then
       cat "$out"
     fi
@@ -2907,7 +3268,7 @@ else
   }
 
   wait_one_completed_job_worker() {
-    local slot work
+    local slot work pause=0.01
     while :; do
       for slot in "${!WORKER_PIDS[@]}"; do
         work="$RUN_TMP/w${WORKER_IDX[$slot]}"
@@ -2916,7 +3277,11 @@ else
           return
         fi
       done
-      sleep 0.01
+      nap "$pause"
+      # Suites run for seconds to minutes: a fixed 0.01 s poll forked about a
+      # hundred sleeps a second per runner for the whole run. Back off to a
+      # quarter second, still a small fraction of any suite's duration.
+      case "$pause" in 0.01) pause=0.02 ;; 0.02) pause=0.05 ;; 0.05) pause=0.1 ;; *) pause=0.25 ;; esac
     done
   }
 
@@ -2930,10 +3295,10 @@ else
     while [ "$active_workers" -ge "$JOBS" ]; do
       wait_one_completed_job_worker
     done
+    launcher_alive || break
     worker_n=$((worker_n + 1))
     work="$RUN_TMP/w$worker_n"
-    mkdir -p "$work/tmp"
-    chmod 0700 "$work" "$work/tmp" || die "could not chmod 0700 worker root $work"
+    mkdir -m 0700 "$work" || die "could not secure worker root $work"
     base=$(basename "$script")
     family=$(family_for_basename "$base")
     expected=$(expected_gate_skip_for_family "$family")
@@ -2941,10 +3306,6 @@ else
     (
       trap - EXIT HUP INT TERM
       set +e
-      export TMPDIR="$work/tmp"
-      export TMP="$work/tmp"
-      unset FM_HOME FM_STATE_OVERRIDE FM_DATA_OVERRIDE FM_ROOT_OVERRIDE \
-        FM_PROJECTS_OVERRIDE FM_CONFIG_OVERRIDE FM_BACKEND 2>/dev/null || true
       cd "$ROOT" || exit 1
       run_test_with_slot "$script" "$work/output" 0 "$work/slot" "$family" "$expected"
       rc=$?
@@ -2963,10 +3324,15 @@ else
   done
   # Unproven remainder, after every concurrent worker has finished.
   for script in "${SERIAL_TAIL_SCRIPTS[@]+"${SERIAL_TAIL_SCRIPTS[@]}"}"; do
+    launcher_alive || break
     run_one_serial "$script"
   done
 fi
 
+if [ "$TOTAL" -lt "${#SCRIPTS[@]}" ] && ! launcher_alive; then
+  log "launcher exited; stopped admitting tests"
+  AGG_RC=1
+fi
 RUN_FINISHED_ISO=$(now_iso)
 RUN_FINISHED_MS=$(now_ms)
 RUN_DURATION=$((RUN_FINISHED_MS - RUN_STARTED_MS))

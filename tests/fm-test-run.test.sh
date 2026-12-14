@@ -5,6 +5,10 @@
 #
 # These tests intentionally exercise the runner with fixtures, --list, and
 # focused scheduler checks, not the complete Firstmate suite.
+#
+# Cases set PATH for one command or in their own subshell and read it again
+# in later cases, which SC2031 reports although no change is lost.
+# shellcheck disable=SC2031
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -92,8 +96,8 @@ init_changed_fixture_repo() {
   local repo=$1 script
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   chmod +x "$repo/bin/fm-test-run.sh"
   for script in \
     fm-brief.test.sh \
@@ -178,6 +182,45 @@ init_changed_fixture_repo() {
   git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -qm baseline
 }
 
+test_suite_home_is_confined() {
+  local world repo outside out
+  world=$(fm_test_tmproot fm-test-run-home)
+  repo="$world/repo"
+  outside="$world/operator"
+  init_changed_fixture_repo "$repo"
+  mkdir -p "$outside/state" "$outside/config" "$outside/data" "$outside/projects"
+  printf 'untouched\n' > "$outside/state/witness"
+  cp "$ROOT/bin/fm-wake-lib.sh" "$ROOT/bin/fm-path-lib.sh" "$repo/bin/"
+  cat > "$repo/tests/probe.test.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+. ./bin/fm-wake-lib.sh
+[ "$STATE" = "$FM_HOME/state" ]
+[ "$FM_HOME" != "$PROBE_OPERATOR" ]
+[ -z "${TASKS_AXI_FILE:-}" ]
+printf 'fixture\n' > "$STATE/witness"
+[ "$(cat "$STATE/witness")" = fixture ]
+SH
+  out=$(FM_HOME="$outside" FM_STATE_OVERRIDE="$outside/state" TASKS_AXI_FILE="$outside/data/backlog.md" \
+    PROBE_OPERATOR="$outside" "$repo/bin/fm-test-run.sh" tests/probe.test.sh) ||
+    fail "the normal runner did not select its own home: $out"
+
+  cat > "$repo/tests/probe.test.sh" <<'SH'
+#!/usr/bin/env bash
+FM_HOME="$PROBE_OPERATOR" bash -c '. ./bin/fm-wake-lib.sh' || :
+FM_STATE_OVERRIDE="$PROBE_OPERATOR/alias" bash -c '. ./bin/fm-wake-lib.sh' || :
+SH
+  ln -s "$outside/state" "$outside/alias"
+  if out=$(FM_HOME="$outside" PROBE_OPERATOR="$outside" "$repo/bin/fm-test-run.sh" tests/probe.test.sh); then
+    fail "the runner passed an attempted operator home selection: $out"
+  fi
+  assert_contains "$out" "test home isolation: FM_HOME resolved to $outside" "explicit home reselection was not refused"
+  assert_contains "$out" "test home isolation: FM_STATE_OVERRIDE resolved to $outside/state" "redirected state alias was not refused"
+  [ "$(cat "$outside/state/witness")" = untouched ] || fail "operator-state witness changed"
+  [ ! -e "$outside/state/.wake-queue" ] || fail "operator wake queue was created"
+  pass "the runner defaults to a private Firstmate home and fails attempted escapes"
+}
+
 test_numbered_parts_follow_their_base_suite() {
   local repo listed out
   repo=$(fm_test_tmproot fm-part-selection)
@@ -200,6 +243,53 @@ test_numbered_parts_follow_their_base_suite() {
   assert_contains "$out" 'part-ran' "numbered part did not run"
   assert_contains "$out" 'FM_TEST_SUMMARY total=2 failed=0' "partitioned selection did not run exactly twice"
   pass "numbered parts inherit their base family and run with a named base"
+}
+
+test_focused_base_runs_once() {
+  local repo base part runner listed out
+  repo=$(fm_test_tmproot fm-focused-selection)
+  init_changed_fixture_repo "$repo"
+  runner="$repo/bin/fm-test-run.sh"
+  base=tests/fm-secondmate-safety.test.sh
+  part=tests/fm-secondmate-safety-part01.test.sh
+  local -x FM_TEST_LOCK_DIR FM_TEST_HOST_LOCKED=0 FM_TEST_PUBLISH=0
+  FM_TEST_LOCK_DIR=$(fm_test_tmproot fm-focused-locks)
+  local -x FM_TEST_ONLY='' FM_TEST_SUITE_PART=''
+  cat > "$repo/$base" <<'SH'
+#!/usr/bin/env bash
+if [ -n "${FM_TEST_ONLY:-}" ]; then echo "case=$FM_TEST_ONLY"; exit 0; fi
+echo "part=${FM_TEST_SUITE_PART:-default}"
+SH
+  cat > "$repo/$part" <<'SH'
+#!/usr/bin/env bash
+FM_TEST_SUITE_PART=1 exec bash tests/fm-secondmate-safety.test.sh
+SH
+  chmod +x "$repo/$part"
+  git -C "$repo" add "$part"
+  git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -qm 'add focus wrapper'
+  listed=$(FM_TEST_SUITE_PART=1 "$runner" --list "$base")
+  [ "$listed" = "$base" ] || fail "one part expanded to multiple scripts: $listed"
+  listed=$(FM_TEST_ONLY=probe "$runner" --list-scheduled "$base")
+  [ "$listed" = "$base" ] || fail "one case expanded to multiple scripts: $listed"
+  out=$(FM_TEST_ONLY=probe "$runner" "$base") || fail "case selection failed: $out"
+  assert_contains "$out" 'case=probe' "the runner lost the case"
+  assert_contains "$out" 'FM_TEST_SUMMARY total=1 failed=0' "the same case ran twice"
+  out=$(FM_TEST_SUITE_PART=1 "$runner" "$base") || fail "part selection failed: $out"
+  assert_contains "$out" 'part=1' "the runner lost the part"
+  assert_contains "$out" 'FM_TEST_SUMMARY total=1 failed=0' "the same part ran twice"
+  listed=$(FM_TEST_ONLY=probe "$runner" --list --changed --base HEAD)
+  assert_contains "$listed" "$part" "a selector narrowed changed coverage"
+  listed=$(FM_TEST_ONLY=probe "$runner" --list "$base" tests/fm-brief.test.sh)
+  assert_contains "$listed" "$part" "a selector narrowed a multi-script request"
+  listed=$(FM_TEST_SUITE_PART=1 FM_TEST_HOST_LOCKED=1 "$runner" --list "$base")
+  assert_contains "$listed" "$part" "an enclosing suite narrowed its nested selection"
+  out=$(FM_TEST_ONLY=probe FM_TEST_SUITE_PART=1 "$runner" --publish "$base") || fail "publication selection failed: $out"
+  assert_contains "$out" 'part=default' "a selector narrowed the base during publication"
+  assert_contains "$out" 'part=1' "a selector narrowed the part during publication"
+  printf '#!/usr/bin/env bash\necho unrelated\n' > "$repo/$base"
+  listed=$(FM_TEST_SUITE_PART=1 "$runner" --list "$base")
+  assert_contains "$listed" "$part" "an unsupported selector narrowed the suite"
+  pass "one focused base runs once and broader selections retain their parts"
 }
 
 test_runner_removes_readonly_worker_roots() {
@@ -232,7 +322,7 @@ test_interrupted_run_stops_live_suites_before_removing_their_tmpdir() {
   local repo runner_pid pids i suite_pid
   repo=$(fm_test_tmproot fm-interrupted-run)
   init_changed_fixture_repo "$repo"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
   mkdir -p "$repo/tmp"
   cat > "$repo/tests/fm-secondmate-safety.test.sh" <<SH
 #!/usr/bin/env bash
@@ -242,7 +332,9 @@ i=0
 while [ "\$i" -lt 200 ]; do sleep 0.1; i=\$((i + 1)); done
 SH
   chmod +x "$repo/tests/fm-secondmate-safety.test.sh"
-  TMPDIR="$repo/tmp" FM_LIVE=0 "$repo/bin/fm-test-run.sh" --per-script-timeout-secs 60 \
+  # The fixture must start within ten seconds; host slot admission has its own
+  # tests, and on a busy host it held this one back past that bound.
+  TMPDIR="$repo/tmp" FM_LIVE=0 FM_TEST_SKIP_HOST_LOCK=1 "$repo/bin/fm-test-run.sh" --per-script-timeout-secs 60 \
     tests/fm-secondmate-safety.test.sh >"$repo/runner.log" 2>&1 &
   runner_pid=$!
   i=0
@@ -323,8 +415,8 @@ init_primary_and_linked_worktree() {
   for tree in "$repo" "$linked"; do
     mkdir -p "$tree/bin" "$tree/tests"
     cp "$RUNNER" "$tree/bin/fm-test-run.sh"
-    cp "$ROOT/bin/fm-timeout-lib.sh" "$tree/bin/"
-    cp "$ROOT/tests/git-config-helpers.sh" "$tree/tests/"
+    cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$tree/bin/"
+    cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$tree/tests/"
     chmod +x "$tree/bin/fm-test-run.sh"
     cat >"$tree/tests/probe.test.sh" <<PROBE
 #!/usr/bin/env bash
@@ -466,6 +558,27 @@ test_shell_line_ending_policy_selects_runner_contract() {
     "shell line-ending policy selects the runner contract"
   fm_test_remove_tree "$tmp"
   pass "shell line-ending policy selects runner coverage"
+}
+
+# A curated family records coupling, not every reader: a suite outside the
+# watcher family that sources bin/fm-watch.sh went red unselected on 8 Dec.
+test_changed_mapped_bin_selects_its_direct_readers() {
+  local tmp repo listed
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-readers.XXXXXX")
+  repo="$tmp/repo"
+  init_changed_fixture_repo "$repo"
+  : >"$repo/bin/fm-watch.sh"
+  # shellcheck disable=SC2016 # The fixture sources its own literal $ROOT.
+  printf '#!/usr/bin/env bash\n# tests/lib.sh\n. "$ROOT/bin/fm-watch.sh"\n' >"$repo/tests/fm-host-task.test.sh"
+  git -C "$repo" add bin/fm-watch.sh tests/fm-host-task.test.sh
+  git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -qm watcher-reader
+  printf '\n' >>"$repo/bin/fm-watch.sh"
+  listed=$(cd "$repo" && bin/fm-test-run.sh --list --changed --base HEAD)
+  assert_contains "$listed" "tests/fm-host-task.test.sh" "a mapped bin path selects a direct reader outside its family"
+  assert_contains "$listed" "tests/fm-watch-recovery-loop.test.sh" "a mapped bin path keeps its curated family"
+  assert_not_contains "$listed" "tests/fm-quota-choose.test.sh" "a mapped bin path selects no unrelated suite"
+  fm_test_remove_tree "$tmp"
+  pass "a mapped bin path selects its curated family and its direct readers"
 }
 
 test_changed_dependency_selection_and_unmapped_failure() {
@@ -715,7 +828,8 @@ PY
   timeout_script=tests/fm-calm-claude-mod.test.sh
   mkdir -p "$timeout_repo/bin" "$timeout_repo/tests"
   cp "$RUNNER" "$timeout_repo/bin/fm-test-run.sh"
-  cp "$ROOT/tests/git-config-helpers.sh" "$timeout_repo/tests/"
+  cp "$ROOT/bin/fm_test_slots.py" "$timeout_repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$timeout_repo/tests/"
   cat >"$timeout_repo/bin/fm-timeout-lib.sh" <<'SH'
 fm_run_timed() {
   [ "$1" -eq 1500 ] || return 99
@@ -867,7 +981,8 @@ test_family_proofs_run_in_separate_concurrent_phases() {
   repo="$tmp/repo"
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/fm-timeout-lib.sh"
   chmod +x "$repo/bin/fm-test-run.sh"
   for script in \
@@ -1306,7 +1421,7 @@ test_list_scheduled_non_lane_selections_use_serial_weights() {
   repo="$tmp/repo"
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
   for script in "${scripts[@]}"; do
     printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/$script"
     chmod +x "$repo/$script"
@@ -1532,8 +1647,8 @@ test_unmapped_new_test_never_inherits_family_concurrency() {
   repo="$tmp/repo"
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   chmod +x "$repo/bin/fm-test-run.sh"
   # Two members of the proven residual family, plus a test basename the family
   # map has never seen - the shape of any test added tomorrow.
@@ -1656,7 +1771,8 @@ test_per_script_timeout_bounds_a_hang() {
   hang=tests/fm-hang-fixture.test.sh
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$runner"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/fm-timeout-lib.sh"
   grandchild_pid="$tmp/grandchild.pid"
   cat >"$repo/$hang" <<'SH'
@@ -1713,8 +1829,8 @@ test_pressure_requeues_only_the_interrupted_script() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-pressure.XXXXXX")
   repo="$tmp/repo"
   mkdir -p "$repo/bin" "$repo/tests"
-  cp "$RUNNER" "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$RUNNER" "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cat >"$repo/tests/fm-brief.test.sh" <<'SH'
 echo healthy >> "$EVIDENCE"
 sleep 4
@@ -1756,7 +1872,8 @@ test_changed_bound_gives_slow_watcher_suites_headroom() {
   script=tests/fm-watch-triage.test.sh
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cat >"$repo/bin/fm-timeout-lib.sh" <<'SH'
 fm_run_timed() {
   printf '%s\n' "$1" >bound-secs
@@ -1796,7 +1913,8 @@ test_every_selection_gets_the_default_bound() {
   script=tests/fm-plain-list-fixture.test.sh
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cat >"$repo/bin/fm-timeout-lib.sh" <<'SH'
 fm_run_timed() {
   printf '%s\n' "$1" >bound-secs
@@ -1826,13 +1944,17 @@ SH
 test_max_wall_ms_is_a_result_not_advice() {
   local tmp repo runner fast rc summary_duration budget_duration
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-budget.XXXXXX")
+  # This fixture times a one-second sleep. Waiting behind unrelated suites
+  # on the host made its passing example exceed the entire minute.
+  local -x FM_TEST_LOCK_DIR="$tmp/locks" FM_TEST_HOST_LOCKED=0
+  mkdir -p "$FM_TEST_LOCK_DIR"
   repo="$tmp/repo"
   runner="$repo/bin/fm-test-run.sh"
   fast=tests/fm-budget-fixture.test.sh
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$runner"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cat >"$repo/$fast" <<'SH'
 #!/usr/bin/env bash
 sleep 1
@@ -1887,6 +2009,8 @@ SH
 test_jobs_parallel_scheduler_and_failure_propagation() {
   local tmp repo runner evidence fake_bin a b c d rc begin_n end_n
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-jobs-sched.XXXXXX")
+  # Inner synthetic failures must not wait for a second real host slot.
+  local -x FM_TEST_LOCK_DIR="$tmp" FM_TEST_HOST_LOCKED=0
   repo="$tmp/repo"
   runner="$repo/bin/fm-test-run.sh"
   evidence="$tmp/evidence"
@@ -1897,8 +2021,8 @@ test_jobs_parallel_scheduler_and_failure_propagation() {
   d=tests/fm-supervision-instructions.test.sh
   mkdir -p "$repo/bin" "$repo/tests" "$evidence" "$fake_bin"
   cp "$RUNNER" "$runner"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cat >"$fake_bin/stat" <<'SH'
 #!/usr/bin/env bash
 if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
@@ -2021,6 +2145,705 @@ SH
   pass "jobs scheduler runs proven scripts; failure propagates; non-proven refused"
 }
 
+# While a suite runs, the runner waits for it without forking a sleep every
+# 0.01 s for the whole run: its poll backs off to a quarter second.
+# A failing suite whose output carries its recorded pre-existing failure
+# (tests/known-red.tsv) is marked with its owner and still counts as failed;
+# another failure in the same suite is not marked.
+test_known_red_failure_is_marked() {
+  local tmp repo runner out rc
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-known-red.XXXXXX")
+  repo="$tmp/repo"
+  runner="$repo/bin/fm-test-run.sh"
+  mkdir -p "$repo/bin" "$repo/tests"
+  cp "$RUNNER" "$runner"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
+  # shellcheck disable=SC2016 # The fixture expands it when it runs.
+  printf '#!/usr/bin/env bash\necho "not ok - ${FIXTURE_FAILURE:-recorded breakage}"\nexit 1\n' > "$repo/tests/fm-brief.test.sh"
+  printf '# comment\ntests/fm-brief.test.sh\trecorded breakage\troot-task-1\n' > "$repo/tests/known-red.tsv"
+  chmod +x "$runner" "$repo/tests/fm-brief.test.sh"
+  set +e
+  out=$(cd "$repo" && FM_TEST_SKIP_HOST_LOCK=1 FM_TEST_REMOTE=0 "$runner" tests/fm-brief.test.sh 2>/dev/null)
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || { fm_test_remove_tree "$tmp"; fail "a known failure stopped counting as a failure"; }
+  case "$out" in
+    *"FM_TEST_KNOWN_RED tests/fm-brief.test.sh owner=root-task-1 failure=recorded breakage"*) ;;
+    *) fm_test_remove_tree "$tmp"; fail "a recorded pre-existing failure was not marked: $out" ;;
+  esac
+  set +e
+  out=$(cd "$repo" && FIXTURE_FAILURE='new breakage' FM_TEST_SKIP_HOST_LOCK=1 FM_TEST_REMOTE=0 "$runner" tests/fm-brief.test.sh 2>/dev/null)
+  set -e
+  fm_test_remove_tree "$tmp"
+  case "$out" in *FM_TEST_KNOWN_RED*) fail "a different failure was marked as known: $out" ;; esac
+  pass "a recorded pre-existing failure is marked with its owner and still fails"
+}
+
+test_job_wait_backs_off_its_poll() {
+  local tmp repo runner fake_bin real_sleep a b rc count pauses
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-job-wait.XXXXXX")
+  repo="$tmp/repo"
+  runner="$repo/bin/fm-test-run.sh"
+  fake_bin="$tmp/fake-bin"
+  real_sleep=$(command -v sleep)
+  a=tests/fm-brief.test.sh
+  b=tests/fm-composer-lib.test.sh
+  mkdir -p "$repo/bin" "$repo/tests" "$fake_bin"
+  cp "$RUNNER" "$runner"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
+  # Log only the pauses of the runner itself, not those of the suites it runs.
+  cat >"$fake_bin/sleep" <<SH
+#!/usr/bin/env bash
+case "\$(ps -o args= -p "\$PPID" 2>/dev/null)" in
+  *fm-test-run.sh*) printf '%s\n' "\$1" >> "$tmp/pauses" ;;
+esac
+exec "$real_sleep" "\$@"
+SH
+  cat >"$repo/$a" <<SH
+#!/usr/bin/env bash
+"$real_sleep" 3
+echo "ok - slow fixture"
+SH
+  cat >"$repo/$b" <<'SH'
+#!/usr/bin/env bash
+echo "ok - fast fixture"
+SH
+  chmod +x "$runner" "$repo/$a" "$repo/$b" "$fake_bin/sleep"
+  set +e
+  PATH="$fake_bin:$PATH" FM_TEST_SKIP_HOST_LOCK=1 FM_TEST_REMOTE=0 "$runner" --jobs 2 "$a" "$b" >"$tmp/out" 2>"$tmp/err"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || { cat "$tmp/out" "$tmp/err"; fm_test_remove_tree "$tmp"; fail "the two-suite run failed"; }
+  count=$(wc -l 2>/dev/null < "$tmp/pauses" || echo 0)
+  count=${count//[[:space:]]/}
+  pauses=$(sort -u "$tmp/pauses" 2>/dev/null | tr '\n' ' ')
+  fm_test_remove_tree "$tmp"
+  # Bash 4+ pauses without starting a process; Bash 3.2 backs off its sleeps.
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+    [ "$count" -eq 0 ] || fail "the runner started $count sleep processes while it waited: $pauses"
+    pass "the runner waits for a suite without starting a process per pause"
+    return
+  fi
+  [ "$count" -le 60 ] || fail "the runner polled $count times while one suite ran three seconds: $pauses"
+  case " $pauses" in *" 0.25 "*) ;; *) fail "the runner's poll did not back off to a quarter second: $pauses" ;; esac
+  pass "the runner backs off its poll while a suite runs ($count pauses in three seconds)"
+}
+
+# A run waiting for a host slot backs off its poll to one second and avoids
+# rescanning the shared lock directory while every slot it can take is held.
+test_slot_waiter_avoids_scanning_when_full() {
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-slot-backoff.XXXXXX")
+  python3 -B - "$ROOT/bin" "$tmp" <<'PYTEST' || { fm_test_remove_tree "$tmp"; fail "a run waiting for a host slot scanned while all slots were held or failed to back off"; }
+import fcntl, os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import fm_test_slots as slots
+root = Path(sys.argv[2])
+locks = root / "locks"
+locks.mkdir()
+for name in ("FM_TEST_LAUNCHER", "FM_TEST_SLOT_TOKEN", "FM_TEST_PUBLISH"):
+    os.environ.pop(name, None)
+os.environ.update(FM_TEST_LOCK_DIR=str(locks), FM_TEST_OWNER="waiting-task")
+other = open(locks / f"firstmate-test-{os.getuid()}-1.lock", "w")
+fcntl.flock(other, fcntl.LOCK_EX)
+other.write("1 other\n")
+other.flush()
+owner = subprocess.Popen(["sleep", "300"])
+ready = root / "ready"
+pauses = []
+idle_scans = []
+
+
+def audit(event, args):
+    if event == "os.scandir" and os.fspath(args[0]) == str(locks) and 0 < len(pauses) < 12:
+        idle_scans.append(len(pauses))
+
+
+def fake_sleep(seconds):
+    if ready.exists():
+        owner.kill()
+        owner.wait()
+        return
+    pauses.append(seconds)
+    if len(pauses) == 12:
+        other.close()
+
+
+slots.time.sleep = fake_sleep
+sys.addaudithook(audit)
+try:
+    rc = slots.hold(1, str(ready), str(root / "notice"), os.getpid(), owner.pid, False)
+finally:
+    if owner.poll() is None:
+        owner.kill()
+        owner.wait()
+assert rc == 0 and ready.exists(), f"the waiter did not take the freed slot (exit {rc})"
+assert len(pauses) == 12, f"the waiter took the slot after {len(pauses)} polls, not when it was freed"
+assert pauses[0] <= 0.1, f"the first poll waited {pauses[0]} s"
+assert all(a <= b for a, b in zip(pauses, pauses[1:])), f"the poll pauses shrank: {pauses}"
+assert max(pauses) == 1.0, f"the poll pauses never reached one second: {pauses}"
+assert not idle_scans, f"the saturated waiter rescanned the lock directory after polls {idle_scans}"
+PYTEST
+  fm_test_remove_tree "$tmp"
+  pass "a run waiting for a host slot backs off without rescanning while every slot is held"
+}
+
+# Checking that the launcher still owns the runner must not start a process
+# per poll. A waiter still gives up its turn soon after its launcher exits.
+test_slot_waiter_starts_no_process_per_poll() {
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-slot-wait.XXXXXX")
+  python3 - "$ROOT/bin/fm_test_slots.py" "$tmp" <<'PYTEST' || { fm_test_remove_tree "$tmp"; fail "a waiting run starts a process per poll or outlives its launcher"; }
+import fcntl, os, shutil, signal, subprocess, sys, time
+from pathlib import Path
+slots_py, root = sys.argv[1], Path(sys.argv[2])
+# Without /proc (macOS) the waiter asks ps, at most once a second.
+NO_PROC = ("import os, runpy, sys; real = os.path.exists; "
+           "os.path.exists = lambda path: False if str(path).startswith('/proc/') else real(path); "
+           "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+
+
+def wait_case(name, proc):
+    tmp = root / name
+    locks, fake = tmp / "locks", tmp / "fake-bin"
+    locks.mkdir(parents=True)
+    fake.mkdir()
+    calls = tmp / "ps-calls"
+    (fake / "ps").write_text('#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' % (calls, shutil.which("ps")))
+    (fake / "ps").chmod(0o755)
+    held = []
+    for number in (1, 2):
+        stream = open(locks / f"firstmate-test-{os.getuid()}-{number}.lock", "w")
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.write("1 other\n")
+        stream.flush()
+        held.append(stream)
+    launcher = subprocess.Popen(["bash", "-c", 'sleep 300 & echo $! > "$1"; wait', "launcher", str(tmp / "runner.pid")],
+                                start_new_session=True)
+    for _ in range(100):
+        if (tmp / "runner.pid").exists() and (tmp / "runner.pid").read_text().strip():
+            break
+        time.sleep(0.05)
+    runner = int((tmp / "runner.pid").read_text())
+    env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}", FM_TEST_LOCK_DIR=str(locks),
+               FM_TEST_OWNER="waiting-task", FM_TEST_LAUNCHER=str(launcher.pid))
+    env.pop("FM_TEST_SLOT_TOKEN", None)
+    ready = tmp / "ready"
+    args = [slots_py, "2", str(ready), str(tmp / "notice"), str(runner), str(runner), "0"]
+    command = [sys.executable, "-B"] + (args if proc else ["-c", NO_PROC] + args)
+    waiter = subprocess.Popen(command, env=env, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(2.5)
+        assert waiter.poll() is None, f"{name}: the waiter stopped while its launcher was alive"
+        count = len(calls.read_text().splitlines()) if calls.exists() else 0
+        limit = 0 if proc and Path("/proc/self/stat").exists() else 4
+        assert count <= limit, f"{name}: a waiter started {count} ps processes in 2.5 seconds"
+        launcher.kill()
+        launcher.wait()
+        assert waiter.wait(timeout=10) == 130, f"{name}: the waiter kept its turn after its launcher exited"
+        assert Path(str(ready) + ".abandoned").exists(), f"{name}: the waiter did not record its abandoned turn"
+    finally:
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait()
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait()
+        try:
+            os.kill(runner, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for stream in held:
+            stream.close()
+
+
+wait_case("proc", True)
+wait_case("ps", False)
+PYTEST
+  fm_test_remove_tree "$tmp"
+  pass "a run waiting for a host slot starts no process per poll and leaves when its launcher exits"
+}
+
+# A configured remote test host runs each suite first. Its pass or failure
+# with a verdict is the result; an exit without a verdict repeats locally, the copy is removed with the run,
+# FM_TEST_REMOTE=0 or an unreachable host keeps the run local, and a suite
+# whose local wrapper ends is stopped on the host too. The fake ssh runs the
+# "remote" command here under its own HOME.
+# The host's copy has the checkout's history, default and current branches and
+# remotes, without any credential in a remote address. Uncommitted work is one
+# commit on top, and a later run sends only the commits the host's store lacks.
+test_remote_copy_keeps_history() {
+  local tmp repo fakebin remote_home config out base second third
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-history.XXXXXX")
+  repo="$tmp/repo" remote_home="$tmp/remote-home" config="$tmp/test-remote" fakebin="$tmp/fakebin"
+  mkdir -p "$repo/bin" "$repo/tests" "$remote_home" "$fakebin" "$tmp/remote-locks"
+  printf 'import os\nos.getloadavg = lambda: (0, 0, 0)\n' >"$fakebin/sitecustomize.py"
+  cp "$RUNNER" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
+  cat >"$repo/tests/fm-history.test.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'branch=%s main=%s commits=%s parent=%s origin=%s clean=%s dirty=%s\n' \
+  "$(git symbolic-ref --short HEAD)" "$(git rev-parse main)" "$(git rev-list --count HEAD)" "$(git rev-parse HEAD~1)" \
+  "$(git remote get-url origin)" "$(git status --porcelain | wc -l | tr -d ' ')" "$(cat tests/dirty.txt)"
+SH
+  git -C "$repo" init -q -b work || fail 'history fixture repository'
+  git -C "$repo" add -A
+  git -C "$repo" -c user.name=T -c user.email=t@example.invalid commit -qm first
+  git -C "$repo" branch main
+  base=$(git -C "$repo" rev-parse main)
+  git -C "$repo" -c user.name=T -c user.email=t@example.invalid commit -q --allow-empty -m second
+  second=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" remote add origin 'https://user:secret-token@example.invalid/repo.git'
+  printf 'dirty\n' >"$repo/tests/dirty.txt"
+  cat >"$fakebin/ssh" <<SH
+#!/usr/bin/env bash
+while [ "\$#" -gt 2 ]; do shift; done
+printf '%s\n' "\$2" >> "$tmp/ssh.log"
+HOME="$remote_home" FM_TEST_LOCK_DIR="$tmp/remote-locks" PYTHONPATH="$fakebin" exec bash -c "\$2"
+SH
+  chmod +x "$fakebin/ssh"
+  printf 'tester@fixture-host\n' >"$config"
+  PATH="$fakebin:$PATH" bash "$ROOT/bin/fm-test-remote.sh" prepare "$config" "$repo" first \
+    || fail 'prepare a copy with history'
+  out=$(PATH="$fakebin:$PATH" bash "$ROOT/bin/fm-test-remote.sh" run "$config" first tests/fm-history.test.sh) \
+    || fail "the history suite failed on the host: $out"
+  [ "$out" = "branch=work main=$base commits=3 parent=$second origin=https://example.invalid/repo.git clean=0 dirty=dirty" ] \
+    || fail "the host's copy lost the checkout's history, branch, remote or work: $out"
+  ! grep -rq secret-token "$remote_home" "$tmp/ssh.log" || fail 'a remote credential reached the host'
+  PATH="$fakebin:$PATH" bash "$ROOT/bin/fm-test-remote.sh" cleanup "$config" first || fail 'clean the first copy'
+  [ "$(find "$remote_home/fm-test-remote" -mindepth 1 -maxdepth 1 ! -name .slots -exec basename {} \;)" = .history.git ] || fail 'the copy outlived its run or the store did not'
+
+  git -C "$repo" -c user.name=T -c user.email=t@example.invalid commit -q --allow-empty -m third
+  third=$(git -C "$repo" rev-parse HEAD)
+  rm "$repo/tests/dirty.txt"
+  printf 'later\n' >"$repo/tests/dirty.txt"
+  git -C "$repo" add tests/dirty.txt
+  git -C "$repo" -c user.name=T -c user.email=t@example.invalid commit -qm fourth
+  : >"$tmp/ssh.log"
+  # A copy a lost run left behind goes once it is over a day old; a younger
+  # one may still belong to a live run and stays.
+  mkdir "$remote_home/fm-test-remote/lost-old" "$remote_home/fm-test-remote/lost-recent"
+  python3 -c 'import os, sys, time
+for path, hours in ((sys.argv[1], 25), (sys.argv[2], 1)):
+    then = time.time() - hours * 3600
+    os.utime(path, (then, then))' "$remote_home/fm-test-remote/lost-old" "$remote_home/fm-test-remote/lost-recent"
+  PATH="$fakebin:$PATH" bash "$ROOT/bin/fm-test-remote.sh" prepare "$config" "$repo" second \
+    || fail 'prepare a later copy'
+  [ ! -e "$remote_home/fm-test-remote/lost-old" ] || fail 'a copy lost for over a day outlived the next prepare'
+  [ -d "$remote_home/fm-test-remote/lost-recent" ] || fail 'prepare removed a copy younger than a day'
+  out=$(PATH="$fakebin:$PATH" bash "$ROOT/bin/fm-test-remote.sh" run "$config" second tests/fm-history.test.sh) \
+    || fail "the later history suite failed on the host: $out"
+  [ "$out" = "branch=work main=$base commits=4 parent=$third origin=https://example.invalid/repo.git clean=0 dirty=later" ] \
+    || fail "a clean checkout was not copied at its own commit: $out"
+  [ "$(git -C "$remote_home/fm-test-remote/.history.git" for-each-ref refs/fm/ | wc -l | tr -d ' ')" = 3 ] \
+    || fail 'the store did not keep one tip per sent commit'
+  git -C "$remote_home/fm-test-remote/.history.git" for-each-ref --format='%(refname)' refs/fm/ |
+    grep -q "refs/fm/$second" || fail 'the first tip was not reused as the later prerequisite'
+  rm -rf "$tmp"
+  pass "the host's copy has the checkout's history, branches and remotes, sent incrementally"
+}
+
+test_remote_and_local_share_host_slot() {
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-shared-slot.XXXXXX")
+  python3 - "$ROOT" "$tmp" <<'PYTEST' || { fm_test_remove_tree "$tmp"; fail 'local and remote suites did not share a host slot'; }
+import fcntl, os, pathlib, shutil, signal, subprocess, sys, time
+root, tmp = map(pathlib.Path, sys.argv[1:])
+repo, host, locks, fake = (tmp / name for name in ('repo', 'host', 'locks', 'fake'))
+for path in (repo / 'bin', repo / 'tests', host, locks, fake):
+    path.mkdir(parents=True)
+for name in ('fm-test-run.sh', 'fm-test-remote.sh', 'fm_test_slots.py', 'fm-timeout-lib.sh'):
+    shutil.copy(root / 'bin' / name, repo / 'bin' / name)
+for name in ('git-config-helpers.sh', 'fm-test-home.sh'):
+    shutil.copy(root / 'tests' / name, repo / 'tests' / name)
+(fake / 'getconf').write_text('#!/bin/sh\necho 2\n')
+(fake / 'getconf').chmod(0o755)
+(fake / 'sitecustomize.py').write_text('import os\nos.getloadavg = lambda: (0, 0, 0)\nos.cpu_count = lambda: 4\n')
+(fake / 'ssh').write_text('#!/bin/bash\nwhile [ "$#" -gt 2 ]; do shift; done\n'
+                          + 'export HOME="%s" FM_TEST_LOCK_DIR="%s" PYTHONPATH="%s"\n' % (host, locks, fake)
+                          + 'exec bash -c "$2"\n')
+(fake / 'ssh').chmod(0o755)
+(repo / 'tests/local.test.sh').write_text('#!/bin/bash\ntouch "%s"\nwhile [ ! -e "%s" ]; do sleep 0.1; done\necho "ok - local"\n' % (tmp / 'local-start', tmp / 'release'))
+(repo / 'tests/remote.test.sh').write_text('#!/bin/bash\ntouch "%s"\necho "ok - remote"\n' % (tmp / 'remote-start'))
+config = tmp / 'remote-config'
+config.write_text('fixture-host\n')
+env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ['PATH'], FM_TEST_LOCK_DIR=str(locks),
+           FM_TEST_REMOTE='0', FM_TEST_HOST_LOCKED='0', FM_USAGE_PROFILE='off', FM_LIVE='0')
+for key in ('FM_TEST_SLOT_TOKEN', 'FM_TEST_OWNER', 'FM_TEST_LAUNCHER', 'FM_TASK_ID'):
+    env.pop(key, None)
+remote = root / 'bin/fm-test-remote.sh'
+subprocess.run(['git', 'init', '-q', str(repo)], env=env, check=True, timeout=30)
+subprocess.run(['bash', str(remote), 'prepare', str(config), str(repo), 'fixture'], env=env, check=True,
+               timeout=90)
+children = []
+def until(predicate, label):
+    for _ in range(600):
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise AssertionError('timed out waiting for ' + label)
+try:
+    local = subprocess.Popen(['bash', str(repo / 'bin/fm-test-run.sh'), 'tests/local.test.sh'],
+                             cwd=repo, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    children.append(local)
+    until(lambda: (tmp / 'local-start').exists() or local.poll() is not None, 'local start')
+    assert local.poll() is None and (tmp / 'local-start').exists(), 'local suite did not start'
+    remote_env = dict(env, FM_TEST_REMOTE_PHASE_FILE=str(tmp / 'phase'))
+    other = subprocess.Popen(['bash', str(remote), 'run', str(config), 'fixture', 'tests/remote.test.sh'],
+                             env=remote_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    children.append(other)
+    until(lambda: (tmp / 'phase').exists() and (tmp / 'phase').read_text().strip() == 'queued'
+          or other.poll() is not None, 'remote queue')
+    assert not (tmp / 'remote-start').exists(), 'remote suite bypassed the occupied local slot'
+    assert other.poll() is None, 'remote suite exited instead of queueing'
+    (tmp / 'release').touch()
+    assert local.wait(timeout=60) == 0, 'local suite failed'
+    assert other.wait(timeout=60) == 0, 'remote suite failed after release'
+    assert (tmp / 'remote-start').exists(), 'remote suite did not start after release'
+    # An older local holder wrote only its PID in the same numbered slot.
+    (tmp / 'remote-start').unlink()
+    with (locks / ('firstmate-test-%d-1.lock' % os.getuid())).open('w+') as legacy:
+        legacy.write('%d\n' % os.getpid())
+        legacy.flush()
+        fcntl.flock(legacy, fcntl.LOCK_EX)
+        legacy_env = dict(env, FM_TEST_REMOTE_PHASE_FILE=str(tmp / 'legacy-phase'))
+        old = subprocess.Popen(['bash', str(remote), 'run', str(config), 'fixture', 'tests/remote.test.sh'],
+                               env=legacy_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+        children.append(old)
+        until(lambda: (tmp / 'legacy-phase').exists() and (tmp / 'legacy-phase').read_text().strip() == 'queued'
+              or old.poll() is not None, 'legacy slot queue')
+        assert old.poll() is None and not (tmp / 'remote-start').exists(), 'remote bypassed legacy holder'
+        fcntl.flock(legacy, fcntl.LOCK_UN)
+    assert old.wait(timeout=60) == 0 and (tmp / 'remote-start').exists(), 'remote did not resume after legacy holder'
+    # Old senders lock a zero-based file in the receiver's account. Their
+    # suite must finish normally before this one-slot host can grant a turn.
+    (tmp / 'remote-start').unlink()
+    pool = host / 'fm-test-remote' / '.slots'
+    pool.mkdir(exist_ok=True)
+    with (pool / '0').open('w+') as prior, (tmp / 'upgrade-log').open('w') as log:
+        fcntl.flock(prior, fcntl.LOCK_EX)
+        upgraded = subprocess.Popen(['bash', str(remote), 'run', str(config), 'fixture', 'tests/remote.test.sh'],
+                                    env=dict(env, FM_TEST_REMOTE_PHASE_FILE=str(tmp / 'upgrade-phase')),
+                                    stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+        children.append(upgraded)
+        until(lambda: (tmp / 'upgrade-phase').exists() or upgraded.poll() is not None, 'upgrade queue')
+        # Wait for the holder itself to observe contention, not just the
+        # wrapper's initial queued heartbeat before admission.
+        until(lambda: 'waiting for host test slots' in (tmp / 'upgrade-log').read_text()
+              or upgraded.poll() is not None, 'upgrade holder')
+        assert upgraded.poll() is None and not (tmp / 'remote-start').exists(), 'remote bypassed old sender'
+        fcntl.flock(prior, fcntl.LOCK_UN)
+    assert upgraded.wait(timeout=60) == 0 and (tmp / 'remote-start').exists(), 'lost remote after upgrade'
+
+    # Two local turns on four CPUs must share the surplus reservations.
+    # An older client can still take a free numbered seat, including after
+    # a partial acquisition failed or a holder exited unexpectedly.
+    def start_holder(key, *, nested=False, priority=False):
+        ready, notice = tmp / key, tmp / (key + '-notice')
+        pid = str(os.getpid())
+        # An old remote suite starts its inner runner in a private HOME.
+        receiver = [str(tmp / 'old-private-home')] if nested else []
+        p = subprocess.Popen([sys.executable, '-B', str(repo / 'bin/fm_test_slots.py'), '2',
+                              str(ready), str(notice), pid, pid, '0', *receiver], start_new_session=True,
+                             env=dict(env, FM_TEST_LOCK_DIR=str(host), FM_TEST_OWNER=key, PYTHONPATH=str(fake),
+                                      FM_TEST_PUBLISH='1' if priority else '0'),
+                             stderr=subprocess.DEVNULL)
+        children.append(p)
+        until(lambda: ready.exists() or notice.exists() or p.poll() is not None, key)
+        assert p.poll() is None, key + ' holder failed'
+        return p
+
+    def free_numbers():
+        available = []
+        for i in range(4):
+            with (pool / str(i)).open('a+') as record:
+                try:
+                    fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    available.append(i)
+                except BlockingIOError:
+                    pass
+        return available
+
+    with (pool / '3').open('a+') as overflow:
+        fcntl.flock(overflow, fcntl.LOCK_EX)
+        first = start_holder('first')
+        assert not (tmp / 'first').exists(), 'local suite bypassed a legacy overflow holder'
+        assert free_numbers() == [0, 1, 2], 'a waiting holder retained legacy capacity'
+    until(lambda: (tmp / 'first').exists(), 'local turn after overflow release')
+    assert free_numbers() == [1], 'legacy pool did not preserve the unused seat'
+    second = start_holder('second')
+    assert (tmp / 'second').exists() and free_numbers() == [], 'two grants did not fill the old pool'
+    first.kill()
+    first.wait(timeout=10)
+    assert free_numbers() == [0], 'interruption lost capacity or exposed a surplus seat'
+    second.terminate()
+    second.wait(timeout=10)
+    assert free_numbers() == list(range(4)), 'last holder left old slots reserved'
+    # Two older runners can consume the same number in independent pools.
+    with (host / ('firstmate-test-%d-1.lock' % os.getuid())).open('w+') as local_old, (pool / '0').open('a+') as remote_old:
+        local_old.write('%d\n' % os.getpid())
+        local_old.flush()
+        fcntl.flock(local_old, fcntl.LOCK_EX)
+        for mode in ('normal', 'priority'):
+            fcntl.flock(remote_old, fcntl.LOCK_EX)
+            pending = start_holder(mode, priority=mode == 'priority')
+            assert not (tmp / mode).exists(), 'charged two old holders as one'
+            counts = subprocess.check_output([sys.executable, '-B', str(repo / 'bin/fm_test_slots.py')],
+                                             env=dict(env, FM_TEST_LOCK_DIR=str(host)), text=True)
+            assert counts.split() == ['2', '1', '1'], 'yielded waiter disappeared from demand'
+            inner = start_holder('inner-' + mode, nested=True)
+            assert (tmp / ('inner-' + mode)).exists(), 'blocked waiter kept the old suite from releasing its own slot'
+            assert not (tmp / mode).exists(), 'blocked waiter took the inner turn'
+            inner.terminate()
+            inner.wait(timeout=10)
+            fcntl.flock(remote_old, fcntl.LOCK_UN)
+            until(lambda: (tmp / mode).exists(), 'turn after one old holder left')
+            pending.terminate()
+            pending.wait(timeout=10)
+finally:
+    for child in children:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGTERM)
+            child.wait(timeout=30)
+    subprocess.run(['bash', str(remote), 'cleanup', str(config), 'fixture'], env=env,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+PYTEST
+  fm_test_remove_tree "$tmp"
+  pass 'local and remote suites share the host slot and resume after its release'
+}
+
+if [ "${FM_TEST_ONLY:-}" = test_remote_and_local_share_host_slot ]; then
+  test_remote_and_local_share_host_slot
+  exit 0
+fi
+
+test_remote_test_host() {
+  local tmp repo fakebin remote_home config waited out remote_stop suite_root
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-remote.XXXXXX")
+  local -x FM_TEST_LOCK_DIR="$tmp" FM_TEST_HOST_LOCKED=0
+  repo="$tmp/repo" remote_home="$tmp/remote-home" config="$tmp/config" fakebin="$tmp/fakebin"
+  mkdir -p "$repo/bin" "$repo/tests" "$remote_home" "$config" "$fakebin" "$tmp/remote-locks"
+  cat >"$fakebin/sitecustomize.py" <<PYTHON
+import os
+os.getloadavg = lambda: (100000, 100000, 100000) if os.path.exists("$tmp/overload") else (0, 0, 0)
+PYTHON
+  cp "$RUNNER" "$repo/bin/fm-test-run.sh"
+  cp "$ROOT/bin/fm-test-remote.sh" "$ROOT/bin/fm_test_slots.py" "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
+  chmod +x "$repo/bin/fm-test-run.sh"
+  cat >"$repo/tests/fm-remote-pass.test.sh" <<'SH'
+#!/usr/bin/env bash
+echo "ok - pass ran in $PWD"
+SH
+  cat >"$repo/tests/fm-remote-differs.test.sh" <<'SH'
+#!/usr/bin/env bash
+case "$PWD" in */fm-test-remote/*) echo "not ok - this host differs" ;; *) echo "ok - differs ran in $PWD" ;; esac
+SH
+  cat >"$repo/tests/fm-remote-fails.test.sh" <<'SH'
+#!/usr/bin/env bash
+echo "not ok - fails in $PWD"
+SH
+  cat >"$repo/tests/fm-remote-noverdict.test.sh" <<'SH'
+#!/usr/bin/env bash
+case "$PWD" in */fm-test-remote/*) exit 3 ;; *) echo "ok - no verdict there, ran in $PWD" ;; esac
+SH
+  cat >"$repo/tests/fm-remote-escape.test.sh" <<'SH'
+#!/usr/bin/env bash
+case "$PWD" in
+  */fm-test-remote/*) FM_HOME="$PWD" bash -c ':' || : ;;
+  *) echo "ok - the isolation failure was repeated locally" ;;
+esac
+SH
+  cat >"$repo/tests/fm-remote-long.test.sh" <<'SH'
+#!/usr/bin/env bash
+trap 'echo stopped > "$PWD/stopped"; exit 143' TERM
+printf '%s\n' "$FM_TEST_HOME_SCOPE" > "$PWD/suite-root"
+: > "$PWD/started"
+sleep 30 &
+wait
+SH
+  git -C "$repo" init -q || fail 'remote fixture repository'
+  cat >"$fakebin/ssh" <<SH
+#!/usr/bin/env bash
+while [ "\$#" -gt 2 ]; do shift; done
+printf '%s\n' "\$1" >> "$tmp/ssh.log"
+[ ! -e "$tmp/unreachable" ] || exit 255
+HOME="$remote_home" FM_TEST_LOCK_DIR="$tmp/remote-locks" PYTHONPATH="$fakebin" exec bash -c "\$2"
+SH
+  chmod +x "$fakebin/ssh"
+  printf 'tester@fixture-host\n-o\nIdentitiesOnly=yes\n' >"$config/test-remote"
+
+  ! (cd "$repo" && PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=1 bin/fm-test-run.sh \
+      tests/fm-remote-pass.test.sh tests/fm-remote-differs.test.sh tests/fm-remote-fails.test.sh \
+      tests/fm-remote-noverdict.test.sh tests/fm-remote-escape.test.sh) \
+    >"$tmp/out" 2>"$tmp/err" || fail 'a suite failing everywhere passed a remote run'
+  grep -q '^ok - pass ran in .*/fm-test-remote/' "$tmp/out" \
+    || fail "a passing suite did not run on the remote host: $(cat "$tmp/out" "$tmp/err")"
+  grep -q '^not ok - this host differs' "$tmp/out" \
+    || fail "a remote failure with a verdict was not the suite's result: $(cat "$tmp/out")"
+  ! grep -q '^ok - differs ran in' "$tmp/out" || fail 'a remote failure with a verdict was repeated locally'
+  grep -q '^not ok - fails in .*/fm-test-remote/' "$tmp/out" || fail "the remote failure was not kept: $(cat "$tmp/out")"
+  grep '^ok - no verdict there, ran in' "$tmp/out" | grep -vq 'fm-test-remote/' \
+    || fail "a remote run without a verdict was not repeated locally: $(cat "$tmp/out")"
+  grep -q 'FM_TEST_REMOTE_REPEAT .* tests/fm-remote-noverdict.test.sh' "$tmp/err" \
+    || fail "the local repeat was not reported: $(cat "$tmp/err")"
+  ! grep -q 'FM_TEST_REMOTE_REPEAT .* tests/fm-remote-differs.test.sh' "$tmp/err" \
+    || fail 'a remote verdict was reported as repeated'
+  grep -q '^not ok - test home isolation: FM_HOME resolved to .*fm-test-remote/' "$tmp/out" \
+    || fail "the remote isolation failure was not kept: $(cat "$tmp/out")"
+  ! grep -q 'FM_TEST_REMOTE_REPEAT .* tests/fm-remote-escape.test.sh' "$tmp/err" \
+    || fail 'a remote isolation failure was repeated locally'
+  grep -q '^FM_TEST_SUMMARY total=5 failed=3 ' "$tmp/out" \
+    || fail "remote results gave the wrong outcome: $(grep FM_TEST_SUMMARY "$tmp/out")"
+  [ -z "$(find "$remote_home/fm-test-remote" -mindepth 1 -maxdepth 1 ! -name .slots)" ] || fail 'the remote copy outlived its run'
+
+  # A saturated host must not redirect more tests to a busy desktop.
+  mkdir "$tmp/sender"
+  cat >"$tmp/sender/sitecustomize.py" <<PYTHON
+import os
+os.getloadavg = lambda: (100000, 100000, 100000) if os.path.exists("$tmp/sender-overload") else (0, 0, 0)
+PYTHON
+  : >"$tmp/overload"
+  : >"$tmp/sender-overload"
+  (cd "$repo" && PYTHONPATH="$tmp/sender" PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=1 \
+      bin/fm-test-run.sh tests/fm-remote-pass.test.sh) >"$tmp/out" 2>"$tmp/err" \
+    || fail "both machines busy: $(cat "$tmp/err")"
+  grep -q '^ok - pass ran in .*/fm-test-remote/' "$tmp/out" || fail 'busy desktop inherited an overloaded host run'
+  ! grep -q '^FM_TEST_REMOTE_REPEAT ' "$tmp/err" || fail 'busy desktop received a duplicate run'
+  rm -f "$tmp/sender-overload"
+  (cd "$repo" && PYTHONPATH="$tmp/sender" PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=1 \
+      bin/fm-test-run.sh tests/fm-remote-pass.test.sh) >"$tmp/out" 2>"$tmp/err" \
+    || fail "a saturated-host fallback failed: $(cat "$tmp/err")"
+  grep -q '^FM_TEST_REMOTE_REPEAT .* exit=98' "$tmp/err" || fail 'overloaded remote host was not declined'
+  grep '^ok - pass ran in' "$tmp/out" | grep -vq 'fm-test-remote/' || fail 'overloaded host did not fall back locally'
+  rm -f "$tmp/overload"
+
+  # Real incident (8 Dec): every suite bound for the host first waited for one
+  # of this machine's two slots, so under load the host sat idle. Such a suite
+  # no longer waits for a local slot, and what it leaves running does not keep
+  # the host's slot.
+  cat >"$repo/tests/fm-remote-leaves-child.test.sh" <<SH
+#!/usr/bin/env bash
+sleep 30 >/dev/null 2>&1 &
+echo "\$!" > "$tmp/leftover.pid"
+echo "ok - left a child in \$PWD"
+SH
+  python3 - "$tmp" >"$tmp/held" <<'PY' &
+import fcntl, os, sys, time
+fds = []
+for slot in range(1, 65):
+    fd = os.open(os.path.join(sys.argv[1], f"firstmate-test-{os.getuid()}-{slot}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    fds.append(fd)
+print("held", flush=True)
+time.sleep(120)
+PY
+  holder=$!
+  for _ in $(seq 1 100); do [ -s "$tmp/held" ] && break; sleep 0.1; done
+  [ -s "$tmp/held" ] || fail 'hold every local test slot'
+  (cd "$repo" && PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=1 \
+      bin/fm-test-run.sh tests/fm-remote-leaves-child.test.sh) >"$tmp/out" 2>"$tmp/err" &
+  waited=$!
+  for _ in $(seq 1 600); do kill -0 "$waited" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$waited" 2>/dev/null; then
+    kill "$waited" "$holder" 2>/dev/null
+    fail 'a suite bound for the remote host waited for a local test slot'
+  fi
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || :
+  wait "$waited" || fail "the remote run with every local slot taken failed: $(cat "$tmp/out" "$tmp/err")"
+  grep -q '^ok - left a child in .*/fm-test-remote/' "$tmp/out" || fail "the suite did not run on the host: $(cat "$tmp/out")"
+  python3 - "$tmp/remote-locks" <<'PY' || fail "a suite's leftover child kept the host's slot"
+import fcntl, os, sys
+names = [name for name in os.listdir(sys.argv[1]) if name.endswith(".lock")]
+assert names, "no host slot was used"
+for name in names:
+    fd = os.open(os.path.join(sys.argv[1], name), os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+  kill "$(cat "$tmp/leftover.pid")" 2>/dev/null || :
+
+  # A checkout with no home config, as a worker's, finds the user's.
+  mkdir -p "$tmp/xdg/firstmate" "$tmp/empty-config"
+  cp "$config/test-remote" "$tmp/xdg/firstmate/test-remote"
+  (cd "$repo" && PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/empty-config" XDG_CONFIG_HOME="$tmp/xdg" FM_TEST_REMOTE=1 \
+      bin/fm-test-run.sh tests/fm-remote-pass.test.sh) >"$tmp/out" 2>"$tmp/err" \
+    || fail "a run with the user's host failed: $(cat "$tmp/err")"
+  grep -q '^ok - pass ran in .*/fm-test-remote/' "$tmp/out" || fail "the user's remote test host was not used: $(cat "$tmp/out")"
+
+  : >"$tmp/ssh.log"
+  (cd "$repo" && PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=0 \
+      bin/fm-test-run.sh tests/fm-remote-pass.test.sh) >"$tmp/out" 2>"$tmp/err" \
+    || fail "a local run failed: $(cat "$tmp/err")"
+  [ ! -s "$tmp/ssh.log" ] || fail 'FM_TEST_REMOTE=0 still reached the remote host'
+
+  touch "$tmp/unreachable"
+  (cd "$repo" && PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=1 \
+      bin/fm-test-run.sh tests/fm-remote-pass.test.sh) >"$tmp/out" 2>"$tmp/err" \
+    || fail "an unreachable host failed the run: $(cat "$tmp/err")"
+  grep -q 'remote test host unavailable' "$tmp/err" || fail "an unreachable host was not reported: $(cat "$tmp/err")"
+  grep '^ok - pass ran in' "$tmp/out" | grep -vq 'fm-test-remote/' || fail 'an unreachable host did not keep the suite local'
+  rm -f "$tmp/unreachable"
+
+  PATH="$fakebin:$PATH" bash "$repo/bin/fm-test-remote.sh" prepare "$config/test-remote" "$repo" stop-run \
+    || fail 'remote copy for the stop check'
+  PATH="$fakebin:$PATH" bash "$repo/bin/fm-test-remote.sh" run "$config/test-remote" stop-run tests/fm-remote-long.test.sh \
+    >/dev/null 2>&1 &
+  waited=$!
+  remote_stop="$remote_home/fm-test-remote/stop-run"
+  for _ in $(seq 1 150); do
+    [ -f "$remote_stop/started" ] && break
+    kill -0 "$waited" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -TERM "$waited" 2>/dev/null
+  wait "$waited" 2>/dev/null || :
+  [ -f "$remote_stop/started" ] || fail 'the remote stop fixture never started'
+  suite_root=$(cat "$remote_stop/suite-root")
+  [ -n "$suite_root" ] || fail 'the attached suite lacked a private root'
+  for _ in $(seq 1 100); do
+    [ -s "$remote_stop/stopped" ] && [ ! -e "$suite_root" ] && break
+    sleep 0.1
+  done
+  [ -s "$remote_stop/stopped" ] || fail 'a suite kept running on the host after its local wrapper ended'
+  [ ! -e "$suite_root" ] || fail 'the suite root outlived its attached run'
+
+  # A real host starts from its own environment, so only what the run passes
+  # reaches the suite: its case selectors, not this machine's paths.
+  cat >"$repo/tests/fm-remote-env.test.sh" <<'SH'
+#!/usr/bin/env bash
+[ -d "$FM_HOME/state" ] && [ "$FM_HOME" = "${TMPDIR%/tmp}/home" ] || exit 1
+echo "ok - only=${FM_TEST_ONLY:-unset} part=${FM_DEMO_TEST_PART:-unset} suite=${FM_TEST_SUITE_PART:-unset} case=${FM_PROJECT_CAPACITY_CASE:-unset} home=private"
+SH
+  cat >"$fakebin/ssh" <<SH
+#!/usr/bin/env bash
+while [ "\$#" -gt 2 ]; do shift; done
+exec env -i HOME="$remote_home" PATH="\$PATH" FM_TEST_LOCK_DIR="$tmp/remote-locks" PYTHONPATH="$fakebin" bash -c "\$2"
+SH
+  chmod +x "$fakebin/ssh"
+  PATH="$fakebin:$PATH" bash "$repo/bin/fm-test-remote.sh" prepare "$config/test-remote" "$repo" env-run \
+    || fail 'remote copy for the selector check'
+  out=$(PATH="$fakebin:$PATH" FM_TEST_ONLY=test_one FM_DEMO_TEST_PART=2 FM_TEST_SUITE_PART=3 FM_PROJECT_CAPACITY_CASE=replay-matrix FM_HOME=/local/home \
+    bash "$repo/bin/fm-test-remote.sh" run "$config/test-remote" env-run tests/fm-remote-env.test.sh) \
+    || fail "the selector run failed: $out"
+  [ "$out" = 'ok - only=test_one part=2 suite=3 case=replay-matrix home=private' ] \
+    || fail "a remote suite did not receive exactly its case selectors: $out"
+  pass "the attached suite preserved its selectors and cleaned up its private root"
+  fm_test_remove_tree "$tmp"
+  pass "a remote test host runs suites first without a local slot, admits them by its own CPUs, keeps its verdicts, repeats only a run without one, and stops with its wrapper"
+}
+
+if [ "${FM_TEST_ONLY:-}" = test_remote_test_host ]; then
+  unset FM_TEST_ONLY
+  test_remote_test_host
+  exit 0
+fi
+
 test_aggregate_json() {
   local tmp a b
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-aggjson.XXXXXX")
@@ -2123,7 +2946,7 @@ with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "independent-copy"
             (copy / "bin").mkdir(parents=True)
             (copy / "tests").mkdir()
-            for relative in ("bin/fm-test-run.sh", "bin/fm-timeout-lib.sh", "tests/git-config-helpers.sh"):
+            for relative in ("bin/fm-test-run.sh", "bin/fm-timeout-lib.sh", "bin/fm_test_slots.py", "tests/git-config-helpers.sh", "tests/fm-test-home.sh"):
                 shutil.copy2(source / relative, copy / relative)
             tests = ["tests/fm-brief.test.sh", "tests/fm-composer-lib.test.sh"]
             for test in tests:
@@ -2251,8 +3074,8 @@ test_host_test_budget_spans_runs() {
   fake_bin="$tmp/fake-bin"
   mkdir -p "$repo/bin" "$repo/tests" "$evidence" "$fake_bin" "$tmp/locks"
   cp "$RUNNER" "$runner"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   # Four CPUs and ample memory make the machine budget two slots.
   printf '#!/bin/sh\necho Linux\n' >"$fake_bin/uname"
   printf '#!/bin/sh\necho 4\n' >"$fake_bin/getconf"
@@ -2353,8 +3176,8 @@ test_host_slot_holder_is_detached_from_waiting_shells() {
   runner="$repo/bin/fm-test-run.sh"
   mkdir -p "$repo/bin" "$repo/tests" "$tmp/locks"
   cp "$RUNNER" "$runner"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   for s in fm-brief fm-composer-lib fm-lint; do
     cat >"$repo/tests/$s.test.sh" <<'SH'
 #!/usr/bin/env bash
@@ -2434,6 +3257,7 @@ with tempfile.TemporaryDirectory() as tmp:
             for script in ("fm-test-run.sh", "fm-heavy-run.sh", "fm-timeout-lib.sh"):
                 shutil.copy(root / "bin" / script, repo / "bin" / script)
             shutil.copy(root / "tests/git-config-helpers.sh", repo / "tests")
+            shutil.copy(root / "tests/fm-test-home.sh", repo / "tests")
             (repo / "tmp").mkdir()
             marker = lab / f"ran-{i}"
             (repo / "tests" / name).write_text(f'touch "{marker}"\nsleep 0.2\n')
@@ -2484,6 +3308,149 @@ with tempfile.TemporaryDirectory() as tmp:
 PYTEST
   pass "heavy sessions serialize across worktrees; bypass, nesting, stdin and exit release work"
 }
+
+test_job_remote_admission() {
+  python3 - "$ROOT" <<'PYTEST' || fail 'job admission did not follow the suite execution host'
+import json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+
+root = pathlib.Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp:
+    base = pathlib.Path(tmp)
+    repo, config = base / 'repo', base / 'config'
+    (repo / 'bin').mkdir(parents=True)
+    (repo / 'tests').mkdir()
+    config.mkdir()
+    for name in ('fm-test-run.sh', 'fm-governor.py', 'fm_governor.py', 'fm_owned_wait.py',
+                 'fm_test_slots.py', 'fm-timeout-lib.sh'):
+        shutil.copy(root / 'bin' / name, repo / 'bin' / name)
+    if os.environ.get('FM_TEST_GOVERNOR_BASE'):
+        shutil.copy(os.environ['FM_TEST_GOVERNOR_BASE'], repo / 'bin/fm_governor.py')
+    for name in ('git-config-helpers.sh', 'fm-test-home.sh'):
+        shutil.copy(root / 'tests' / name, repo / 'tests' / name)
+    (repo / 'bin/fm-test-remote.sh').write_text('''#!/bin/bash
+case "$1" in
+  prepare|cleanup) exit 0 ;;
+  run) [ "${FM_FAKE_REMOTE_FAIL:-0}" = 0 ] || exit 1; echo 'ok - remote fixture'; exit 0 ;;
+esac
+exit 1
+''')
+    (repo / 'tests/fm-fixture.test.sh').write_text('#!/bin/bash\necho "ok - local fixture"\n')
+    (config / 'test-remote').write_text('fixture\n')
+    fixture = base / 'fixture.json'
+    hw = {'cores': 4, 'memory': 8 * 2**30, 'swap': 0}
+    def sample(outside, runnable):
+        fixture.write_text(json.dumps({'hardware': hw, 'sample': {'outside': outside, 'runnable': runnable,
+            'available': 4 * 2**30, 'swapin': 0, 'psi_some': None, 'psi_full': None, 'pressure_level': 1}}))
+    sample(0, 0.5)
+    env = dict(os.environ, FM_USAGE_PROFILE='occasional', FM_GOVERNOR_DIR=str(base / 'pool'),
+               FM_GOVERNOR_FIXTURE=str(fixture), FM_GOVERNOR_TIME_SCALE='0.1',
+               FM_CONFIG_OVERRIDE=str(config), FM_TEST_LOCK_DIR=str(base / 'locks'), FM_LIVE='0')
+    # This is a fresh job with its own --owner. A nested runner normally
+    # inherits the outer task, which would hide the fixture's queued unit.
+    for key in ('FM_GOVERNOR_UNIT', 'FM_TEST_HOST_LOCKED', 'FM_TEST_SLOT_TOKEN', 'FM_TEST_SKIP_HOST_LOCK',
+                'FM_TEST_REMOTE', 'FM_LOAD_ROOT_TASK'):
+        env.pop(key, None)
+    (base / 'locks').mkdir()
+    cli = str(repo / 'bin/fm-governor.py')
+    marker = base / 'started'
+    busy = ('import pathlib,time; pathlib.Path(%r).touch(); end=time.monotonic()+120\n'
+            'while time.monotonic()<end:\n t=time.monotonic()+0.05\n while time.monotonic()<t: pass\n time.sleep(0.05)') % str(marker)
+    holder = subprocess.Popen([sys.executable, cli, 'run', 'test', '--', sys.executable, '-c', busy],
+                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    children = [holder]
+    def wait_for(predicate, what, seconds=30):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            observed = predicate()
+            if observed: return observed
+            time.sleep(0.1)
+        raise AssertionError('timed out waiting for ' + what)
+    def units():
+        folder = base / 'pool/units'
+        records = []
+        for path in folder.glob('*.json'):
+            try: records.append(json.loads(path.read_text()))
+            except (OSError, ValueError): pass
+        return records
+    def launch(extra):
+        cmd = [sys.executable, cli, 'run', 'job', '--owner', 'fixture', '--', 'env', *extra,
+               'bash', str(repo / 'bin/fm-test-run.sh'), 'tests/fm-fixture.test.sh']
+        proc = subprocess.Popen(cmd, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        children.append(proc)
+        return proc
+    try:
+        wait_for(marker.exists, 'busy holder')
+        sample(4, 12)
+        # A full sender can still submit. The receiving host owns admission
+        # there and the sender must govern a local retry exactly once.
+        status = [sys.executable, cli, 'status']
+        # The holder starts under the calm sample. A status call in the
+        # same controller tick can legitimately return that earlier sample.
+        def applied_forecast():
+            report = json.loads(subprocess.check_output(status + ['--json'], env=env))
+            observed = report.get('sample') or {}
+            if observed.get('outside') == 4 and observed.get('runnable') == 12:
+                return report['next_test']
+            return None
+        probe = wait_for(applied_forecast, 'contended sender sample')
+        assert probe.get('scope') == 'local' and not probe['admit'], probe
+        text = subprocess.check_output(status, env=env, text=True)
+        assert 'next test: wait' in text and 'local suites and local retries only' in text, text
+        assert 'remote host decides' in text, text
+        remote = launch([])
+        wait_for(lambda: remote.poll() is not None, 'remote completion')
+        out, err = remote.communicate()
+        assert remote.returncode == 0 and 'ok - remote fixture' in out, (out, err)
+        for extra in (['FM_TEST_REMOTE=0'], ['FM_FAKE_REMOTE_FAIL=1']):
+            local = launch(extra)
+            wait_for(lambda: any(u.get('owner') == 'fixture' and u.get('state') == 'queued'
+                                 and u.get('kind') == 'test' for u in units()), 'local test admission')
+            assert local.poll() is None, 'local work ran during contention'
+            assert not any(u.get('owner') == 'fixture' and u.get('kind') == 'job' for u in units()), 'double admission'
+            os.killpg(local.pid, signal.SIGTERM)
+            local.communicate(timeout=20)
+        # A runner from before the capability query that already admits each
+        # local suite keeps the remote path; one with neither stays one job.
+        runner = repo / 'bin/fm-test-run.sh'
+        current = runner.read_text()
+        start = current.index('# The job governor asks before deferring admission')
+        end = current.index('\nfi\n', start) + len('\nfi\n')
+        legacy = current[:start] + current[end:]
+        assert 'governor-per-suite-capability' not in legacy
+        runner.write_text(legacy)
+        remote = launch([])
+        wait_for(lambda: remote.poll() is not None, 'legacy remote completion')
+        out, err = remote.communicate()
+        assert remote.returncode == 0 and 'ok - remote fixture' in out, (out, err)
+        runner.write_text(legacy.replace('fm-governor.py" run test --owner', 'fm-governor.py"  run test --owner'))
+        whole = launch([])
+        wait_for(lambda: any(u.get('owner') == 'fixture' and u.get('kind') == 'job' and u.get('state') == 'queued'
+                             for u in units()), 'whole-job admission for an unknown runner')
+        assert whole.poll() is None, 'a runner of unknown contract ran during contention'
+        os.killpg(whole.pid, signal.SIGTERM)
+        whole.communicate(timeout=20)
+        print('remote completed; forced-local and fallback remained queued as test units')
+    finally:
+        for proc in children:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try: proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+PYTEST
+  pass 'Remote test jobs avoid local CPU admission; local attempts remain governed once'
+}
+
+if [ "${FM_TEST_ONLY:-}" = test_job_remote_admission ]; then
+  test_job_remote_admission
+  exit 0
+fi
+if [ "${FM_TEST_ONLY:-}" = test_slot_waiter_avoids_scanning_when_full ]; then
+  test_slot_waiter_avoids_scanning_when_full
+  exit 0
+fi
 
 case "${FM_TEST_SUITE_PART:-0}" in 0|1|2|3|4|5|6|7|8|9|10) ;; *) echo "invalid suite part" >&2; exit 2 ;; esac
 if [ "${FM_TEST_SUITE_PART:-0}" = 0 ]; then
@@ -2556,7 +3523,194 @@ PYTEST
   pass "publication run takes the next free slot before waiting ordinary runs"
 }
 
+# Publication priority covers all but one host slot: a publication task that
+# already holds its share waits its turn, so other tasks are not starved for the
+# whole length of a long publication run.
+test_publish_priority_leaves_a_slot_for_other_tasks() {
+  python3 - "$RUNNER" <<'PYTEST' || fail "a publication task took every host slot ahead of a waiting task"
+import fcntl, os, shutil, subprocess, sys, tempfile, time
+
+runner = sys.argv[1]
+with tempfile.TemporaryDirectory() as tmp:
+    locks = os.path.join(tmp, "locks")
+    os.mkdir(locks)
+    fds = []
+    for slot in (1, 2):
+        fd = os.open(os.path.join(locks, f"firstmate-test-{os.getuid()}-{slot}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fds.append(fd)
+    fakebin = os.path.join(tmp, "bin")
+    os.mkdir(fakebin)
+    for name, body in {"uname": "echo Linux", "getconf": "echo 4",
+                       "awk": 'if [ "$2" = /proc/meminfo ]; then echo 8388608; else exec "' + shutil.which("awk") + '" "$@"; fi'}.items():
+        path = os.path.join(fakebin, name)
+        with open(path, "w") as out:
+            out.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(path, 0o755)
+    order = os.path.join(tmp, "order")
+    env = os.environ.copy()
+    env.update(PATH=fakebin + os.pathsep + env["PATH"], FM_TEST_LOCK_DIR=locks, ORDER=order)
+    for key in ("FM_TEST_HOST_LOCKED", "FM_TEST_SKIP_HOST_LOCK", "FM_TEST_PUBLISH", "FM_TEST_OWNER", "FM_TASK_ID"):
+        env.pop(key, None)
+    procs = []
+    def start(name, owner, extra):
+        fixture = os.path.join(tmp, name + ".test.sh")
+        with open(fixture, "w") as out:
+            out.write(f"#!/usr/bin/env bash\necho {name} >>\"$ORDER\"\nsleep 3\n")
+        log = open(os.path.join(tmp, name + ".log"), "w+")
+        procs.append((subprocess.Popen(["bash", runner, *extra, fixture], stdout=log, stderr=log,
+                                       env=dict(env, FM_LOAD_ROOT_TASK=owner)), log))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            log.seek(0)
+            if "waiting for host test slots" in log.read():
+                return
+            time.sleep(0.05)
+        raise AssertionError(name + " never waited")
+    def ran():
+        return open(order).read().split() if os.path.exists(order) else []
+    def until_ran(count):
+        deadline = time.monotonic() + 20
+        while len(ran()) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(ran()) >= count, f"only {ran()} ran"
+    try:
+        start("ordinary", "other-task", [])
+        start("publish1", "publishing-task", ["--publish"])
+        start("publish2", "publishing-task", ["--publish"])
+        os.close(fds.pop())
+        until_ran(1)
+        assert ran()[0] == "publish1", f"first to run was {ran()}, expected publish1"
+        os.close(fds.pop())
+        until_ran(2)
+        assert ran()[1] == "ordinary", f"second to run was {ran()}, expected the other task"
+        for proc, _ in procs:
+            assert proc.wait(timeout=60) == 0
+        assert ran()[2] == "publish2", f"order was {ran()}"
+    finally:
+        for proc, _ in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        for fd in fds:
+            os.close(fd)
+PYTEST
+  pass "publication priority leaves a host slot to another waiting task"
+}
+
+test_host_slots_follow_live_task_demand() {
+  python3 - "$RUNNER" <<'PYTEST' || fail "host slot fairness or launcher lifetime regressed"
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+runner = Path(sys.argv[1])
+
+def until(check):
+    deadline = time.monotonic() + 25
+    while not check():
+        assert time.monotonic() < deadline, "no expected test-runner progress"
+        time.sleep(0.05)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    locks = root / "locks"
+    locks.mkdir()
+    for directory in ("config", "state", "data"):
+        (root / directory).mkdir()
+    for copy in ("copy a", "copy b", "copy c"):
+        for path in ("bin/fm-test-run.sh", "bin/fm-timeout-lib.sh", "bin/fm_test_slots.py",
+                     "tests/git-config-helpers.sh", "tests/fm-test-home.sh"):
+            target = root / copy / path
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy2(runner.parent.parent / path, target)
+    (root / "getconf").write_text("#!/bin/sh\necho 4\n")
+    (root / "getconf").chmod(0o755)
+    for name in ("a1", "a2", "a3", "b", "abandoned", "later"):
+        (root / (name + ".test.sh")).write_text(
+            f'touch "{root / (name + ".started")}"\n'
+            f'while [ ! -e "{root / (name + ".release")}" ]; do sleep .05; done\n')
+    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+               FM_HOME=tmp, FM_CONFIG_OVERRIDE=str(root / "config"), FM_TEST_LOCK_DIR=str(locks),
+               FM_TEST_HOST_LOCKED="0", FM_TEST_SKIP_HOST_LOCK="0", FM_TEST_PUBLISH="0")
+    children = []
+
+    def start(name, copy, task, *more, launcher=False):
+        args = ["bash", str(root / copy / "bin/fm-test-run.sh"),
+                *[str(root / (n + ".test.sh")) for n in (name, *more)]]
+        if launcher:
+            args = ["bash", "-c", '"$@" & wait', "launcher", *args]
+        with (root / (name + ".log")).open("w") as output:
+            child = subprocess.Popen(args, env=dict(env, FM_LOAD_ROOT_TASK=task),
+                                     cwd=root / copy, start_new_session=True,
+                                     stdout=output, stderr=output)
+        children.append(child)
+        return child
+
+    def started(name):
+        return (root / (name + ".started")).exists()
+
+    def waiting(name):
+        return "waiting for host test slots" in (root / (name + ".log")).read_text()
+
+    def release(name):
+        (root / (name + ".release")).touch()
+
+    try:
+        first = start("a1", "copy a", "a")
+        start("a2", "copy b", "a")
+        until(lambda: started("a1") and started("a2"))
+        start("a3", "copy a", "a")
+        until(lambda: waiting("a3"))
+        other = start("b", "copy c", "b")
+        until(lambda: waiting("b"))
+        os.killpg(other.pid, signal.SIGSTOP)
+        release("a1")
+        assert first.wait(timeout=25) == 0
+        # If the older waiter reclaims this slot, B could starve.
+        time.sleep(1)
+        assert not started("a3"), "the task with an occupied slot took the free one ahead of B"
+        os.killpg(other.pid, signal.SIGCONT)
+        until(lambda: started("b"))
+        assert not started("a3")
+        for name in ("a2", "a3", "b"):
+            release(name)
+        assert all(child.wait(timeout=25) == 0 for child in children)
+
+        launcher = start("abandoned", "copy a", "a", "later", launcher=True)
+        until(lambda: started("abandoned"))
+        launcher.kill()
+        launcher.wait()
+        release("later")
+        release("abandoned")
+        log = root / "abandoned.log"
+        until(lambda: "FM_TEST_SUMMARY total=" in log.read_text())
+        assert not started("later"), log.read_text()
+        assert "FM_TEST_SUMMARY total=1 failed=0" in log.read_text()
+        until(lambda: not list(locks.glob("firstmate-test-*-run-*")))
+    finally:
+        for name in ("a1", "a2", "a3", "b", "abandoned", "later"):
+            release(name)
+        for child in children:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGCONT)
+                try:
+                    child.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    child.wait(timeout=25)
+PYTEST
+  pass "test slots favor underserved tasks and an abandoned run admits no later suite"
+}
+
 test_publish_run_takes_next_slot_first
+test_publish_priority_leaves_a_slot_for_other_tasks
+test_host_slots_follow_live_task_demand
 test_host_test_slots
 test_host_test_budget_spans_runs
 test_host_slot_holder_is_detached_from_waiting_shells
@@ -2564,8 +3718,10 @@ test_list_all_exact_suite_coverage
 test_family_selection
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 1 ]; then
+test_suite_home_is_confined
 test_single_script_selection
 test_numbered_parts_follow_their_base_suite
+test_focused_base_runs_once
 test_runner_removes_readonly_worker_roots
 test_interrupted_run_stops_live_suites_before_removing_their_tmpdir
 test_cancel_stops_only_the_runs_of_its_own_copy
@@ -2576,6 +3732,7 @@ test_task_marker_refuses_the_primary_checkout
 test_changed_runner_surfaces_select_their_family
 test_changed_prose_selects_audience_checks
 test_shell_line_ending_policy_selects_runner_contract
+test_changed_mapped_bin_selects_its_direct_readers
 test_changed_dependency_selection_and_unmapped_failure
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 3 ]; then
@@ -2624,6 +3781,14 @@ test_every_selection_gets_the_default_bound
 test_max_wall_ms_is_a_result_not_advice
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 10 ]; then
+FM_LOAD_ROOT_TASK=outer-suite test_job_remote_admission
 test_jobs_parallel_scheduler_and_failure_propagation
+test_known_red_failure_is_marked
+test_job_wait_backs_off_its_poll
+test_slot_waiter_starts_no_process_per_poll
+test_slot_waiter_avoids_scanning_when_full
 test_aggregate_json
+test_remote_and_local_share_host_slot
+test_remote_test_host
+test_remote_copy_keeps_history
 fi

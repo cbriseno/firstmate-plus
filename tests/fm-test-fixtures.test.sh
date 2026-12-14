@@ -25,8 +25,8 @@ test_git_config_isolation() (
   git init -q "$dir/caller"
   git -C "$dir/caller" config commit.gpgsign false
   cd "$dir/caller" || exit 1
-  cp "$ROOT/bin/fm-test-run.sh" "$ROOT/bin/fm-timeout-lib.sh" "$dir/runner/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$dir/runner/tests/"
+  cp "$ROOT/bin/fm-test-run.sh" "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$dir/runner/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$dir/runner/tests/"
   fakebin=$(fm_fakebin "$dir/standalone")
   fm_fake_exit0 "$fakebin" pi
   cat > "$fakebin/tmux" <<'SH'
@@ -290,6 +290,7 @@ SH
     fail "the fake multicall sleep must refuse a harness name, or this case proves nothing"
   fi
 
+  # shellcheck disable=SC2031 # each case reads PATH in its own subshell
   if standin=$(PATH="$fakebin:$(fm_test_base_path_sans "$PATH" cc gcc)" fm_agent_standin "$dir/nocc"); then
     fail "without a compiler, a multicall sleep must not be offered as a stand-in, got '$standin'"
   fi
@@ -300,6 +301,7 @@ SH
     pass "agent stand-in: a multicall sleep is refused rather than offered as a stand-in"
     exit 0
   fi
+  # shellcheck disable=SC2031 # each case reads PATH in its own subshell
   standin=$(PATH="$fakebin:$PATH" fm_agent_standin "$dir/cc") \
     || fail "with a compiler, a multicall host sleep must still yield a stand-in"
   ln -s "$standin" "$dir/cc/pi"
@@ -323,8 +325,8 @@ test_inherited_git_location_isolation() (
   mkdir -p "$dir/runner/bin" "$dir/runner/tests"
   fm_git_init_commit "$dir/ambient"
   git -C "$dir/ambient" worktree add -q --detach "$dir/linked" main
-  cp "$ROOT/bin/fm-test-run.sh" "$ROOT/bin/fm-timeout-lib.sh" "$dir/runner/bin/"
-  cp "$ROOT/tests/git-config-helpers.sh" "$dir/runner/tests/"
+  cp "$ROOT/bin/fm-test-run.sh" "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$dir/runner/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$dir/runner/tests/"
   cat > "$dir/setup.sh" <<'SH'
 case_dir=$(mktemp -d "${TMPDIR:-/tmp}/fm-git-location.XXXXXX")
 git init -q --bare "$case_dir/origin.git"
@@ -399,6 +401,26 @@ test_inherited_hook_isolation() (
   pass "fixture push ignores inherited command-scope hooks"
 )
 
+test_suite_base_path_carries_required_tools() (
+  local dir="$TMP_ROOT/base-path" base
+  mkdir -p "$dir/caller" "$dir/scope"
+  printf '#!/bin/sh\necho caller-only\n' > "$dir/caller/fm-caller-only-tool"
+  chmod +x "$dir/caller/fm-caller-only-tool"
+  # shellcheck disable=SC2016,SC2031 # the snippets expand in the child shell; each case reads PATH in its own subshell
+  base=$(env -u FM_TEST_BASE_PATH PATH="$dir/caller:$PATH" bash -c \
+    '. "$1"; fm_test_base_path "$2" && printf "%s\n" "$FM_TEST_BASE_PATH"' _ "$ROOT/tests/fm-test-home.sh" "$dir/scope") ||
+    fail "the suite base path could not be prepared"
+  env PATH="$base" /bin/sh -c 'command -v jq' >/dev/null || fail "the suite base path lost jq, a required tool: $base"
+  if env PATH="$base" /bin/sh -c 'command -v fm-caller-only-tool' >/dev/null; then
+    fail "the suite base path exposed the rest of the caller's PATH: $base"
+  fi
+  # shellcheck disable=SC2016 # the snippet expands in the child shell
+  [ "$(env FM_TEST_BASE_PATH=/fixture/base bash -c '. "$1"; fm_test_base_path "$2" && printf "%s" "$FM_TEST_BASE_PATH"' \
+    _ "$ROOT/tests/fm-test-home.sh" "$dir/scope")" = /fixture/base ] || fail "an explicit suite base path was replaced"
+  pass "the suite base path carries required tools installed outside the system directories"
+)
+
+test_suite_base_path_carries_required_tools || fail "suite base path"
 test_inherited_hook_isolation || fail "Git fixture hook isolation"
 test_git_config_isolation || fail "Git fixture config isolation"
 test_inherited_git_location_isolation || fail "Git fixture location isolation"

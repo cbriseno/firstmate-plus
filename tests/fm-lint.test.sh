@@ -17,6 +17,8 @@ set -u
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 LINT="$ROOT/bin/fm-lint.sh"
+# Stubbed ShellCheck calls are what most cases count; one case turns reuse on.
+export FM_LINT_CACHE=0
 INSTALLER="$ROOT/bin/fm-install-shellcheck.sh"
 # The pinned version, read from the single source (the one owner itself).
 REQUIRED=$("$LINT" --required-version)
@@ -327,6 +329,10 @@ if [ -n "\${FM_TEST_FLAG_LOG:-}" ]; then
 fi
 [ "\$#" -eq 0 ] || shift
 printf '%s\n' "\$@" >> "$log"
+if [ -n "\${FM_TEST_FINDING:-}" ]; then
+  printf '%s\n' "\$FM_TEST_FINDING"
+  exit 1
+fi
 exit 0
 SH
   chmod +x "$fakebin/shellcheck"
@@ -387,6 +393,10 @@ case "$target" in
     printf 'shellcheck: malloc: resource exhausted (out of memory)\n' >&2
     exit 1
     ;;
+  *oom-commit*)
+    printf 'shellcheck: Unable to commit 1048576 bytes of memory\nshellcheck: Exiting. The system might be out of memory.\n' >&2
+    exit 1
+    ;;
   *oom-heap*)
     printf 'shellcheck: Heap exhausted;\n' >&2
     exit 251
@@ -430,6 +440,52 @@ SH
     || fail "fast lint mode did not lint the requested root"
   assert_grep $'analysis_mode\tfast' "$telemetry" "telemetry did not record fast analysis mode"
   pass "fm-lint.sh --fast disables ShellCheck extended analysis"
+}
+
+test_clean_result_is_reused_until_its_inputs_change() {
+  local tmp fakebin log fixture lib cache out
+  tmp=$(fm_test_tmproot fm-lint-clean-reuse)
+  fakebin=$(fm_fakebin "$tmp")
+  fixture="$tmp/fixture.sh"
+  lib="$tmp/lib.sh"
+  log="$tmp/shellcheck.log"
+  cache="$tmp/cache"
+  printf '%s\n' 'helper() { printf "%s\n" one; }' > "$lib"
+  cat > "$fixture" <<SH
+#!/usr/bin/env bash
+# shellcheck source=$lib
+. "\${LIB_DIR:?}/lib.sh"
+helper
+SH
+  fm_lint_stub_shellcheck "$fakebin" "$log"
+  # The stub analyzer holds no memory, so these runs need not queue on the host lock.
+  reuse_lint() {
+    PATH="$fakebin:$PATH" GITHUB_ACTIONS='' CI='' FM_LINT_JOBS=1 FM_LINT_SKIP_HOST_LOCK=1 \
+      FM_LINT_CACHE="${REUSE:-1}" FM_LINT_CACHE_DIR="$cache" "$LINT" "$@" "$fixture" 2>&1
+  }
+  analyzed() { grep -c . "$log" || true; }
+  out=$(FM_TEST_FINDING="$fixture:1: finding" reuse_lint --fast) && fail "the stubbed finding passed"
+  out=$(reuse_lint --fast) || fail "first clean lint failed"$'\n'"$out"
+  [ "$(analyzed)" -eq 2 ] || fail "a root with findings was reused: $(cat "$log")"
+  out=$(reuse_lint --fast --telemetry "$tmp/t.tsv") || fail "repeated lint failed"$'\n'"$out"
+  [ "$(analyzed)" -eq 2 ] || fail "an unchanged clean root was analyzed again"
+  assert_grep $'\tcached\t' "$tmp/t.roots.tsv" "the roots log did not name the reused result"
+  # With nothing to analyze, the lint does not queue on the host lock at all.
+  out=$(PATH="$fakebin:$PATH" GITHUB_ACTIONS='' CI='' FM_LINT_JOBS=1 FM_LINT_CACHE=1 FM_LINT_CACHE_DIR="$cache" \
+    timeout 120 "$LINT" --fast "$fixture" 2>&1) || fail "a fully reused lint failed or waited"$'\n'"$out"
+  assert_contains "$out" 'not waiting for the host ShellCheck lock' 'a fully reused lint queued on the host lock'
+  [ "$(analyzed)" -eq 2 ] || fail "a fully reused lint analyzed a root"
+  out=$(reuse_lint) || fail "lint with other arguments failed"$'\n'"$out"
+  [ "$(analyzed)" -eq 3 ] || fail "a result was reused under other ShellCheck arguments"
+  printf '%s\n' 'helper() { printf "%s\n" two; }' > "$lib"
+  out=$(reuse_lint --fast) || fail "lint after a source change failed"$'\n'"$out"
+  [ "$(analyzed)" -eq 4 ] || fail "a changed sourced file did not reanalyze its root"
+  printf '#!/usr/bin/env bash\nhelper\n' >> "$fakebin/shellcheck"
+  out=$(reuse_lint --fast) || fail "lint with another analyzer failed"$'\n'"$out"
+  [ "$(analyzed)" -eq 5 ] || fail "a result was reused under another analyzer binary"
+  out=$(REUSE=0 reuse_lint --fast) || fail "lint without reuse failed"$'\n'"$out"
+  [ "$(analyzed)" -eq 6 ] || fail "FM_LINT_CACHE=0 still reused a result"
+  pass "fm-lint.sh reuses a clean root only for the same analyzer, arguments and source bytes"
 }
 
 test_ci_defaults_to_full_analysis() {
@@ -476,6 +532,153 @@ SH
     "CI fast-mode rejection did not explain the policy"
   [ ! -s "$log" ] || fail "CI invoked ShellCheck after rejecting fast mode"
   pass "fm-lint.sh rejects explicit --fast mode in CI"
+}
+
+# A configured remote test host lints a copy of the checkout. Its findings are
+# the verdict, and an unreachable host lints here. The fake ssh runs the
+# "remote" side on this machine under its own HOME.
+test_remote_test_host_lints_and_falls_back() {
+  if ! pinned_ready; then
+    pass "SKIP (ShellCheck $REQUIRED not resolved): remote lint"
+    return
+  fi
+  local tmp repo out err rc
+  tmp=$(fm_test_tmproot fm-lint-remote)
+  repo="$tmp/repo"
+  mkdir -p "$repo/bin" "$repo/tests" "$tmp/remote-home" "$tmp/config" "$tmp/fakebin"
+  cp "$ROOT/bin/fm-lint.sh" "$ROOT/bin/fm-test-remote.sh" "$ROOT/bin/fm-timeout-lib.sh" \
+    "$ROOT/bin/fm-governor.py" "$ROOT/bin/fm_governor.py" "$ROOT/bin/fm_owned_wait.py" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  # The unquoted $1 is the finding both lint runs must report.
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\necho $1\n' > "$repo/demo.sh"
+  if ! git -C "$repo" init -q || ! git -C "$repo" add -A ||
+    ! git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm fixture; then
+    fail 'remote lint fixture'
+  fi
+  cat > "$tmp/fakebin/ssh" <<SH
+#!/usr/bin/env bash
+while [ "\$#" -gt 2 ]; do shift; done
+printf '%s\n' "\$2" >> "$tmp/ssh.log"
+# The remote host has its own environment, not this machine's governor.
+unset FM_GOVERNOR_FIXTURE FM_GOVERNOR_DIR
+export FM_USAGE_PROFILE=off
+[ ! -e "$tmp/unreachable" ] || exit 255
+if [ -e "$tmp/detach" ]; then
+  HOME="$tmp/remote-home" exec python3 -c 'import subprocess, sys; sys.exit(subprocess.call(["bash", "-c", sys.argv[1]], start_new_session=True))' "\$2"
+fi
+if [ -e "$tmp/hang" ]; then
+  case "\$2" in *FM_LINT_REMOTE=0*) exec sleep 3600 ;; esac
+fi
+HOME="$tmp/remote-home" exec bash -c "\$2"
+SH
+  chmod +x "$tmp/fakebin/ssh"
+  # The fixture host reports idle regardless of the actual shared host's load.
+  cat > "$tmp/fakebin/python3" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = -c ]; then
+  case "\${2:-}" in
+    *os.getloadavg*)
+      code=\$2
+      shift 2
+      exec "$(command -v python3)" -c 'import os, sys; path, code = sys.argv[1:3]; os.getloadavg = lambda: ((os.cpu_count() or 1) * 3 if os.path.exists(path) else 0, 0, 0); sys.argv = ["-c"] + sys.argv[3:]; exec(code)' "$tmp/overloaded" "\$code" "\$@"
+      ;;
+  esac
+fi
+exec "$(command -v python3)" "\$@"
+SH
+  chmod +x "$tmp/fakebin/python3"
+  printf 'tester@fixture-host\n' > "$tmp/config/test-remote"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_SKIP_HOST_LOCK=1 bash bin/fm-lint.sh demo.sh 2>"$tmp/err") && rc=0 || rc=$?
+  err=$(cat "$tmp/err")
+  [ "$rc" = 1 ] || fail "remote findings did not fail the lint (rc=$rc): $out $err"
+  assert_contains "$out" "SC2086" "the remote findings were not reported"
+  assert_contains "$err" "linted on the remote test host" "the lint did not run on the remote test host"
+  grep -q "'bin/fm-lint.sh' 'demo.sh'" "$tmp/ssh.log" || fail "the remote side did not run the lint: $(cat "$tmp/ssh.log")"
+  # The host keeps its shared object store (.history.git), never a run's copy.
+  [ -z "$(ls "$tmp/remote-home/fm-test-remote" 2>/dev/null)" ] || fail 'the remote copy outlived the lint'
+  # A lint sent to the remote host uses no local CPU, so this machine's
+  # critical contention (bin/fm-governor.py) must not hold it.
+  printf '{"hardware":{"cores":4,"memory":8589934592,"swap":0},"sample":{"outside":4,"runnable":40,"available":4294967296,"swapin":0,"psi_some":null,"psi_full":null,"pressure_level":1}}\n' > "$tmp/critical.json"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_SKIP_HOST_LOCK=1 FM_USAGE_PROFILE=occasional FM_GOVERNOR_DIR="$tmp/pool" \
+    FM_GOVERNOR_FIXTURE="$tmp/critical.json" perl -e 'alarm shift; exec @ARGV' 60 \
+    bash bin/fm-lint.sh demo.sh 2>"$tmp/err") && rc=0 || rc=$?
+  err=$(cat "$tmp/err")
+  [ "$rc" = 1 ] || fail "a remote lint waited for local contention (rc=$rc): $out $err"
+  assert_contains "$err" "linted on the remote test host" "the governed lint did not go to the remote host"
+  case "$err" in *"lint waiting"*) fail "a remote lint queued in this machine's governor: $err" ;; esac
+  touch "$tmp/unreachable"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_SKIP_HOST_LOCK=1 bash bin/fm-lint.sh demo.sh 2>"$tmp/err") && rc=0 || rc=$?
+  err=$(cat "$tmp/err")
+  [ "$rc" = 1 ] || fail "the local lint after an unreachable host lost the findings (rc=$rc)"
+  assert_contains "$err" "remote test host is unavailable; linting here" "an unreachable host was not reported"
+  assert_contains "$out" "SC2086" "the local lint did not report the findings"
+  # A connected transport which never returns a verdict must not hold lint.
+  rm -f "$tmp/unreachable"
+  touch "$tmp/hang"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_REMOTE_SECONDS=1 FM_TIMEOUT_GRACE=1 FM_LINT_SKIP_HOST_LOCK=1 bash bin/fm-lint.sh demo.sh 2>"$tmp/err") && rc=0 || rc=$?
+  err=$(cat "$tmp/err")
+  [ "$rc" = 1 ] || fail "timed remote fallback lost findings (rc=$rc): $out $err"
+  assert_contains "$err" "remote lint ended without a verdict" "the deadline was not reported"
+  assert_contains "$out" "SC2086" "the timed fallback did not lint here"
+  rm -f "$tmp/hang"
+  # A busy host still lints: its governor, not a fixed load threshold, admits
+  # and paces the work, so a lint whose own load crosses a threshold is
+  # neither refused nor killed.
+  touch "$tmp/overloaded"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_SKIP_HOST_LOCK=1 bash bin/fm-lint.sh demo.sh 2>"$tmp/err") && rc=0 || rc=$?
+  err=$(cat "$tmp/err")
+  [ "$rc" = 1 ] || fail "a busy host lost the findings (rc=$rc): $out $err"
+  assert_contains "$err" "linted on the remote test host" "a busy host refused the lint: $err"
+  assert_contains "$out" "SC2086" "a busy host did not report the findings"
+  rm -f "$tmp/overloaded"
+  # Model a remote process outside the local timeout's process group.
+  cat > "$tmp/fakebin/shellcheck" <<SH
+#!/usr/bin/env bash
+case "\${1:-}" in --version) exec "$(command -v shellcheck)" "\$@" ;; esac
+case "\$PWD" in
+  */fm-test-remote/*) printf '%s\n' "\$\$" > "$tmp/remote-pid"; exec sleep 3600 ;;
+esac
+exec "$(command -v shellcheck)" "\$@"
+SH
+  chmod +x "$tmp/fakebin/shellcheck"
+  touch "$tmp/detach"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_REMOTE_SECONDS=15 FM_TIMEOUT_GRACE=1 FM_LINT_SKIP_HOST_LOCK=1 bash bin/fm-lint.sh demo.sh 2>"$tmp/err") && rc=0 || rc=$?
+  [ "$rc" = 1 ] || fail "detached remote fallback lost findings (rc=$rc)"
+  [ -s "$tmp/remote-pid" ] || fail 'the remote analyzer never started'
+  local remote_pid attempt
+  remote_pid=$(cat "$tmp/remote-pid")
+  attempt=0
+  while [ "$attempt" -lt 10 ]; do
+    attempt=$((attempt + 1))
+    kill -0 "$remote_pid" 2>/dev/null || break
+    [ "$(ps -o stat= -p "$remote_pid" 2>/dev/null | cut -c 1)" != Z ] || break
+    sleep 1
+  done
+  if kill -0 "$remote_pid" 2>/dev/null && [ "$(ps -o stat= -p "$remote_pid" 2>/dev/null | cut -c 1)" != Z ]; then
+    kill -KILL "$remote_pid" 2>/dev/null || :
+    fail "the remote analyzer survived its deadline (pid=$remote_pid)"
+  fi
+  rm -f "$tmp/remote-pid" "$tmp/detach" "$tmp/fakebin/shellcheck"
+  # A lint whose roots all reuse a clean result runs no ShellCheck and stays here.
+  cp "$ROOT/bin/fm-lint-cache.py" "$repo/bin/"
+  # shellcheck disable=SC2016 # The script text is written literally.
+  printf '#!/usr/bin/env bash\necho "${1:-}"\n' > "$repo/clean.sh"
+  (cd "$repo" && FM_LINT_CACHE=1 FM_LINT_CACHE_DIR="$tmp/cache" FM_TEST_REMOTE=0 FM_LINT_SKIP_HOST_LOCK=1 \
+    bash bin/fm-lint.sh clean.sh) >/dev/null 2>&1 || fail 'the clean fixture did not lint here'
+  : > "$tmp/ssh.log"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_CACHE=1 FM_LINT_CACHE_DIR="$tmp/cache" bash bin/fm-lint.sh clean.sh 2>"$tmp/err") ||
+    fail "a reused clean lint failed: $out $(cat "$tmp/err")"
+  [ ! -s "$tmp/ssh.log" ] || fail "a fully reused lint went to the remote test host: $(cat "$tmp/ssh.log")"
+  assert_contains "$(cat "$tmp/err")" "every root already passed clean" "a fully reused lint did not reuse here"
+  pass "remote lint verdicts, deadlines, busy hosts, cleanup and local fallback"
 }
 
 test_fast_mode_catches_a_real_lint_defect() {
@@ -1290,6 +1493,42 @@ SH
   pass "jobs=1 and jobs=2 preserve deterministic diagnostics, failures, cleanup bounds, and quiet telemetry"
 }
 
+# Exercise the real address-space limit without committing resident memory.
+test_local_full_sources_address_space() {
+  local tmp fakebin out
+  if ! ( ulimit -v 3145728 ) 2>/dev/null; then
+    pass "SKIP (host cannot enforce the address-space cap): full source reservation"
+    return
+  fi
+  tmp=$(fm_test_tmproot fm-lint-address-space)
+  fakebin=$(fm_fakebin "$tmp")
+  cat > "$fakebin/getconf" <<'SHMEM'
+#!/usr/bin/env bash
+case "$1" in _PHYS_PAGES) printf '1048576\n' ;; PAGE_SIZE) printf '4096\n' ;; esac
+SHMEM
+  cat > "$fakebin/shellcheck" <<'PYMEM'
+#!/usr/bin/env python3
+import mmap
+import sys
+if "--version" in sys.argv:
+    print("version: 0.11.0")
+else:
+    try:
+        reservation = mmap.mmap(-1, 2 * 1024**3, flags=mmap.MAP_PRIVATE, prot=0)
+    except (OSError, MemoryError):
+        sys.exit(251)
+    assert "--external-sources" in sys.argv
+    assert "--extended-analysis=false" not in sys.argv
+    print("full-sources-reservation-ok")
+PYMEM
+  chmod +x "$fakebin/getconf" "$fakebin/shellcheck"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/good.sh"
+  out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=0 "$LINT" "$tmp/good.sh" 2>&1) \
+    || fail "local full source analysis exhausted its virtual address space"$'\n'"$out"
+  assert_contains "$out" "full-sources-reservation-ok" "full source analysis did not complete"
+  pass "local source analysis has room for virtual reservations"
+}
+
 test_local_memory_cap() {
   local tmp fakebin out rc=0
   tmp=$(fm_test_tmproot fm-lint-local-memory)
@@ -1302,22 +1541,44 @@ if "--version" in sys.argv:
     print("version: 0.11.0")
 else:
     cap = resource.getrlimit(resource.RLIMIT_AS)[0]
-    assert 0 < cap <= 1572864 * 1024, cap
+    assert 0 < cap <= 12582912 * 1024, cap
     print("local-cap-enforced")
 PYMEM
   chmod +x "$fakebin/shellcheck"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/good.sh"
-  if ( ulimit -v 1572864 ) 2>/dev/null; then
+  if ( ulimit -v 12582912 ) 2>/dev/null; then
     out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=0 "$LINT" "$tmp/good.sh" 2>&1) \
       || fail "local lint did not enforce its default cap"$'\n'"$out"
     assert_contains "$out" "local-cap-enforced" "root never checked its inherited memory cap"
-    out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=0 FM_LINT_LOCAL_MEMORY_KIB=8388608 \
+    cat > "$fakebin/getconf" <<'SHMEM'
+#!/usr/bin/env bash
+case "$1" in _PHYS_PAGES) printf '1048576\n' ;; PAGE_SIZE) printf '4096\n' ;; esac
+SHMEM
+    chmod +x "$fakebin/getconf"
+    out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=0 "$LINT" "$tmp/good.sh" 2>&1) \
+      || fail "lint failed with a smaller physical memory budget"$'\n'"$out"
+    assert_contains "$out" "local address-space cap 3145728 KiB" "local ceiling did not scale to physical memory"
+    # The governor admitted the lint before it acquired the host lock. The
+    # current memory budget may have shrunk by the time the lock is free.
+    printf '%s\n' '{"hardware":{"memory":4294967296,"cores":4},"sample":{"available":2147483648}}' > "$tmp/host.json"
+    out=$(PATH="$fakebin:$PATH" FM_USAGE_PROFILE=occasional FM_GOVERNOR_DIR="$tmp/pool" \
+      FM_GOVERNOR_FIXTURE="$tmp/host.json" FM_GOVERNOR_LINT_STAGE="$LINT" FM_GOVERNOR_UNIT=fixture \
+      FM_LINT_REQUIRE_BOUNDS=0 "$LINT" "$tmp/good.sh" 2>&1) || fail "lint with reserved memory failed: $out"
+    assert_contains "$out" "local address-space cap 1048576 KiB" "lint ignored the owner's reserve"
+    printf '%s\n' '{"hardware":{"memory":4294967296,"cores":4},"sample":{"available":805306368}}' > "$tmp/host.json"
+    out=$(PATH="$fakebin:$PATH" FM_USAGE_PROFILE=occasional FM_GOVERNOR_DIR="$tmp/pool" \
+      FM_GOVERNOR_FIXTURE="$tmp/host.json" FM_GOVERNOR_LINT_STAGE="$LINT" FM_GOVERNOR_UNIT=fixture \
+      FM_LINT_REQUIRE_BOUNDS=0 "$LINT" "$tmp/good.sh" 2>&1) && rc=0 || rc=$?
+    [ "$rc" = 75 ] || fail "a lint below the memory reserve must defer: $out"
+    rc=0
+    rm -f -- "$fakebin/getconf"
+    out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=0 FM_LINT_LOCAL_MEMORY_KIB=16777216 \
       "$LINT" "$tmp/good.sh" 2>&1) \
       || fail "an oversized local setting raised the root's cap"$'\n'"$out"
     assert_contains "$out" "local-cap-enforced" "oversized setting bypassed the root cap check"
     if fm_lint_bounds_supported; then
       out=$(PATH="$fakebin:$PATH" CI='' GITHUB_ACTIONS='' FM_LINT_REQUIRE_BOUNDS=1 \
-        FM_LINT_ROOT_MEMORY_KIB=8388608 "$LINT" "$tmp/good.sh" 2>&1) \
+        FM_LINT_ROOT_MEMORY_KIB=16777216 "$LINT" "$tmp/good.sh" 2>&1) \
         || fail "bounded local lint raised the root's cap"$'\n'"$out"
       assert_contains "$out" "local-cap-enforced" "bounded lint bypassed the root cap check"
     fi
@@ -1635,7 +1896,7 @@ SH
     : > "$log"
     rc=0
     out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS="$mode" \
-      FM_TEST_FALLBACK_LOG="$log" "$LINT" --telemetry "$tmp/pass.$mode.tsv" "$fixture" 2>&1) || rc=$?
+      FM_TEST_FALLBACK_LOG="$log" "$LINT" --fast --telemetry "$tmp/pass.$mode.tsv" "$fixture" 2>&1) || rc=$?
     [ "$rc" -eq 0 ] || fail "a clean no-source fallback did not pass (bounded=$mode)"$'\n'"$out"
     assert_grep $'source_directives\t1' "$tmp/pass.$mode.tsv" "telemetry lost the root's source directive"
     assert_grep $'source_followed_directives\t0' "$tmp/pass.$mode.tsv" \
@@ -1689,7 +1950,7 @@ SH
   rc=0
   out=$(PATH="$fakebin:$PATH" FM_REAL_SHELLCHECK="$real_shellcheck" \
     FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS="$require_bounds" \
-    "$LINT" --telemetry "$tmp/finding.tsv" "$fixture" 2>&1) || rc=$?
+    "$LINT" --fast --telemetry "$tmp/finding.tsv" "$fixture" 2>&1) || rc=$?
   [ "$rc" -eq 1 ] || fail "a real ShellCheck finding in the fallback did not fail lint (exit $rc)"$'\n'"$out"
   assert_contains "$out" "fallback reason=findings rc=1" \
     "the fallback finding was not identified"
@@ -1697,6 +1958,105 @@ SH
   awk -F '\t' '$1 == "end" && $3 ~ /teardown\.sh$/ && $9 == 1 && $10 == "findings" { found=1 } END { exit !found }' \
     "$tmp/finding.roots.tsv" || fail "the fallback finding was not recorded as a failure"
   pass "memory failures retry without source following, exclude cross-file codes, and preserve a real fallback finding"
+}
+
+test_local_memory_failure_retries_without_extended_analysis() {
+  if ! ( ulimit -v 1572864 ) 2>/dev/null || ! pinned_ready; then
+    pass "SKIP (local address-space cap or pinned ShellCheck unavailable): extended-analysis retry"
+    return
+  fi
+  local tmp fakebin fixture real_shellcheck log out rc
+  tmp=$(fm_test_tmproot fm-lint-dataflow-fallback)
+  fakebin=$(fm_fakebin "$tmp")
+  fixture="$tmp/root.sh"
+  log="$tmp/attempts"
+  real_shellcheck=$(command -v shellcheck)
+  cat > "$fakebin/shellcheck" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = --version ]; then
+  exec "$FM_REAL_SHELLCHECK" "$@"
+fi
+printf '%s\n' "$*" >> "$FM_TEST_ATTEMPT_LOG"
+for arg in "$@"; do
+  if [ "$arg" = --extended-analysis=false ]; then
+    exec "$FM_REAL_SHELLCHECK" "$@"
+  fi
+done
+printf 'shellcheck: Heap exhausted;\n' >&2
+exit 251
+SH
+  chmod +x "$fakebin/shellcheck"
+  printf '#!/usr/bin/env bash\nshared_value=ok\n' > "$tmp/library.sh"
+  cat > "$fixture" <<SH
+#!/usr/bin/env bash
+. "$tmp/library.sh"
+printf '%s\n' "\$shared_value"
+SH
+
+  out=$(PATH="$fakebin:$PATH" FM_REAL_SHELLCHECK="$real_shellcheck" \
+    FM_TEST_ATTEMPT_LOG="$log" FM_LINT_REQUIRE_BOUNDS=0 CI='' GITHUB_ACTIONS='' \
+    "$LINT" --telemetry "$tmp/pass.tsv" "$fixture" 2>&1) \
+    || fail "the local extended-analysis retry did not pass"$'\n'"$out"
+  [ "$(cat "$log")" = "$(printf '%s\n' "--norc --external-sources -- $fixture" \
+    "--norc --external-sources --extended-analysis=false -- $fixture")" ] \
+    || fail "the local retry changed source or diagnostic flags, or attempted the root more than twice"
+  assert_contains "$out" "fallback passed with extended analysis disabled" "reduced coverage was not reported"
+  awk -F '\t' '$1 == "end" && $9 == 0 && $10 == "memory-fallback" && $12 == 1 { found=1 }
+    END { exit !found }' "$tmp/pass.roots.tsv" || fail "the sidecar lost the source-aware fallback result"
+
+  # A finding from the real analyzer in the retry still fails the root.
+  # shellcheck disable=SC2016 # The variable must reach the fixture literally.
+  printf '%s\n' 'printf "%s\n" $shared_value' >> "$fixture"
+  rc=0
+  out=$(PATH="$fakebin:$PATH" FM_REAL_SHELLCHECK="$real_shellcheck" \
+    FM_TEST_ATTEMPT_LOG="$log" FM_LINT_REQUIRE_BOUNDS=0 CI='' GITHUB_ACTIONS='' \
+    "$LINT" "$fixture" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] || fail "the local retry hid a real finding (exit $rc)"$'\n'"$out"
+  assert_contains "$out" "SC2086" "the local retry lost a real diagnostic"
+  pass "local memory failures disable dataflow for one retry while preserving sources and findings"
+}
+
+# A root that still exhausts the ceiling without extended analysis retries
+# once more without --external-sources, as the fast path does.
+test_local_memory_failure_then_drops_external_sources() {
+  if ! ( ulimit -v 1572864 ) 2>/dev/null || ! pinned_ready; then
+    pass "SKIP (local address-space cap or pinned ShellCheck unavailable): source-free retry"
+    return
+  fi
+  local tmp fakebin fixture real_shellcheck log out
+  tmp=$(fm_test_tmproot fm-lint-source-fallback)
+  fakebin=$(fm_fakebin "$tmp")
+  fixture="$tmp/root.sh"
+  log="$tmp/attempts"
+  real_shellcheck=$(command -v shellcheck)
+  cat > "$fakebin/shellcheck" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = --version ]; then
+  exec "$FM_REAL_SHELLCHECK" "$@"
+fi
+printf '%s\n' "$*" >> "$FM_TEST_ATTEMPT_LOG"
+for arg in "$@"; do
+  if [ "$arg" = --external-sources ]; then
+    printf 'shellcheck: Heap exhausted;\n' >&2
+    exit 251
+  fi
+done
+exec "$FM_REAL_SHELLCHECK" "$@"
+SH
+  chmod +x "$fakebin/shellcheck"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" ok\n' > "$fixture"
+  out=$(PATH="$fakebin:$PATH" FM_REAL_SHELLCHECK="$real_shellcheck" \
+    FM_TEST_ATTEMPT_LOG="$log" FM_LINT_REQUIRE_BOUNDS=0 CI='' GITHUB_ACTIONS='' \
+    "$LINT" --telemetry "$tmp/pass.tsv" "$fixture" 2>&1) \
+    || fail "the source-free retry did not pass"$'\n'"$out"
+  [ "$(sed -n 3p "$log")" = "--norc --extended-analysis=false --exclude=$(sed -n 's/^LOCAL_NOX_EXCLUDE=//p' "$LINT") -- $fixture" ] &&
+    [ "$(wc -l < "$log" | tr -d ' ')" = 3 ] \
+    || fail "the third attempt did not drop only --external-sources: $(cat "$log")"
+  assert_contains "$out" "fallback passed with extended analysis disabled and cross-file codes excluded" \
+    "the reduced coverage was not reported"
+  awk -F '\t' '$1 == "end" && $9 == 0 && $10 == "memory-fallback" && $12 == 0 { found=1 }
+    END { exit !found }' "$tmp/pass.roots.tsv" || fail "the sidecar lost the source-free fallback result"
+  pass "a root over the ceiling without extended analysis retries once more without external sources"
 }
 
 test_memory_fallback_spends_only_the_remaining_root_deadline() {
@@ -1734,7 +2094,7 @@ SH
   # killed there; a fresh deadline would let the root run for about 9s.
   : > "$log"
   rc=0
-  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=1 \
+  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=1 CI=true FM_LINT_ROOT_MEMORY_KIB=1572864 \
     FM_LINT_ROOT_SECONDS=6 FM_LINT_ROOT_GRACE=1 \
     FM_TEST_ATTEMPT_LOG="$log" FM_TEST_FIRST_SECS=3 \
     "$LINT" --telemetry "$tmp/partial.tsv" "$fixture" 2>&1) || rc=$?
@@ -1750,14 +2110,14 @@ SH
   # With under a second of the deadline left, no retry starts.
   : > "$log"
   rc=0
-  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=1 \
+  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=1 CI=true FM_LINT_ROOT_MEMORY_KIB=1572864 \
     FM_LINT_ROOT_SECONDS=6 FM_LINT_ROOT_GRACE=1 \
     FM_TEST_ATTEMPT_LOG="$log" FM_TEST_FIRST_SECS=5.2 \
     "$LINT" --telemetry "$tmp/spent.tsv" "$fixture" 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "a memory failure with no deadline left unexpectedly passed"
   [ "$(cat "$log")" = follow ] \
     || fail "a fallback started with no time left in the root deadline"$'\n'"$(cat "$log")"
-  assert_contains "$out" "no time left in its 6s deadline to retry without it" \
+  assert_contains "$out" "no time left in its 6s deadline to retry without --external-sources" \
     "the skipped fallback was not explained"$'\n'"$out"
   awk -F '\t' '$1 == "end" && $3 ~ /teardown\.sh$/ && $10 == "memory" && $12 == 1 { found=1 } END { exit !found }' \
     "$tmp/spent.roots.tsv" || fail "the unretried memory failure was not recorded as a source-following memory failure"
@@ -1771,7 +2131,7 @@ test_memory_evidence_outranks_findings_and_signal_reasons() {
   fakebin=$(fm_fakebin "$tmp")
   fm_lint_stub_reactive_shellcheck "$fakebin"
   roots=()
-  for name in oom-exit1 oom-heap oom-kill oom-text-findings; do
+  for name in oom-exit1 oom-commit oom-heap oom-kill oom-text-findings; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/$name.sh"
     roots+=("$tmp/$name.sh")
   done
@@ -1795,7 +2155,7 @@ test_memory_evidence_outranks_findings_and_signal_reasons() {
         "$LINT" --telemetry "$tmp/lint.$bounded.tsv" "${roots[@]}" 2>&1) || rc=$?
     fi
     [ "$rc" -ne 0 ] || fail "memory deaths unexpectedly passed (bounded=$bounded)"
-    for name in oom-exit1 oom-heap oom-kill oom-text-findings; do
+    for name in oom-exit1 oom-commit oom-heap oom-kill oom-text-findings; do
       reason=$(awk -F '\t' -v root="/$name.sh" \
         '$1 == "end" && substr($3, length($3) - length(root) + 1) == root { print $10 }' \
         "$roots_log")
@@ -2015,7 +2375,11 @@ test_roots_sidecar_records_per_root_lifecycle() {
   grep -q $'^meta\troot_deadline_seconds\tunbounded$' "$roots_log" \
     || fail "the sidecar did not record the unbounded deadline state"
   local expected_memory=unknown
-  if ( ulimit -v 1572864 ) 2>/dev/null; then expected_memory=1572864; fi
+  if ( ulimit -v 12582912 ) 2>/dev/null; then
+    expected_memory=$(awk -F '\t' '$1 == "meta" && $2 == "root_memory_limit_kib" {print $3}' "$roots_log")
+    case "$expected_memory" in ''|0|*[!0-9]*) fail "missing local memory limit" ;; esac
+    [ "$expected_memory" -le 12582912 ] || fail "local memory limit exceeds its ceiling"
+  fi
   grep -q "$(printf 'meta\troot_memory_limit_kib\t%s$' "$expected_memory")" "$roots_log" \
     || fail "the sidecar did not record the local memory protection state"
   grep -q $'^meta\troots_completed\t3$' "$roots_log" \
@@ -2099,9 +2463,11 @@ test_help_reports_the_complete_interface
 test_list_files_reports_the_shell_inventory
 test_canonical_partitions_preserve_full_lint
 test_fast_mode_disables_extended_analysis
+test_clean_result_is_reused_until_its_inputs_change
 test_ci_defaults_to_full_analysis
 test_ci_rejects_explicit_fast_mode
 test_fast_mode_catches_a_real_lint_defect
+test_remote_test_host_lints_and_falls_back
 test_pins_an_explicit_version
 test_installer_retries_transient_download_failure
 test_installer_selects_platform_archive_url_and_checksum
@@ -2117,6 +2483,7 @@ test_rejects_direct_beads_cli_in_explicit_core_path
 test_ignores_ambient_shellcheck_opts
 test_clean_fixture_passes
 test_jobs_are_deterministic_and_complete
+test_local_full_sources_address_space
 test_local_memory_cap
 test_unavailable_memory_cap_defaults_to_fast
 test_host_lock_serializes_homes_and_worktrees
@@ -2124,6 +2491,8 @@ test_worker_trees_stop_on_signal
 test_root_deadline_names_the_root_and_reaps_the_tree
 test_root_memory_limit_reports_a_named_death
 test_memory_failure_retries_without_external_sources
+test_local_memory_failure_retries_without_extended_analysis
+test_local_memory_failure_then_drops_external_sources
 test_memory_fallback_spends_only_the_remaining_root_deadline
 test_memory_evidence_outranks_findings_and_signal_reasons
 test_source_excerpt_with_oom_text_stays_findings

@@ -3,6 +3,8 @@
 # file both tests and monitoring read, an exceeded limit writes one alarm per
 # 24 h, missing data is unmeasured rather than within limit, and both skip
 # switches work.
+# These fixture functions deliberately isolate their environment in subshells.
+# shellcheck disable=SC2030,SC2031
 set -u
 
 # shellcheck source=tests/wake-helpers.sh
@@ -51,6 +53,25 @@ test_exceeded_limit_alarms_once_per_day() {
   pass "an exceeded limit alarms once and not again within 24 h"
 }
 
+# A relapse asks for a fresh reviewer routed by the dispatch matrix: naming
+# another provider sent reviews outside the captain's matrix.
+test_relapse_reviewer_follows_the_dispatch_matrix() {
+  new_home
+  local limit alarm cache=$HOME_DIR/state/.budgets-cache.json
+  limit=$(hook_limit)
+  hook_runs 20 "$((limit + 1))"
+  python3 "$BUDGETS" check >/dev/null || fail "first check exits nonzero"
+  alarm=$HOME_DIR/state/budget-hook_run_p95_ms.budget-alarm
+  assert_present "$alarm"
+  rm -f -- "$alarm"
+  jq '.episodes.hook_run_p95_ms.alarms |= map(. - 172800)' "$cache" > "$cache.new" && mv "$cache.new" "$cache"
+  python3 "$BUDGETS" check >/dev/null || fail "relapse check exits nonzero"
+  assert_grep 'relapse: 1 earlier alarm(s) in 14 days' "$alarm" "the second alarm is a relapse"
+  assert_grep 'fresh reviewer, routed by the dispatch matrix like any worker' "$alarm" "the reviewer follows the matrix"
+  ! grep -q 'other provider' "$alarm" || fail "the relapse still names another provider"
+  pass "a relapse asks for a reviewer routed by the dispatch matrix"
+}
+
 test_installation_file_moves_the_limit() {
   new_home
   local limit
@@ -65,6 +86,36 @@ test_installation_file_moves_the_limit() {
   pass "the installation file is the one limit that tests and monitoring read"
 }
 
+test_spend_alarms_require_configured_limits() {
+  new_home
+  local now hour measure
+  now=$(date +%s)
+  mkdir -p "$HOME_DIR/data/task"
+  printf '{"by":[{"usd":7}]}\n' > "$HOME_DIR/data/task/usage.json"
+  printf '{"samples":{"task":[[%s,0]]}}\n' "$((now - 3600))" > "$HOME_DIR/state/.budgets-cache.json"
+  for ((hour = 1; hour <= 72; hour++)); do
+    printf '{"key":"task_usd_per_h_max","t":%s,"value":1}\n' "$((now - hour * 3600))"
+    printf '{"key":"usd_per_day","t":%s,"value":2}\n' "$((now - hour * 3600))"
+  done > "$HOME_DIR/state/budgets-history.jsonl"
+  printf '{"key":"usd_total","t":%s,"value":0}\n' "$((now - 86400))" >> "$HOME_DIR/state/budgets-history.jsonl"
+
+  python3 "$BUDGETS" check >/dev/null || fail 'check spend with historical samples'
+  for measure in task_usd_per_h_max usd_per_day; do
+    assert_absent "$HOME_DIR/state/budget-$measure.budget-alarm" \
+      "historical spend should not set an alarm threshold: $measure"
+    jq -e --arg measure "$measure" '.measures[$measure] | .value == 7 and .limit == null and .exceeded == null' \
+      "$HOME_DIR/state/budgets.json" >/dev/null \
+      || fail "measured spend has no implicit limit: $measure"
+  done
+
+  printf '{"measures":{"task_usd_per_h_max":{"limit":6},"usd_per_day":{"limit":6}}}\n' > "$HOME_DIR/config/budgets.json"
+  python3 "$BUDGETS" check >/dev/null || fail 'check spend with explicit limits'
+  for measure in task_usd_per_h_max usd_per_day; do
+    assert_grep "USD over limit 6" "$HOME_DIR/state/budget-$measure.budget-alarm" "explicit spend limit alarms"
+  done
+  pass "spend is measured with mature history and only alarms on a configured limit"
+}
+
 test_missing_data_is_unmeasured() {
   new_home
   python3 "$BUDGETS" check >/dev/null
@@ -73,6 +124,56 @@ test_missing_data_is_unmeasured() {
     || fail "missing data was not published as unmeasured: $(cat "$HOME_DIR/state/budgets.json")"
   assert_equals "" "$(find "$HOME_DIR/state" -name '*.budget-alarm')" "no alarm without data"
   pass "a measure with no samples is unmeasured, never within limit"
+}
+
+test_wake_budget_measures_first_presentation_for_the_owning_home() {
+  new_home
+  local diag i own other alarm
+  diag="$ROOT/bin/fm-diag.sh"
+  own=$("$diag" id "home:$(cd "$HOME_DIR" && pwd -P)")
+  other=$("$diag" id "home:another-home")
+  for i in 1 2 3 4 5; do
+    "$diag" emit wake.ack kind=check age_s=4919
+    "$diag" emit wake.present home="$other" actor=main row="other-$i" kind=check age_s=4919
+    "$diag" emit wake.present home="$own" actor=main row="own-$i" kind=check age_s=10
+    "$diag" emit wake.ack home="$own" actor=main row="own-$i" kind=check age_s=4919 after_present_s=4909
+  done
+  alarm="$HOME_DIR/state/budget-wake_attention_p95_s.budget-alarm"
+  python3 "$BUDGETS" check >/dev/null || fail "check failed"
+  assert_absent "$alarm" "legacy acknowledgement ages and other homes must not trigger a wake alarm"
+  jq -e '.measures.wake_attention_p95_s | .scope == "home" and .value == 10 and (.detail | contains("5 first presentations"))' \
+    "$HOME_DIR/state/budgets.json" >/dev/null || fail "budget counted an acknowledgement or another home"
+  "$diag" emit wake.present home="$own" actor=branch row=own-6 kind=signal age_s=601
+  python3 "$BUDGETS" check >/dev/null || fail "check failed after a late presentation"
+  assert_grep 'actor branch, row own-6' "$alarm" "alarm attributes the measured delay"
+  pass "wake budget measures the local home's presentation delay and attributes late samples"
+}
+
+test_wake_budget_uses_the_presentation_window_and_identity() {
+  new_home
+  local diag now own i
+  diag="$ROOT/bin/fm-diag.sh"
+  own=$("$diag" id "home:$(cd "$HOME_DIR" && pwd -P)")
+  now=$(date +%s)
+  for i in 1 2 3 4 5; do
+    "$diag" emit wake.present home="$own" actor=main row="$((now - 1400))-$i" kind=check       presented_at="$((now - 100))" eligible_age_s=10 age_s=1300 proof=claude-transcript
+  done
+  "$diag" emit wake.present home="$own" actor=main row="$((now - 1400))-1" kind=check     presented_at="$((now - 10))" eligible_age_s=900 age_s=1390 proof=codex-rpc
+  "$diag" emit wake.present home="$own" actor=main row="$((now - 4800))-6" kind=check     presented_at="$((now - 3800))" eligible_age_s=1000 age_s=1000 proof=claude-transcript
+  "$diag" emit wake.present home="$own" actor=main row="$((now - 900))-7" kind=check     presented_at="$now" age_s=900 proof=fallback-output
+  printf '{"e":"wake.present","t":"%s","home":"%s","row":"%s-9","presented_at":%s,"eligible_age_s":10}\n' \
+    "$(python3 -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).isoformat())' "$((now - 3700))")" \
+    "$own" "$((now - 4000))" "$((now - 3700))" > "$FM_DIAGNOSTICS_HOME/firstmate/events.1.jsonl"
+  "$diag" emit wake.present home="$own" actor=main row="$((now - 4000))-9" kind=check \
+    presented_at="$now" eligible_age_s=4000 age_s=4000 proof=fallback-output
+  printf '%s\t8\tcheck\tstill-queued\tpending row\n' "$((now - 700))" > "$HOME_DIR/state/.wake-queue"
+  printf '%s-8 0 %s\n' "$((now - 700))" "$((now - 700))" > "$HOME_DIR/state/.wake-presented"
+  python3 "$BUDGETS" check >/dev/null || fail "budget check failed on a mixed window"
+  jq -e '.measures.wake_attention_p95_s | .value == 10 and .limit == 600 and
+    (.detail | contains("6 first presentations; 5 timed") and contains("1 queued past 600 s")
+      and contains("total age 1300 s"))' "$HOME_DIR/state/budgets.json" >/dev/null ||
+    fail "budget used retirement time, replay or elapsed time before eligibility"
+  pass "wake budget keeps the first proven window and shows unresolved waits without changing p95"
 }
 
 test_skip_switches() {
@@ -91,25 +192,105 @@ test_skip_switches() {
 }
 
 test_watcher_queues_the_alarm_for_firstmate() {
-  local dir state out pid
+  local dir state out pid child stale i watcher="$ROOT/bin/fm-watch.sh"
   dir=$(make_supercase budget-watch); state="$dir/state"; out="$dir/watch.out"
+  child=$(make_supercase budget-owner)
   new_home
-  printf '{"age_seconds":3600,"observed_epoch":1}\n' > "$state/.home-summary-read.json"
+  mkdir -p "$dir"/{config,data,projects} "$child"/{config,data,projects,bin}
+  printf 'mate\n' > "$child/.fm-secondmate-home"
+  printf '# Fixture owner\n' > "$child/AGENTS.md"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$child/data/backlog.md"
+  printf -- '- mate - fixture domain (home: %s; scope: fixture; projects: firstmate; added 2026-08-28)\n' \
+    "$child" > "$dir/data/secondmates.md"
+  FM_HOME="$child" "$ROOT/bin/fm-home-summary-refresh.sh" || fail 'could not publish the initial ledger'
+  stale=$(( $(date +%s) - 901 ))
+  jq --argjson stale "$stale" '.generated_epoch = $stale' "$child/state/home-summary.json" > "$child/aged"
+  mv "$child/aged" "$child/state/home-summary.json"
+  touch -t 200001010000 "$child/state/home-summary.json"
+  printf '{"age_seconds":64,"observed_epoch":1}\n' > "$state/.home-summary-read.json"
   PATH="$dir/fakebin:$PATH" FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
     FM_DATA_OVERRIDE="$dir/data" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
-    FM_SECONDMATE_LIVENESS_SECS=99999999 "$ROOT/bin/fm-watch.sh" > "$out" &
+    FM_SECONDMATE_LIVENESS_SECS=99999999 "$watcher" > "$out" &
   pid=$!
   wait_for_exit "$pid" 300 || fail "watcher did not deliver the alarm: $(cat "$out")"
   assert_grep 'check: behavior budget exceeded: home_summary_age_s=' "$out" "watcher delivers the alarm"
-  awk -F '\t' '$3 == "check" && $4 == "budget:home_summary_age_s"' "$state/.wake-queue" | grep -q . \
-    || fail "alarm is not a queued check row: $(cat "$state/.wake-queue" 2>/dev/null)"
+  awk -F '\t' '$3 == "check" && $4 == "budget:home_summary_age_s" && $5 ~ /mate via local-ledger/ { found=1 }
+    END { exit !found }' "$state/.wake-queue" || fail "alarm did not identify the local route"
   assert_equals "" "$(find "$state" -name '*.budget-alarm')" "the alarm file is consumed"
-  pass "the watcher turns an exceeded budget into one queued actionable check"
+
+  PATH="$child/fakebin:$PATH" FM_HOME="$child" FM_POLL=1 FM_BUDGETS=0 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$watcher" > "$child/watch.out" &
+  pid=$!
+  for i in $(seq 1 300); do
+    jq -e --argjson stale "$stale" '.generated_epoch > $stale' "$child/state/home-summary.json" >/dev/null && break
+    sleep 0.1
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  jq -e --argjson stale "$stale" '.generated_epoch > $stale' "$child/state/home-summary.json" >/dev/null ||
+    fail "owner watcher did not recover publication: $(cat "$child/watch.out")"
+  rm -f -- "$state/.budgets-tick"
+  PATH="$dir/fakebin:$PATH" FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
+    FM_DATA_OVERRIDE="$dir/data" FM_POLL=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    FM_SECONDMATE_LIVENESS_SECS=99999999 "$watcher" > "$dir/recovery.out" &
+  pid=$!
+  for i in $(seq 1 300); do
+    jq -e '.measures.home_summary_age_s.exceeded == false' "$state/budgets.json" >/dev/null && break
+    sleep 0.1
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  jq -e '.measures.home_summary_age_s.exceeded == false' "$state/budgets.json" >/dev/null ||
+    fail "parent watcher did not recover the budget after owner publication: $(cat "$dir/recovery.out")"
+  assert_absent "$state/budget-home_summary_age_s.budget-alarm"
+  assert_absent "$state/home-summary.json"
+  pass "ordinary owner publication and parent budget ticks raise and clear the freshness measure without a fleet view"
+}
+
+# A confirmed owner close dates a local landing; an unconfirmed one is left out.
+# completion_receipt projects the close as delivered_time, so a reader of the
+# raw receipt failed every budget check once a project held a local close.
+test_local_close_dates_its_landing() {
+  local dir repo epoch
+  dir=$(make_supercase local-close-receipt)
+  repo="$dir/repo"
+  mkdir -p "$repo"
+  epoch=$(date +%s)
+  git -C "$repo" init -q -b main
+  git -C "$repo" config user.name Test
+  git -C "$repo" config user.email test@example.invalid
+  GIT_COMMITTER_DATE="@$((epoch - 600))" git -C "$repo" commit -q --allow-empty -m base
+  git -C "$repo" checkout -qb fm/landed main
+  GIT_COMMITTER_DATE="@$((epoch - 500))" git -C "$repo" commit -q --allow-empty -m landed
+  git -C "$repo" checkout -q main
+  GIT_COMMITTER_DATE="@$((epoch - 400))" git -C "$repo" merge -q --ff-only fm/landed
+  python3 - "$ROOT/bin" "$dir" "$repo" "$((epoch - 400))" <<'PY' || fail 'a local close did not date its landing'
+import datetime, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import fm_integration
+home, repo, landed = Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+closed = datetime.datetime.fromtimestamp(landed + 60, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+completion = {'verb': 'done'}
+rows, presentations = {}, {}
+for task in ('landed', 'unconfirmed'):
+    rows[task] = dict(id=task, repo='alpha', state='done', kind='ship', local_note='local main', completion=completion)
+    presentations[task] = {'presentation': {'request': {'id': 'request-' + task}}, 'progress_record': {'gates': {}}}
+(home / 'data/landed').mkdir(parents=True)
+(home / 'data/landed/completion.json').write_text(json.dumps(dict(
+    schema='fm-delivery-completion.v1', home=str(home), id='landed', completion=completion,
+    artifact='local main', valid=True, at=closed)))
+owner = SimpleNamespace(home=home, rows=rows, presentations=presentations)
+events, _ = fm_integration.local_events(owner, repo, 'alpha')
+assert events == [dict(task='landed', request='request-landed', at=landed, source='owner-close-and-reflog')], events
+PY
+  pass 'a confirmed local close dates its own landing and an unconfirmed close is skipped'
 }
 
 test_overdue_delivery_with_no_lanes() (
   command -v tasks-axi >/dev/null || { printf 'SKIP: tasks-axi required\n'; return 0; }
-  local dir repo epoch state alarm pid task
+  local dir repo epoch state alarm pid task drained seqs generation
   dir=$(make_supercase integration-clock)
   state="$dir/state"
   repo="$dir/projects/alpha"
@@ -135,6 +316,14 @@ test_overdue_delivery_with_no_lanes() (
   done
   git -C "$repo" checkout -q main
   printf '# Task\n\n## Captain\047s intent\n\nDeliver the fixture change.\n' > "$dir/data/captain-request/brief.md"
+  # A retained pre-upgrade brief can exceed the reader bound solely because
+  # old relaunch notes follow the complete task section.
+  printf '\n# Setup\n' >> "$dir/data/captain-request/brief.md"
+  python3 - "$dir/data/captain-request/brief.md" <<'PYLARGE'
+import sys
+with open(sys.argv[1], 'a') as out:
+    out.write('legacy progress ' * 100000)
+PYLARGE
   python3 - "$dir/data/captain-request/creation.json" "$((epoch - 7260))" <<'PY' || fail "age the original request"
 import datetime, json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
@@ -146,6 +335,15 @@ PY
     printf 'kind=ship\nproject=%s\nmode=local-only\nbranch=fm/%s\n' "$repo" "$task" > "$state/$task.meta"
   done
   bash "$ROOT/bin/fm-merge-local.sh" unrelated >/dev/null || fail "land the unrelated request"
+  # The landing queues its own outcome notice for the owner. Handle it as the
+  # owner would, so the watcher below starts from an empty queue.
+  drained=$(bash "$ROOT/bin/fm-wake-drain.sh" 2>&1) || fail "drain the landing notice: $drained"
+  printf '%s\n' "$drained" | grep -q 'merge landed: unrelated local' \
+    || fail "the landing queued no outcome notice: $drained"
+  seqs=$(printf '%s\n' "$drained" | awk -F '\t' 'NF >= 5 && $3 ~ /^(signal|stale|check|heartbeat)$/ { print $2 }' | paste -sd, -)
+  generation=$(printf '%s\n' "$drained" | sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-]*\).*/\1/p' | sort -u)
+  bash "$ROOT/bin/fm-wake-drain.sh" --ack "$seqs" --recovery-generation "$generation" >/dev/null 2>&1 \
+    || fail "acknowledge the landing notice"
   python3 "$BUDGETS" check >/dev/null || fail "reconcile integration clocks"
   alarm="$state/budget-operational-progress.budget-alarm"
   jq -e '.integration.projects.alpha.requests.unrelated.last_at != null
@@ -153,6 +351,37 @@ PY
     and .integration.overdue[0].request == "captain-request"' "$state/budgets.json" >/dev/null \
     || fail "the other request's ref movement concealed the overdue request: $(cat "$state/budgets.json")"
   assert_present "$alarm"
+  # A UTF-8 character split at the read boundary must not hide a completed intent.
+  python3 - "$dir/data/captain-request/brief.md" <<'PYBOUNDARY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+prefix = b"# Task\n\n## Captain's intent\n\nDeliver the fixture change.\n\n# Setup\n"
+path.write_bytes(prefix + b'x' * (1048575 - len(prefix)) + 'é'.encode() + b'x')
+PYBOUNDARY
+  python3 "$BUDGETS" check >/dev/null || fail 'read a split UTF-8 character'
+  jq -e '.integration.overdue[0].request == "captain-request"' "$state/budgets.json" >/dev/null \
+    || fail 'a complete intent disappeared at a UTF-8 boundary'
+  # An intent extending beyond the limit must not be mistaken for a complete one.
+  python3 - "$dir/data/captain-request/brief.md" <<'PYTRUNCATED'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text("# Task\n\n## Captain's intent\n\n" + 'x' * 1100000)
+PYTRUNCATED
+  python3 "$BUDGETS" check >/dev/null || fail 'read a truncated intent'
+  jq -e '.integration.overdue == []' "$state/budgets.json" >/dev/null \
+    || fail 'a truncated intent was accepted'
+  printf '# Task\n\n## Captain\047s intent\n\nDeliver the fixture change.\n\n# Setup\n' > "$dir/data/captain-request/brief.md"
+  printf '1\nfixture\n' > "$state/.pause-general"
+  python3 "$BUDGETS" check >/dev/null || fail 'recheck during general pause'
+  jq -e '.integration.overdue == []' "$state/budgets.json" >/dev/null || fail 'paused task remained overdue'
+  assert_absent "$alarm"
+  printf 'captain-request\n' >> "$state/.pause-general"
+  python3 "$BUDGETS" check >/dev/null || fail 'recheck exempt task'
+  jq -e '.integration.overdue[0].request == "captain-request"' "$state/budgets.json" >/dev/null || fail 'exempt task lost its overdue notice'
+  bash "$ROOT/bin/fm-pause-general.sh" off >/dev/null || fail 'resume the installation'
+  python3 "$BUDGETS" check >/dev/null || fail 'recheck after general pause'
+  jq -e '.integration.overdue[0].request == "captain-request"' "$state/budgets.json" >/dev/null || fail 'overdue notice did not resume'
   PATH="$dir/fakebin:$PATH" bash "$ROOT/bin/fm-capacity.sh" --json | jq -e '.verdict.admit == false' >/dev/null \
     || fail "fixture must refuse new lanes"
   PATH="$dir/fakebin:$PATH" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
@@ -231,8 +460,9 @@ test_repeated_pages_count_one_obligation() {
       done
       fm_obligation_observe status-beta blocked blocked "beta: blocked" "$2"
     ' _ "$ROOT" "$prior" || fail 'fixture: page the obligations'
-  [ "$(grep -c '"obligation.overdue"' "$events")" = 4 ] \
-    || fail 'fixture: expected four overdue pages'
+  # The log records each obligation when it first falls due, not every page.
+  [ "$(grep -c '"obligation.overdue"' "$events")" = 2 ] \
+    || fail 'fixture: expected one overdue event per obligation'
   python3 "$BUDGETS" check >/dev/null || fail 'overdue obligation budget failed'
   jq -e '.measures.obligations_overdue_per_day.value == 2 and .measures.obligations_overdue_per_day.exceeded == true' \
     "$HOME_DIR/state/budgets.json" >/dev/null \
@@ -280,61 +510,136 @@ test_worker_messages_count_steers_and_repeated_wait_notices() {
 }
 
 test_worker_messages_count_steers_and_repeated_wait_notices
-test_summary_uses_observed_age() {
+test_legacy_summary_age_is_display_history() {
   new_home
-  printf '{}\n' > "$HOME_DIR/state/home-summary.json"
   printf '{"age_seconds":1800,"observed_epoch":1}\n' > "$HOME_DIR/state/.home-summary-read.json"
+  python3 "$BUDGETS" table > "$HOME_DIR/table" || fail "legacy table failed"
+  grep -Eq '^home_summary_age_s +1800 +900 +unknown +legacy age sample' "$HOME_DIR/table" ||
+    fail 'legacy age is display history'
   python3 "$BUDGETS" check >/dev/null || fail "summary budget check failed"
-  jq -e '.measures.home_summary_age_s.value == 1800 and .measures.home_summary_age_s.exceeded' \
-    "$HOME_DIR/state/budgets.json" >/dev/null || fail "budget did not report the age observed by the reader"
-  assert_present "$HOME_DIR/state/budget-home_summary_age_s.budget-alarm"
-  pass "summary budget uses the age observed at reading, even with a new file"
+  jq -e '.measures.home_summary_age_s | .value == null and .exceeded == null and .observation.routes == []' \
+    "$HOME_DIR/state/budgets.json" >/dev/null || fail "legacy scalar displaced a complete standalone observation"
+  assert_absent "$HOME_DIR/state/budget-home_summary_age_s.budget-alarm"
+  assert_present "$HOME_DIR/state/.home-summary-read.json"
+  pass "legacy summary ages remain readable until the first collection and never alarm"
 }
 
-test_summary_uses_observed_age
+if [ "${FM_TEST_ONLY:-}" = home-summary-flow ]; then
+  test_legacy_summary_age_is_display_history
+  test_watcher_queues_the_alarm_for_firstmate
+  exit
+fi
+test_legacy_summary_age_is_display_history
+test_local_close_dates_its_landing
+if [ "${FM_TEST_ONLY:-}" = wake-window ]; then
+  test_wake_budget_uses_the_presentation_window_and_identity
+  exit
+fi
+test_wake_budget_uses_the_presentation_window_and_identity
+
 test_exceeded_limit_alarms_once_per_day
+test_relapse_reviewer_follows_the_dispatch_matrix
 test_watcher_queues_the_alarm_for_firstmate
 test_installation_file_moves_the_limit
+test_spend_alarms_require_configured_limits
 test_missing_data_is_unmeasured
+test_wake_budget_measures_first_presentation_for_the_owning_home
 test_skip_switches
 test_overdue_delivery_with_no_lanes
 
-test_nudge_record_import_and_alarm() {
+# The integration clock reads the default branch's reflog after the backlog
+# owner has loaded. A load that spends the shared five-second progress budget
+# must not blind it: under load on 11 Dec the clock measured no integration at
+# all, so the overdue notice could never fire.
+test_integration_clock_survives_a_spent_progress_budget() (
+  local dir repo
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/fm-budgets-clock.XXXXXX")
+  repo="$dir/repo"
+  git init -q -b main "$repo"
+  git -C "$repo" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m one
+  git -C "$repo" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m two
+  python3 - "$ROOT/bin" "$repo" <<'PY' || { rm -rf "$dir"; fail "a spent progress budget blinded the integration clock"; }
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import fm_progress, fm_integration
+fm_progress._deadline = time.monotonic() - 1
+moves, since = fm_integration.ref_history(sys.argv[2])
+assert moves and since is not None, (moves, since)
+PY
+  rm -rf "$dir"
+  pass "the integration clock reads the reflog after the progress budget is spent"
+)
+test_integration_clock_survives_a_spent_progress_budget
+
+# A long-running captain request grows its brief past 64 KiB with relaunch
+# progress notes; the overdue clock must still recognize it as the captain's.
+test_integration_clock_reads_a_large_captain_brief() (
+  local dir
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/fm-budgets-brief.XXXXXX")
+  mkdir -p "$dir/data/big-request"
+  {
+    printf '# Task\n## Captain\047s intent\n"Fix the slow machine."\n\n## Firstmate spec\n'
+    for _ in $(seq 1 1200); do printf '## Progress note\nContinue from this saved progress note; nothing else to add here.\n'; done
+  } > "$dir/data/big-request/brief.md"
+  [ "$(wc -c < "$dir/data/big-request/brief.md")" -gt 65536 ] || { rm -rf "$dir"; fail "fixture brief is not larger than 64 KiB"; }
+  python3 - "$ROOT/bin" "$dir" <<'PY' || { rm -rf "$dir"; fail "a large captain brief was not recognized as the captain's request"; }
+import sys, types
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import fm_integration
+owner = types.SimpleNamespace(structure={'order': []}, home=Path(sys.argv[2]))
+assert fm_integration.captain_request(owner, 'big-request')
+PY
+  rm -rf "$dir"
+  pass "the integration clock recognizes a captain request whose brief exceeds 64 KiB"
+)
+test_integration_clock_reads_a_large_captain_brief
+
+test_legacy_categories_do_not_alarm() {
   new_home
-  local today
-  today=$(date '+%Y-%m-%d')
-  mkdir -p "$HOME_DIR/data/cero-empujones-20261120"
-  cat > "$HOME_DIR/data/cero-empujones-20261120/empujones.md" <<TABLE
-| Fecha hora | Categoría | Qué pidió | Tarea que lo corrige |
-|---|---|---|---|
-| $today 01:35 | despachar con carriles libres | lanzar U1 | tarea-existente |
-| $today 01:36 | ERROR DEL SUPERVISOR, no cuenta | equivocación | ninguna |
-| $today 01:37 | despachar / integrar | decidir | tarea-ambigua |
-| 2020-01-01 01:37 | despachar / integrar | decidir ayer | tarea-antigua |
-TABLE
-  FM_ROOT_OVERRIDE="$HOME_DIR" bash "$ROOT/bin/fm-upgrade.sh" check || fail 'first update imports historical table'
-  assert_present "$HOME_DIR/state/nudges.jsonl"
-  python3 "$ROOT/bin/fm_nudge.py" import-legacy || fail 'import historical table'
-  python3 "$ROOT/bin/fm_nudge.py" import-legacy || fail 'repeat historical import'
+  local epoch
+  printf 'backend = "markdown"\n' > "$HOME_DIR/.tasks.toml"
+  printf '%s\n' '## Queued' '- [ ] root-already-linked - A root that is still open' > "$HOME_DIR/data/backlog.md"
+  epoch=$(date +%s)
+  printf '{"episodes":{"nudges_resources_per_day":{"alarms":[%s]}}}\n' "$((epoch - 172800))" > "$HOME_DIR/state/.budgets-cache.json"
+  printf '{"measures":{"nudges_resources_per_day":{"limit":0}}}\n' > "$HOME_DIR/config/budgets.json"
+  TZ=UTC+8 python3 - "$HOME_DIR/state/nudges.jsonl" <<'PYFIXTURE'
+import datetime as dt
+import json
+from pathlib import Path
+import sys
+
+midnight = dt.datetime.combine(dt.date.today(), dt.time())
+rows = [
+    dict(time=midnight.astimezone(dt.timezone.utc).isoformat(),
+         cause='covered', task='root-already-linked', category='resources'),
+    dict(time=(midnight - dt.timedelta(minutes=10)).astimezone(dt.timezone.utc).isoformat(),
+         cause='covered', task='root-already-linked', category='dispatch'),
+    dict(time=midnight.astimezone().isoformat(), category='new-orders'),
+]
+Path(sys.argv[1]).write_text(''.join(json.dumps(row) + '\n' for row in rows))
+PYFIXTURE
+  TZ=UTC+8 python3 "$BUDGETS" check >/dev/null || fail 'measure existing corrections'
+  assert_absent "$HOME_DIR/state/budget-nudges_resources_per_day.budget-alarm" \
+    'a tagged correction with an existing root still triggered a false relapse'
+  jq -e '.measures | (keys | map(select(startswith("nudges_"))) | length == 0)
+        and (.correction_causes_unrooted.value == 0)
+        and (.supervisor_interventions_per_day | .value == 1 and .alarm == false and .detail == "covered: 1")' \
+    "$HOME_DIR/state/budgets.json" >/dev/null || fail 'legacy categories alarmed or the local calendar day was counted incorrectly'
+  jq -e '.episodes | has("nudges_resources_per_day") | not' "$HOME_DIR/state/.budgets-cache.json" >/dev/null \
+    || fail 'a retired measure kept its alarm episode'
   if bash "$ROOT/bin/fm-nudge.sh" record --level overseer --category resources --text 'check load'; then
     fail 'accepted a correction without a general cause'
   fi
-  bash "$ROOT/bin/fm-nudge.sh" record --level overseer --category dispatch --cause ready-work --text 'launch work' || fail 'record mechanical nudge'
-  bash "$ROOT/bin/fm-nudge.sh" record --level overseer --category resources --cause stale-cpu-probe --text 'check load' || fail 'record a second cause'
-  bash "$ROOT/bin/fm-nudge.sh" record --level captain --category new-orders --text 'new order' || fail 'record new order'
-  python3 "$BUDGETS" check >/dev/null || fail 'measure nudges'
-  jq -e '.measures.nudges_dispatch_per_day.value == 2 and .measures.nudges_dispatch_per_day.exceeded and .measures["nudges_new-orders_per_day"].value == 1 and .measures["nudges_new-orders_per_day"].limit == null' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'daily category counts or limits'
-  assert_grep 'launch work' "$HOME_DIR/state/budget-nudges_dispatch_per_day.budget-alarm" 'alarm contains the correction'
-  assert_grep 'tarea-existente' "$HOME_DIR/state/budget-nudges_dispatch_per_day.budget-alarm" 'alarm includes historic task'
-  jq -e '.measures.nudges_unclassified.value == 2' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'old ambiguous nudges disappeared after their day'
-  assert_grep 'tarea-antigua' "$HOME_DIR/state/budget-nudges_unclassified.budget-alarm" 'old ambiguous category is surfaced for classification'
-  assert_absent "$HOME_DIR/state/budget-nudges_new-orders_per_day.budget-alarm"
-  jq -e '.measures.supervisor_interventions_per_day | .value == 4 and .limit == 0 and
-       (.detail | contains("ready-work: 1") and contains("stale-cpu-probe: 1"))' \
-    "$HOME_DIR/state/budgets.json" >/dev/null || fail 'daily total did not preserve historical or classified interventions'
-  pass 'nudges import once, count by category, and alarm only for mechanical nudges'
+  bash "$ROOT/bin/fm-nudge.sh" record --level overseer --category resources --cause covered --text 'check load' \
+    || fail 'old category option broke the correction'
+  jq -s -e 'last | .cause == "covered" and .task == "root-already-linked" and (has("category") or has("recurred") | not)' \
+    "$HOME_DIR/state/nudges.jsonl" >/dev/null || fail 'old option still stores a category or an absent root is reported as recurrence'
+  bash "$ROOT/bin/fm-nudge.sh" record --level captain --category new-orders --text 'new order' >/dev/null || fail 'legacy new order'
+  jq -s -e 'length == 4' "$HOME_DIR/state/nudges.jsonl" >/dev/null || fail 'a new order was written to the correction ledger'
+  pass 'legacy categories stay readable without alarms and UTC rows count on their local date'
 }
-test_nudge_record_import_and_alarm
+test_legacy_categories_do_not_alarm
 
 # Every correction, at every level, names a general cause; each cause needs an
 # open root task in the real backlog, and a cause recorded after its root task
@@ -346,14 +651,9 @@ test_corrections_link_root_tasks_and_detect_recurrence() {
   printf 'backend = "markdown"\n\n[markdown]\npath = "data/backlog.md"\n' > "$HOME_DIR/.tasks.toml"
   : > "$HOME_DIR/data/backlog.md"
   bash "$ROOT/bin/fm-tasks-axi.sh" add root-parallel 'Root: independent work runs in parallel' --kind ship >/dev/null 2>&1 || fail 'open root task'
-  mkdir -p "$HOME_DIR/state/overseer"
   : > "$HOME_DIR/SUPERVISOR.md"
-  printf '%s\n' '{"t":"2026-11-24T19:41:56+00:00","c":"firstmate","e":"overseer.intervention","category":"captain-correction","observed":"sequenced-work","task":"live-1234567890abcdef","action":"asked-primary","root_task":1}' \
-    '{"t":"2026-11-24T19:39:00+00:00","c":"firstmate","e":"overseer.intervention","category":"idle-capacity","observed":"lane-cap","task":"live-1234567890abcdee","action":"asked-primary","root_task":0}' \
-    > "$HOME_DIR/state/overseer/interventions.jsonl"
+  bash "$ROOT/bin/fm-nudge.sh" record --level primary --cause idle-capacity --target t1 --text 'lane cap left capacity idle' >/dev/null || fail 'record primary correction of idle capacity'
   bash "$ROOT/bin/fm-nudge.sh" record --level captain --cause sequenced-work --text 'sequenced independent work' >/dev/null || fail 'record captain correction'
-  jq -s -e '[.[] | select(.intervention_t)] | length == 2 and (map(.level) | sort == ["captain", "overseer"])' "$HOME_DIR/state/nudges.jsonl" >/dev/null \
-    || fail 'existing overseer interventions were not imported once with their level'
   python3 "$BUDGETS" check >/dev/null || fail 'measure unrooted causes'
   jq -e '.measures.correction_causes_unrooted | .value == 2 and .exceeded and (.detail | contains("idle-capacity") and contains("sequenced-work"))' \
     "$HOME_DIR/state/budgets.json" >/dev/null || fail 'causes without a root task are not reported'
@@ -361,14 +661,18 @@ test_corrections_link_root_tasks_and_detect_recurrence() {
     fail 'linked a root task that is not in the backlog'
   fi
   bash "$ROOT/bin/fm-nudge.sh" link --cause sequenced-work --task root-parallel || fail 'link root task'
-  bash "$ROOT/bin/fm-overseer.sh" intervention record --category idle-capacity --observed lane-cap \
-    --evidence task-1 --action asked-primary --root-task root-parallel >/dev/null || fail 'overseer links its intervention'
-  jq -s -e 'last | .root_task == 1' "$HOME_DIR/state/overseer/interventions.jsonl" >/dev/null || fail 'linked intervention not exported as rooted'
+  bash "$ROOT/bin/fm-nudge.sh" link --cause idle-capacity --task root-parallel >/dev/null || fail 'link the idle-capacity root task'
   bash "$ROOT/bin/fm-nudge.sh" record --level primary --cause sequenced-work --target t1 --text 'run it in parallel' >/dev/null || fail 'record primary correction'
   jq -s -e 'last | .task == "root-parallel" and .level == "primary"' "$HOME_DIR/state/nudges.jsonl" >/dev/null || fail 'a known cause did not inherit its root task'
   python3 "$BUDGETS" check >/dev/null || fail 'measure linked causes'
   jq -e '.measures.correction_causes_unrooted.value == 0' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'linked causes still counted as debt'
+  bash "$ROOT/bin/fm-tasks-axi.sh" add root-merged 'Root: surviving task' --kind ship >/dev/null 2>&1 || fail 'open merged root'
+  bash "$ROOT/bin/fm-nudge.sh" link --cause idle-capacity --task root-merged || fail 'move cause to the surviving task'
   bash "$ROOT/bin/fm-tasks-axi.sh" 'done' root-parallel >/dev/null 2>&1 || fail 'close root task'
+  bash "$ROOT/bin/fm-nudge.sh" record --level overseer --cause idle-capacity --text 'still working on the merged cause' >/dev/null \
+    || fail 'record a correction after merging its root'
+  jq -s -e 'last | .task == "root-merged" and (has("recurred") | not)' "$HOME_DIR/state/nudges.jsonl" >/dev/null \
+    || fail 'merged cause did not keep its surviving root'
   out=$(bash "$ROOT/bin/fm-nudge.sh" causes) || fail 'list causes'
   assert_contains "$out" 'fixed, no recurrence since' 'a closed root task without recurrence is not shown as fixed'
   if bash "$ROOT/bin/fm-nudge.sh" link --cause sequenced-work --task root-parallel >/dev/null 2>&1; then
@@ -387,3 +691,294 @@ test_corrections_link_root_tasks_and_detect_recurrence() {
   pass 'corrections group by cause, link open root tasks, and flag a recurrence after the fix'
 }
 test_corrections_link_root_tasks_and_detect_recurrence
+
+test_correction_root_authority() {
+  command -v tasks-axi >/dev/null 2>&1 || { echo 'skip: tasks-axi is not installed'; return 0; }
+  new_home
+  local nudge tasks backlog archive ledger out
+  nudge=$ROOT/bin/fm-nudge.sh
+  tasks=$ROOT/bin/fm-tasks-axi.sh
+  backlog=$HOME_DIR/data/backlog.md
+  archive=$HOME_DIR/data/closed-roots.md
+  ledger=$HOME_DIR/state/nudges.jsonl
+  printf 'backend = "markdown"\n\n[markdown]\npath = "data/backlog.md"\narchive = "data/closed-roots.md"\ndone_keep = 1\n' > "$HOME_DIR/.tasks.toml"
+  : > "$backlog"
+  bash "$tasks" add root-archive 'General producer problem' --kind primary >/dev/null || fail 'add open root'
+  bash "$nudge" record --level captain --cause archived-root --task root-archive --text 'correct the producer' >/dev/null || fail 'record with open root'
+  bash "$tasks" 'done' root-archive >/dev/null || fail 'close root'
+  bash "$tasks" add root-filler 'Another closed record' --kind primary >/dev/null || fail 'add another root'
+  bash "$tasks" 'done' root-filler >/dev/null || fail 'rotate the first closure into the archive'
+  assert_grep '- [x] root-archive - ' "$archive" 'the first root is physically archived'
+  out=$(bash "$nudge" record --level captain --cause archived-root --text 'the producer did it again') || fail 'record after the archived closure'
+  assert_contains "$out" 'RECURRENCE' 'archived closure proves recurrence'
+  jq -se 'last | .recurred and .closed_root == "root-archive"' "$ledger" >/dev/null || fail 'preserve the archived root on the recurrence event'
+  bash "$tasks" add root-archive 'Reopened general producer problem' --kind primary >/dev/null || fail 'reopen root that is still in the archive'
+  assert_grep 'root-archive' "$archive" 'keep the archive when testing reopened-root precedence'
+  python3 "$BUDGETS" check >/dev/null || fail 'measure reopened debt'
+  jq -e '.measures.correction_causes_unrooted.value == 0' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'a current open root must supersede archived recurrence'
+
+  mv "$backlog" "$backlog.saved" || fail 'simulate unreadable backlog'
+  if bash "$nudge" link --cause unresolved-root --task root-archive >/dev/null 2>&1; then
+    fail 'accepted an unverified link'
+  fi
+  out=$(bash "$nudge" record --level primary --cause archived-root --text 'another correction during outage') || fail 'preserve the observation during a read failure'
+  assert_contains "$out" 'could not verify' 'record reports unreadable root'
+  python3 "$BUDGETS" check >/dev/null || fail 'measure unreadable backlog'
+  jq -e '.measures.correction_causes_unrooted | .value == 1 and (.detail | contains("unverified"))' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'unreadable root disappeared from debt'
+  mv "$backlog.saved" "$backlog" || fail 'restore backlog'
+  out=$(bash "$nudge" record --level captain --cause unresolved-root --task absent-task --text 'previous link is missing') || fail 'preserve correction even with a missing explicit root'
+  assert_contains "$out" 'absent' 'record reports absent root'
+  python3 "$BUDGETS" check >/dev/null || fail 'measure missing root'
+  jq -e '.measures.correction_causes_unrooted | .value == 1 and (.detail | contains("root absent"))' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'missing root ceased to count or a restored root did not clear'
+
+  printf '\n%s\n' '- [x] root-history - Old closure (done 2026-01-01)' >> "$archive"
+  printf '%s\n' '{"time":"2026-01-02T08:00:00-07:00","level":"captain","cause":"legacy-recurrence","task":"root-history","text":"seen again after close"}' >> "$ledger"
+  python3 "$BUDGETS" check >/dev/null || fail 'measure a historical recurrence'
+  jq -e '.measures.correction_causes_unrooted | .value == 2 and (.detail | contains("recurred: legacy-recurrence"))' "$HOME_DIR/state/budgets.json" >/dev/null ||
+    fail 'a historical observation after the archive date stayed falsely covered'
+  pass 'current, archived, missing, and unreadable roots drive the correction measure'
+}
+test_correction_root_authority
+
+test_correction_retirement_and_event_identity() {
+  new_home
+  local nudge ledger original evidence report first second retries_ok=1
+  nudge=$ROOT/bin/fm-nudge.sh
+  ledger=$HOME_DIR/state/nudges.jsonl
+  evidence=$HOME_DIR/data/retirement.json
+  original='{"time":"2026-11-24T16:09:09-07:00","gap":"retired-route","level":"overseer","text":"historical fix","target":"old-worker","source":"old observation"}'
+  printf '%s\n' "$original" > "$ledger"
+  printf '%s\n' '{"producer":"old route","version":"1.2.3","verification":{"state":"missing","evidence":"NOT_FOUND"},"migration":{"state":"applied","evidence":"fixture setup"}}' > "$evidence"
+  if bash "$nudge" retire --cause retired-route --event legacy:1 --evidence "$evidence" >/dev/null 2>&1; then
+    fail 'accepted retirement without positive evidence'
+  fi
+  [ "$(cat "$ledger")" = "$original" ] || fail 'rejected retirement changed history'
+  printf '%s\n' '{"producer":"old route","version":"1.2.3","verification":{"state":"retired","evidence":"isolated sender verified the old route was retired"},"migration":{"state":"applied","evidence":"fixture setup"}}' > "$evidence"
+  if bash "$nudge" retire --cause unrelated --event legacy:1 --evidence "$evidence" >/dev/null 2>&1; then
+    fail 'accepted a retirement for an event belonging to a different cause'
+  fi
+  bash "$nudge" retire --cause retired-route --event legacy:1 --evidence "$evidence" || fail 'record a verified retirement'
+  bash "$nudge" retire --cause retired-route --event legacy:1 --evidence "$evidence" || fail 'retry the retirement'
+  [ "$(head -1 "$ledger")" = "$original" ] || fail 'retirement rewrote historical correction'
+  [ "$(wc -l < "$ledger" | tr -d ' ')" = 2 ] || fail 'retirement retry duplicated the transition'
+  report=$(bash "$nudge" causes --json) || fail 'read folded retirement'
+  jq -e '."retired-route" | .status == "retired" and .count == 1
+      and (.retirements[0] | .event == "legacy:1" and .evidence.version == "1.2.3")' <<<"$report" >/dev/null || fail 'retirement lost traceability'
+  python3 "$BUDGETS" check >/dev/null || fail 'measure retirement'
+  jq -e '.measures | .correction_causes_unrooted.value == 0 and .correction_causes_retired.value == 1 and .correction_causes_total.value == 1' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'budget conflated retirement and debt'
+
+  bash "$nudge" record --level captain --cause retired-route --text 'same observation text' --event-id observation-one >/dev/null &
+  first=$!
+  bash "$nudge" record --level captain --cause retired-route --text 'same observation text' --event-id observation-one >/dev/null &
+  second=$!
+  wait "$first" || retries_ok=0
+  wait "$second" || retries_ok=0
+  [ "$retries_ok" = 1 ] || fail 'record concurrently retried correction'
+  bash "$nudge" record --level captain --cause retired-route --text 'same observation text' --event-id observation-two >/dev/null || fail 'record a distinct observation with matching text'
+  bash "$nudge" retire --cause retired-route --event legacy:1 --evidence "$evidence" || fail 'retry historical retirement after a later correction'
+  python3 "$BUDGETS" check >/dev/null || fail 'measure later corrections'
+  jq -e '.measures | .correction_causes_unrooted.value == 1 and .correction_causes_retired.value == 0 and .correction_causes_total.value == 1' "$HOME_DIR/state/budgets.json" >/dev/null || fail 'historical retirement hid new debt'
+  report=$(bash "$nudge" causes --json) || fail 'read later corrections'
+  jq -e '."retired-route" | .count == 3 and .pending == 2 and (.retirements | length == 1)' <<<"$report" >/dev/null || fail 'duplicate retry or distinct observations were conflated'
+  pass 'ledger event identity preserves history and retirement never covers a later correction'
+}
+test_correction_retirement_and_event_identity
+test_local_completion_receipts() (
+  command -v tasks-axi >/dev/null || { printf 'SKIP: tasks-axi required\n'; return 0; }
+  local dir repo task head tree next before after
+  dir=$(make_supercase receipt-clock)
+  repo="$dir/projects/alpha"
+  mkdir -p "$dir/data" "$dir/config" "$repo" "$dir/slots"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_CONFIG_OVERRIDE="$dir/config"
+  export FM_DATA_OVERRIDE="$dir/data" FM_DIAGNOSTICS_HOME="$dir/diag" FM_TEST_LOCK_DIR="$dir/slots"
+  printf '%s\n' '- alpha [local-only +yolo] - Test project' > "$dir/data/projects.md"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  git -C "$repo" init -q -b main
+  git -C "$repo" config user.name Test
+  git -C "$repo" config user.email test@example.invalid
+  git -C "$repo" commit -q --allow-empty -m base
+  for task in valid empty historical; do
+    bash "$ROOT/bin/fm-tasks-axi.sh" add "$task" "$task" --repo alpha --kind ship >/dev/null || fail "add $task"
+    head=$(git -C "$repo" rev-parse main)
+    tree=$(git -C "$repo" rev-parse 'main^{tree}')
+    next=$(printf '%s\n' "$task" | git -C "$repo" commit-tree "$tree" -p "$head")
+    git -C "$repo" update-ref -m "merge fm/$task: Fast-forward" refs/heads/main "$next" "$head" || fail 'create legacy reflog move'
+    bash "$ROOT/bin/fm-tasks-axi.sh" 'done' "$task" --note 'local main' >/dev/null || fail "close $task"
+  done
+  printf '{}\n' > "$dir/data/empty/completion.json"
+  python3 - "$dir/data/historical/completion.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+record = json.loads(path.read_text())
+record.pop('at', None)
+path.write_text(json.dumps(record))
+PY
+  python3 "$BUDGETS" table > "$dir/legacy.out" || fail 'table reads legacy receipts'
+  grep -E 'Integration alpha: age \(s\) [0-9]' "$dir/legacy.out" >/dev/null || fail 'valid receipt pairs its legacy merge'
+  cp "$dir/data/valid/completion.json" "$dir/valid.saved"
+  printf '{}\n' > "$dir/data/valid/completion.json"
+  python3 "$BUDGETS" table > "$dir/empty.out" || fail 'table reads missing timestamps'
+  assert_grep 'Integration alpha: age (s) None' "$dir/empty.out" 'incomplete receipts do not create events'
+  cp "$dir/valid.saved" "$dir/data/valid/completion.json"
+  head=$(git -C "$repo" rev-parse main)
+  tree=$(git -C "$repo" rev-parse 'main^{tree}')
+  next=$(printf 'explicit\n' | git -C "$repo" commit-tree "$tree" -p "$head")
+  git -C "$repo" update-ref -m 'firstmate integrate ["explicit", "explicit-request"]' refs/heads/main "$next" "$head" || fail 'create explicit integration'
+  before=$(shasum -a 256 "$dir"/data/{valid,empty,historical}/completion.json)
+  python3 "$BUDGETS" table > "$dir/table.out" || fail 'table reads valid, empty and incomplete receipts'
+  after=$(shasum -a 256 "$dir"/data/{valid,empty,historical}/completion.json)
+  assert_equals "$before" "$after" 'table preserves all receipts'
+  grep -E 'Integration alpha/explicit-request: age \(s\) [0-9]' "$dir/table.out" >/dev/null || fail 'explicit integration remains counted'
+  if grep -E 'Integration alpha/(empty|historical):' "$dir/table.out" >/dev/null; then
+    fail 'empty and incomplete receipts must not create events'
+  fi
+  pass 'table preserves and interprets completion receipts and explicit integrations'
+)
+test_local_completion_receipts
+
+test_autonomy_reports_live_queues_and_violation_age_without_writes() (
+  new_home
+  local out before after state holder=0 i
+  state=$HOME_DIR/state
+  export FM_OWNED_WAIT_SECS=3 FM_GOVERNOR_DIR="$HOME_DIR/governor" FM_USAGE_PROFILE=agents-first
+  mkdir -p "$FM_GOVERNOR_DIR/units" "$state/owned-waits/dispatch"
+  printf 'worktree=%s\n' "$HOME_DIR" > "$state/probe.meta"
+  python3 - "$state" "$FM_GOVERNOR_DIR" "$FM_TEST_LOCK_DIR" <<'PY' &
+import fcntl, json, os, pathlib, subprocess, sys, time
+state, governor, locks = map(pathlib.Path, sys.argv[1:])
+pid = os.getpid()
+inventory = state / "worker-inventory"
+inventory.mkdir()
+for task, presence, generation in (("live", "present", "g1"), ("parked", "dead", "g1"),
+                                   ("replaced", "present", "old")):
+    (state / f"{task}.meta").write_text(f"window={task}\nspawn_gen=g1\n")
+    (inventory / task).write_text(f"{int(time.time())}\t{generation}\t{task}\t{presence}\tworking\tt1\n")
+    marker = state / f".worker-idle-{task}"
+    marker.write_text(f"{int(time.time()) - 1900}\tg1\t{task}\n")
+(state / "worker-visited").mkdir()
+(state / "worker-visited/tmux-live").touch()
+(state / "tmux-live.meta").write_text("backend=tmux\nwindow=tmux-live\nspawn_gen=g2\n")
+(state / ".worker-idle-tmux-live").write_text(f"{int(time.time()) - 10}\tg2\ttmux-live\n")
+(state / "legacy.meta").write_text("window=legacy\nspawn_gen=g3\n")
+(inventory / "legacy").write_text(f"{int(time.time())}\tg3\tlegacy\tpresent\tworking\tt3\n")
+(state / ".worker-idle-legacy").touch()
+(state / ".stale-since-parked").touch()
+data = governor / "units/probe.json"
+handle = data.with_suffix(".lock").open("w")
+fcntl.flock(handle, fcntl.LOCK_EX)
+now = time.time()
+data.write_text(json.dumps(dict(id="probe", owner_state=str(state.resolve()), queued_at=now-20,
+                                state="queued", wait=dict(since=now-20, cause_since=now-10,
+                                cause="memory kept for the owner", revision="g1"))))
+(governor / "state.json").write_text(json.dumps(dict(at=now-200)))
+(state / "owned-waits/dispatch/pending").write_text(json.dumps(dict(
+    identity="pending", since=now-10, cause_since=now-10, cause="no free lanes", revision="d1")))
+run = locks / "fm-test-run.fixture"
+run.mkdir()
+root = locks / f"firstmate-testrun-{os.getuid()}-{pid}.root"
+root.write_text(str(state.parent.resolve()) + "\n")
+started = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], text=True,
+                                   env=dict(os.environ, TZ="UTC0", LC_ALL="C"))
+root.with_suffix(".activity").write_text(f"{run.resolve()}\n{' '.join(started.split())}\n")
+(run / "out.0.suite").write_text("fixture.test.sh\n")
+(run / "out.0.pid").write_text(f"{pid}\n")
+(run / "out.0.remote").touch()
+phase = run / "out.0.remote-phase"
+phase.write_text("queued\n")
+# The phase heartbeat is new. The pinned phase start is older.
+begin = phase.with_suffix(".remote-phase.since")
+begin.write_text("queued\n")
+# The receipt may not predate the owning process.
+os.utime(run / "out.0.pid", (now, now))
+os.utime(begin, (now-10, now-10))
+(state / "fixture-ready").touch()
+time.sleep(120)
+PY
+  holder=$!
+  trap 'kill "$holder" 2>/dev/null || :; wait "$holder" 2>/dev/null || :' EXIT
+  for i in {1..100}; do [ ! -f "$state/fixture-ready" ] || break; sleep .1; done
+  sleep 6
+  touch "$FM_TEST_LOCK_DIR/fm-test-run.fixture/out.0.remote-phase"
+  before=$(find "$state" "$FM_GOVERNOR_DIR" "$FM_TEST_LOCK_DIR" -type f | sort)
+  out=$(python3 "$BUDGETS" autonomy) || fail 'autonomy command failed'
+  after=$(find "$state" "$FM_GOVERNOR_DIR" "$FM_TEST_LOCK_DIR" -type f | sort)
+  assert_equals "$before" "$after" 'query must not create state or governor locks'
+  jq -e '.invariants | keys == [
+      "closed_workers_with_processes", "disk_trend", "eligible_work_unattended",
+      "governor_freshness", "governor_queue_age", "hook_timeouts", "idle_panes",
+      "parked_work_ready", "processes_per_second_at_rest", "remote_host_use", "watcher_round"
+    ]' <<< "$out" >/dev/null || fail 'autonomy returned an unexpected set of invariants'
+  jq -e '.invariants | .idle_panes.tasks == ["legacy", "live", "tmux-live"] and
+      .idle_panes.unverified == ["replaced"] and .idle_panes.violation_age_s >= 100 and
+      .idle_panes.status == "violated" and .eligible_work_unattended.violation_age_s >= 4 and
+      .governor_queue_age.waits[0].cause == "memory kept for the owner" and
+      .governor_queue_age.violation_age_s >= 15 and .governor_freshness.violation_age_s >= 100 and
+      .remote_host_use.value.queued == 1 and .remote_host_use.violation_age_s >= 1 and
+      .remote_host_use.waits[0].cause_age_s >= 1' \
+    <<< "$out" >/dev/null || fail "autonomy omitted live age or exact cause: $out"
+  pass 'autonomy reports all invariants, live queue causes and ages without mutating inputs'
+)
+test_autonomy_reports_live_queues_and_violation_age_without_writes
+
+test_idle_rate_requires_a_quiet_interval() {
+  python3 -B - "$ROOT/bin" <<'PY' || fail 'busy samples were treated as idle'
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import fm_autonomy as a
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    state, pool = root / 'state', root / 'pool'
+    state.mkdir()
+    (pool / 'units').mkdir(parents=True)
+    os.environ.update(FM_GOVERNOR_DIR=str(pool), FM_TEST_LOCK_DIR=str(root),
+                      FM_AUTONOMY_IDLE_PROCESSES_PER_SEC='60', FM_USAGE_PROFILE='occasional')
+    now = 100000
+    def read(at, previous=None):
+        with patch.object(a, 'closed_scopes', return_value=[]), patch.object(a, 'forks', return_value=at*194):
+            view, cache = a.inspect(state, root, at, previous, [], False)
+        return view['processes_per_second_at_rest'], cache
+
+    _, base = read(now-60)
+    (state / '.lock').write_text('123\n')
+    turn = state / '.primary-turn'
+    turn.write_text('active\t99950\t123\tfixture\n')
+    row, busy = read(now, base)
+    assert not row['at_rest'] and row['value'] is None, row
+    assert row['observed_rate'] == 194 and row['status'] == 'unknown', row
+    turn.write_text('idle\t100002\t123\tfixture\n')
+    os.utime(turn, (100002, 100002))
+    assert read(now+60, busy)[0]['value'] is None
+    assert read(now+60, base)[0]['value'] is None, 'a turn ended inside the interval'
+    handle = (pool / 'units/test.lock').open('w')
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    record = pool / 'units/test.json'
+    (state / 't.parked').write_text('park_phase=parked\n')
+    for kind in ('test', 'job', 'lint', 'lab'):
+        record.write_text(json.dumps(dict(id='test', state='active', pid=os.getpid(), kind=kind)))
+        row, _ = read(now, base)
+        assert not row['at_rest'] and row['observed_rate'] == 194, (kind, row)
+    record.write_text(json.dumps(dict(id='test', state='active', pid=os.getpid(), kind='test', paused=now)))
+    turn.unlink()
+    row, _ = read(now, base)
+    assert row['at_rest'] and row['status'] == 'violated' and row['value'] == 194, row
+    record.write_text(json.dumps(dict(id='test', state='active', pid=os.getpid(), kind='job')))
+    (pool / 'state.json').write_text(json.dumps(dict(at=now, sample={'idle_units': ['test']})))
+    assert read(now, base)[0]['at_rest']
+    assert not read(now+300, base)[0]['at_rest'], 'stale idle classifications are not evidence'
+    handle.close()
+    cost = pool / 'costs.json'
+    cost.write_text('{}')
+    os.utime(cost, (now-10, now-10))
+    assert read(now, base)[0]['value'] is None, 'an entire job finished between endpoint samples'
+PY
+  pass 'primary turns and detached work preserve the host rate without claiming an idle sample'
+}
+test_idle_rate_requires_a_quiet_interval
