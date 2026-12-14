@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for fm-primary-effort.sh: config/primary-effort reaches both harnesses' project-local settings.
+# Tests for the primary's project-local launch settings.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -10,24 +10,46 @@ SCRIPT="$ROOT/bin/fm-primary-effort.sh"
 
 new_home() { # <name> <config-content|->
   local h=$TMP_ROOT/$1
-  mkdir -p "$h/config"
+  mkdir -p "$h/config" "$h/bin"
+  git -C "$h" init -q
+  touch "$h/AGENTS.md"
   [ "$2" = - ] || printf '%s\n' "$2" >"$h/config/primary-effort"
   printf '%s' "$h"
+}
+
+test_limits_independent_of_effort() {
+  local h v
+  for v in configured default max bogus -; do
+    h=$(new_home "skip-$v" "$v")
+    bash "$SCRIPT" "$h" >/dev/null
+    jq -e '.env.BASH_DEFAULT_TIMEOUT_MS == "5000" and .env.BASH_MAX_TIMEOUT_MS == "5000" and (has("effortLevel") | not)' \
+      "$h/.claude/settings.local.json" >/dev/null || fail "Claude timeout defaults missing with effort '$v'"
+    assert_equals 'background_terminal_max_timeout = 30000
+approval_policy = "never"
+sandbox_mode = "danger-full-access"' "$(cat "$h/.codex/config.toml")" "Codex timeout missing with effort '$v'"
+  done
+  pass "sets both limits without changing an absent or invalid effort"
 }
 
 test_writes_both_harnesses_keeping_other_keys() {
   local h out
   h=$(new_home keep low)
   mkdir -p "$h/.claude" "$h/.codex"
-  printf '{"permissions":{"allow":["Bash(x)"]},"effortLevel":"high"}\n' >"$h/.claude/settings.local.json"
-  printf 'model = "m"\nmodel_reasoning_effort = "high"\n\n[projects]\nx = 1\n' >"$h/.codex/config.toml"
+  printf '{"permissions":{"allow":["Bash(x)"]},"effortLevel":"high","env":{"OTHER":"value","BASH_DEFAULT_TIMEOUT_MS":"30000","BASH_MAX_TIMEOUT_MS":"30000"}}\n' >"$h/.claude/settings.local.json"
+  printf 'model = "m"\nmodel_reasoning_effort = "high"\nbackground_terminal_max_timeout = 300000\n\n[projects]\nx = 1\n' >"$h/.codex/config.toml"
   out=$(bash "$SCRIPT" "$h")
-  assert_contains "$out" "set primary effort low" "no report of the write"
+  assert_contains "$out" "prepared primary launch settings" "no report of the write"
   assert_equals low "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["effortLevel"])' "$h/.claude/settings.local.json")" "claude effortLevel not applied"
   assert_contains "$(cat "$h/.claude/settings.local.json")" 'Bash(x)' "claude settings lost other keys"
+  assert_contains "$(cat "$h/.claude/settings.local.json")" '"OTHER": "value"' "claude settings lost other env keys"
+  jq -e '.env.BASH_DEFAULT_TIMEOUT_MS == "5000" and .env.BASH_MAX_TIMEOUT_MS == "5000"' \
+    "$h/.claude/settings.local.json" >/dev/null || fail "Claude kept the previous foreground limit"
   assert_equals 'model = "m"
 model_reasoning_effort = "low"
+background_terminal_max_timeout = 30000
 
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
 [projects]
 x = 1' "$(cat "$h/.codex/config.toml")" "codex toml wrong"
   pass "applies the level to Claude and Codex and keeps other settings"
@@ -37,7 +59,7 @@ test_creates_files_and_is_idempotent() {
   local h out
   h=$(new_home fresh medium)
   bash "$SCRIPT" "$h" >/dev/null
-  assert_equals 'model_reasoning_effort = "medium"' "$(cat "$h/.codex/config.toml")" "codex file not created"
+  assert_contains "$(cat "$h/.codex/config.toml")" 'model_reasoning_effort = "medium"' "codex file not created"
   assert_contains "$(cat "$h/.claude/settings.local.json")" '"effortLevel": "medium"' "claude file not created"
   out=$(bash "$SCRIPT" "$h")
   assert_equals "" "$out" "second run is not silent"
@@ -50,26 +72,206 @@ test_toml_key_after_table_is_inserted_on_top() {
   mkdir -p "$h/.codex"
   printf '[projects]\nmodel_reasoning_effort = "low"\n' >"$h/.codex/config.toml"
   bash "$SCRIPT" "$h" >/dev/null
-  assert_equals 'model_reasoning_effort = "high"
+  assert_equals 'background_terminal_max_timeout = 30000
+model_reasoning_effort = "high"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
 [projects]
 model_reasoning_effort = "low"' "$(cat "$h/.codex/config.toml")" "table key was touched or top key missing"
-  pass "only the top-level key is managed"
+  pass "only the top-level keys are managed"
 }
 
-test_other_values_change_nothing() {
-  local h v
-  for v in configured default max bogus -; do
-    h=$(new_home "skip-$v" "$v")
-    bash "$SCRIPT" "$h" >/dev/null
-    [ ! -e "$h/.claude" ] && [ ! -e "$h/.codex" ] || fail "value '$v' wrote files"
-  done
-  h=$(new_home nofile -)
+test_linked_worker_stands_down_and_secondmate_applies() {
+  local h worktree
+  h=$(new_home role -)
+  git -C "$h" -c user.name=Test -c user.email=test@example.invalid commit -qm fixture --allow-empty
+  worktree="$TMP_ROOT/linked"
+  git -C "$h" worktree add -qd "$worktree"
+  mkdir -p "$worktree/bin"
+  touch "$worktree/AGENTS.md"
+  bash "$SCRIPT" "$worktree"
+  assert_absent "$worktree/.claude/settings.local.json" "linked worker got Claude primary limits"
+  assert_absent "$worktree/.codex/config.toml" "linked worker got Codex primary limits"
+  printf '%s\n' mate >"$worktree/.fm-secondmate-home"
+  bash "$SCRIPT" "$worktree" >/dev/null
+  assert_equals 'background_terminal_max_timeout = 30000
+approval_policy = "never"
+sandbox_mode = "danger-full-access"' "$(cat "$worktree/.codex/config.toml")" "linked secondmate did not get primary limit"
+  pass "applies to linked secondmate homes and excludes linked workers"
+}
+
+test_explicit_codex_approval_choice_is_kept() {
+  local h
+  h=$(new_home approval -)
+  mkdir -p "$h/.codex"
+  printf 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n' >"$h/.codex/config.toml"
   bash "$SCRIPT" "$h" >/dev/null
-  [ ! -e "$h/.claude" ] || fail "absent config wrote files"
-  pass "absent, configured, default and invalid values change nothing"
+  assert_equals 'approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+background_terminal_max_timeout = 30000' "$(cat "$h/.codex/config.toml")" "an explicit approval or sandbox choice was replaced"
+  pass "the primary runs without the sandbox and reviewer unless the project chose otherwise"
 }
 
+test_claude_primary_keeps_auto_compaction_off_without_the_launcher() {
+  local h
+  h=$(new_home compact-default -)
+  bash "$SCRIPT" "$h" >/dev/null
+  jq -e '.autoCompactEnabled == false and .env.DISABLE_AUTO_COMPACT == "1" and (.permissions // {} | has("defaultMode") | not)' \
+    "$h/.claude/settings.local.json" >/dev/null || fail "a plain claude start in the home kept auto-compaction"
+  h=$(new_home compact-kept -)
+  mkdir -p "$h/.claude"
+  printf '{"permissions":{"allow":["Bash(x)"]},"autoCompactEnabled":true}\n' >"$h/.claude/settings.local.json"
+  bash "$SCRIPT" "$h" >/dev/null
+  jq -e '.permissions.allow == ["Bash(x)"] and .autoCompactEnabled == true' \
+    "$h/.claude/settings.local.json" >/dev/null || fail "a project compaction choice was replaced"
+  pass "a Claude primary started without the launcher keeps auto-compaction off unless the project chose otherwise"
+}
+
+test_reports_disabled_background_tasks() {
+  local h out
+  h=$(new_home disabled -)
+  out=$(CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 bash "$SCRIPT" "$h" 2>&1)
+  assert_contains "$out" "Claude background tasks are disabled" "disabled background tasks were not reported"
+  pass "reports when Claude cannot background a reached limit"
+}
+
+test_separate_home_uses_launch_checkout() {
+  local h checkout
+  h=$(new_home separate high)
+  checkout=$(new_home launch -)
+  bash "$SCRIPT" "$h" "$checkout" >/dev/null
+  assert_absent "$h/.codex/config.toml" "settings went into the operational home"
+  assert_contains "$(cat "$checkout/.codex/config.toml")" 'model_reasoning_effort = "high"' "operational home effort did not reach the checkout"
+  pass "writes settings where the primary launches when the operational home is separate"
+}
+
+test_claude_background_wake_completion() {
+  local hook
+  hook=$(jq -er '.hooks.UserPromptSubmit[].hooks[] | .command
+    | select(contains("/bin/fm-claude-prompt.sh"))' "$ROOT/.claude/settings.json") \
+    || fail "Claude has no tracked wake completion hook"
+  CLAUDE_PROJECT_DIR="$ROOT" FM_HOME="$TMP_ROOT" FM_STATE_OVERRIDE="$TMP_ROOT/state" \
+    FM_ROOT_OVERRIDE="$TMP_ROOT" python3 - "$TMP_ROOT" "$ROOT" "$hook" <<'PY' \
+    || fail "Claude background wake completion did not preserve owner delivery"
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+tmp, root, hook = sys.argv[1:]
+session, task, tool = "b09470ca-83e4-413f-8768-cdb660c19f46", "bk04w0607", "toolu_test"
+script = "bash bin/fm-wake-drain.sh"
+ack = script + " --ack 63 --recovery-generation test.generation"
+transcript = Path(tmp) / (session + ".jsonl")
+output = Path(tmp) / session / "tasks" / (task + ".output")
+output.parent.mkdir(parents=True)
+empty = "\n[exited with code 0]\n"
+
+def dispatch(command, *, body=empty, native_task=task, status="completed", extra=""):
+    assistant = {"type": "assistant", "sessionId": session, "cwd": root,
+                 "message": {"content": [{"type": "tool_use", "name": "Bash", "id": tool,
+                                          "input": {"command": command}}]}}
+    result = {"type": "user", "sessionId": session, "message": {
+        "content": [{"type": "tool_result", "tool_use_id": tool}]},
+        "toolUseResult": {"backgroundTaskId": native_task, "backgroundOutputPath": str(output)}}
+    transcript.write_text(json.dumps(assistant) + "\n" + json.dumps(result) + "\n")
+    output.write_text(body)
+    prompt = (f"<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{tool}</tool-use-id>\n"
+              f"<output-file>{output}</output-file>\n<status>{status}</status>\n"
+              f"<summary>Background command completed</summary>\n</task-notification>{extra}")
+    payload = {"hook_event_name": "UserPromptSubmit", "prompt": prompt,
+               "session_id": session, "transcript_path": str(transcript)}
+    run = subprocess.run(["bash", "-c", hook], input=json.dumps(payload), text=True, capture_output=True)
+    return run.returncode
+
+assert dispatch(ack) == 2, "a successful quiet acknowledgement would reopen the turn"
+assert dispatch(script) == 2, "a successful empty drain would reopen the turn"
+assert dispatch(ack) == 2, "a repeated completion would reopen the turn"
+assert dispatch(ack, body="newer recovery episode pending\n" + empty) == 0, "a pending notice was hidden"
+assert dispatch(script, body="actionable result\n" + empty) == 0, "an actionable result was hidden"
+assert dispatch(ack, body="queue lock failed\n", status="failed") == 0, "a genuine failure was hidden"
+assert dispatch(ack, native_task="different") == 0, "a different background task was hidden"
+assert dispatch(ack, extra="\nCaptain: do this next") == 0, "a mixed prompt was hidden"
+assert dispatch(ack + " && run-another-command") == 0, "a compound command was hidden"
+assert dispatch(ack + "\nrun-another-command") == 0, "a separate command was hidden"
+PY
+  pass "Claude absorbs only a proven output-free native wake completion"
+}
+
+test_primary_harness_launch() {
+  local checkout="$TMP_ROOT/launch checkout" home="$TMP_ROOT/operational home" out rc
+  local uuid=11111111-2222-4333-8444-555555555555
+  mkdir -p "$checkout/bin" "$checkout/defaults/config" "$home/config" "$home/fakebin" "$home/user-home"
+  cp "$ROOT/bin/fm-primary-launch.sh" "$ROOT/bin/fm-codex-launch-config.py" "$ROOT/bin/fm-codex-primary.sh" \
+    "$ROOT/bin/fm-primary-scope-lib.sh" "$ROOT/bin/fm-supervision-engine-lib.sh" "$checkout/bin/"
+  git -C "$checkout" init -q || fail "could not initialize the launch checkout"
+  : > "$checkout/AGENTS.md"
+  cat >"$home/fakebin/codex" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = --version ]; then
+  printf 'codex-cli 0.1.0\n'
+  exit 0
+fi
+printf '%s\n' "$PWD" "${DISABLE_AUTO_COMPACT:-unset}" "$@"
+SH
+  cp "$home/fakebin/codex" "$home/fakebin/claude"
+  chmod +x "$home/fakebin/codex" "$home/fakebin/claude"
+  local FM_HOME=$home FM_CONFIG_OVERRIDE=$home/config HOME=$home/user-home PATH=$home/fakebin:$PATH
+  export FM_HOME FM_CONFIG_OVERRIDE HOME PATH
+  unset DISABLE_AUTO_COMPACT
+
+  printf '%s\n' '{"gpt-6.2-sol":1000000}' > "$checkout/defaults/config/codex-context-windows.json"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" codex resume "$uuid" --model=gpt-6.2-sol \
+    -c model_context_window=750000 -- 'Keep my spaces') || fail "could not launch Codex"
+  assert_contains "$out" "$checkout" "primary must run from the checkout"
+  assert_contains "$out" $'-c\nmodel_context_window=1000000' "Codex primary lost bundled window"
+  assert_contains "$out" $'-c\nmodel_auto_compact_token_limit_scope="body_after_prefix"' "Codex primary lost compaction scope"
+  assert_contains "$out" $'-c\nmodel_post_turn_compact_threshold_percent=0' "Codex primary lost compaction policy"
+  assert_contains "$out" "$(printf 'resume\n%s\n--model=gpt-6.2-sol\n-c\nmodel_context_window=750000\n--\nKeep my spaces' "$uuid")" \
+    "resume or explicit override changed"
+
+  printf '%s\n' '{"gpt-6.2-sol":600000}' > "$home/config/codex-context-windows.json"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" codex -m gpt-6.2-sol) || fail "could not launch with home override"
+  assert_contains "$out" "model_context_window=600000" "home window override lost"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" codex -c 'model = "gpt-6.2-sol"') || fail "could not launch with a Codex model setting"
+  assert_contains "$out" "model_context_window=600000" "model configuration flag lost the managed window"
+  printf '{}\n' > "$home/config/codex-context-windows.json"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" codex -m gpt-6.2-sol) || fail "an empty override must be valid"
+  assert_not_contains "$out" "model_context_window=" "empty override fell back to the bundled defaults"
+  printf 'invalid\n' > "$home/config/codex-context-windows.json"
+  rc=0; out=$(bash "$checkout/bin/fm-primary-launch.sh" codex -m gpt-6.2-sol 2>&1) || rc=$?
+  expect_code 1 "$rc" "invalid override must be reported"
+  assert_contains "$out" "$home/config/codex-context-windows.json" "read error must name the home override"
+
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" claude --resume "$uuid" --model 'sonnet[1m]') ||
+    fail "could not launch Claude"
+  assert_contains "$out" "$(printf '\n1\n--settings\n{"autoCompactEnabled":false}\n--dangerously-skip-permissions\n--resume\n%s\n--model\nsonnet[1m]' "$uuid")" \
+    "Claude lost the session setting, the workers' bypass, extended-context selection or resume"
+  printf 'auto\n' > "$home/config/claude-permission-mode"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" claude) || fail "could not launch Claude in auto mode"
+  assert_contains "$out" $'--permission-mode\nauto' "the configured worker permission mode did not reach the primary"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" claude --permission-mode plan) || fail "could not launch Claude in plan mode"
+  assert_not_contains "$out" $'--permission-mode\nauto' "the caller's permission mode was overridden"
+  printf 'bogus\n' > "$home/config/claude-permission-mode"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" claude) || fail "an invalid permission mode must not stop the primary"
+  assert_not_contains "$out" "permission" "an invalid permission mode was passed on"
+  rm -f "$home/config/claude-permission-mode"
+  out=$(DISABLE_AUTO_COMPACT=0 bash "$checkout/bin/fm-primary-launch.sh" claude --settings '{"autoCompactEnabled":true}') ||
+    fail "could not launch Claude with explicit settings"
+  assert_contains "$out" $'\n0\n--dangerously-skip-permissions\n--settings\n{"autoCompactEnabled":true}' "Claude explicit launch override changed"
+  assert_absent "$HOME/.codex/config.toml" "launcher wrote to the Codex profile"
+  assert_absent "$HOME/.claude/settings.json" "launcher wrote to the Claude profile"
+  pass "managed primary launches use argv and preserve choices without editing harness profiles"
+}
+
+test_limits_independent_of_effort
 test_writes_both_harnesses_keeping_other_keys
 test_creates_files_and_is_idempotent
 test_toml_key_after_table_is_inserted_on_top
-test_other_values_change_nothing
+test_linked_worker_stands_down_and_secondmate_applies
+test_explicit_codex_approval_choice_is_kept
+test_claude_primary_keeps_auto_compaction_off_without_the_launcher
+test_reports_disabled_background_tasks
+test_separate_home_uses_launch_checkout
+test_claude_background_wake_completion
+test_primary_harness_launch

@@ -8,9 +8,6 @@ import shlex
 import subprocess
 import sys
 
-from fm_nudge import import_legacy
-
-
 BIN = Path(__file__).resolve().parent
 
 
@@ -24,8 +21,6 @@ def run():
         parser.error('FM_HOME must name an absolute home')
     if any(os.environ.get(k) for k in ('FM_DATA_OVERRIDE', 'FM_STATE_OVERRIDE', 'FM_CONFIG_OVERRIDE')):
         parser.error('unset directory overrides; this command addresses FM_HOME')
-    if args.mode == 'check':
-        import_legacy(home / 'state', home / 'data')
     root = Path(os.environ.get('FM_ROOT_OVERRIDE') or BIN.parent)
     notes = root / 'UPGRADING.md'
     if not notes.exists() and args.mode == 'check':
@@ -39,9 +34,13 @@ def run():
             if not heading or not action:
                 raise ValueError('upgrade command needs a dated id and Action')
             unless = re.search(r'^Unless-exists: (\S+)$', section, re.M)
-            if unless and (os.path.isabs(unless[1]) or '..' in Path(unless[1]).parts):
-                raise ValueError('Unless-exists must be a path inside the home')
+            only_if = re.search(r'^If-exists: (\S+)$', section, re.M)
+            for key, condition in (('Unless-exists', unless), ('If-exists', only_if)):
+                if condition and (os.path.isabs(condition[1]) or '..' in Path(condition[1]).parts):
+                    raise ValueError(key + ' must be a path inside the home')
             if unless and (home / unless[1]).exists():
+                continue
+            if only_if and not (home / only_if[1]).exists():
                 continue
             entries.append((heading[1], action[1], command[1]))
     folder = home / 'data/upgrades'

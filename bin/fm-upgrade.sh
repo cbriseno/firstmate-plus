@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # fm-upgrade.sh - offer and apply UPGRADING.md actions for an explicit FM_HOME.
 # Usage: FM_HOME=/absolute/home bash bin/fm-upgrade.sh check|apply [--help]
-# check imports the historical nudge table when present, creates one captain hold
-# per newly encountered batch, and records offered ids in data/upgrades/offered.
+# check creates one captain hold per newly encountered batch and records
+# offered ids in data/upgrades/offered.
 # It never applies the offered upgrade actions. Session startup
 # calls check only with a verified lock; manual callers need the same authority.
 # apply is for the primary/worker after the captain accepts and the primary
@@ -16,6 +16,8 @@
 # Entries without Command are informational. Existing ids are immutable.
 # An entry may add `Unless-exists: <path inside the home>`: once that path exists
 # the home already has what the entry sets up, so it is neither offered nor pending.
+# An entry may add `If-exists: <path inside the home>`: while that path is absent
+# the home has nothing for the entry to change, so it is neither offered nor pending.
 # No overrides: each invocation addresses exactly the named FM_HOME.
 set -eu
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

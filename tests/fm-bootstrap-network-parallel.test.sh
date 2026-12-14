@@ -516,14 +516,24 @@ max_inherit_overlap() {  # <log>: the most inheritance items in flight at once
 }
 
 test_inherit_push_overlaps_items_and_replays_in_order() {
-  local out rc order
+  local out rc order real_sleep
   convergence_fixture "$TMP_ROOT/push-overlap" sm:host-sm
+  real_sleep=$(command -v sleep) || fail "sleep is required for the transport fixture"
+  cat > "$CF_FAKEBIN/sleep" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = 0.05 ]; then printf 'wait poll\\n' >> "\$FM_FAKE_SSH_LOG"; fi
+exec '$real_sleep' "\$@"
+SH
+  chmod +x "$CF_FAKEBIN/sleep"
   out=$(FM_FAKE_ITEM_SLEEP=0.4 run_inherit_push sm 1); rc=$?
   expect_code 0 "$rc" "a clean push should succeed: $out"
   [ "$(max_inherit_overlap "$CF_LOG")" -ge 2 ] \
     || fail "inheritance items did not overlap"$'\n'"$(cat "$CF_LOG")"
   [ "$(max_inherit_overlap "$CF_LOG")" -le 4 ] \
     || fail "more than the default four inheritance items were in flight"$'\n'"$(cat "$CF_LOG")"
+  if grep -Fxq 'wait poll' "$CF_LOG"; then
+    fail "the push spawned sleep processes while the transport was in flight"
+  fi
   order=$(printf '%s\n' "$out" | sed -n 's/^unchanged: //p' | tr '\n' ' ')
   [ "$order" = "config/item-a config/item-b config/item-c config/item-d config/item-e config/item-f data/captain-shared.md " ] \
     || fail "the push output was not replayed in allowlist order: $order"$'\n'"$out"
@@ -753,6 +763,13 @@ SH
   done
   pass "a kill during the remote call keeps the mate's re-read owed"
 }
+
+if [ "${FM_TEST_ONLY:-}" = inherit-push ]; then
+  test_inherit_push_overlaps_items_and_replays_in_order
+  test_inherit_push_failure_stops_new_sends
+  test_inherit_push_local_refusal_sends_nothing
+  exit 0
+fi
 
 test_remote_probe_scheduling_keeps_per_mate_lines parallel
 test_remote_probe_scheduling_keeps_per_mate_lines fallback

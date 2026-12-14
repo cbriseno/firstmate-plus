@@ -1,28 +1,23 @@
 # shellcheck shell=bash
 # Inheritance propagation: the PRIMARY firstmate pushes a declared, extensible
-# set of LOCAL (gitignored) config items down into each secondmate home's
+# set of shared (gitignored) config items down into each secondmate home's
 # config/, so a secondmate's OWN crewmates inherit the primary's settings
 # (e.g. primary config/crew-dispatch.json makes a secondmate use the same dispatch
 # profile rules and primary config/dispatch-never-send keeps the same values
 # out of its dispatch resolver requests, primary config/crew-harness=codex makes a secondmate's crewmates
 # spawn on codex too, primary config/backlog-backend=manual makes that home
-# hand-edit backlog files too, primary config/backend pins that home's local
-# runtime-backend default for future spawns, primary config/startup-memory-budget
+# hand-edit backlog files too, primary config/startup-memory-budget
 # bounds that home's startup-memory curation, primary config/firstmate-role
 # carries the primary's resolved firstmate-repository role with a
 # proof-of-state receipt (so a secondmate inherits only what the primary
 # resolves), and primary
 # config/herdr-presentation-spaces carries the same Herdr presentation-projection
-# preference - an absent primary file and an absent destination file both mean
-# the same unconfigured default, so the generic absence mirror below converges
-# a secondmate without deciding the release-dependent floor; explicit "on" and
-# "off" preferences propagate as files. Primary config/herdr-project-groups
+# preference - explicit "on" and "off" preferences propagate as files.
+# Primary config/herdr-project-groups
 # carries the opt-in Herdr project-group rules, because the agents view they
 # sort is one per Herdr server and every home's tasks share it. Primary
 # config/trace-context is copied at the launch convergence point as part of the
 # default-off W3C trace-context setup, while live convergence leaves it unchanged.
-# Primary config/lavish-axi-host carries the one per-machine Lavish server address
-# to every worker so a worker never starts a second server on another interface.
 # The primary passes its frozen home-session decision into a newly launched
 # Secondmate; see docs/trace-context.md.
 # Primary approval-mode settings follow the same inheritance rules as other
@@ -51,9 +46,11 @@
 # is an explicit copy run at the convergence points the primary owns - a
 # secondmate spawn (bin/fm-spawn.sh), the bootstrap secondmate sweep
 # (bin/fm-bootstrap.sh), and the focused mid-session config push
-# (bin/fm-config-push.sh). It is PRIMARY-AUTHORITATIVE: the primary's value wins
-# and is re-pushed on every convergence, so the fleet stays converged on the
-# primary; an item the primary does not set is mirrored as absence downstream.
+# (bin/fm-config-push.sh). The primary supplies the desired value, including a
+# packaged default when its local file is absent. Convergence updates managed
+# destinations. An operator-owned value stays in place and differing effective
+# values warn once per divergence. The receipt and retry contract is owned by
+# fm-config-inherit-managed.py.
 # After successful config/* changes under an already-running secondmate, callers
 # invoke fm_config_send_reread_nudge so the live agent re-reads exact post-write
 # bytes (spawn/respawn already re-reads at launch and needs no redundant nudge).
@@ -63,7 +60,8 @@
 # convergence point inherits it - no other change needed. config/secondmate-harness
 # is deliberately NOT in the list: it is the primary's own setting for launching
 # secondmates, and a secondmate never spawns secondmates, so it must not flow
-# downstream.
+# downstream. Host backends, capacity, paths, endpoints, and account pins are
+# machine-local configuration.
 #
 # That single declaration is also the ONE owner of the inherited-material
 # allowlist for remote routes: bin/fm-remote-inherit-push.sh (sender) and
@@ -88,7 +86,8 @@ FM_SHARED_CAPTAIN_MODE="444"
 # The declared inheritable set (space-separated, config-dir-relative item paths).
 # Extend here to inherit more of the primary's local config; override via the
 # environment only in tests. Items must not contain whitespace.
-FM_INHERITABLE_CONFIG="${FM_INHERITABLE_CONFIG:-crew-dispatch.json dispatch-never-send crew-harness backlog-backend backend herdr-presentation-spaces herdr-project-groups startup-memory-budget trace-context launch-env-allowlist claude-permission-mode codex-approval-mode lavish-axi-host keep-ai-trailers supervision-host-off firstmate-role}"
+FM_INHERITABLE_CONFIG="${FM_INHERITABLE_CONFIG:-crew-dispatch.json dispatch-never-send crew-harness backlog-backend herdr-presentation-spaces herdr-project-groups startup-memory-budget trace-context launch-env-allowlist claude-permission-mode codex-approval-mode crew-exclude-tools keep-ai-trailers supervision-host-off firstmate-role relay-lite.json codex-context-windows.json language auto-land planning-mode codex-primary-action-repeat-seconds primary-effort status-archive lane-capacity-policy}"
+_FM_CONFIG_INHERIT_CODE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 # firstmate-role additionally carries a proof-of-state receipt: a scoped role
 # grant (or its recorded absence) authorizes a secondmate home only while
@@ -138,6 +137,36 @@ fm_config_source_present() {
     elsif ($! == ENOENT) { print 0 }
     else { die "error: cannot inspect configuration source at $ARGV[0]: $!\n" }
   ' -- "$1"
+}
+
+fm_config_inherit_managed() {  # <item>
+  case "$1" in
+    firstmate-role|trace-context) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Empty stdout means the primary has neither a local value nor a factory one.
+# An existing source, even an empty one, takes precedence over the factory.
+fm_config_inherit_effective_source() {  # <config-dir> <item>
+  local path="$1/$2" present
+  present=$(fm_config_source_present "$path" 2>/dev/null) || return 1
+  if [ "$present" = 0 ]; then
+    [ ! -L "$1" ] || [ -d "$1" ] || return 1
+    path="${FM_ROOT_OVERRIDE:-$_FM_CONFIG_INHERIT_CODE_ROOT}/defaults/config/$2"
+    present=$(fm_config_source_present "$path" 2>/dev/null) || return 1
+  fi
+  if [ "$present" = 1 ]; then
+    printf '%s\n' "$path"
+  fi
+}
+
+fm_config_inherit_reconcile() {  # <dest-file> <source-file-or-empty> [remote-generation]
+  python3 -I "$_FM_CONFIG_INHERIT_CODE_ROOT/bin/fm-config-inherit-managed.py" "$@"
+}
+
+fm_config_inherit_divergence() {  # <home-relative-config-path>
+  printf 'configuration divergence: %s differs from the primary. Keeping the local value.\n' "$1"
 }
 
 fm_inherit_file_mode() {
@@ -223,13 +252,8 @@ destination_allows_inherited_item() {
 # Copy each declared inheritable item from the primary's config dir (src) into a
 # secondmate home's config dir (dest). SILENT on stdout - callers parse stdout,
 # so this writes nothing there. It emits concise stderr diagnostics only for
-# notable events: a guard skip or a copy/remove error. A source item that is
-# present is copied only when its content differs (idempotent: a re-run never
-# churns mtimes). A source item proven absent is mirrored as a missing
-# destination item, so clearing the primary's value clears it downstream too
-# (primary-authoritative). Inspection errors or existing nonregular sources
-# leave that destination item unchanged and report an error; inaccessible paths
-# and dangling source links must never silently remove an inherited grant.
+# notable events: a divergence, guard skip or copy/remove error. Inspection
+# errors or existing nonregular sources leave the destination untouched.
 # The destination dir is created lazily, only when there is something to copy;
 # absence on both sides is a no-op. When FM_CONFIG_INHERIT_REPORT points at a writable
 # file, one tab-separated line per item is appended there:
@@ -378,6 +402,20 @@ shared_captain_file_safe_existing() {
   local path=$1
   [ -f "$path" ] && [ ! -L "$path" ] || return 1
   [ "$(fm_inherit_file_link_count "$path")" = 1 ]
+}
+
+fm_shared_captain_commitment() {  # <captain-shared.md>
+  local present missing
+  present=$(fm_config_source_present "$1") || return 1
+  if [ "$present" = 0 ]; then
+    printf 'absent\n'
+    return 0
+  fi
+  if ! shared_captain_file_safe_existing "$1" || ! missing=$(shared_captain_header_valid "$1"); then
+    printf 'error: shared captain preferences have an unsafe file or incomplete header%s\n' "${missing:+: $missing}" >&2
+    return 1
+  fi
+  fm_inherit_sha256 "$1"
 }
 
 restore_shared_captain_readonly() {
@@ -666,7 +704,7 @@ propagate_secondmate_inheritance() {
 
 propagate_inheritable_config() {
   local src_config=$1 dest_config=$2 src_home=${3:-${1%/*}} item src dest source_present reason rc
-  local prior_dest_config=${FM_INHERIT_DEST_CONFIG-} role_stage=
+  local prior_dest_config=${FM_INHERIT_DEST_CONFIG-} role_stage='' outcome dest_home managed
   [ -n "$src_config" ] || return 1
   [ -n "$dest_config" ] || return 1
   rc=0
@@ -688,6 +726,22 @@ propagate_inheritable_config() {
     fi
     src="$src_config/$item"
     dest="$dest_config/$item"
+    managed=0
+    if fm_config_inherit_managed "$item"; then
+      managed=1
+      if ! src=$(fm_config_inherit_effective_source "$src_config" "$item"); then
+        printf 'error: cannot inspect primary setting config/%s\n' "$item" >&2
+        record_inheritable_config_result "$item" error "cannot inspect primary setting"
+        rc=1
+        continue
+      fi
+      if [ -z "$src" ] && [ -d "$dest_config" ] && [ ! -L "$dest_config" ] && [ -x "$dest_config" ] &&
+        [ ! -e "$dest" ] && [ ! -L "$dest" ] &&
+        [ ! -e "$dest_config/.fm-inherit-$item.generation" ] && [ ! -L "$dest_config/.fm-inherit-$item.generation" ]; then
+        record_inheritable_config_result "$item" unchanged ""
+        continue
+      fi
+    fi
     if [ "$item" = firstmate-role ]; then
       if ! role_stage=$(mktemp -d "${TMPDIR:-/tmp}/fm-inherit-role.XXXXXX" 2>/dev/null) ||
         ! fm_role_inherit_payload "$src_home" "$src_config" "$role_stage/$item"; then
@@ -699,7 +753,7 @@ propagate_inheritable_config() {
       fi
       src="$role_stage/$item"
     fi
-    if ! source_present=$(fm_config_source_present "$src"); then
+    if [ "$managed" -eq 0 ] && ! source_present=$(fm_config_source_present "$src"); then
       reason="cannot inspect primary source"
       warn_inheritable_config_error "$item" "$src" "$reason"
       record_inheritable_config_result "$item" error "$reason"
@@ -747,7 +801,29 @@ propagate_inheritable_config() {
         fi
       fi
     fi
-    if [ -f "$src" ]; then
+    if [ "$managed" -eq 1 ]; then
+      if ! destination_allows_inherited_item "$dest_config" "$item"; then
+        reason=$(inheritable_config_skip_reason)
+        warn_inheritable_config_skip "$item" "$dest_config" "$reason"
+        record_inheritable_config_result "$item" skipped "$reason"
+        continue
+      fi
+      if outcome=$(fm_config_inherit_reconcile "$dest" "$src"); then
+        case "$outcome" in
+          diverged)
+            dest_home=${dest_config%/*}
+            printf 'SECONDMATE_SYNC: secondmate %s: %s\n' "${dest_home##*/}" \
+              "$(fm_config_inherit_divergence "config/$item")" >&2
+            record_inheritable_config_result "$item" skipped ""
+            ;;
+          removed) record_inheritable_config_result "$item" pushed "mirrored primary absence" ;;
+          *) record_inheritable_config_result "$item" "$outcome" "" ;;
+        esac
+      else
+        record_inheritable_config_result "$item" error "cannot reconcile setting"
+        rc=1
+      fi
+    elif [ -f "$src" ]; then
       if ! destination_allows_inherited_item "$dest_config" "$item"; then
         reason=$(inheritable_config_skip_reason)
         warn_inheritable_config_skip "$item" "$dest_config" "$reason"

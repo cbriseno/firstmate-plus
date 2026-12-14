@@ -140,6 +140,42 @@ run_update() {
     FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" "$UPDATE" 2>/dev/null
 }
 
+test_factory_defaults_follow_first_update_and_managed_refresh() {
+  local w seed home out
+  w=$(new_world factory-defaults)
+  seed="$w/seed"
+  home="$w/home"
+  mkdir -p "$seed/defaults/config" "$home/config"
+  cp "$ROOT/bin/fm-config-defaults.py" "$ROOT/bin/fm_config_defaults.py" \
+    "$ROOT/bin/fm-primary-effort.sh" "$ROOT/bin/fm-primary-scope-lib.sh" "$seed/bin/"
+  printf 'medium\n' > "$seed/defaults/config/primary-effort"
+  printf 'on\n' > "$seed/defaults/config/auto-land"
+  : > "$seed/defaults/config/status-archive"
+  printf 'off\n' > "$home/config/auto-land"
+  bump_origin "$w" readme
+
+  out=$(PATH="$w/fakebin:$PATH" FM_FAKE_DIR="$w/fake" FM_ROOT_OVERRIDE="$w/main" \
+    FM_HOME="$home" FM_CONFIG_OVERRIDE="$home/config" "$UPDATE" 2>&1)
+  assert_contains "$out" 'firstmate: updated ' "the fixture must advance to the first bundled release"
+  assert_contains "$out" 'FACTORY_DEFAULTS: config/auto-land:' "the update must report a preserved override"
+  assert_equals medium "$(cat "$home/config/primary-effort")" "the first update must seed the managed value"
+  assert_equals off "$(cat "$home/config/auto-land")" "the first update must retain the existing override"
+  [ -f "$home/config/status-archive" ] || fail "the first update must install an empty presence file"
+
+  printf 'high\n' > "$seed/defaults/config/primary-effort"
+  rm -f -- "$home/config/status-archive"
+  bump_origin "$w" readme
+  FM_CONFIG_OVERRIDE="$home/config" run_update "$w" >/dev/null
+  assert_equals high "$(cat "$home/config/primary-effort")" "the next update must advance the managed value"
+  assert_equals off "$(cat "$home/config/auto-land")" "the next update must retain the existing override"
+  [ -f "$home/config/status-archive" ] || fail "the next update must recreate a missing value"
+
+  rm -f -- "$home/config/status-archive"
+  FM_CONFIG_OVERRIDE="$home/config" run_update "$w" >/dev/null
+  [ -f "$home/config/status-archive" ] || fail "an already-current update must retry missing defaults"
+  pass "update seeds factory defaults, advances owned files, and preserves existing overrides"
+}
+
 # --- T1: main + secondmate behind, instruction change; FF, not a merge ------
 # Combines the former T1 (fast-forward + reread + nudge signalling) and T2
 # (the advance is a single-parent fast-forward, never a merge commit) into one
@@ -535,5 +571,6 @@ test_firstmate_wrong_branch_skipped
 test_firstmate_detached_head_skipped
 test_unsafe_secondmate_home_skipped_before_git_update
 test_primary_update_rebinds_local_watch
+test_factory_defaults_follow_first_update_and_managed_refresh
 
 echo "# all fm-update tests passed"

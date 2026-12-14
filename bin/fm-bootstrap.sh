@@ -10,6 +10,7 @@
 #                 "PRESENTATION_UNAVAILABLE: lavish-axi (requires >=<floor>; install: <command>) - nonvisual work may proceed with plain-text decisions and reports; install or upgrade before using Lavish",
 #                 "MISSING_MANUAL: <tool> (instructions: <url>)", "NEEDS_GH_AUTH",
 #                 "BACKEND_INVALID: <name> (known: <names>)",
+#                 "FACTORY_DEFAULTS: <setting>: <reason>",
 #                 "STARTUP_MEMORY_BUDGET: invalid config/startup-memory-budget - <reason>",
 #                 "CREW_DISPATCH: invalid config/crew-dispatch.json - <reason>",
 #                 "FLEET_SYNC: <repo>: skipped|recovered|STUCK: <detail>",
@@ -168,7 +169,7 @@
 #          Install the named tools (only ones the captain approved).
 #        fm-bootstrap.sh lavish-compatible
 #          Exit 0 when lavish-axi meets LAVISH_AXI_BOARD_MIN, 1 otherwise,
-#          printing nothing; bin/fm-brief.sh uses it to gate scout Lavish hosting.
+#          printing nothing.
 #        fm-bootstrap.sh lavish-reply-compatible
 #          Exit 0 when lavish-axi meets LAVISH_AXI_MIN and supports synchronous
 #          reply acceptance, 1 when one version probe confirms an older release
@@ -191,6 +192,8 @@ PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+# shellcheck source=bin/fm-local-operation-lib.sh
+. "$SCRIPT_DIR/fm-local-operation-lib.sh"
 python3 "$SCRIPT_DIR/fm-standing-grants.py" init "$DATA/standing-grants.json" || {
   echo 'MISSING: could not initialize standing grants' >&2
 }
@@ -200,6 +203,8 @@ python3 "$SCRIPT_DIR/fm-standing-grants.py" init "$DATA/standing-grants.json" ||
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
 # shellcheck source=bin/fm-quota-axi-lib.sh disable=SC1091
 . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
+# shellcheck source=bin/fm-dispatch-matrix-lib.sh
+. "$SCRIPT_DIR/fm-dispatch-matrix-lib.sh"
 # shellcheck source=bin/fm-control-lib.sh disable=SC1091
 . "$SCRIPT_DIR/fm-control-lib.sh"
 # shellcheck source=bin/fm-env-lib.sh disable=SC1091
@@ -231,6 +236,14 @@ python3 "$SCRIPT_DIR/fm-standing-grants.py" init "$DATA/standing-grants.json" ||
 # deferred network stage sets, so an ordinary bootstrap run records nothing.
 # shellcheck source=bin/fm-timing-lib.sh disable=SC1091
 . "$SCRIPT_DIR/fm-timing-lib.sh"
+# shellcheck source=bin/fm-diag.sh disable=SC1091
+. "$SCRIPT_DIR/fm-diag.sh"
+
+# Always-on step timing in the diagnostic log (operation.stage, operation
+# bootstrap), so a slow session start names the step that took the time
+# without anyone re-running it under a tracer.
+boot_step() { fm_diag_step bootstrap "$1"; }
+boot_step setup
 # Sourced only for fm_session_pid_valid: the lock identity this script compares
 # is not always a local pid.
 # shellcheck source=bin/fm-session-lock-lib.sh disable=SC1091
@@ -244,7 +257,9 @@ case "${FM_BOOTSTRAP_NETWORK:-all}" in
   *) FM_BOOTSTRAP_NETWORK_PHASE=all ;;
 esac
 local_phase() { [ "$FM_BOOTSTRAP_NETWORK_PHASE" != only ]; }
-network_phase() { [ "$FM_BOOTSTRAP_NETWORK_PHASE" != skip ]; }
+network_phase() {
+  [ "$FM_BOOTSTRAP_NETWORK_PHASE" != skip ] && ! fm_local_operation "$CONFIG"
+}
 
 network_mutation_authorized() {
   local expected=${FM_BOOTSTRAP_NETWORK_LOCK_PID:-} current
@@ -682,6 +697,7 @@ secondmate_sync() {
     else
       sync_rc=$?
     fi
+    fm_factory_defaults_diagnostics "remote secondmate $id" "$sync_out"
     if fm_secondmate_remote_sync_changed "$sync_out" || [ "$sync_rc" -eq 255 ]; then nudge_needed=1; fi
     if fm_timed_out "$sync_rc"; then
       echo "SECONDMATE_SYNC: secondmate $id: skipped: remote tracked-file sync failed on $remote_host: no answer within the ${budget}s per-mate convergence budget"
@@ -701,8 +717,14 @@ secondmate_sync() {
     else
       inherit_rc=$?
     fi
+    fm_factory_defaults_diagnostics "remote secondmate $id" "$inherit_out"
     # Items a failed push applied before it stopped changed the home too.
     if [ "$inherit_rc" -eq 255 ] || printf '%s\n' "${inherit_out:-}" | grep -Eq '^(pushed|removed):'; then nudge_needed=1; fi
+    while IFS= read -r line; do
+      case "$line" in
+        configuration\ divergence:*) printf 'SECONDMATE_SYNC: secondmate %s: %s\n' "$id" "$line" ;;
+      esac
+    done <<< "${inherit_out:-}"
     if fm_timed_out "$inherit_rc"; then
       echo "SECONDMATE_SYNC: secondmate $id: skipped: remote inheritance failed on $remote_host: no answer within the ${budget}s per-mate convergence budget"
       converged=0
@@ -936,12 +958,6 @@ for project in "$PROJECTS"/*; do
     break
   fi
 done
-if [ -f "$CONFIG/crew-dispatch.json" ] && command -v jq >/dev/null 2>&1 \
-  && jq -e '([(.default, .rules[]?.use) | select(type == "array")]
-      + [.. | objects | select(has("floor"))]) | length > 0' \
-      "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
-  COMMON_TOOLS="$COMMON_TOOLS quota-axi"
-fi
 BACKEND=$(fm_backend_name)
 BACKEND_VALID=1
 if ! BACKEND_TOOLS=$(fm_backend_required_tools "$BACKEND"); then
@@ -1182,7 +1198,7 @@ EOF
 }
 
 crew_dispatch_validate() {
-  local file err verified_harnesses typed_key typed_active=false
+  local file err verified_harnesses typed_key typed_active=false arm arms effective
   file="$CONFIG/crew-dispatch.json"
   [ -f "$file" ] || return 0
   if ! command -v jq >/dev/null 2>&1; then
@@ -1201,94 +1217,104 @@ crew_dispatch_validate() {
   else
     verified_harnesses='["claude","codex"]'
   fi
-  err=$(jq -r --argjson typed "$typed_active" --argjson verified_harnesses "$verified_harnesses" --arg provider_re "$FM_QUOTA_PROVIDER_ID_RE" '
-    def verified($h): $verified_harnesses | index($h);
-    def provider_id($p): ($p | type) == "string" and ($p | test($provider_re));
-    def effort_ok($h; $m; $e):
-      if $e == null then true
-      elif ($e | type) != "string" then false
-      elif $e == "ultra" then false
-      elif $h == "claude" then (["low","medium","high","xhigh","max"] | index($e))
-      elif $h == "codex" then ((["low","medium","high","xhigh"] | index($e)) != null or ($e == "max" and $m == "gpt-5.6-luna"))
-      else true
-      end;
-    def profiles($value):
-      if ($value | type) == "array" then $value
-      elif ($value | type) == "object" then [$value]
-      else []
-      end;
-    def configured_profiles:
-      ([(.rules // [])[]? | profiles(.use?)[]?]
-        + (if has("default") then [profiles(.default)[]?] else [] end));
-    def malformed_optional_fields($items):
-      ($items | any(has("model") and (((.model | type) != "string") or (.model | length) == 0)))
-      or ($items | any(has("effort") and (((.effort | type) != "string") or (.effort | length) == 0)))
-      or ($typed and ($items | any(has("provider") and (provider_id(.provider) | not))));
-    # A quota floor, on a rule or a profile: bin/fm-dispatch-resolve.sh applies
-    # it in code against one quota-axi row, so scope and min_percent must be
-    # concrete; a rule floor also names the provider whose row it reads.
-    def floor_bad($f; $need_provider):
-      ($f | type) != "object"
-      or (($f.scope | type) != "string") or (($f.scope | length) == 0)
-      or (($f.min_percent | type) != "number") or ($f.min_percent < 0) or ($f.min_percent > 100)
-      or (if $need_provider
-          then (provider_id($f.provider) | not)
-          else ($f | has("provider"))
-          end);
-    def malformed_profile_floors($items):
-      ($items | any(has("floor") and floor_bad(.floor; false)));
-    def bad_efforts:
-      configured_profiles
-      | map({h: .harness, m: .model, e: .effort})
-      | map(select(.e != null))
-      | map(select((.h | type) == "string" and verified(.h)))
-      | map(select(. as $p | effort_ok($p.h; $p.m; $p.e) | not))
-      | map("\(.h):\(.e)")
-      | unique;
-    if type != "object" then "top-level value must be an object"
-    elif has("rules") and (.rules | type) != "array" then "rules must be an array"
-    elif [(.rules // [])[]? | select(type != "object")] | length > 0 then "each rule must be an object"
-    elif [(.rules // [])[]? | select((.when? | type) != "string" or (.when | length) == 0)] | length > 0 then "each rule needs non-empty when"
-    elif [(.rules // [])[]? | select((.use? | type) != "object" and (.use? | type) != "array")] | length > 0 then "each rule needs use"
-    elif [(.rules // [])[]? | select((.use? | type) == "array" and (.use | length) == 0)] | length > 0 then "each rule needs at least one use profile"
-    elif [(.rules // [])[]? | profiles(.use?)[]? | select(type != "object")] | length > 0 then "each use profile must be an object"
-    elif [(.rules // [])[]? | profiles(.use?)[]? | select((.harness? | type) != "string" or (.harness | length) == 0)] | length > 0 then "each use profile needs harness"
-    elif malformed_optional_fields([(.rules // [])[]? | profiles(.use?)[]?]) then
-      if $typed then "use profile model and effort must be non-empty strings, and provider must match ^[a-z0-9]+(-[a-z0-9]+)*\\z when present"
-      else "use profile model and effort must be non-empty strings when present"
-      end
-    elif $typed and malformed_profile_floors([(.rules // [])[]? | profiles(.use?)[]?]) then "use profile floor needs scope and min_percent 0..100"
-    elif $typed and ([(.rules // [])[]? | select(has("approval") and .approval != "captain")] | length > 0) then "approval must be \"captain\" when present"
-    elif $typed and ([(.rules // [])[]? | select(has("floor") and floor_bad(.floor; true))] | length > 0) then "rule floor needs scope, min_percent 0..100, and provider matching ^[a-z0-9]+(-[a-z0-9]+)*\\z"
-    elif $typed and ([(.rules // [])[]? | select(has("min_confidence") and ((.min_confidence | type) != "number" or .min_confidence < 0 or .min_confidence > 1))] | length > 0) then "min_confidence must be a number from 0 through 1 when present"
-    elif [(.rules // [])[]? | select(has("select") and ((.select? | type) != "string" or (.select | length) == 0))] | length > 0 then "select must be a non-empty string"
-    elif [(.rules // [])[]? | .select? // empty | select(. != "quota-balanced")] | length > 0 then
-      "unknown select: " + ([ (.rules // [])[]? | .select? // empty | select(. != "quota-balanced") ] | unique | join(", "))
-    elif has("default") and ((.default | type) != "object" and (.default | type) != "array") then "default must be a profile object or non-empty profile array"
-    elif has("default") and ((.default | type) == "array" and (.default | length) == 0) then "default needs at least one profile"
-    elif has("default") and ([profiles(.default)[]? | select(type != "object")] | length) > 0 then "each default profile must be an object"
-    elif has("default") and ([profiles(.default)[]? | select((.harness? | type) != "string" or (.harness | length) == 0)] | length) > 0 then "each default profile needs harness"
-    elif has("default") and malformed_optional_fields([profiles(.default)[]?]) then
-      if $typed then "default profile model and effort must be non-empty strings, and provider must match ^[a-z0-9]+(-[a-z0-9]+)*\\z when present"
-      else "default profile model and effort must be non-empty strings when present"
-      end
-    elif $typed and has("default") and malformed_profile_floors([profiles(.default)[]?]) then "default profile floor needs scope and min_percent 0..100"
-    else
-      (configured_profiles
-        | map(.harness)
-        | map(select(. != null))
-        | map(select(. as $h | verified($h) | not))
-        | unique) as $bad_harnesses
-      | if ($bad_harnesses | length) > 0 then "unverified harness: " + ($bad_harnesses | join(", "))
-        elif (bad_efforts | length) > 0 then "invalid effort: " + (bad_efforts | join(", "))
-        else empty
+  # Provider tiers and pilot arms (bin/fm-pilot.py) are validated through the
+  # effective matrix of every arm, which is what dispatch reads.
+  arms=$(jq -r 'if (.pilot? | type) == "object" then "control treatment" else "control" end' "$file" 2>/dev/null) || arms=control
+  for arm in $arms; do
+    if ! effective=$(fm_dispatch_matrix "$CONFIG" "$arm" 2>&1); then
+      echo "CREW_DISPATCH: invalid config/crew-dispatch.json - ${effective#fm-pilot: }"
+      return 0
+    fi
+    err=$(printf '%s\n' "$effective" | jq -r --argjson typed "$typed_active" --argjson verified_harnesses "$verified_harnesses" --arg provider_re "$FM_QUOTA_PROVIDER_ID_RE" '
+      def verified($h): $verified_harnesses | index($h);
+      def provider_id($p): ($p | type) == "string" and ($p | test($provider_re));
+      def effort_ok($h; $m; $e):
+        if $e == null then true
+        elif ($e | type) != "string" then false
+        elif $e == "ultra" then false
+        elif $h == "claude" then (["low","medium","high","xhigh","max"] | index($e))
+        elif $h == "codex" then ((["low","medium","high","xhigh"] | index($e)) != null or ($e == "max" and $m == "gpt-5.6-luna"))
+        else true
+        end;
+      def profiles($value):
+        if ($value | type) == "array" then $value
+        elif ($value | type) == "object" then [$value]
+        else []
+        end;
+      def configured_profiles:
+        ([(.rules // [])[]? | profiles(.use?)[]?]
+          + (if has("default") then [profiles(.default)[]?] else [] end));
+      def malformed_optional_fields($items):
+        ($items | any(has("model") and (((.model | type) != "string") or (.model | length) == 0)))
+        or ($items | any(has("effort") and (((.effort | type) != "string") or (.effort | length) == 0)))
+        or ($typed and ($items | any(has("provider") and (provider_id(.provider) | not))));
+      # A quota floor, on a rule or a profile: bin/fm-dispatch-resolve.sh applies
+      # it in code against one quota-axi row, so scope and min_percent must be
+      # concrete; a rule floor also names the provider whose row it reads.
+      def floor_bad($f; $need_provider):
+        ($f | type) != "object"
+        or (($f.scope | type) != "string") or (($f.scope | length) == 0)
+        or (($f.min_percent | type) != "number") or ($f.min_percent < 0) or ($f.min_percent > 100)
+        or (if $need_provider
+            then (provider_id($f.provider) | not)
+            else ($f | has("provider"))
+            end);
+      def malformed_profile_floors($items):
+        ($items | any(has("floor") and floor_bad(.floor; false)));
+      def bad_efforts:
+        configured_profiles
+        | map({h: .harness, m: .model, e: .effort})
+        | map(select(.e != null))
+        | map(select((.h | type) == "string" and verified(.h)))
+        | map(select(. as $p | effort_ok($p.h; $p.m; $p.e) | not))
+        | map("\(.h):\(.e)")
+        | unique;
+      if type != "object" then "top-level value must be an object"
+      elif has("rules") and (.rules | type) != "array" then "rules must be an array"
+      elif [(.rules // [])[]? | select(type != "object")] | length > 0 then "each rule must be an object"
+      elif [(.rules // [])[]? | select((.when? | type) != "string" or (.when | length) == 0)] | length > 0 then "each rule needs non-empty when"
+      elif [(.rules // [])[]? | select((.use? | type) != "object" and (.use? | type) != "array")] | length > 0 then "each rule needs use"
+      elif [(.rules // [])[]? | select((.use? | type) == "array" and (.use | length) == 0)] | length > 0 then "each rule needs at least one use profile"
+      elif [(.rules // [])[]? | profiles(.use?)[]? | select(type != "object")] | length > 0 then "each use profile must be an object"
+      elif [(.rules // [])[]? | profiles(.use?)[]? | select((.harness? | type) != "string" or (.harness | length) == 0)] | length > 0 then "each use profile needs harness"
+      elif malformed_optional_fields([(.rules // [])[]? | profiles(.use?)[]?]) then
+        if $typed then "use profile model and effort must be non-empty strings, and provider must match ^[a-z0-9]+(-[a-z0-9]+)*\\z when present"
+        else "use profile model and effort must be non-empty strings when present"
         end
-    end
-  ' "$file" 2>/dev/null || true)
-  if [ -n "$err" ]; then
-    echo "CREW_DISPATCH: invalid config/crew-dispatch.json - $err"
-    return 0
-  fi
+      elif $typed and malformed_profile_floors([(.rules // [])[]? | profiles(.use?)[]?]) then "use profile floor needs scope and min_percent 0..100"
+      elif $typed and ([(.rules // [])[]? | select(has("approval") and .approval != "captain")] | length > 0) then "approval must be \"captain\" when present"
+      elif $typed and ([(.rules // [])[]? | select(has("floor") and floor_bad(.floor; true))] | length > 0) then "rule floor needs scope, min_percent 0..100, and provider matching ^[a-z0-9]+(-[a-z0-9]+)*\\z"
+      elif $typed and ([(.rules // [])[]? | select(has("min_confidence") and ((.min_confidence | type) != "number" or .min_confidence < 0 or .min_confidence > 1))] | length > 0) then "min_confidence must be a number from 0 through 1 when present"
+      elif [(.rules // [])[]? | select(has("select") and ((.select? | type) != "string" or (.select | length) == 0))] | length > 0 then "select must be a non-empty string"
+      elif [(.rules // [])[]? | .select? // empty | select(. != "quota-balanced")] | length > 0 then
+        "unknown select: " + ([ (.rules // [])[]? | .select? // empty | select(. != "quota-balanced") ] | unique | join(", "))
+      elif has("default") and ((.default | type) != "object" and (.default | type) != "array") then "default must be a profile object or non-empty profile array"
+      elif has("default") and ((.default | type) == "array" and (.default | length) == 0) then "default needs at least one profile"
+      elif has("default") and ([profiles(.default)[]? | select(type != "object")] | length) > 0 then "each default profile must be an object"
+      elif has("default") and ([profiles(.default)[]? | select((.harness? | type) != "string" or (.harness | length) == 0)] | length) > 0 then "each default profile needs harness"
+      elif has("default") and malformed_optional_fields([profiles(.default)[]?]) then
+        if $typed then "default profile model and effort must be non-empty strings, and provider must match ^[a-z0-9]+(-[a-z0-9]+)*\\z when present"
+        else "default profile model and effort must be non-empty strings when present"
+        end
+      elif $typed and has("default") and malformed_profile_floors([profiles(.default)[]?]) then "default profile floor needs scope and min_percent 0..100"
+      else
+        (configured_profiles
+          | map(.harness)
+          | map(select(. != null))
+          | map(select(. as $h | verified($h) | not))
+          | unique) as $bad_harnesses
+        | if ($bad_harnesses | length) > 0 then "unverified harness: " + ($bad_harnesses | join(", "))
+          elif (bad_efforts | length) > 0 then "invalid effort: " + (bad_efforts | join(", "))
+          else empty
+          end
+      end
+    ' 2>/dev/null || true)
+    if [ -n "$err" ]; then
+      [ "$arms" = control ] || err="$arm arm: $err"
+      echo "CREW_DISPATCH: invalid config/crew-dispatch.json - $err"
+      return 0
+    fi
+  done
   if [ "${FM_BOOTSTRAP_VERBOSE_FACTS:-0}" = 1 ]; then
     jq -r '
     def profile($p):
@@ -1320,6 +1346,8 @@ crew_dispatch_validate() {
 # backstops for what this cannot see. Never reads or writes another home.
 backlog_record_reconcile() {
   local marker meta control_lock meta_lock id row label has_record=0 gate_status
+  local data_abs listing list_status candidates='' candidates_known=0
+  local secs=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10}
   # A fresh home with no state directory has no physical task records to pair.
   # Keep bootstrap diagnostics working without creating state just for a no-op.
   [ -e "$STATE" ] || [ -L "$STATE" ] || return 0
@@ -1395,13 +1423,50 @@ backlog_record_reconcile() {
     break
   done
   [ "$has_record" = 1 ] || return 0
+  # Only a queued row that is neither held nor blocked is moved below, and one
+  # listing names those. Reading each record's row starts the backlog backend
+  # once per record, about a second each and several on a loaded host, which
+  # cost minutes of every session start. An unreadable or incomplete listing
+  # falls back to reading every row; a row the listing cannot classify is read.
+  # The listing has the per-row read bound, and a listing that hits it latches
+  # the wedged backend so each row read reports its item without waiting again.
+  case "$secs" in ''|*[!0-9]*) secs=10 ;; esac
+  [ "$secs" -gt 0 ] 2>/dev/null || secs=10
+  if data_abs=$(fm_backlog_data_absolute "$DATA"); then
+    listing=$(FM_TASKS_AXI_TIMEOUT=$secs fm_backlog_row_list "$data_abs" --state queued --fields held,blocked 2>/dev/null)
+    list_status=$?
+    if [ "$list_status" -eq 0 ] &&
+      candidates=$(printf '%s\n' "$listing" | awk -F, '
+        /^count: [0-9]+$/ { count = $0; sub(/^count: /, "", count) }
+        /^  [A-Za-z0-9._-]+,queued,/ {
+          rows++
+          id = $1
+          sub(/^ +/, "", id)
+          if (!($(NF-1) ~ /^(yes|no)$/ && $NF ~ /^(yes|no)$/ && ($(NF-1) == "yes" || $NF == "yes"))) print id
+        }
+        END { if (count == "" || rows != count + 0) exit 1 }'); then
+      candidates_known=1
+    elif fm_tasks_axi_timeout_expired "$list_status"; then
+      FM_BACKLOG_ROW_SHOW_WEDGED=1
+    fi
+  fi
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || [ -L "$meta" ] || continue
+    id=${meta##*/}
+    id=${id%.meta}
+    # A record whose row the listing rules out is never moved here, so it is
+    # neither checked nor locked: that cost two boundary checks and a lock per
+    # task on every session start.
+    if [ "$candidates_known" = 1 ]; then
+      case $'\n'"$candidates"$'\n' in
+        *$'\n'"$id"$'\n'*) ;;
+        *) continue ;;
+      esac
+    fi
     if ! fm_backlog_record_present "$meta" "task record" "$STATE"; then
       echo "BACKLOG_RECONCILE: unsafe worker record refused: $FM_BACKLOG_TRANSITION_ERROR"
       return 2
     fi
-    id=$(basename "$meta" .meta)
     meta_lock=$(fm_meta_lock_path "$meta") || continue
     fm_lock_try_acquire "$meta_lock" || continue
     if [ -e "$STATE/$id.backlog-close" ] || [ -L "$STATE/$id.backlog-close" ]; then
@@ -1476,9 +1541,24 @@ if [ "${1:-}" = "install" ]; then
   exit 0
 fi
 
-# This is the first mutating sweep at a locked session boundary. Detect-only
-# sessions never touch state, and the deferred network pass never repeats it:
-# the local pass that ran first already closed that window.
+# Session-local mutations run only on the locked path. The deferred network
+# pass leaves this home's configuration and backlog to the local pass.
+if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ] && local_phase; then
+  boot_step factory-defaults
+  python3 -I "$SCRIPT_DIR/fm-config-defaults.py" "$FM_ROOT" "$CONFIG" || true
+fi
+if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ] && local_phase &&
+  [ -z "${FM_TASK_ID:-}" ] && [ "${FM_USAGE_PROFILE:-}" != off ] &&
+  [ ! -e "$FM_HOME/.fm-lab-home" ] && [ ! -L "$FM_HOME/.fm-lab-home" ]; then
+  if python3 -B "$SCRIPT_DIR/fm-governor.py" bind-installed "$FM_HOME"; then
+    env FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" \
+      python3 -B "$SCRIPT_DIR/fm-governor-controller.py" ||
+      echo 'MISSING: shared resource governor controller could not start'
+  else
+    echo 'MISSING: shared resource governor could not bind to the installed home'
+  fi
+fi
+boot_step backlog-gate
 if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ] && local_phase; then
   BOOTSTRAP_BACKLOG_GATE_KIND=secondmate
   if [ -e "$STATE" ] || [ -L "$STATE" ]; then
@@ -1519,7 +1599,9 @@ if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ] && local_phase; then
       exit 1
     fi
   fi
+  boot_step memory-budget
   startup_memory_budget_setup
+  boot_step backlog-reconcile
   if backlog_record_reconcile; then
     :
   else
@@ -1530,6 +1612,7 @@ if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ] && local_phase; then
   fi
   # Calls can outlive every worker record. Their sweep uses the ordinary work
   # gate independently of the record-reconciliation secondmate exemption.
+  boot_step moot-sweep
   if fm_backlog_transition_applies "$CONFIG" "$DATA" ship; then
     if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
       FM_TASKS_AXI_COMPATIBLE="$FM_TASKS_AXI_COMPATIBLE_MEMO" \
@@ -1543,6 +1626,13 @@ fi
 # Local detection: presence, version floors, and configuration. Nothing here
 # leaves this machine, so it stays on the session-start critical path.
 detect_local_tools() {
+  local lavish_parts
+  if [ -f "$CONFIG/crew-dispatch.json" ] && command -v jq >/dev/null 2>&1 \
+    && jq -e '([(.default, .rules[]?.use) | select(type == "array")]
+        + [.. | objects | select(has("floor"))]) | length > 0' \
+        "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+    COMMON_TOOLS="$COMMON_TOOLS quota-axi"
+  fi
   if [ "$BACKEND_VALID" -eq 0 ]; then
     echo "BACKEND_INVALID: $BACKEND (known: $FM_BACKEND_KNOWN)"
   fi
@@ -1566,10 +1656,13 @@ detect_local_tools() {
   if command -v gh-axi >/dev/null 2>&1 && ! tool_version_at_least gh-axi "$GH_AXI_MIN"; then
     echo "OUTDATED: gh-axi (installed: $(tool_version gh-axi); requires $GH_AXI_MIN; upgrade: $(upgrade_cmd gh-axi))"
   fi
-  if command -v lavish-axi >/dev/null 2>&1 && ! tool_version_at_least lavish-axi "$LAVISH_AXI_BOARD_MIN"; then
-    echo "PRESENTATION_UNAVAILABLE: lavish-axi (requires >=$LAVISH_AXI_BOARD_MIN; install: $(install_cmd lavish-axi)) - nonvisual work may proceed with plain-text decisions and reports; install or upgrade before using Lavish"
-  elif command -v lavish-axi >/dev/null 2>&1 && ! tool_version_at_least lavish-axi "$LAVISH_AXI_MIN"; then
-    echo "BOOTSTRAP_INFO: lavish-axi >=$LAVISH_AXI_MIN enables confirmed board replies; this older compatible version retains the legacy reply path, but upgrade to prevent handing back a board before its reply is accepted"
+  if command -v lavish-axi >/dev/null 2>&1; then
+    lavish_parts=$(tool_version_parts lavish-axi) || lavish_parts=''
+    if [ -z "$lavish_parts" ] || ! version_parts_at_least "$lavish_parts" "$LAVISH_AXI_BOARD_MIN"; then
+      echo "PRESENTATION_UNAVAILABLE: lavish-axi (requires >=$LAVISH_AXI_BOARD_MIN; install: $(install_cmd lavish-axi)) - nonvisual work may proceed with plain-text decisions and reports; install or upgrade before using Lavish"
+    elif ! version_parts_at_least "$lavish_parts" "$LAVISH_AXI_MIN"; then
+      echo "BOOTSTRAP_INFO: lavish-axi >=$LAVISH_AXI_MIN enables confirmed board replies; this older compatible version retains the legacy reply path, but upgrade to prevent handing back a board before its reply is accepted"
+    fi
   fi
   if command -v quota-axi >/dev/null 2>&1 && ! fm_quota_axi_compatible; then
     echo "OUTDATED: quota-axi (installed: $(tool_version quota-axi); requires $FM_QUOTA_AXI_MIN; upgrade: $(upgrade_cmd quota-axi))"
@@ -1686,17 +1779,25 @@ detect_home_summary_publication() {
 # The stamp variable is named for the library rather than `start` on purpose:
 # fleet_sync and others assign plain names like `start` without `local`, and
 # bash's dynamic scoping would let them overwrite a stamp held by a caller.
+boot_step local-tools
 local_phase && detect_local_tools
+if [ "$FM_BOOTSTRAP_NETWORK_PHASE" != skip ] && fm_local_operation "$CONFIG"; then
+  echo "BOOTSTRAP_INFO: startup network sweeps deferred by config/local-operation"
+fi
 if network_phase && [ "$GITHUB_USED" -eq 1 ] && command -v gh >/dev/null 2>&1; then
   __fm_timing_stamp=$(fm_timing_now_ms)
   gh auth status >/dev/null 2>&1 || echo "NEEDS_GH_AUTH"
   fm_timing_record phase gh-auth "$__fm_timing_stamp"
 fi
+boot_step local-config
 local_phase && detect_local_config
 
 if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ]; then
+  boot_step home-instructions
   local_phase && bash "$SCRIPT_DIR/fm-home-instructions.sh" "$FM_HOME"
-  local_phase && bash "$SCRIPT_DIR/fm-primary-effort.sh" "$FM_HOME"
+  boot_step primary-effort
+  local_phase && bash "$SCRIPT_DIR/fm-primary-effort.sh" "$FM_HOME" "$FM_ROOT" --settings-only
+  boot_step network-sweeps
   # secondmate_sync consumes SECONDMATE_RESPAWNED_IDS from the liveness sweep, so
   # those two always run together in the same phase. Clone refresh does not
   # depend on them, so it starts in the background and overlaps their wall clock.
@@ -1735,7 +1836,9 @@ if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ]; then
     fi
   fi
   # x_mode_setup writes local Relay artifacts only and never leaves the machine.
+  boot_step x-mode
   local_phase && x_mode_setup
+  boot_step contributions-arm
   # Adopt existing durable contribution links without making a network call.
   # Detection-only startup must never publish a check registration.
   if local_phase && command -v jq >/dev/null 2>&1 \
@@ -1743,16 +1846,20 @@ if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ]; then
     "$SCRIPT_DIR/fm-contributions.sh" arm --if-owned >/dev/null \
       || echo "MISSING: contribution observation could not be armed; coverage is unconfirmed"
   fi
+  boot_step pr-health-arm
   if local_phase && [ -e "$CONFIG/pr-health-monitor" ] && command -v jq >/dev/null 2>&1 \
     && [ -d "$DATA" ] && [ -x "$SCRIPT_DIR/fm-pr-health.sh" ]; then
     "$SCRIPT_DIR/fm-pr-health.sh" arm >/dev/null \
       || echo "MISSING: the PR health monitor could not be armed; owned PRs are not watched"
   fi
+  boot_step fleet-sync-wait
   if [ -n "$fleet_sync_pid" ]; then
     wait "$fleet_sync_pid" || true
     cat "$fleet_sync_out"
     rm -f "$fleet_sync_out"
   fi
 fi
+boot_step handoff-detect
 local_phase && secondmate_handoff_detect
+boot_step ''
 exit 0

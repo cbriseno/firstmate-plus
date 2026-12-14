@@ -110,9 +110,8 @@ if [ "$FF_STATUS" = "updated" ]; then
   FM_HOME="$FM_HOME" FM_ROOT_OVERRIDE="$FM_ROOT" "$SCRIPT_DIR/fm-procevent-when.sh" rebind-all || true
 fi
 
-# Import this home's historical nudge table once, when present.
-if { [ "$FF_STATUS" = "updated" ] || [ "$FF_STATUS" = "current" ]; } && [ -f "$FM_ROOT/bin/fm_nudge.py" ]; then
-  FM_HOME="$FM_HOME" python3 "$FM_ROOT/bin/fm_nudge.py" import-legacy
+if { [ "$FF_STATUS" = "updated" ] || [ "$FF_STATUS" = "current" ]; } && [ -x "$FM_ROOT/bin/fm-primary-effort.sh" ]; then
+  "$FM_ROOT/bin/fm-primary-effort.sh" "$FM_HOME" "$FM_ROOT" || true
 fi
 
 # --- secondmates -----------------------------------------------------------
@@ -202,6 +201,7 @@ if [ -f "$SECONDMATES_MD" ]; then
     home=$SECONDMATE_REGISTRY_HOME
     if [ "$SECONDMATE_REGISTRY_REMOTE" -eq 1 ]; then
       if remote_out=$("$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh update "$id" < /dev/null 2>&1); then
+        fm_factory_defaults_diagnostics "remote secondmate $id" "$remote_out"
         remote_result=$(printf '%s\n' "$remote_out" | tail -1)
         case "$remote_result" in
           synced:*)

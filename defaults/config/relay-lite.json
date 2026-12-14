@@ -1,0 +1,25 @@
+{
+  "threshold_tokens": 350000,
+  "thresholds": {
+    "primary": {
+      "codex": {
+        "tokens": 350000,
+        "percent": 0
+      },
+      "claude": {
+        "percent": 0,
+        "tokens": 350000
+      }
+    },
+    "worker": {
+      "codex": {
+        "tokens": 200000,
+        "percent": 0
+      },
+      "claude": {
+        "tokens": 200000,
+        "percent": 0
+      }
+    }
+  }
+}

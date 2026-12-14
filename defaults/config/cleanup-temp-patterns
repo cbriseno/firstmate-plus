@@ -1,0 +1,4 @@
+# Extra temporary paths eligible for the ordinary cleanup safeguards.
+puppeteer_dev_chrome_profile-*
+com.google.Chrome.*
+tmp-???.xpi

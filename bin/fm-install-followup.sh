@@ -12,6 +12,15 @@
 #   fm-install-followup.sh ensure <task-id> <project-name>
 #   fm-install-followup.sh landed <task-id> <project-name> [--discarded]
 #   fm-install-followup.sh brief <task-id> <project-name> [--mode <no-mistakes|direct-PR|local-only>]
+#   fm-install-followup.sh operator-handoff <task-id> <task-meta>
+#   fm-install-followup.sh operator-rejection <task-id> <exit-code> <attempted-head> <checkout>
+#
+# A local-only ship that needs an operator to install into its project checkout
+# declares `Operator install action: <action-id>` in its durable brief.
+# The existing action card must gate its origin (the installation continuation).
+# Park and teardown call operator-handoff at branch readiness, before retiring
+# the worker. The captain-call owner binds the accepted SHA and records the
+# primary's obligation, then owns designation, receipt and completion.
 #
 # The follow-up is an ordinary backlog work item, `<task-id>-install`, of kind
 # ship and repo <project>, Queued and blocked by <task-id> itself. The
@@ -58,13 +67,93 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
+STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 
 usage() {
   echo "usage: fm-install-followup.sh ensure <task-id> <project-name>" >&2
   echo "       fm-install-followup.sh landed <task-id> <project-name> [--discarded]" >&2
   echo "       fm-install-followup.sh brief <task-id> <project-name> [--mode <no-mistakes|direct-PR|local-only>]" >&2
+  echo "       fm-install-followup.sh operator-handoff <task-id> <task-meta>" >&2
   exit 2
 }
+
+operator_action_for_task() {
+  local task=$1 brief="$DATA/$1/brief.md" action
+  case "$task" in ''|.*|*[!a-zA-Z0-9._-]*) return 2 ;; esac
+  [ -f "$brief" ] || return 0
+  action=$(sed -n 's/^Operator install action: *//p' "$brief")
+  if [ -z "$action" ] && ! grep -q '^Operator install action:' "$brief"; then return 0; fi
+  case "$action" in ''|.*|*[!a-zA-Z0-9._-]*) echo "Invalid operator install action in $brief" >&2; return 1 ;; esac
+  printf '%s\n' "$action"
+}
+
+operator_handoff() {
+  local task=$1 meta=$2 action line ready='' worktree project branch revision dirty
+  action=$(operator_action_for_task "$task") || return
+  [ -n "$action" ] || return 0
+  # shellcheck source=bin/fm-dod-lib.sh
+  . "$SCRIPT_DIR/fm-dod-lib.sh"
+  line=$(status_last_phase_line "$STATE/$task.status")
+  if [ "$(status_line_verb "$line")" != 'done' ]; then
+    # A later blocked/paused status can describe installation. The durable
+    # delivery checkpoint still proves the accepted head.
+    [ -f "$DATA/$task/presentation.json" ] || return 0
+    ready=$(jq -r '.progress_record.gates["branch-ready"] | select(.source == "delivery.accepted-ready-head") | .head' \
+      "$DATA/$task/presentation.json") || return 1
+    [ -n "$ready" ] || return 0
+  fi
+  [ "$(fm_dod_meta_value "$meta" mode)" = local-only ] || {
+    echo "Operator installation handoff requires a local-only ship." >&2
+    return 1
+  }
+  worktree=$(fm_dod_meta_value "$meta" worktree)
+  project=$(fm_dod_meta_value "$meta" project)
+  branch=$(fm_dod_meta_value "$meta" branch)
+  [ -n "$project" ] && [ -n "$branch" ] || return 1
+  revision=$(git -C "$project" rev-parse --verify "refs/heads/$branch^{commit}") || return 1
+  [ -z "$ready" ] || [ "$ready" = "$revision" ] || {
+    echo "Operator installation checkpoint for $task names a different revision." >&2
+    return 1
+  }
+  if [ ! -d "$worktree" ]; then
+    FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      "$SCRIPT_DIR/fm-captain-hold.sh" install-bind "$action" "$task" "$project" "$revision" --existing
+    return
+  fi
+  [ "$(git -C "$worktree" rev-parse --verify HEAD 2>/dev/null)" = "$revision" ] || {
+    echo "Operator installation requires $task's ready HEAD on its shared task branch." >&2
+    return 1
+  }
+  dirty=$(GIT_OPTIONAL_LOCKS=0 git -C "$worktree" status --porcelain) && [ -z "$dirty" ] || {
+    echo "Operator installation requires a clean ready worktree for $task." >&2
+    return 1
+  }
+  if [ -z "$ready" ]; then
+    FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" fm_dod_accept_ship_done \
+      ship local-only "$worktree" "$project" "$line" "$STATE" "$task" "$meta" || return 1
+  fi
+  FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-captain-hold.sh" install-bind "$action" "$task" "$project" "$revision"
+}
+
+operator_rejection() {
+  local task=$1 action
+  action=$(operator_action_for_task "$task") || return
+  [ -n "$action" ] || return 0
+  FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-captain-hold.sh" install-merge-rejection "$action" "$task" "$2" "$3" "$4"
+}
+
+if [ "${1:-}" = operator-handoff ]; then
+  [ "$#" -eq 3 ] || usage
+  operator_handoff "$2" "$3"
+  exit $?
+fi
+if [ "${1:-}" = operator-rejection ]; then
+  [ "$#" -eq 5 ] || usage
+  operator_rejection "$2" "$3" "$4" "$5"
+  exit $?
+fi
 
 CMD=${1:-}
 ID=${2:-}

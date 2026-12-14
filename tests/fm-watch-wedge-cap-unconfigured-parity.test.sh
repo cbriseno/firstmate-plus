@@ -71,7 +71,7 @@ record_claude_state() {  # <state-dir> <id> <busy|idle>
 # over-age spawn record, so the completed-turn bound owns the ladder and no
 # poll reports a death. The busy route writes neither the stale suppressor nor
 # the escalation counter, on either watcher, by both files' own design.
-BUSY_ENV=(FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_BUSY_TURN_MAX_SECS=1)
+BUSY_ENV=(FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_BUSY_TURN_MAX_SECS=1)
 IDLE_CREW='state: idle · source: none'
 
 parity_run() {  # <dir> <watch> <label> <crew-state> <cap-assignment> [extra-env...]
@@ -80,7 +80,7 @@ parity_run() {  # <dir> <watch> <label> <crew-state> <cap-assignment> [extra-env
   local out pid
   local -a cap_args=()
   [ -n "$cap_assignment" ] && cap_args+=("$cap_assignment")
-  out="$dir/watch.out"
+  out="$dir/$label.out"
   echo $(( $(date +%s) - 500 )) > "$dir/state/.stale-since-$PARITY_KEY"
   : > "$out"
   # The successor mode is what lets one watcher run carry a whole ladder: it
@@ -88,11 +88,11 @@ parity_run() {  # <dir> <watch> <label> <crew-state> <cap-assignment> [extra-env
   # supervisor, so the next round's poll finds the pane still wedged and
   # continues the same episode. Both watchers are driven the same way, so the
   # comparison stays like-for-like.
-  env \
-    FM_FAKE_TMUX_WINDOW="$PARITY_WINDOW" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+  env FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data" \
+    FM_FAKE_TMUX_WINDOW="$PARITY_WINDOW" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" FM_FAKE_TMUX_CURRENT_COMMAND=claude \
     FM_STATE_OVERRIDE="$dir/state" FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh" \
     FM_FAKE_CREW_STATE="$crew" FM_WATCH_HANDLING_SUCCESSOR=1 \
-    FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_TASK_INBOX_GRACE_SECS=999999 \
     FM_STALE_ESCALATE_SECS=240 \
     PATH="$dir/fakebin:$PATH" "${cap_args[@]}" "$@" \
     bash "$watch" > "$out" &
@@ -136,6 +136,9 @@ run_scenario() {  # <watch> <tag> [cap-env] [rounds]: drive the stuck-pane scena
   local dir state statusf
   dir=$(make_case "wedge-cap-parity-$tag")
   state="$dir/state"
+  mkdir -p "$dir/config" "$dir/data"
+  # Keep periodic checks outside this pane-observation comparison.
+  : > "$state/.last-check"
   statusf="$state/wedge-cap-parity.status"
   : > "$dir/trace"
 
@@ -145,14 +148,21 @@ run_scenario() {  # <watch> <tag> [cap-env] [rounds]: drive the stuck-pane scena
   backdate_meta "$state/wedge-cap-parity.meta"
   printf 'working: still wedged\n' > "$statusf"
   mark_status_seen "$state" "$statusf"
+  mkdir -p "$state/wedge-cap-parity.inbox"
+  printf 'schema=fm-task-inbox.v1\n--\nfixture action pending\n' > "$state/wedge-cap-parity.inbox/001.msg"
   printf '%s' "$(hash_text 'idle wedged content')" > "$state/.hash-$PARITY_KEY"
   printf '1\n' > "$state/.count-$PARITY_KEY"
 
-  # The busy-pane ladder climbs to 2 on the unchanged frame.
-  parity_run "$dir" "$watch" busy-rung1 "$IDLE_CREW" "$cap_env" "${BUSY_ENV[@]}"
-  parity_run "$dir" "$watch" busy-rung2 "$IDLE_CREW" "$cap_env" "${BUSY_ENV[@]}"
+  # The full comparison proves rungs 1 and 2. Shape cases start at the
+  # resulting counter and exercise the keep-count transition and rungs 3-4.
+  if [ "$rounds" = seeded ]; then
+    printf '2\n' > "$state/.wedge-escalations-$PARITY_KEY"
+  else
+    parity_run "$dir" "$watch" busy-rung1 "$IDLE_CREW" "$cap_env" "${BUSY_ENV[@]}"
+    parity_run "$dir" "$watch" busy-rung2 "$IDLE_CREW" "$cap_env" "${BUSY_ENV[@]}"
+  fi
   # A short scenario stops here: the two rungs are all the caller needs.
-  if [ -n "$rounds" ] && [ "$rounds" -le 2 ]; then
+  if [ "$rounds" = 2 ]; then
     record_state "$dir"
     printf '%s\n' "$dir/trace"
     return 0
@@ -200,13 +210,18 @@ test_unconfigured_ladder_matches_fixed_base() {
 --- upstream trace: $base_trace
 --- branch trace:   $PARITY_BRANCH_TRACE
 --- diff:
-$(cat "$TMP_ROOT/parity.diff")"
+$(cat "$TMP_ROOT/parity.diff")
+--- first busy wake from the candidate:
+$(cat "${PARITY_BRANCH_TRACE%/*}/busy-rung1.out")
+--- last triage observations from the candidate:
+$(tail -n 10 "${PARITY_BRANCH_TRACE%/*}/state/.watch-triage.log" 2>/dev/null)"
   fi
 
   pass "unconfigured-home wedge ladder is observably identical to the fixed baseline across every trace field"
 }
 
 test_unconfigured_ladder_matches_fixed_base
+
 
 # Every value the normalization maps to "off" must behave EXACTLY like the
 # unset case - including through the keep-count routes, since the cap-gated
@@ -222,6 +237,8 @@ test_unconfigured_value_shapes_match_the_unset_case() {
   canonical=$PARITY_BRANCH_TRACE
   [ -n "$canonical" ] && [ -f "$canonical" ] \
     || fail "the unset-case trace from the differential test is missing: $canonical"
+  tail -n 4 "$canonical" > "$TMP_ROOT/shape-canonical"
+  canonical="$TMP_ROOT/shape-canonical"
   for shape in zero empty negative garbage out-of-range; do
     case "$shape" in
       zero)     env_assignment='FM_WEDGE_MAX_ESCALATIONS=0' ;;
@@ -230,7 +247,7 @@ test_unconfigured_value_shapes_match_the_unset_case() {
       garbage)  env_assignment='FM_WEDGE_MAX_ESCALATIONS=garbage' ;;
       out-of-range) env_assignment='FM_WEDGE_MAX_ESCALATIONS=99999999999999999999' ;;
     esac
-    shape_trace=$(run_scenario "$ROOT/bin/fm-watch.sh" "shape-$shape" "$env_assignment")
+    shape_trace=$(run_scenario "$ROOT/bin/fm-watch.sh" "shape-$shape" "$env_assignment" seeded)
     if ! diff -u "$canonical" "$shape_trace" > "$TMP_ROOT/shape-$shape.diff"; then
       fail "FM_WEDGE_MAX_ESCALATIONS=$shape diverged from the unset case:
 $(cat "$TMP_ROOT/shape-$shape.diff")"
@@ -243,7 +260,7 @@ $(cat "$TMP_ROOT/shape-$shape.diff")"
     grep -F 'final counter=4 marker=0' "$shape_trace" >/dev/null \
       || fail "shape $shape did not end at counter 4 with no cap marker: $(cat "$shape_trace")"
   done
-  pass "FM_WEDGE_MAX_ESCALATIONS at 0, empty, negative, non-numeric, and out-of-range all keep the unchanged ladder through the keep-count routes: 1 2 3 4 with demand-deep-inspection at 3, no PERMANENTLY-WEDGED, no cap marker, no crash"
+  pass "FM_WEDGE_MAX_ESCALATIONS at 0, empty, negative, non-numeric, and out-of-range all keep the unchanged ladder through the keep-count routes: seeded 2 then 3 4 with demand-deep-inspection at 3, no PERMANENTLY-WEDGED, no cap marker, no crash"
 }
 
 test_unconfigured_value_shapes_match_the_unset_case

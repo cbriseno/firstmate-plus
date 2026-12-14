@@ -541,7 +541,7 @@ ROWS
 }
 
 test_lavish_axi_min_version() {
-  local label version mode case_dir fakebin base out unavailable upgrade n
+  local label version mode case_dir fakebin base out unavailable upgrade n expected_probes
   # shellcheck disable=SC2016 # the expected text keeps ${TMPDIR:-/tmp} unexpanded
   unavailable='PRESENTATION_UNAVAILABLE: lavish-axi (requires >=0.1.77; install: git clone --depth 1 https://github.com/cbriseno/lavish-axi "${TMPDIR:-/tmp}/lavish-axi-src" && (cd "${TMPDIR:-/tmp}/lavish-axi-src" && npm install && npm pack) && npm install -g "${TMPDIR:-/tmp}"/lavish-axi-src/lavish-axi-*.tgz && lavish-axi setup hooks) - nonvisual work may proceed with plain-text decisions and reports; install or upgrade before using Lavish'
   upgrade='BOOTSTRAP_INFO: lavish-axi >=0.1.80 enables confirmed board replies; this older compatible version retains the legacy reply path, but upgrade to prevent handing back a board before its reply is accepted'
@@ -554,13 +554,26 @@ test_lavish_axi_min_version() {
     printf '%s\n' manual > "$case_dir/home/config/backlog-backend"
     fakebin=$(make_fake_toolchain "$case_dir")
     base=$BASE_PATH
+    : > "$case_dir/lavish-probes"
+    expected_probes=1
     if [ "$version" = absent ]; then
       rm -f "$fakebin/lavish-axi"
       base=$(fm_test_base_path_sans "$base" lavish-axi)
+      expected_probes=0
+    else
+      mv "$fakebin/lavish-axi" "$fakebin/.lavish-axi"
+      cat > "$fakebin/lavish-axi" <<'SH'
+#!/usr/bin/env bash
+[ "${1:-}" != --version ] || printf 'probe\n' >> "$FM_FAKE_LAVISH_PROBES"
+exec "${BASH_SOURCE[0]%/*}/.lavish-axi" "$@"
+SH
+      chmod +x "$fakebin/lavish-axi"
     fi
     out=$(PATH="$fakebin:$base" FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$case_dir/home" \
-      FM_FAKE_TREEHOUSE_LEASE_HELP=1 FM_FAKE_LAVISH_AXI_VERSION="$version" "$ROOT/bin/fm-bootstrap.sh") \
+      FM_FAKE_TREEHOUSE_LEASE_HELP=1 FM_FAKE_LAVISH_AXI_VERSION="$version" \
+      FM_FAKE_LAVISH_PROBES="$case_dir/lavish-probes" "$ROOT/bin/fm-bootstrap.sh") \
       || fail "$label: optional presentation must not fail bootstrap"
+    assert_equals "$expected_probes" "$(grep -c '^probe$' "$case_dir/lavish-probes")" "$label: version probes"
     assert_not_contains "$out" 'MISSING:' "$label: optional presentation must not block nonvisual dispatch"
     case "$mode" in
       empty)
@@ -1007,6 +1020,8 @@ esac
 exit 0
 SH
   chmod +x "$fakebin/tmux"
+  # A routine run starts after the primary already prepared its launch files.
+  bash "$ROOT/bin/fm-primary-effort.sh" "$home" "$root" >/dev/null || return 1
   printf '%s|%s|%s\n' "$root" "$home" "$fakebin"
 }
 
@@ -1083,6 +1098,11 @@ SH
   [ "$(PATH="$fakebin:$(fm_test_base_path_sans "$BASE_PATH" node)" FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$case_dir/home" \
     FM_FAKE_TREEHOUSE_LEASE_HELP=1 FM_BOOTSTRAP_NETWORK=sikp "$ROOT/bin/fm-bootstrap.sh")" = "$all_out" ] \
     || fail "an unrecognized FM_BOOTSTRAP_NETWORK value did not fall back to the complete run"
+  touch "$case_dir/home/config/local-operation"
+  only_out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$case_dir/home" \
+    FM_BOOTSTRAP_NETWORK=only "$ROOT/bin/fm-bootstrap.sh")
+  assert_contains "$only_out" "startup network sweeps deferred" "the installed scope was not reported"
+  assert_not_contains "$only_out" "NEEDS_GH_AUTH" "startup probed auth during local operation"
   pass "bootstrap: FM_BOOTSTRAP_NETWORK partitions one run into local and network halves"
 }
 
@@ -1465,6 +1485,62 @@ ROWS
   pass "bootstrap gates resolver fields and additive harnesses on the typed key"
 }
 
+test_factory_defaults_materialize_on_local_bootstrap() {
+  local dir="$TMP_ROOT/factory" home home_real fakebin out
+  home="$dir/home"
+  mkdir -p "$home"
+  fakebin=$(make_fake_toolchain "$dir")
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_TASK_ID='' FM_USAGE_PROFILE=dedicated FM_TEST_LOCK_DIR="$dir/pools" \
+    FM_CONFIG_OVERRIDE="$home/config" FM_BOOTSTRAP_NETWORK=skip FM_BOOTSTRAP_DETECT_ONLY=1 \
+    "$ROOT/bin/fm-bootstrap.sh" 2>&1)
+  [ ! -e "$home/config/crew-harness" ] || fail "detect-only startup wrote a factory default"
+  [ ! -e "$dir/pools" ] || fail "detect-only startup opened a shared governor pool"
+
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_TASK_ID='' FM_USAGE_PROFILE=dedicated FM_TEST_LOCK_DIR="$dir/pools" \
+    FM_CONFIG_OVERRIDE="$home/config" FM_BOOTSTRAP_NETWORK=skip FM_BOOTSTRAP_VERBOSE_FACTS=1 \
+    "$ROOT/bin/fm-bootstrap.sh" 2>&1)
+  assert_equals codex "$(cat "$home/config/crew-harness")" "local bootstrap must install the Codex harness default"
+  assert_contains "$out" "BOOTSTRAP_INFO: crew harness override active: codex" "bootstrap must detect the installed value in the same run"
+  assert_not_contains "$out" "CREW_DISPATCH: invalid" "bootstrap must accept the shipped dispatch matrix"
+  [ -f "$home/config/status-archive" ] || fail "local bootstrap omitted the archive flag"
+  printf '%s\n' dedicated > "$home/config/usage-profile"
+  home_real=$(cd "$home" && pwd -P)
+  out=$(FM_HOME='' FM_CONFIG_OVERRIDE='' FM_USAGE_PROFILE='' FM_TEST_LOCK_DIR="$dir/pools" \
+    python3 -B "$ROOT/bin/fm-governor.py" profile)
+  assert_equals "dedicated $home_real/config/usage-profile" "$out" "local bootstrap must bind the installed governor"
+  pass "local bootstrap materializes the shipped values and binds the governor, and detect-only leaves them absent"
+}
+
+test_shared_governor_starts_with_a_separate_home() {
+  local dir="$TMP_ROOT/governor" home pool stale fakebin out attempt
+  home="$dir/home"
+  pool="$dir/pool"
+  mkdir -p "$home" "$pool/units"
+  fakebin=$(make_fake_toolchain "$dir")
+  stale="$pool/units/job-finished.json"
+  printf '%s\n' '{"id":"job-finished","kind":"job","state":"active"}' > "$stale"
+
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_TASK_ID='' \
+    FM_GOVERNOR_DIR="$pool" FM_USAGE_PROFILE=dedicated FM_BOOTSTRAP_NETWORK=skip FM_BOOTSTRAP_DETECT_ONLY=1 \
+    "$ROOT/bin/fm-bootstrap.sh" 2>&1)
+  [ ! -e "$pool/controller.lock" ] || fail "detect-only bootstrap started the governor controller"
+
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_TASK_ID='' \
+    FM_GOVERNOR_DIR="$pool" FM_USAGE_PROFILE=dedicated FM_GOVERNOR_TIME_SCALE=0.1 FM_BOOTSTRAP_NETWORK=skip \
+    "$ROOT/bin/fm-bootstrap.sh" 2>&1)
+  [ -f "$pool/controller.lock" ] || fail "bootstrap missed the installed governor outside the private home: $out"
+  for ((attempt = 0; attempt < 200; attempt++)); do
+    [ -e "$stale" ] || break
+    sleep 0.1
+  done
+  [ ! -e "$stale" ] || fail "the controller did not pass over the existing governor pool"
+  pass "local bootstrap starts the installed governor with a separate private home"
+}
+
+test_factory_defaults_materialize_on_local_bootstrap
+test_shared_governor_starts_with_a_separate_home
 test_base_only_mac_startup
 test_bootstrap_reporting
 test_absent_tool_cases_hide_a_real_install_in_the_base_path

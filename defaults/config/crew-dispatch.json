@@ -1,0 +1,53 @@
+{
+  "rules": [
+    {
+      "when": "Easy, bounded, well-defined task with a clear path: small targeted edits, simple lookups, mechanical changes, narrow single-file fixes.",
+      "use": {
+        "harness": "codex",
+        "model": "gpt-6-luna"
+      },
+      "why": "Choose low effort when the path is clear, and medium or high when complexity or risk warrants it.",
+      "category": "simple"
+    },
+    {
+      "when": "Standard task with moderate risk: ordinary features, fixes, refactors, routine investigations and scouts across a few files.",
+      "use": {
+        "harness": "codex",
+        "model": "gpt-6.1-terra"
+      },
+      "why": "Choose medium or high effort according to complexity and risk.",
+      "category": "standard"
+    },
+    {
+      "when": "Hard, ambiguous, or high-impact task: cross-cutting design, risky changes to supervision, locks, delivery or authority, security-sensitive work, deep diagnosis, and any long or ambiguous diagnosis (cause unknown, several plausible mechanisms, or evidence spread over several subsystems), even when its fix later looks small.",
+      "use": {
+        "harness": "codex",
+        "model": "gpt-6.2-sol"
+      },
+      "why": "Use high effort for hard work and xhigh for genuinely ambiguous investigation or design.",
+      "category": "hard"
+    },
+    {
+      "when": "Critical planning or analysis of complex or important work; routine templates and UI are excluded.",
+      "category": "critical-planning",
+      "reason_required": true,
+      "use": [
+        {
+          "harness": "codex",
+          "model": "gpt-6.2-astra",
+          "effort": "high"
+        },
+        {
+          "harness": "codex",
+          "model": "gpt-6-astra",
+          "effort": "high"
+        }
+      ],
+      "why": "Use a strong reasoning model and record the rationale in the brief."
+    }
+  ],
+  "default": {
+    "harness": "codex",
+    "model": "gpt-6.2-sol"
+  }
+}
