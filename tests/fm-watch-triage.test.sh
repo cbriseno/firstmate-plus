@@ -1756,6 +1756,7 @@ test_raw_wait_keeps_urgency_until_delivery() {
       export FM_HOME="$dir" FM_STATE_OVERRIDE="$state"
       # shellcheck source=/dev/null # Production modules are linted separately.
       . "$WATCH"
+      # shellcheck disable=SC2329 # Called indirectly by worker_wait_signal_tick.
       home_summary_refresh_detached() { :; }
       worker_wait_signal_tick
     ) > "$dir/output" || fail "raw wait processing failed"
@@ -6657,7 +6658,8 @@ test_undeclared_worker_message_late_transcript() {
   pass 'late transcript evidence wakes a scout or ship once; declared, resumed, and expired turns stay quiet'
 }
 
-# Declared waits, active workers, answered messages and incomplete records stay quiet.
+# New unproved turns stay quiet. Legacy queued notices without dated evidence
+# remain actionable even if a later transcript looks answered or replaced.
 test_undeclared_worker_message_suppression() {
   local variant dir state pid text verdict gen activity
   for variant in paused busy answered replaced truncated stale ambiguous; do
@@ -6712,6 +6714,11 @@ PYFIXTURE
       FM_FAKE_CREW_STATE="$verdict" FM_FAKE_TMUX_WINDOW=test:fm-task \
       FM_FAKE_TMUX_CURRENT_COMMAND=claude FM_FAKE_TMUX_CAPTURE="$dir/pane.txt"
     pid=$!
+    if [ "$variant" = answered ] || [ "$variant" = replaced ]; then
+      wait_for_exit "$pid" 600 || { reap "$pid"; fail "$variant: ambiguous queued notice did not wake the primary"; }
+      [ -s "$dir/out" ] && [ -s "$state/.wake-queue" ] || fail "$variant: ambiguous notice was lost"
+      continue
+    fi
     wait_poll_cycle "$state" "$pid" || { reap "$pid"; fail "$variant: informational turn woke the primary"; }
     reap "$pid"
     [ ! -s "$dir/out" ] || fail "$variant: informational turn woke the primary"
@@ -6719,7 +6726,7 @@ PYFIXTURE
       [ ! -s "$state/.wake-queue" ] || fail "$variant: informational turn queued a wake"
     fi
   done
-  pass 'declared waits, busy workers, answered and incomplete messages stay quiet'
+  pass 'unproved new turns stay quiet and ambiguous queued notices remain actionable'
 }
 
 test_status_queued_during_check_wakes_before_the_next_check() (
@@ -6922,6 +6929,43 @@ test_incremental_status_scans() (
   pass 'incremental status scans preserve offsets and order across close, append and reopen'
 )
 
+test_process_event_branch_grant_stays_private() {
+  local dir state out marker
+  dir=$(make_case process-event-branch-grant)
+  state="$dir/state"
+  out="$dir/watch.out"
+  append_wake "$state" check procevent:reserved:1 'check: reserved' || fail "reserved append failed"
+  append_wake "$state" check procevent:visible:2 'check: visible' || fail "main append failed"
+  FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-wake-grant.sh" activate "$$" process-event || fail "branch activation failed"
+  FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-wake-grant.sh" publish process-event 1 || fail "branch reservation failed"
+  surface_once "$dir" "$out" 600 || fail "main event was not delivered"
+  assert_contains "$(cat "$out")" 'procevent:visible:2' 'main event lost its identity'
+  assert_not_contains "$(cat "$out")" 'procevent:reserved:1' 'main offered a reserved event'
+  marker=$(FM_STATE_OVERRIDE="$state" bash -c '. "$1"; procevent_surfaced_marker "$2"' _ "$WATCH" procevent:reserved:1)
+  [ ! -e "$marker" ] || fail "main marked an undelivered branch event as seen"
+  pass "an event reserved by a branch stays out of the main delivery and its receipts"
+}
+
+test_process_event_delivery_cases() {
+  test_process_event_branch_grant_stays_private
+  test_procevent_captured_result_surfaces_proactively
+  test_procevent_unacknowledged_result_redrains_until_handled
+  test_procevent_handled_duplicates_stay_quiet
+  test_procevent_marker_keys_are_injective
+  test_procevent_pending_result_reminds_after_interval
+  test_procevent_remote_handled_row_stays_quiet
+  test_procevent_headlines_classify_queue_keys
+  test_procevent_launch_failed_episodes_are_each_delivered
+  test_procevent_surface_serializes_with_drain
+  test_procevent_surface_crash_boundaries
+  test_procevent_marker_failure_exits_and_replays
+}
+
+test_process_event_recovery_cases() {
+  test_delivered_process_event_does_not_rewake_recovery
+  test_process_event_delivery_cases
+}
+
 # CI's stock macOS Bash lane sets FM_TEST_ONLY to run just the bash-3.2
 # churn-deferral regression. The rest of this file is not a 3.2 snapshot suite.
 if [ -n "${FM_TEST_ONLY:-}" ]; then
@@ -7057,17 +7101,7 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_terminal_first_sight_drops_a_finished_write_deferral_chain
     test_triage_log_size_cap_accepts_spaced_wc_counts
     test_triage_log_trim_leaves_room_for_new_lines
-    test_procevent_captured_result_surfaces_proactively
-    test_procevent_unacknowledged_result_redrains_until_handled
-    test_procevent_handled_duplicates_stay_quiet
-    test_procevent_marker_keys_are_injective
-    test_procevent_pending_result_reminds_after_interval
-    test_procevent_remote_handled_row_stays_quiet
-    test_procevent_headlines_classify_queue_keys
-    test_procevent_launch_failed_episodes_are_each_delivered
-    test_procevent_surface_serializes_with_drain
-    test_procevent_surface_crash_boundaries
-    test_procevent_marker_failure_exits_and_replays
+    test_process_event_delivery_cases
     test_heartbeat_no_change_absorbed
     test_heartbeat_backstop_surfaces_unsurfaced_status
     test_heartbeat_backstop_surfaces_a_masked_status

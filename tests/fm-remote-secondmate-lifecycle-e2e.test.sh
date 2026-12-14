@@ -1175,7 +1175,13 @@ rm -f "$PARENT/state/.wake-queue"
 
 if [ "${FM_TEST_SUITE_PART:-0}" -ge 13 ] && [ "${FM_TEST_SUITE_PART:-0}" -le 15 ]; then
 publish_healthy_watcher_identity "$PARENT/state" "$PARENT" "$ROOT/bin/fm-watch.sh"
-printf 'pi\n' > "$REMOTE_HOME/config/crew-harness"
+# These cases skip the full parent launch. Seed its managed setting through
+# the real reconciler. Writing it directly creates a protected local choice.
+python3 -I "$REMOTE_ROOT/bin/fm-config-inherit-managed.py" \
+  "$REMOTE_HOME/config/crew-harness" "$PARENT/config/crew-harness" >/dev/null \
+  || fail "could not seed the inherited harness"
+cmp -s "$REMOTE_HOME/config/crew-harness" "$PARENT/config/crew-harness" \
+  || fail "the fixture did not start with the inherited harness"
 # The transport deadline itself is covered by fm-send-remote-delivery; these
 # cases exercise convergence through the loaded local transport fixture.
 export FM_SEND_REMOTE_BUDGET=180
@@ -1613,6 +1619,11 @@ remote_route_meta="$REMOTE_HOME/state/parent-route/ios.meta"
 WATCH_STATE="$TMP_ROOT/watch-liveness-state"
 mkdir -p "$WATCH_STATE"
 cp "$PARENT/state/ios.meta" "$WATCH_STATE/ios.meta"
+# Only the parent retains the previous profile. The current pin names the
+# adapter alone and the remote endpoint no longer exists.
+sed -e '/^model=/d' -e '/^effort=/d' "$WATCH_STATE/ios.meta" > "$WATCH_STATE/ios.next"
+printf 'model=gpt-6.2-sol\neffort=high\n' >> "$WATCH_STATE/ios.next"
+mv "$WATCH_STATE/ios.next" "$WATCH_STATE/ios.meta"
 # The remote spawn path mints its inheritance generation from a counter that
 # lives beside the task record, so the dedicated watch state needs the real
 # one; otherwise the pushed payload reads as superseded on the remote home.
@@ -1662,6 +1673,11 @@ tabs_after=$(grep -c '^tab create' "$HERDR_LOG" || true)
   || fail "the remote relaunch did not create a fresh remote endpoint ($tabs_before -> $tabs_after)"
 assert_grep 'remote_host=remote-mac' "$WATCH_STATE/ios.meta" \
   "the watcher relaunch dropped the remote host route"
+for recovered in "$WATCH_STATE/ios.meta" "$remote_route_meta"; do
+  grep -Fxq 'model=gpt-6.2-sol' "$recovered" || fail "remote liveness lost the recorded model in $recovered"
+  grep -Fxq 'effort=high' "$recovered" || fail "remote liveness lost the recorded effort in $recovered"
+done
+pass "remote liveness preserves the recorded profile on the receiving host and its parent"
 assert_grep 'herdr_session=fm-remote' "$remote_route_meta" \
   "the watcher relaunch did not re-record the pinned remote Herdr session"
 assert_grep '- ios ' "$PARENT/data/secondmates.md" \

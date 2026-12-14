@@ -740,6 +740,41 @@ EOF
 
 test_firstmate_and_main_waits_open_decisions
 
+test_checkable_pauses_keep_their_trigger() {
+  local dir file line record needs rc
+  dir=$(case_dir checkable-waits)
+  file="$dir/worker.status"
+  printf 'kind=ship\n' > "$dir/worker.meta"
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$file"
+    assert_fold "$file" '' 'a checkable pause cannot open a decision'
+    status_is_paused "$line" || fail "lost the pause: $line"
+    status_is_captain_relevant "$line" && fail "pause reached the captain: $line"
+  done <<'EOF'
+paused [at=101]: waiting on base tests (regression must fail on main) [wait-job=base]
+paused [at=102]: waiting for jobs branch and main (does the case fail on main too) [wait-job=branch-1]
+paused: waiting for firstmate checks [wait-pid=123]
+paused: waiting on primary review [wait-action=review]
+paused: waiting for repairs in main [wait-task=other:fix]
+paused: waiting for firstmate until 2030-12-12T03:45Z
+paused: waiting for tests on main when load1 < 4.5
+EOF
+  rc=0
+  status_span_first_actionable_record "$file" 0 record needs || rc=$?
+  [ "$rc" = 1 ] && [ "$needs" = 0 ] || fail "a pause produced an actionable wake: $record"
+  for line in 'paused: waiting for firstmate [wait-job=]' 'paused: waiting on primary [wait-pid=0]' \
+    'paused: waiting for firstmate [wait-job=missing' 'paused: waiting on primary load1 < 3..2'; do
+    [ "$(status_line_verb "$line")" = needs-decision ] || fail "malformed trigger hid a request: $line"
+  done
+  printf '%s\n' 'needs-decision: confirm [wait-job=base]' 'paused: waiting on primary [wait-job=base]' \
+    'blocked [key=other]: waiting for firstmate [wait-pid=123]' >> "$file"
+  assert_fold "$file" $'default\tneeds-decision\tconfirm [wait-job=base]\nother\tneeds-decision\twaiting for firstmate [wait-pid=123]' \
+    'explicit requests remain open with or without a named trigger'
+  pass 'checkable pauses keep their triggers and explicit requests keep their keys'
+}
+
+test_checkable_pauses_keep_their_trigger
+
 test_status_command_emits_one_header() {
   local dir file
   dir=$(case_dir status-command)

@@ -148,6 +148,8 @@ printf 'tmux\n' > "$PARENT/config/backend"
 printf 'FMX_PAIRING_TOKEN=repro-token\n' > "$PARENT/.env"
 
 # --- deterministic SSH boundary, identical shape to the lifecycle e2e suite --
+mkdir -p "$TMP_ROOT/account/.local/bin"
+ln -s "$(command -v jq)" "$TMP_ROOT/account/.local/bin/jq" || fail 'cannot stage jq for the test account'
 cat > "$FAKEBIN/fake-ssh" <<'SH'
 #!/usr/bin/env bash
 count=$(cat "$FM_FAKE_SSH_COUNT" 2>/dev/null || echo 0)
@@ -175,6 +177,9 @@ if [ "$command_name" = fm-remote-doctor.sh ]; then
   printf 'ok: remote second-mate readiness confirmed on this host\n'
   exit 0
 fi
+# shellcheck source=tests/remote-account-helpers.sh
+. "$FM_TEST_LOGIN_HELPER" || exit 93
+fm_test_remote_login "${FM_REMOTE_JOB_STATE_ROOT%/*}/account" || exit 94
 if [ "$command_name" = fm-remote-secondmate-control.sh ] \
    && [ "$_command_action" = launch ] \
    && [ -n "${FM_TEST_PUBLICATION_TARGET:-}" ]; then
@@ -196,6 +201,7 @@ remote_env() {
   FM_SSH_BIN="$FAKEBIN/fake-ssh" \
   FM_FAKE_SSH_COUNT="$SSH_COUNT" \
   FM_FAKE_REMOTE_ENTRYPOINT="$REMOTE_ROOT/bin/fm-remote-entrypoint.sh" \
+  FM_TEST_LOGIN_HELPER="$ROOT/tests/remote-account-helpers.sh" \
   FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux \
   FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" \
   FM_FAKE_REMOTE_CWD="$TMP_ROOT" \

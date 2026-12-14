@@ -406,6 +406,80 @@ test_sweep_respawns_confirmed_dead_secondmate() {
   pass "sweep: a confirmed-dead secondmate endpoint is killed and respawned"
 }
 
+test_sweep_keeps_the_recorded_codex_profile() {
+  local w fb tmuxfb log out meta launch
+  w=$(new_world sweep-profile)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 codex
+  meta="$w/home/state/sm1.meta"
+  printf 'model=gpt-6.2-sol\neffort=high\n' >> "$meta"
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" zsh "$log" FM_FAKE_LAUNCH_LOG="$w/launch.log")
+  assert_grep 'relaunched' "$w/home/state/.secondmate-relaunch-sm1" "profile recovery must finish: $out"
+  grep -Fxq 'model=gpt-6.2-sol' "$meta" ||
+    fail "automatic recovery changed the recorded model: $(grep '^model=' "$meta")"
+  grep -Fxq 'effort=high' "$meta" ||
+    fail "automatic recovery changed the recorded effort: $(grep '^effort=' "$meta")"
+  launch=$(cat "$w/launch.log")
+  assert_contains "$launch" "--model 'gpt-6.2-sol'" 'the launch lost the recorded Codex model'
+  assert_contains "$launch" 'model_reasoning_effort="high"' 'the launch lost the recorded effort'
+  pass 'sweep: the recorded Codex profile reaches the launch and the new metadata'
+}
+
+test_recovery_profile_precedence() {
+  local w pin profile
+  w=$(new_world recovery-precedence)
+  pin="$w/home/config/secondmate-harness"
+  profile=$(FM_HOME="$w/home" "$ROOT/bin/fm-harness.sh" secondmate-recovery sm1 codex gpt-6.2-sol high)
+  assert_equals 'codex gpt-6.2-sol high' "$profile" 'no per-mate pin'
+  printf 'claude opus low\nmate sm1: codex gpt-5.5\n' > "$pin"
+  profile=$(FM_HOME="$w/home" "$ROOT/bin/fm-harness.sh" secondmate-recovery sm1 codex gpt-6.2-sol high)
+  assert_equals 'codex gpt-5.5 high' "$profile" 'only an explicitly changed field should change'
+  printf 'codex gpt-5.5 low\nmate sm1: claude\n' > "$pin"
+  profile=$(FM_HOME="$w/home" "$ROOT/bin/fm-harness.sh" secondmate-recovery sm1 codex gpt-6.2-sol high)
+  assert_equals 'claude default default' "$profile" 'adapter changes must not transfer Codex settings'
+  printf 'claude opus low\n' > "$pin"
+  profile=$(FM_HOME="$w/home" "$ROOT/bin/fm-harness.sh" secondmate-recovery sm1 claude sonnet high)
+  assert_equals 'claude opus low' "$profile" 'configured model and effort must win on the same adapter'
+  rm "$pin" "$w/home/config/crew-harness"
+  profile=$(FM_HOME="$w/home" "$ROOT/bin/fm-harness.sh" secondmate-recovery sm1 claude sonnet high)
+  assert_equals 'claude sonnet high' "$profile" 'recovery must not substitute an ambient adapter'
+  profile=$(FM_HOME="$w/home" "$ROOT/bin/fm-harness.sh" secondmate-recovery sm1 codex '' '')
+  assert_equals 'codex default default' "$profile" 'an adapter-only record must not inherit an ambient profile'
+  pass "recovery: current pins win field by field and a runtime change resets the old profile"
+}
+
+test_recovery_uses_the_recorded_adapter_without_a_durable_pin() {
+  local w fb tmuxfb log out
+  w=$(new_world recorded-adapter)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 codex
+  rm "$w/home/config/crew-harness"
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" zsh "$log" CLAUDECODE=1 FM_FAKE_LAUNCH_LOG="$w/launch.log")
+  assert_grep 'relaunched' "$w/home/state/.secondmate-relaunch-sm1" "adapter recovery failed: $out"
+  grep -Fxq 'harness=codex' "$w/home/state/sm1.meta" || fail 'an ambient marker replaced the recorded harness'
+  pass "sweep: a mate with only a recorded adapter retains it without an explicit configuration"
+}
+
+test_sweep_refuses_invalid_recovery_profile_before_touching_the_endpoint() {
+  local w fb tmuxfb out log meta
+  w=$(new_world invalid-recovery)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 codex
+  meta="$w/home/state/sm1.meta"
+  printf 'model=gpt-6.2-sol\neffort=high\n' >> "$meta"
+  cp "$meta" "$w/before"
+  printf 'mate sm1: codex\nmate sm1: claude\n' > "$w/home/config/secondmate-harness"
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" zsh "$log")
+  cmp -s "$meta" "$w/before" || fail "invalid recovery changed the mate record: $out"
+  [ ! -s "$log" ] || fail "invalid recovery touched the endpoint: $(cat "$log")"
+  [ ! -e "$w/home/state/.secondmate-relaunch-sm1" ] || fail 'invalid configuration consumed a relaunch'
+  assert_contains "$out" "cannot resolve the recovery profile" "missing recovery refusal: $out"
+  pass "recovery: a broken pin leaves the endpoint and previous model intact"
+}
+
 test_sweep_recovers_the_durable_secondmate_account() {
   local w fb tmuxfb log out
   w=$(new_world sweep-account)
@@ -492,15 +566,26 @@ test_relaunch_waits_for_other_mates_relaunch_lock() {
   log="$w/calls.log"; : > "$log"
   lock="$w/home/state/.secondmate-relaunch.lock"
 
-  ( STATE="$w/home/state" bash -c \
-      '. "$1" && fm_lock_try_acquire "$2" && trap '\''fm_lock_release "$2"'\'' EXIT && sleep 5' \
-      _ "$ROOT/bin/fm-wake-lib.sh" "$lock" ) &
+  # A slow terminal probe can outlast a fixed sleep. Keep the other mate's
+  # lock until the bounded relaunch returns, with a separate fixture backstop.
+  ( STATE="$w/home/state" bash -c '
+      . "$1" && fm_lock_try_acquire "$2" || exit 1
+      held=$2
+      release_fixture_lock() { fm_lock_release "$held"; }
+      trap release_fixture_lock EXIT
+      : > "$3/locked"
+      limit=$((SECONDS + 90))
+      while [ ! -f "$3/release" ] && [ "$SECONDS" -lt "$limit" ] && kill -0 "$4" 2>/dev/null; do
+        sleep 0.2
+      done
+      [ -f "$3/release" ]
+    ' _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$w" "$$" ) &
   holder=$!
-  while [ ! -e "$lock" ] && [ "$i" -lt 100 ]; do
+  while [ ! -f "$w/locked" ] && [ "$i" -lt 300 ]; do
     sleep 0.05
     i=$((i + 1))
   done
-  [ -e "$lock" ] || fail "the fixture never acquired the per-home relaunch lock"
+  [ -f "$w/locked" ] && [ -e "$lock" ] || fail "the fixture never acquired the per-home relaunch lock"
 
   out=$(PATH="$tmuxfb:$fb:$BASE_PATH" FM_HOME="$w/home" FM_BACKEND=tmux \
     FM_ROOT="$ROOT" FM_TEST_PANE_CMD=zsh FM_TMUX_CALL_LOG="$log" \
@@ -511,8 +596,8 @@ test_relaunch_waits_for_other_mates_relaunch_lock() {
       fm_secondmate_liveness_relaunch "$2" sm1 1 || rc=$?
       printf "rc=%s status=%s reason=%s\n" "$rc" "$FM_SM_LIVE_STATUS" "$FM_SM_LIVE_REASON"
     ' _ "$ROOT" "$w/home/state/sm1.meta")
-  kill "$holder" 2>/dev/null || true
-  wait "$holder" 2>/dev/null || true
+  touch "$w/release"
+  wait "$holder" || fail "the fixture released the relaunch lock before the check finished"
 
   assert_contains "$out" "rc=1 status=skipped" \
     "a relaunch blocked on another mate must return a skipped failure"
@@ -796,6 +881,10 @@ test_agent_state_dispatcher_and_compatibility
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 1 ]; then
 test_sweep_respawns_confirmed_dead_secondmate
+test_sweep_keeps_the_recorded_codex_profile
+test_recovery_profile_precedence
+test_recovery_uses_the_recorded_adapter_without_a_durable_pin
+test_sweep_refuses_invalid_recovery_profile_before_touching_the_endpoint
 test_sweep_recovers_the_durable_secondmate_account
 test_sweep_serializes_distinct_secondmate_relaunches
 test_sweep_leaves_alive_secondmate_untouched

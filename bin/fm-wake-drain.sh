@@ -112,6 +112,7 @@ rows_file_valid() { fm_wake_grant_rows_valid "$1"; }
 # rotate_scratch_locked: remove scratch a dead drain left behind (header).
 rotate_scratch_locked() {
   local scratch
+  fm_wake_clean_worker_offer_scratch_locked || true
   for scratch in "$STATE"/.main-eligible-rows.tmp.* "$STATE"/.wake-rows.consume.* \
     "$STATE"/.wake-queue.retire.* "$STATE"/.wake-queue.ack.* "$STATE"/.wake-queue.actor-view.*; do
     [ -e "$scratch" ] || [ -L "$scratch" ] || continue
@@ -137,7 +138,7 @@ reclaim_stale_branch_grant_locked() {
 # reported and never fatal: the usable rows are still presentable and
 # acknowledgeable, and failing the whole drain would strand them too.
 retire_unconsumable_rows_locked() {  # [dead-only: keep malformed rows for review]
-  local retired unusable invalid obsolete queued kept payload mode keep_invalid=0
+  local retired unusable invalid obsolete queued kept row epoch seq kind key payload mode keep_invalid=0
   [ "${1:-}" != dead-only ] || keep_invalid=1
   [ -f "$FM_WAKE_QUEUE" ] || return 0
   if DRAIN_TMP=$(mktemp "$STATE/.wake-queue.retire.XXXXXX") \
@@ -149,12 +150,12 @@ retire_unconsumable_rows_locked() {  # [dead-only: keep malformed rows for revie
       END { if (shown > 20) printf "wake drain:   ... %d further unusable row(s) not shown\n", shown - 20 }
     ' < <(
       while IFS= read -r row || [ -n "$row" ]; do
-        IFS=$'\t' read -r _ seq kind key payload _ <<< "$row"
+        IFS=$'\t' read -r epoch seq kind key payload _ <<< "$row"
         # The row a scoped presentation showed stays until its acknowledgement.
         # Bash 3.2 cannot parse a case pattern here inside both substitutions.
         mode=''
         [[ ",$ACK_SEQUENCE," != *",$seq,"* ]] || mode=ack
-        if [ "$kind" = check ] && fm_wake_result_retired "$key" "$payload" "$mode" &&
+        if [ "$kind" = check ] && fm_wake_result_retired "$key" "$payload" "$mode" "$epoch" "$seq" &&
           ! { [ -f "$SCOPED_PRESENTATIONS" ] && grep -q "^$seq " "$SCOPED_PRESENTATIONS"; }; then continue; fi
         printf '%s\n' "$row"
       done < "$FM_WAKE_QUEUE"
@@ -230,7 +231,7 @@ record_fallback_presentation() {
 # claim_main_rows_locked: claim every unreserved queued row for main.
 # A scoped presentation adds only its one verified row and keeps other claims.
 claim_main_rows_locked() {
-  local ready=${1:-$DRAIN_READY_TMP} branch=$ELIGIBLE_ROWS_FILE scoped='' claims=''
+  local ready=${1:-$DRAIN_READY_TMP} held=${2:-/dev/null} branch=$ELIGIBLE_ROWS_FILE scoped='' claims=''
   if [ "$SCOPE_MODE" = select ]; then
     scoped=1
     # The scoped caller has already checked the live grant for this row.
@@ -240,10 +241,13 @@ claim_main_rows_locked() {
   fi
   DRAIN_TMP=$(mktemp "$STATE/.main-eligible-rows.tmp.XXXXXX") || return 1
   (set -o pipefail; awk -F '\t' -v branch="$branch" -v main="$MAIN_ROWS_FILE" -v scoped="$scoped" \
-    -v claims="$claims" -v queue="$FM_WAKE_QUEUE" '
+    -v claims="$claims" -v queue="$FM_WAKE_QUEUE" -v held="$held" '
     BEGIN {
       while ((getline line < branch) > 0) reserved[line]=1
       while ((getline line < main) > 0) owned[line]=1
+      while ((getline line < held) > 0) {
+        if (split(line, row, FS) >= 5 && row[3] == "check" && row[4] ~ /^worker-message:/ && (row[2] in owned)) pending[row[2]]=1
+      }
       # A resolved row can still have an outstanding scoped receipt. Keep
       # its existing claim only while the same sequence remains queued.
       if (claims != "") {
@@ -251,10 +255,10 @@ claim_main_rows_locked() {
           split(line, receipt, " ")
           if (receipt[1] in owned) pending[receipt[1]]=1
         }
-        while ((getline line < queue) > 0) {
-          if (split(line, row, FS) >= 5 && (row[2] in pending) && !(row[2] in reserved))
-            present[row[2]]=1
-        }
+      }
+      while ((getline line < queue) > 0) {
+        if (split(line, row, FS) >= 5 && (row[2] in pending) && !(row[2] in reserved))
+          present[row[2]]=1
       }
     }
     NF >= 5 && $2 ~ /^[0-9]+$/ {
@@ -263,6 +267,7 @@ claim_main_rows_locked() {
     }
     END { for (seq in owned) if (scoped || seq in present) print seq }
   ' "$ready" | LC_ALL=C sort -n > "$DRAIN_TMP") || return 1
+  [ "${3:-}" != defer ] || return 0
   write_rows_file_locked "$MAIN_ROWS_FILE" "$DRAIN_TMP" || return 1
   DRAIN_TMP=
 }
@@ -1142,7 +1147,7 @@ begin_wake_handling_locked() {
 # Verify only the named row and its ownership. A scoped operation leaves
 # maintenance of other notices, stale grants and status cursors to normal drain.
 read_scoped_row_locked() {
-  local kind key payload digest
+  local epoch seq kind key payload digest
   if { [ -e "$ELIGIBLE_ROWS_FILE" ] || [ -L "$ELIGIBLE_ROWS_FILE" ]; } &&
     fm_wake_branch_owner_matches "$ELIGIBLE_OWNER_FILE"; then
     if ! rows_file_valid "$ELIGIBLE_ROWS_FILE" || grep -qxF "$SCOPE_SEQUENCE" "$ELIGIBLE_ROWS_FILE"; then
@@ -1159,8 +1164,8 @@ read_scoped_row_locked() {
   fi
   digest=$(python3 "$SCRIPT_DIR/fm-wake-scope.py" select "$FM_WAKE_QUEUE" "$SCOPE_SEQUENCE" "$DRAIN_VIEW_TMP" \
     "$SCOPE_KIND" "$SCOPE_KEY" "$SCOPE_FINGERPRINT") || return 1
-  IFS=$'\t' read -r _ _ kind key payload < "$DRAIN_VIEW_TMP" || return 1
-  if ! fm_wake_notice_presentable "$kind" "$key" "$payload" "$SCOPE_MODE"; then
+  IFS=$'\t' read -r epoch seq kind key payload < "$DRAIN_VIEW_TMP" || return 1
+  if ! fm_wake_notice_presentable "$kind" "$key" "$payload" "$SCOPE_MODE" "$epoch" "$seq"; then
     echo 'wake drain: the selected row is paused or retired' >&2
     return 1
   fi
@@ -1379,6 +1384,7 @@ if [ -n "$ACK_SEQUENCE" ]; then
   fi
   ACKNOWLEDGED_AT=$(date +%s) || ACKNOWLEDGED_AT=''
   DRAIN_TMP=
+  fm_wake_pin_worker_offers_locked /dev/null || true
   if [ -n "$FM_TRANSFER_ACK_FILE" ]; then
     fm_transfer_ack_recover "$FM_WAKE_QUEUE" || {
       echo 'wake drain: could not record the relay acknowledgement for the successor' >&2
@@ -1402,6 +1408,7 @@ fi
 
 if [ ! -s "$FM_WAKE_QUEUE" ]; then
   : > "$FM_WAKE_QUEUE"
+  fm_wake_pin_worker_offers_locked /dev/null || true
   rm -f -- "$PRESENTED_FILE" 2>/dev/null || true
   [ -z "$FM_TRANSFER_ACK_FILE" ] || fm_transfer_ack_drain /dev/null || exit 1
   fm_recovery_marker_snapshot "$RECOVERY_MARKER" || true
@@ -1448,12 +1455,32 @@ if [ "$ACTOR" = main ]; then
   if [ -e "$ELIGIBLE_ROWS_FILE" ] || [ -L "$ELIGIBLE_ROWS_FILE" ]; then
     require_branch_eligible_rows || exit 1
   fi
-  claim_main_rows_locked || exit 1
-  if [ ! -s "$MAIN_ROWS_FILE" ]; then
-    # Every remaining row is reserved by the live branch grant, which presents
-    # and acknowledges them itself. Say so rather than exiting silently: a
-    # drain that prints nothing while the queue is visibly non-empty reads as a
-    # lost wake, and leaves the caller with no idea who owns what is queued.
+  fm_wake_filter_rows_locked "$DRAIN_READY_TMP" "$ELIGIBLE_ROWS_FILE" exclude > "$DRAIN_VIEW_TMP" || exit 1
+else
+  fm_wake_filter_rows_locked "$DRAIN_READY_TMP" "$ELIGIBLE_ROWS_FILE" include > "$DRAIN_VIEW_TMP" || exit 1
+fi
+# The existing two views also retain withheld rows for prior receipts. No
+# worker-only scratch allocation may prevent delivery of independent rows.
+fm_wake_pin_or_filter_worker_offers_locked "$DRAIN_VIEW_TMP" "$DRAIN_READY_TMP" fallback-swap || exit 1
+DRAIN_HELD_VIEW=/dev/null
+if [ "$FM_WAKE_WORKERS_WITHHELD" != 0 ]; then
+  if [ "$ACTOR" = branch ]; then
+    # The branch grant is owned externally and cannot be narrowed here.
+    echo 'wake drain: branch grant cannot safely acknowledge the filtered batch' >&2
+    exit 1
+  fi
+  DRAIN_HELD_VIEW=$DRAIN_VIEW_TMP
+  # Keep the old claims authoritative until the output snapshot is complete.
+  claim_main_rows_locked "$DRAIN_READY_TMP" "$DRAIN_HELD_VIEW" defer || exit 1
+  cat "$DRAIN_READY_TMP" > "$DRAIN_VIEW_TMP" || exit 1
+  write_rows_file_locked "$MAIN_ROWS_FILE" "$DRAIN_TMP" || exit 1
+  DRAIN_TMP=
+fi
+if [ "$ACTOR" = main ]; then
+  if [ "$FM_WAKE_WORKERS_WITHHELD" = 0 ]; then
+    claim_main_rows_locked "$DRAIN_VIEW_TMP" || exit 1
+  fi
+  if [ ! -s "$MAIN_ROWS_FILE" ] && [ "$FM_WAKE_WORKERS_WITHHELD" = 0 ]; then
     print_branch_held_notice
     [ -z "$FM_TRANSFER_ACK_FILE" ] || fm_transfer_ack_drain /dev/null || exit 1
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
@@ -1467,15 +1494,7 @@ if [ "$ACTOR" = main ]; then
     exit "$BRANCH_OUTCOMES_RC"
   fi
 fi
-
 begin_wake_handling_locked || exit 1
-
-if [ "$ACTOR" = branch ]; then
-  ACTOR_ROWS_FILE=$ELIGIBLE_ROWS_FILE
-else
-  ACTOR_ROWS_FILE=$MAIN_ROWS_FILE
-fi
-fm_wake_filter_rows_locked "$DRAIN_READY_TMP" "$ACTOR_ROWS_FILE" include > "$DRAIN_VIEW_TMP" || exit 1
 RAW_ROWS=$(fm_wake_print_deduped "$DRAIN_VIEW_TMP") || exit "$?"
 [ -z "$FM_TRANSFER_ACK_FILE" ] || fm_transfer_ack_drain "$DRAIN_VIEW_TMP" || exit 1
 case "${FM_WAKE_DRAIN_TEST_DELAY_BEFORE_COMMIT:-0}" in

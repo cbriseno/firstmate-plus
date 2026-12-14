@@ -7,7 +7,9 @@ set -u
 SCRIPT_DIR=${BASH_SOURCE[0]%/*}
 [ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ] || SCRIPT_DIR=.
 SCRIPT_DIR="$(cd "${SCRIPT_DIR:-/}" && pwd)"
-FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+# The resolved script directory already gives us its parent.
+FM_ROOT="${FM_ROOT_OVERRIDE:-${SCRIPT_DIR%/*}}"
+FM_ROOT=${FM_ROOT:-/}
 FM_HOME="${FM_HOME:-$FM_ROOT}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 # shellcheck source=bin/fm-primary-scope-lib.sh

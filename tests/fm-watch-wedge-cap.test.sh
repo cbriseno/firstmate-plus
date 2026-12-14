@@ -66,6 +66,26 @@ seed_fired_cap() {  # <state> <window-key> <stale-hash>
   printf '%s' "$3" > "$1/.stale-$2" && date +%s > "$1/.wedge-permanent-$2"
 }
 
+# A foreground heartbeat can precede the asynchronous pane observation.
+# Wait for both owners. A second quiet poll needs a fresh observation and
+# a test which ages the initial timer needs the timer to have been set.
+wait_cap_poll() {
+  local state=$1 pid=$2 limit=${3:-1200} prime=${4:-} observed='' i=0
+  wait_poll_cycle "$state" "$pid" "$limit" || return 1
+  while [ "$i" -lt "$limit" ]; do
+    kill -0 "$pid" 2>/dev/null || return 1
+    { IFS= read -r observed < "$state/.pane-observed"; } 2>/dev/null || observed=''
+    if [[ "$observed" = "$pid:"[1-9]* ]] && [ "$observed" != "${LAST_CAP_POLL:-}" ] &&
+      { [ -z "$prime" ] || { [ -s "$state/.stale-$prime" ] && [ -s "$state/.stale-since-$prime" ]; }; }; then
+      LAST_CAP_POLL=$observed
+      return 0
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
 # prime_and_ack: run the watcher once on a long STALE_ESCALATE_SECS so it
 # reaches the wedge path, drain the resulting wake, and return the state dir.
 prime_and_ack() {
@@ -83,7 +103,7 @@ prime_and_ack() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max \
     "$WATCH" > "$out" 2> "$dir/watch.err" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid" 1200 "$key"; then
     reap "$pid"; fail "priming watch failed: $(cat "$out") $(cat "$dir/watch.err")"
   fi
   reap "$pid"
@@ -146,7 +166,7 @@ poll_capped_wedge_round() {  # <dir> <max> <extra-env> <exit|absorb>
     wait_for_exit "$pid" 900 || { reap "$pid"; return 1; }
     return 0
   fi
-  wait_poll_cycle "$state" "$pid" 900 || { reap "$pid"; return 1; }
+  wait_cap_poll "$state" "$pid" 900 || { reap "$pid"; return 1; }
   reap "$pid"
   return 0
 }
@@ -206,7 +226,7 @@ hold_capped_polls() {  # <dir> <max> <stale-secs> <timer-age-secs> <cycles> [ext
   pid=$!
   i=1
   while [ "$i" -le "$cycles" ]; do
-    wait_poll_cycle "$state" "$pid" 900 || { reap "$pid"; return 1; }
+    wait_cap_poll "$state" "$pid" 900 || { reap "$pid"; return 1; }
     i=$((i + 1))
   done
   reap "$pid"
@@ -248,7 +268,7 @@ test_wedge_cap_disabled_by_default() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid" 1200 "$key"; then
     reap "$pid"; fail "priming watch failed (default-config cap path): $(cat "$out")"
   fi
   reap "$pid"
@@ -369,7 +389,7 @@ test_wedge_cap_window_marker_silences_hash_churning_busy_pane() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=3 \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid"; then
     reap "$pid"; fail "priming watch failed (churning pane): $(cat "$out")"
   fi
   reap "$pid"
@@ -416,9 +436,9 @@ test_wedge_cap_window_marker_silences_hash_churning_busy_pane() {
     pid=$!
     # A post-cap poll on a churning pane short-circuits on the window-scoped
     # marker at the top of wedge_timer_check and returns 0 without waking;
-    # the watcher keeps polling. wait_poll_cycle confirms it is alive AND
+    # the watcher keeps polling. wait_cap_poll confirms it is alive AND
     # did not publish a wake.
-    if ! wait_poll_cycle "$state" "$pid" 900; then
+    if ! wait_cap_poll "$state" "$pid" 900; then
       reap "$pid"; fail "post-cap churn poll $i watcher did not stay alive"
     fi
     # Stop the still-running watcher before grepping its output.
@@ -459,7 +479,7 @@ test_wedge_cap_expires_after_horizon() {
 
   # Within the (long) horizon, a fresh stale hash in the same window is silent:
   # the window-scoped marker silences wedge_timer_check without firing a wake,
-  # so the watcher stays alive. wait_poll_cycle confirms both.
+  # so the watcher stays alive. wait_cap_poll confirms both.
   printf 'idle wedged content fresh hash' > "$capture_file"
   new_hash=$(hash_text "idle wedged content fresh hash")
   printf '%s' "$new_hash" > "$state/.hash-$key"
@@ -477,7 +497,7 @@ test_wedge_cap_expires_after_horizon() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max FM_CAP_HORIZON_SECS=86400 \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid" 900; then
+  if ! wait_cap_poll "$state" "$pid" 900; then
     reap "$pid"; fail "fresh-hash poll within horizon: watcher did not stay alive: $(cat "$out")"
   fi
   reap "$pid"
@@ -501,7 +521,7 @@ test_wedge_cap_expires_after_horizon() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max FM_CAP_HORIZON_SECS=99999999999999999999 \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid" 900; then
+  if ! wait_cap_poll "$state" "$pid" 900; then
     reap "$pid"; fail "fresh-hash poll with an unusable horizon: watcher did not stay alive: $(cat "$out")"
   fi
   reap "$pid"
@@ -608,7 +628,7 @@ test_wedge_cap_validates_invalid_overrides() {
     "$WATCH" > "$out" &
   local pid
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid"; then
     reap "$pid"; fail "priming watch (garbage override) failed"
   fi
   reap "$pid"
@@ -733,7 +753,7 @@ test_wedge_cap_rollback_writes_sentinel_on_marker_failure() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max FM_ROLLBACK_SENTINEL_TTL_SECS=3600 \
     "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" 900 || { reap "$pid"; fail "sentinel did not survive a poll"; }
+  wait_cap_poll "$state" "$pid" 900 || { reap "$pid"; fail "sentinel did not survive a poll"; }
   reap "$pid"
   grep -F "possible wedge" "$out" >/dev/null && fail "sentinel short-circuit still published a wedge wake"
   # The cap-fire round already queued its terminal wake (it appended before the
@@ -761,7 +781,7 @@ test_wedge_cap_rollback_writes_sentinel_on_marker_failure() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max FM_ROLLBACK_SENTINEL_TTL_SECS=99999999999999999999 \
     "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" 900 || { reap "$pid"; fail "sentinel did not survive a poll"; }
+  wait_cap_poll "$state" "$pid" 900 || { reap "$pid"; fail "sentinel did not survive a poll"; }
   reap "$pid"
   grep -F "rollback-failed sentinel active" "$state/.watch-triage.log" >/dev/null \
     || fail "a rollback-failed sentinel with an unusable TTL did not hold the wedge path: $(cat "$state/.watch-triage.log" 2>/dev/null) and watch.out: $(cat "$out")"
@@ -1006,7 +1026,7 @@ SHIM
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max FM_ROLLBACK_SENTINEL_TTL_SECS=3600 \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid" 900; then
+  if ! wait_cap_poll "$state" "$pid" 900; then
     reap "$pid"; fail "the poll after a failed counter reset did not settle on the sentinel: $(cat "$out")"
   fi
   reap "$pid"
@@ -1054,7 +1074,7 @@ test_wedge_cap_releases_after_genuine_recovery() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid"; then
     reap "$pid"; fail "resume poll failed: $(cat "$out")"
   fi
   reap "$pid"
@@ -1177,7 +1197,7 @@ test_wedge_cap_releases_after_declared_wait() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid"; then
     reap "$pid"; fail "declared-wait poll failed: $(cat "$out")"
   fi
   reap "$pid"
@@ -1198,7 +1218,7 @@ test_wedge_cap_releases_after_declared_wait() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid"; then
     reap "$pid"; fail "wait-lift poll failed: $(cat "$out")"
   fi
   reap "$pid"
@@ -1329,7 +1349,7 @@ test_wedge_cap_new_episode_publishes_its_own_terminal_wake() {
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=$max \
     "$WATCH" > "$out" &
   pid=$!
-  if ! wait_poll_cycle "$state" "$pid"; then
+  if ! wait_cap_poll "$state" "$pid"; then
     reap "$pid"; fail "resume poll failed: $(cat "$out")"
   fi
   reap "$pid"
@@ -1593,7 +1613,7 @@ drive_first_sight_release() {  # <route>
     grep -F "stale: $window" "$out" >/dev/null \
       || { reap "$pid"; fail "the $route first-sight poll did not surface the render: $(cat "$out")"; }
   else
-    wait_poll_cycle "$state" "$pid" 900 \
+    wait_cap_poll "$state" "$pid" 900 \
       || { reap "$pid"; fail "the $route first-sight poll did not survive its cycle: $(cat "$out")"; }
   fi
   [ "$(cat "$state/.stale-$key")" = "$fresh_hash" ] \
@@ -1622,7 +1642,7 @@ drive_first_sight_release() {  # <route>
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_WEDGE_MAX_ESCALATIONS=1 \
     "$WATCH" > "$out" &
   pid=$!
-  wait_poll_cycle "$state" "$pid" 900 \
+  wait_cap_poll "$state" "$pid" 900 \
     || { reap "$pid"; fail "the fresh episode after the $route route did not survive its cycle: $(cat "$out")"; }
   reap "$pid"
   ack_stopped_cycle "$state" || true
@@ -1736,7 +1756,8 @@ test_wedge_cap_reports_gone_endpoint_on_terminal_override_route() {
   key=$(printf '%s' "$window" | tr ':/.' '___')
   pane_hash=$(hash_text "idle wedged content")
   printf '%s' "$pane_hash" > "$state/.hash-$key"
-  printf '%s' "$pane_hash" > "$state/.stale-$key"
+  # A previously surfaced terminal hash has no running timer. Let the
+  # watcher observe the first override and create both episode markers.
   printf '1\n' > "$state/.count-$key"
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
   max=1
@@ -1792,7 +1813,7 @@ test_wedge_cap_reports_gone_endpoint_on_terminal_override_route() {
   pid=$!
   round=1
   while [ "$round" -le 2 ]; do
-    wait_poll_cycle "$state" "$pid" 900 \
+    wait_cap_poll "$state" "$pid" 900 \
       || { reap "$pid"; fail "capped poll $round surfaced a wake: $(cat "$out")"; }
     round=$((round + 1))
   done
@@ -1804,6 +1825,19 @@ test_wedge_cap_reports_gone_endpoint_on_terminal_override_route() {
   unset FM_FAKE_CREW_STATE
   pass "a cap fired on the terminal-override route still reports a gone endpoint exactly once"
 }
+
+if [ "${FM_TEST_ONLY:-}" = terminal-override ]; then
+  test_wedge_cap_reports_gone_endpoint_on_terminal_override_route
+  exit $?
+fi
+
+if [ "${FM_TEST_ONLY:-}" = priming ]; then
+  test_wedge_cap_disabled_by_default
+  test_wedge_cap_fires_permanently_wedged_at_threshold
+  test_wedge_cap_releases_after_genuine_recovery
+  test_wedge_cap_releases_after_declared_wait
+  exit 0
+fi
 
 case "${FM_TEST_SUITE_PART:-0}" in
   0)

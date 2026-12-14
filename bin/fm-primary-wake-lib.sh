@@ -8,7 +8,8 @@ fm_primary_wake_record() {  # <path> <fields...>
   local path=$1 tmp
   shift
   tmp=$(mktemp "$path.XXXXXX") || return 1
-  if ! { (IFS=$'\t'; printf '%s\n' "$*") > "$tmp" && mv -f -- "$tmp" "$path"; }; then
+  local IFS=$'\t'
+  if ! { printf '%s\n' "$*" > "$tmp" && mv -f -- "$tmp" "$path"; }; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -323,7 +324,7 @@ fm_primary_backlog_stop() {  # <continued:0|1>; 2 requests the first continuatio
 fm_primary_turn_record() {  # <active|idle|failed>
   local owner identity
   read -r owner < "$STATE/.lock" || return 1
-  identity=$(fm_pid_identity "$owner") || return 1
+  fm_pid_identity "$owner" identity || return 1
   fm_primary_turn_record_for_owner "$1" "$owner" "$identity"
 }
 
@@ -333,12 +334,12 @@ fm_primary_turn_record() {  # <active|idle|failed>
 # owner and is refused. The session-lock claim is not used: the Claude Stop
 # delivery holds it for seconds, and the turn end must not wait on it.
 fm_primary_turn_record_for_owner() (  # <phase> <verified-pid> <verified-identity>
-  local current lock="$STATE/.primary-turn.lock"
+  local current observed_identity lock="$STATE/.primary-turn.lock"
   fm_lock_acquire_wait_max "$lock" 5 || return 1
   trap 'fm_lock_release "$lock"' EXIT
   IFS= read -r current 2>/dev/null < "$STATE/.lock" &&
     [ "$current" = "$2" ] && [ -n "$3" ] &&
-    [ "$(fm_pid_identity "$current")" = "$3" ] || return 1
+    fm_pid_identity "$current" observed_identity && [ "$observed_identity" = "$3" ] || return 1
   fm_primary_turn_write "$1" "$2" "$3"
 )
 
@@ -392,7 +393,12 @@ fm_primary_active_turn_tick() {
   if [ -s "$FM_WAKE_QUEUE" ]; then
     IFS=$'\t' read -r sampled current 2>/dev/null < "$notice" || :
     for control_file in .wake-queue .main-eligible-rows .branch-eligible-rows .branch-eligible-owner .pause-general; do
-      [ ! "$STATE/$control_file" -nt "$notice" ] || { sampled=; break; }
+      # With coarse file clocks a new claim can have the same timestamp as
+      # the cached reminder. Reuse it only if it is strictly newer.
+      if [ -e "$STATE/$control_file" ] && [ ! "$notice" -nt "$STATE/$control_file" ]; then
+        sampled=
+        break
+      fi
     done
     if ! [[ "$sampled" =~ ^[0-9]+$ ]] || [ "$current" != "$binding" ] ||
       [ "$now" -lt "$sampled" ] || [ "$((now - sampled))" -ge 30 ]; then

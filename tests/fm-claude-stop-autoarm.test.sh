@@ -1290,16 +1290,18 @@ test_abandoned_claim_reclaim_reaps_dead_steal_without_nesting() {
   FM_STATE_OVERRIDE="$dir/state" bash -c '
     . "$1"
     fm_lock_try_create "$2" || exit 7
+    : > "$3"
     exec sleep 30
-  ' _ "$dir/bin/fm-wake-lib.sh" "$dir/state/.claude-autoarm.lock.steal" >/dev/null 2>&1 &
+  ' _ "$dir/bin/fm-wake-lib.sh" "$dir/state/.claude-autoarm.lock.steal" "$dir/claimed" >/dev/null 2>&1 &
   holder=$!
   i=0
-  while [ "$i" -lt 50 ] && [ ! -s "$dir/state/.claude-autoarm.lock.steal/pid" ]; do
+  while [ "$i" -lt 500 ] && [ ! -e "$dir/claimed" ]; do
     sleep 0.02
     i=$((i + 1))
   done
   kill -KILL "$holder" 2>/dev/null || true
   wait "$holder" 2>/dev/null || true
+  assert_present "$dir/claimed" "fixture owner never finished claiming the mutex"
   assert_present "$dir/state/.claude-autoarm.lock.steal" "fixture did not leave a dead-owner steal mutex"
   lnbin="$dir/lnbin"
   lnlog="$dir/ln.log"
@@ -2411,6 +2413,12 @@ if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = receipt ]; then
   test_native_delivery_receipt
   test_superseded_generation_receipt_retires_once
   test_queued_command_receipt_retires_once
+  exit
+fi
+
+if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = abandoned ]; then
+  test_abandoned_owner_claim_is_reclaimed_and_rearms
+  test_abandoned_claim_reclaim_reaps_dead_steal_without_nesting
   exit
 fi
 

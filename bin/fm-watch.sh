@@ -1573,6 +1573,7 @@ EOF
       continue
     fi
     notify_key="secondmate-wake-loop-$task-$row_key"
+    secondmate_publication_begin || return 1
     reason="check: secondmate wake-loop stalled: mate=$task row=$seq idle=${idle}s"
     queued=$(fm_wake_queued_keys check)
     if ! printf '%s\n' "$queued" | grep -Fx "$notify_key" >/dev/null 2>&1; then
@@ -1583,6 +1584,20 @@ EOF
     wake "$reason"
   done
   return 0
+}
+
+# A successful append precedes the batch's wake hint. Keep the foreground
+# from offering a generic reminder in between, including while another
+# endpoint is still being checked. A dead producer never hides its rows.
+secondmate_publication_begin() {
+  [ "${WATCHER_STAGE_NAME:-}" = secondmates ] || return 0
+  [ "${secondmate_publishing:-0}" = 0 ] || return 0
+  fm_primary_wake_record "$STATE/.watch-secondmate-publishing" "$WATCHER_STAGE_OWNER" || return 1
+  secondmate_publishing=1
+}
+
+secondmate_publishing_now() {
+  [ -s "$STATE/.watch-secondmate-publishing" ] && pause_operation_running "$STATE/.watch-stage-secondmates.lock"
 }
 
 # The ordinary-supervision half of the secondmate liveness guarantee, paired
@@ -1675,6 +1690,7 @@ secondmate_liveness_tick() {
       notify_key="secondmate-reachable-$id-$now"
     fi
     if [ -n "$reason" ]; then
+      secondmate_publication_begin || { fm_secondmate_liveness_unlock "$id"; return 1; }
       queued=$(fm_wake_queued_keys check)
       if printf '%s\n' "$queued" | grep -Fx "$notify_key" >/dev/null 2>&1 \
         || watch_event_append check "$notify_key" "$reason"; then
@@ -1686,6 +1702,13 @@ secondmate_liveness_tick() {
     fm_secondmate_liveness_unlock "$id"
     if [ -n "$err" ]; then
       echo "watcher: secondmate $id liveness: $err" >&2
+      # Preserve a per-mate diagnostic even when another mate succeeds and
+      # the producer exits normally to deliver its wake.
+      case "$err" in
+        "relaunch ledger is unreadable;"*|"check wake row could not be queued:"*)
+          watcher_write_memo "$STATE/.watch-stage-secondmates-$id.error" \
+            "${WATCHER_STAGE_OWNER:-}"$'\t'"${err%%[;:]*}" ;;
+      esac
       triage_log "secondmate $id liveness error: $err" || true
       failed=1
     fi
@@ -1768,6 +1791,20 @@ _wedge_cap_int FM_CAP_HORIZON_SECS "$FM_CAP_HORIZON_SECS" 86400 1
 FM_ROLLBACK_SENTINEL_TTL_SECS=${FM_ROLLBACK_SENTINEL_TTL_SECS:-3600}
 _wedge_cap_int FM_ROLLBACK_SENTINEL_TTL_SECS "$FM_ROLLBACK_SENTINEL_TTL_SECS" 3600 1
 
+# Healthy panes reset the same episode markers every poll. Avoid spawning rm
+# when none are present, while still removing dangling links and letting rm
+# report errors if the state directory cannot be searched.
+watch_remove_markers() {
+  local marker
+  for marker in "$@"; do
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      rm -f -- "$@"
+      return
+    fi
+  done
+  [ -x "$STATE" ] || rm -f -- "$@"
+}
+
 # _wedge_cap_markers_clear: drop every cap marker a fired cap wrote for one
 # window - the window-scoped cap marker, the terminal-row episode marker, and the
 # rollback-failure sentinel. Owned by wedge_episode_end below, the one call that
@@ -1780,7 +1817,7 @@ _wedge_cap_int FM_ROLLBACK_SENTINEL_TTL_SECS "$FM_ROLLBACK_SENTINEL_TTL_SECS" 36
 # _wedge_cap_markers_clear <window-key>
 _wedge_cap_markers_clear() {
   local key=$1
-  rm -f "$STATE/.wedge-permanent-$key" \
+  watch_remove_markers "$STATE/.wedge-permanent-$key" \
     "$STATE/.wedge-terminal-queued-$key" \
     "$STATE/.wedge-rollback-failed-$key"
 }
@@ -1836,12 +1873,12 @@ _wedge_cap_markers_clear() {
 wedge_episode_end() {
   local key=$1 keep_cap=${2:-0} keep_count=${3:-0} status=0
   if [ "$keep_cap" = 1 ]; then
-    rm -f "$STATE/.stale-since-$key" || status=1
+    watch_remove_markers "$STATE/.stale-since-$key" || status=1
   else
     if [ "$keep_count" = 1 ] && [ "$FM_WEDGE_MAX_ESCALATIONS" -eq 0 ]; then
-      rm -f "$STATE/.stale-since-$key" || status=1
+      watch_remove_markers "$STATE/.stale-since-$key" || status=1
     else
-      rm -f "$STATE/.stale-since-$key" "$STATE/.wedge-escalations-$key" || status=1
+      watch_remove_markers "$STATE/.stale-since-$key" "$STATE/.wedge-escalations-$key" || status=1
     fi
     _wedge_cap_markers_clear "$key" || status=1
   fi
@@ -2255,7 +2292,7 @@ EOF
 # unbroken quiet stretch.
 clear_write_tracking() {  # <window-key>
   local key=$1
-  rm -f "$STATE/.writing-since-$key" "$STATE/.writing-resurfaced-$key" "$STATE/.guard-deferrals-$key" \
+  watch_remove_markers "$STATE/.writing-since-$key" "$STATE/.writing-resurfaced-$key" "$STATE/.guard-deferrals-$key" \
     "$STATE/.validating-since-$key" "$STATE/.validating-resurfaced-$key"
 }
 
@@ -3447,8 +3484,7 @@ procevent_surface_after_output() {
 }
 
 procevent_surface_queued() {
-  local key reason captured="" stranded="" unstarted="" unattended="" marker id seq result adapter line
-  PROCEVENT_SURFACED=
+  local key marker id seq result adapter line
   # Task-owned results need the same backstop even when they never had a
   # primary wake. Use the existing queue and seen marker for deduplication.
   while IFS= read -r result; do
@@ -3470,11 +3506,25 @@ procevent_surface_queued() {
     fi
     fm_procevent_source_lock_release "$id"
   done < <(fm_procevent_pending "$STATE")
+  procevent_surface_published
+}
+
+# Recovery already knows an actionable row. Deliver the actual result and
+# its acknowledgement marker without running the pending-source scan first.
+procevent_surface_published() {
+  local key reason captured="" stranded="" unstarted="" unattended="" grant='' epoch seq kind payload
+  PROCEVENT_SURFACED=
   [ -s "$FM_WAKE_QUEUE" ] || return 0
   fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || return 0
-  while IFS= read -r key; do
+  if fm_wake_branch_grant_live "$STATE/.branch-eligible-rows" "$STATE/.branch-eligible-owner"; then
+    grant="$STATE/.branch-eligible-rows"
+  fi
+  while IFS=$'\t' read -r epoch seq kind key payload; do
+    [ "$kind" = check ] || continue
     case "$key" in procevent:*) ;; *) continue ;; esac
-    fm_wake_notice_presentable check "$key" '' || continue
+    case "$PROCEVENT_SURFACED " in *" $key "*) continue ;; esac
+    fm_wake_notice_presentable check "$key" "$payload" '' "$epoch" "$seq" || continue
+    [ "$FM_WAKE_ROW_STATE" != companion ] || continue
     procevent_queue_key_due "$key" || continue
     PROCEVENT_SURFACED="$PROCEVENT_SURFACED $key"
     # A stranded source or one whose launch never proved itself is the opposite
@@ -3487,7 +3537,7 @@ procevent_surface_queued() {
       procevent:*:unattended:*) unattended="$unattended $key" ;;
       *) captured="$captured $key" ;;
     esac
-  done < <(fm_wake_queued_keys_locked check)
+  done < <(_fm_wake_filter_pending_rows main "$grant" '' < "$FM_WAKE_QUEUE")
   if [ -z "$PROCEVENT_SURFACED" ]; then
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     return 0
@@ -4809,7 +4859,7 @@ worker_completion_tick() {
         fi
         break
       done
-      [ ! -f "$STATE/$task.relay-result" ] || continue
+      [ ! -f "$STATE/$task.relay-result" ] && [ ! -f "$STATE/$task.relay-result.reading" ] || continue
       # A live review board still needs its owner; the board list is read once
       # per tick, and an unreadable list keeps the worker open rather than guess.
       if [ -z "$boards_state" ]; then
@@ -5880,6 +5930,19 @@ ready_stall_scan() {  # <rows tsv> <data dir> <capacity cause> <replay blocker> 
 owned_wait() {
   FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" FM_OWNED_WAIT_SECS="${FM_OWNED_WAIT_SECS:-${FM_READY_STALL_SECS:-900}}" \
     python3 -B "$OWNED_WAIT_SCRIPT" "$STATE" "$@"
+}
+
+# A home can be blocked before its first task or resource wait. A linked
+# checkout stores its index under the directory named in the .git file.
+owned_wait_poll() {
+  [ "$SECONDS" -ge "${OWNED_WAIT_NEXT_POLL:-0}" ] || return 0
+  OWNED_WAIT_NEXT_POLL=$((SECONDS + 30))
+  if [ -d "$STATE/owned-waits" ] || [ -e "$FM_HOME/.git/index.lock" ] || [ -f "$FM_HOME/.git" ] ||
+    compgen -G "${FM_TEST_LOCK_DIR:-/tmp}/firstmate-testrun-*.root" >/dev/null ||
+    [ -n "${FM_GOVERNOR_DIR:-}" ] ||
+    compgen -G "${FM_TEST_LOCK_DIR:-/tmp}/firstmate-governor-*/units/*.json" >/dev/null; then
+    owned_wait_pages
+  fi
 }
 
 owned_wait_pages() (
@@ -7062,9 +7125,9 @@ watch_queued_decision_actionable() {  # <task>
   return 1
 }
 
-watch_queued_event_actionable() {  # <kind> <key> <payload>
-  local kind=$1 key=$2 payload=$3 task pending alive meta excerpt rest wedge=0
-  fm_wake_notice_presentable "$kind" "$key" "$payload" || return 1
+watch_queued_event_actionable() {  # <kind> <key> <payload> [epoch sequence]
+  local kind=$1 key=$2 payload=$3 task pending alive meta rest wedge=0
+  fm_wake_notice_presentable "$kind" "$key" "$payload" '' "${4:-}" "${5:-}" || return 1
   [ "$FM_WAKE_ROW_STATE" != companion ] || return 1
   case "$payload" in
     "stale: $key (idle "*"s, possible wedge, escalation "*) wedge=1 ;;
@@ -7079,6 +7142,8 @@ watch_queued_event_actionable() {  # <kind> <key> <payload>
         return 1
       fi
       case "$key" in
+        secondmate-relaunch-*|secondmate-reachable-*|secondmate-wake-loop-*)
+          if [ -z "${WATCHER_STAGE_NAME:-}" ] && secondmate_publishing_now; then return 1; fi ;;
         informational-summary) ! codex_primary_owner; return ;;
         worker-idle:*)
           task=${key#worker-idle:}
@@ -7099,16 +7164,7 @@ watch_queued_event_actionable() {  # <kind> <key> <payload>
         # Shared queue eligibility has already rechecked the exact attempt.
         test-run-stall:*|worker-error:*) return 0 ;;
         procevent:*) procevent_queue_key_due "$key"; return ;;
-        worker-message:*)
-          task=${key#worker-message:}
-          case "$task" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
-          excerpt=$(worker_undeclared_message "$STATE/$task.turn-ended") || return 1
-          excerpt=$(printf '%s\n' "$excerpt" | python3 "$SCRIPT_DIR/fm-redact-log.py") || return 1
-          case "$payload" in
-            "check: worker $task stopped without declared status; last message: $excerpt"|\
-            "check: worker $task stopped without declared status; last message: $excerpt; progress reconciliation: "*) return 0 ;;
-            *) return 1 ;;
-          esac ;;
+        worker-message:*) return 0 ;;
       esac
       # Ordinary endpoint timers are observations. A confirmed live wedge is
       # handled below once its threshold has enriched the wake with evidence.
@@ -7166,6 +7222,7 @@ main_has_eligible_queued_row() {  # [status | check | first | latest [maximum ro
   local epoch seq kind key payload row pick=${1:-} limit=${2:-} grant=''
   local watch_queue_probe=1 watch_queue_now='' watch_scan_rows watch_scan_completed='' scan_sig scan_prior
   FM_PRIMARY_WAKE_ROW=
+  FM_PRIMARY_WAKE_PROCESS_EVENT=0
   FM_WAKE_CLOCK_OBSERVATIONS=
   [ -f "$FM_WAKE_QUEUE" ] || return 1
   [ -r "$FM_WAKE_QUEUE" ] || { [ -z "$pick" ]; return; }
@@ -7190,7 +7247,7 @@ main_has_eligible_queued_row() {  # [status | check | first | latest [maximum ro
       *) if [ -n "$limit" ]; then fm_primary_wake_row_covered "$row" "$limit" || continue; fi ;;
     esac
     FM_WAKE_ROW_STATE=''
-    if ! watch_queued_event_actionable "$kind" "$key" "$payload"; then
+    if ! watch_queued_event_actionable "$kind" "$key" "$payload" "$epoch" "$seq"; then
       if [ "$FM_WAKE_ROW_STATE" = held ]; then
         FM_WAKE_CLOCK_OBSERVATIONS+="$row held"$'\n'
       fi
@@ -7200,6 +7257,7 @@ main_has_eligible_queued_row() {  # [status | check | first | latest [maximum ro
       FM_WAKE_CLOCK_OBSERVATIONS+="$row due"$'\n'
     fi
     FM_PRIMARY_WAKE_ROW=$row
+    case "$kind:$key" in check:procevent:*) FM_PRIMARY_WAKE_PROCESS_EVENT=1 ;; *) FM_PRIMARY_WAKE_PROCESS_EVENT=0 ;; esac
     case "$pick" in latest) ;; *) break ;; esac
   done < <(_fm_wake_filter_pending_rows main "$grant" '' < "$FM_WAKE_QUEUE")
   [ -z "$watch_queue_now" ] || watcher_scan_record queue-status
@@ -7233,7 +7291,7 @@ queued_status_surface_snapshot() {
         ;;
       *) continue ;;
     esac
-    watch_queued_event_actionable "$kind" "$key" "$payload" || continue
+    watch_queued_event_actionable "$kind" "$key" "$payload" "$epoch" "$seq" || continue
     [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ] || continue
     ident=$(_fm_open_decisions_file_ident "$file") || continue
     endpoint=$(_fm_status_file_size "$file") || continue
@@ -7361,6 +7419,34 @@ watcher_gone_reason() {
 watcher_exit_report() {  # <exit status>
   [ "$1" -ne 0 ] && [ -z "${WATCHER_GONE_REPORTED:-}" ] && watcher_gone_reason || return 0
   echo "watcher: exiting - $WATCHER_GONE_REASON" >&2
+}
+
+watch_relay_results() {
+  local path result reading message reason rc
+  # The singleton watcher owns the read side. Keep an interrupted claim
+  # ahead of its successor and never unlink the producer's next generation.
+  for path in "$STATE"/*.relay-result.reading "$STATE"/*.relay-result; do
+    [ -f "$path" ] && [ ! -L "$path" ] || continue
+    result=${path%.reading}
+    reading="$result.reading"
+    if [ "$path" = "$result" ]; then
+      [ ! -e "$reading" ] && [ ! -L "$reading" ] || continue
+      mv -- "$result" "$reading" || return 1
+    fi
+    message=$(<"$reading") || return 1
+    if status_is_captain_relevant "$message"; then
+      reason="check: $message"
+      rc=0
+      watch_event_append_try check "$result" "$reason" || rc=$?
+      [ "$rc" -ne 75 ] || return 0
+      [ "$rc" -eq 0 ] || return 1
+      rm -f -- "$reading" || return 1
+      wake "$reason"
+    else
+      watch_info_record relay "$message"
+      rm -f -- "$reading" || return 1
+    fi
+  done
 }
 
 # --- Main entry: the runtime below runs only when this file is executed as a
@@ -7578,7 +7664,10 @@ watcher_cleanup() {
   # Bash may enter EXIT on TERM with the interrupted command's status (even
   # zero). Only a delivered wake or a completed checkpoint transfers the check.
   if [ -z "${FM_WATCH_DELIVERED_REASON:-}" ] && ! checkpoint_closed_quietly; then
-    for stage_pid in "${WATCHER_STAGE_PID_checks:-}" "${WATCHER_STAGE_PID_panes:-}"; do
+    # The secondmate observer can own a blocked pane capture just like the
+    # pane observer. Let its EXIT handler reap the capture group and lock.
+    for stage_pid in "${WATCHER_STAGE_PID_checks:-}" "${WATCHER_STAGE_PID_panes:-}" \
+      "${WATCHER_STAGE_PID_secondmates:-}"; do
       [ -n "$stage_pid" ] || continue
       # The last producer may have already exited and its PID been reused.
       read -r stage_parent < <(ps -o ppid= -p "$stage_pid" 2>/dev/null) || continue
@@ -7724,7 +7813,11 @@ resurface_after_downtime() {  # [priority: offer existing due rows only]
       0) WATCHER_RECOVERY_PENDING=0 ;;
       *) WATCHER_RECOVERY_PENDING=0; return 0 ;;
     esac
-    [ "$priority" = priority ] || procevent_surface_queued
+    if [ "$priority" != priority ]; then
+      procevent_surface_queued
+    elif [ "${FM_PRIMARY_WAKE_PROCESS_EVENT:-0}" = 1 ]; then
+      procevent_surface_published
+    fi
     watcher_stage_results || exit 1
     wake "check: rearm-resurface"
     return 0
@@ -7738,6 +7831,7 @@ resurface_after_downtime() {  # [priority: offer existing due rows only]
   fi
   if main_has_eligible_queued_row; then
     fm_wake_clock_observe "$FM_WAKE_CLOCK_OBSERVATIONS" || true
+    [ "$FM_PRIMARY_WAKE_PROCESS_EVENT" = 0 ] || procevent_surface_published
     watcher_stage_results || exit 1
     wake "check: rearm-resurface"
     return 0
@@ -7948,7 +8042,7 @@ pane_observation_pass() {
           continue
           ;;
         alive)
-          rm -f "$STATE/.dead-reported-$key" "$STATE/.worker-relaunch-incarnation-$task"
+          watch_remove_markers "$STATE/.dead-reported-$key" "$STATE/.worker-relaunch-incarnation-$task"
           [ -z "$task" ] || fm_obligation_clear "stale-$task" ;;
       esac
     fi
@@ -7981,7 +8075,7 @@ pane_observation_pass() {
     if window_is_busy "$w" "$tail40" "$task"; then
       busy_now=0
       # Execution starts a new interval even if its display bytes never change.
-      rm -f "$sf"
+      watch_remove_markers "$sf"
     else
       busy_now=1
     fi
@@ -8213,7 +8307,7 @@ watcher_stage_start() {  # <stage> <function> [<args>...]
   # The child inherits this function's context. These bindings are private to
   # the launch, so the parent keeps its watcher identity and beacon ownership.
   local WATCHER_STAGE_OWNER=${WATCHER_STAGE_OWNER:-${WATCHER_PID:-}} WATCHER_STAGE_NAME=$stage
-  local WATCHER_PID='' started
+  local WATCHER_PID='' started WATCHER_STAGE_FAILURE='' secondmate_publishing=0
   (
     fm_lock_try_acquire "$lock" || exit 0
     WATCHER_PHASE=$stage
@@ -8242,6 +8336,8 @@ watcher_stage_cleanup() {
   fm_custom_check_snapshot_cleanup
   if [ "$WATCHER_STAGE_NAME" = checks ]; then
     rm -f -- "$STATE/.watch-check-publishing" || rc=1
+  elif [ "$WATCHER_STAGE_NAME" = secondmates ] && [ -e "$STATE/.watch-secondmate-publishing" ]; then
+    rm -f -- "$STATE/.watch-secondmate-publishing" || rc=1
   fi
   fm_diag_now_ms
   elapsed=$((FM_DIAG_MS - started))
@@ -8250,7 +8346,8 @@ watcher_stage_cleanup() {
       run="$WATCHER_STAGE_OWNER" ms="$elapsed" rc="$rc"
   fi
   if [ "$rc" -ne 0 ] && watcher_stage_owner_current; then
-    watcher_write_memo "$STATE/.watch-stage-$WATCHER_STAGE_NAME.failed" "$WATCHER_STAGE_OWNER"
+    watcher_write_memo "$STATE/.watch-stage-$WATCHER_STAGE_NAME.failed" \
+      "$WATCHER_STAGE_OWNER${WATCHER_STAGE_FAILURE:+$'\t'$WATCHER_STAGE_FAILURE}"
   fi
   fm_lock_release "$STATE/.watch-stage-$WATCHER_STAGE_NAME.lock"
 }
@@ -8273,13 +8370,32 @@ watcher_stage_offer() {
 }
 
 watcher_stage_results() {
-  local file row reason owner
+  local file row reason owner failure mate
+  for file in "$STATE"/.watch-stage-secondmates-*.error; do
+    [ -f "$file" ] && [ ! -L "$file" ] || continue
+    IFS=$'\t' read -r owner failure < "$file" || owner=''
+    rm -f -- "$file" || return 1
+    [ "$owner" = "$WATCHER_PID" ] || continue
+    mate=${file##*/.watch-stage-secondmates-}
+    mate=${mate%.error}
+    case "$mate" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+    case "$failure" in
+      "relaunch ledger is unreadable"|"check wake row could not be queued")
+        echo "watcher: secondmate $mate liveness: $failure" >&2 ;;
+    esac
+  done
   for file in "$STATE"/.watch-stage-*.failed; do
     [ -f "$file" ] || continue
-    IFS= read -r owner < "$file" || owner=''
+    IFS=$'\t' read -r owner failure < "$file" || owner=''
     rm -f -- "$file" || return 1
     if [ "$owner" = "$WATCHER_PID" ]; then
-      echo "watcher: ${file##*/.watch-stage-} producer failed" >&2
+      # Producer stderr is private. Report only recognized causes from this
+      # owner's receipt, retaining the generic diagnostic for older records.
+      case "${file##*/}:$failure" in
+        .watch-stage-secondmates.failed:wake-loop) echo "watcher: secondmate wake-loop observation failed" >&2 ;;
+        .watch-stage-secondmates.failed:liveness) echo "watcher: secondmate liveness check failed" >&2 ;;
+        *) echo "watcher: ${file##*/.watch-stage-} producer failed" >&2 ;;
+      esac
       return 1
     fi
   done
@@ -8287,6 +8403,7 @@ watcher_stage_results() {
     [ -f "$file" ] || continue
     row=${file%.wake}
     row=${row#"$STATE/.watch-stage-"}
+    if [[ "$row" = secondmates-* ]] && secondmate_publishing_now; then continue; fi
     if [[ "$row" = checks-* ]] && [ -s "$STATE/.watch-check-publishing" ] &&
       pause_operation_running "$STATE/.watch-stage-checks.lock"; then
       continue
@@ -8356,7 +8473,7 @@ watcher_secondmates() {
   # wake exits the cycle like every other wake, so its marker is stamped before
   # any relaunch and the restarted watcher will not re-probe early.
   secondmate_liveness_tick || {
-    echo "watcher: secondmate liveness check failed" >&2
+    WATCHER_STAGE_FAILURE=liveness
     exit 1
   }
 
@@ -8364,7 +8481,7 @@ watcher_secondmates() {
   # Observe the foreign queue before the rest of this cycle so an aged row wakes
   # the parent without consuming or rewriting the receiving home's record.
   secondmate_wake_stall_tick || {
-    echo "watcher: secondmate wake-loop observation failed" >&2
+    WATCHER_STAGE_FAILURE=wake-loop
     exit 1
   }
 }
@@ -8658,32 +8775,10 @@ while :; do
   python3 "$SCRIPT_DIR/fm-worker-relay.py" --dispatch "$FM_HOME" "$STATE"
   watcher_phase_part ''
   # A stream of unrelated wakes can exit before the declared-wait scan.
-  if [ "$SECONDS" -ge "${OWNED_WAIT_NEXT_POLL:-0}" ]; then
-    OWNED_WAIT_NEXT_POLL=$((SECONDS + 30))
-    if [ -d "$STATE/owned-waits" ] ||
-      compgen -G "${FM_TEST_LOCK_DIR:-/tmp}/firstmate-testrun-*.root" >/dev/null ||
-      [ -n "${FM_GOVERNOR_DIR:-}" ] ||
-      compgen -G "${FM_TEST_LOCK_DIR:-/tmp}/firstmate-governor-*/units/*.json" >/dev/null; then
-      owned_wait_pages || triage_log 'owned wait page unavailable'
-    fi
-  fi
+  owned_wait_poll || triage_log 'owned wait page unavailable'
   # A finished worker closes only after its relay result is read, so the
   # results come before anything that can end the poll, like the dispatch.
-  for relay_result in "$STATE"/*.relay-result; do
-    [ -f "$relay_result" ] || continue
-    relay_message=$(cat "$relay_result")
-    if status_is_captain_relevant "$relay_message"; then
-      reason="check: $relay_message"
-      append_rc=0
-      watch_event_append_try check "$relay_result" "$reason" || append_rc=$?
-      [ "$append_rc" -ne 75 ] || break
-      [ "$append_rc" -eq 0 ] || exit 1
-      rm -f -- "$relay_result"
-      wake "$reason"
-    fi
-    watch_info_record relay "$relay_message"
-    rm -f -- "$relay_result"
-  done
+  watch_relay_results || exit 1
   FM_HEARTBEAT_ACTIONABLE=0
   PAUSE_HOLD_SCAN=; PAUSE_HOLD_IDS=
   # Start overdue independent observers without waiting for their scans. A

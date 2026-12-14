@@ -1034,6 +1034,8 @@ SH
   wait "$holder" 2>/dev/null || true
   [ "$rc" -ne 124 ] || fail "TERM did not stop a watcher blocked in the drain-ring idle capture"
   [ -z "$orphan" ] || fail "a watcher stopped in the drain-ring idle capture left that capture running"
+  [ ! -e "$state/.watch-stage-secondmates.lock" ] \
+    || fail "the stopped secondmate observer kept its stage lock"
   [ "$(cat "$dir/captures")" = 2 ] \
     || fail "the watcher did not block in the drain-ring idle capture: $(cat "$dir/captures") pane reads"
   [ ! -e "$state/.watch.lock" ] \
@@ -3222,7 +3224,15 @@ case "${1:-}" in
       fi
     fi
     exit 0 ;;
-  capture-pane) [ -z "${FM_FAKE_TMUX_CAPTURE:-}" ] || cat "$FM_FAKE_TMUX_CAPTURE"; exit 0 ;;
+  capture-pane)
+    if [ -n "${FM_FAKE_TMUX_CAPTURE:-}" ]; then
+      cat "$FM_FAKE_TMUX_CAPTURE"
+    elif [ -f "$probe.spawned" ]; then
+      # A successful launch has a readable pane. An empty one issues an
+      # independent startup warning before the relaunch receipt is ready.
+      printf 'esc to interrupt\n'
+    fi
+    exit 0 ;;
   new-window)
     printf '%s\n' "$*" >> "$log"
     [ "${FM_TEST_FAIL_NEW_WINDOW:-0}" = 1 ] && exit 1
@@ -3683,6 +3693,29 @@ SH
   pass "watch liveness: an unreachable remote secondmate is probed, preserved, and never failed over"
 }
 
+test_secondmate_liveness_cases() {
+  test_secondmate_liveness_tick_relaunches_dead_endpoint_once
+  test_secondmate_liveness_tick_relaunches_missing_endpoint
+  test_secondmate_liveness_tick_relaunches_every_dead_mate_before_waking
+  test_secondmate_liveness_tick_leaves_alive_and_inconclusive_untouched
+  test_secondmate_liveness_tick_cadence_gates_the_probe
+  test_secondmate_liveness_tick_attempt_bound_parks_then_rearm_on_alive
+  test_secondmate_liveness_tick_relaunch_failure_reports_once
+  test_secondmate_liveness_tick_fails_closed_on_ledger_errors
+  test_secondmate_liveness_tick_error_keeps_scanning_and_wakes
+  test_secondmate_liveness_tick_unqueued_outcome_is_an_error_not_a_wake
+  test_secondmate_liveness_tick_skips_mate_whose_lock_is_held
+  test_secondmate_liveness_tick_preserves_unreachable_remote
+}
+
+if [ "${FM_TEST_ONLY:-}" = secondmate-liveness ]; then
+  test_secondmate_liveness_cases
+  exit 0
+fi
+if [ "${FM_TEST_ONLY:-}" = drain-ring-stop ]; then
+  test_term_stops_a_watcher_blocked_in_the_drain_ring_idle_capture
+  exit 0
+fi
 if [ "${FM_TEST_ONLY:-}" = actor_ack ]; then
   test_branch_actor_scoped_ack_never_swallows_a_main_owned_row
   test_main_drain_excludes_rows_already_granted_to_branch
@@ -3756,15 +3789,4 @@ test_recovery_ack_failure_is_reported
 test_interruption_before_and_after_raw_commit
 test_wake_queue_prune_task
 test_drain_rotates_orphaned_scratch
-test_secondmate_liveness_tick_relaunches_dead_endpoint_once
-test_secondmate_liveness_tick_relaunches_missing_endpoint
-test_secondmate_liveness_tick_relaunches_every_dead_mate_before_waking
-test_secondmate_liveness_tick_leaves_alive_and_inconclusive_untouched
-test_secondmate_liveness_tick_cadence_gates_the_probe
-test_secondmate_liveness_tick_attempt_bound_parks_then_rearm_on_alive
-test_secondmate_liveness_tick_relaunch_failure_reports_once
-test_secondmate_liveness_tick_fails_closed_on_ledger_errors
-test_secondmate_liveness_tick_error_keeps_scanning_and_wakes
-test_secondmate_liveness_tick_unqueued_outcome_is_an_error_not_a_wake
-test_secondmate_liveness_tick_skips_mate_whose_lock_is_held
-test_secondmate_liveness_tick_preserves_unreachable_remote
+test_secondmate_liveness_cases

@@ -32,6 +32,10 @@
 # remote mate is relaunched on its recorded remote host through bin/fm-on.sh -
 # never as a local replacement - behind fm-spawn's own readiness gate and
 # per-task spawn lock.
+# Resolve a recorded recovery profile before touching the old endpoint.
+# The harness owner applies current configuration and carries compatible
+# recorded values through both local and remote spawn. A fresh spawn retains
+# its normal defaults.
 #
 # Modes:
 #   full - session-start sweep: remote routes run the full readiness repair
@@ -272,7 +276,7 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
   case "$harness" in
     claude|codex) ;;
     *)
-      case "$agent_state" in dead|missing) agent_state=unverified-harness ;; esac
+      case "$agent_state" in dead|missing) agent_state='unverified-harness' ;; esac
       ;;
   esac
   FM_SM_LIVE_STATE=$agent_state
@@ -322,6 +326,8 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
 # Caller holds the liveness lock and owns reporting.
 fm_secondmate_liveness_relaunch() {  # <meta> <id> [timeout-secs]
   local meta=$1 id=$2 timeout=${3:-} relaunch_lock wait_seconds rc=0
+  local prior model effort selected profile
+  local -a launch
   FM_SM_LIVE_OUT='' FM_SM_LIVE_RC=0
   if fm_local_operation "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" &&
     [ -n "$(fm_meta_get "$meta" remote_host)" ]; then
@@ -345,6 +351,24 @@ fm_secondmate_liveness_relaunch() {  # <meta> <id> [timeout-secs]
     FM_SM_LIVE_RC=1
     return 1
   fi
+  launch=("$id" --secondmate)
+  prior=$(fm_meta_get "$meta" harness)
+  model=$(fm_meta_get "$meta" model)
+  effort=$(fm_meta_get "$meta" effort)
+  if [ -n "$prior$model$effort" ]; then
+    if ! profile=$("$FM_SM_LIVE_LIB_DIR/fm-harness.sh" secondmate-recovery "$id" "$prior" "$model" "$effort") ||
+       ! read -r selected model effort <<< "$profile" ||
+       [ -z "$selected" ] || [ -z "$model" ] || [ -z "$effort" ]; then
+      fm_lock_release "$relaunch_lock" || true
+      FM_SM_LIVE_STATUS=skipped
+      FM_SM_LIVE_REASON="cannot resolve the recovery profile for $id; endpoint and recorded settings preserved"
+      FM_SM_LIVE_RC=1
+      return 1
+    fi
+    launch+=(--harness "$selected")
+    [ "$model" = default ] || launch+=(--model "$model")
+    [ "$effort" = default ] || launch+=(--effort "$effort")
+  fi
   if ! fm_secondmate_liveness_ledger_add "$id" attempt; then
     fm_lock_release "$relaunch_lock" || true
     FM_SM_LIVE_STATUS=skipped
@@ -365,9 +389,9 @@ fm_secondmate_liveness_relaunch() {  # <meta> <id> [timeout-secs]
     fi
   fi
   if [ -n "$timeout" ]; then
-    FM_SM_LIVE_OUT=$(FM_SPAWN_NO_GUARD=1 fm_run_timed "$timeout" "$FM_ROOT/bin/fm-spawn.sh" "$id" --secondmate 2>&1) || rc=$?
+    FM_SM_LIVE_OUT=$(FM_SPAWN_NO_GUARD=1 fm_run_timed "$timeout" "$FM_ROOT/bin/fm-spawn.sh" "${launch[@]}" 2>&1) || rc=$?
   else
-    FM_SM_LIVE_OUT=$(FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "$id" --secondmate 2>&1) || rc=$?
+    FM_SM_LIVE_OUT=$(FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${launch[@]}" 2>&1) || rc=$?
   fi
   FM_SM_LIVE_RC=$rc
   if [ "$rc" -eq 0 ]; then

@@ -19,6 +19,10 @@
 #                                        print the optional EFFORT token from
 #                                        config/secondmate-harness, or empty when absent.
 #                                        An id selects that mate's override line first.
+#        fm-harness.sh secondmate-recovery <id> <previous-harness> <model> <effort>
+#                                        resolve a recovery from a single config read.
+#                                        Configured fields win. Omitted fields can
+#                                        follow the same recorded adapter only.
 #        fm-harness.sh validate-native-effort <harness> <model> <effort>
 #                                        Refuse unsupported ultra. Other efforts retain
 #                                        their adapter's existing policy. Native
@@ -312,7 +316,11 @@ detect_own() {
 resolve_crew() {
   local crew=
   [ -f "$CONFIG/crew-harness" ] && crew=$(tr -d '[:space:]' < "$CONFIG/crew-harness" || true)
-  if [ -z "$crew" ] || [ "$crew" = "default" ]; then detect_own; else echo "$crew"; fi
+  if [ -z "$crew" ] || [ "$crew" = "default" ]; then
+    if [ -n "${1:-}" ]; then printf '%s\n' "$1"; else detect_own; fi
+  else
+    printf '%s\n' "$crew"
+  fi
 }
 
 # Preserve first-line-wins parsing unless the file declares a mate override.
@@ -482,6 +490,26 @@ resolve_secondmate_effort() {
   secondmate_field 3 "${1:-}"
 }
 
+resolve_secondmate_recovery() {
+  local id=$1 prior=$2 previous_model=$3 previous_effort=$4
+  local line harness model effort
+  case "$prior" in claude|codex) ;; *) return 1 ;; esac
+  line=$(secondmate_line "$id") || return 1
+  read -r harness model effort _ <<< "$line"
+  if [ -z "$harness" ] || [ "$harness" = default ]; then
+    harness=$(resolve_crew "$prior") || return 1
+    model='' effort=''
+  fi
+  case "$harness" in claude|codex) ;; *) return 1 ;; esac
+  if [ "$harness" = "$prior" ]; then
+    [ -n "$model" ] || model=$previous_model
+    [ -n "$effort" ] || effort=$previous_effort
+  fi
+  case "$model" in -*|*[[:space:]]*) return 1 ;; esac
+  case "$effort" in ''|default|low|medium|high|xhigh|max) ;; *) return 1 ;; esac
+  printf '%s %s %s\n' "$harness" "${model:-default}" "${effort:-default}"
+}
+
 validate_native_effort() {
   local effort=${3:-}
   [ "$effort" = ultra ] || return 0
@@ -512,5 +540,9 @@ case "${1:-}" in
   secondmate) resolve_secondmate "${2:-}" ;;
   secondmate-model) resolve_secondmate_model "${2:-}" ;;
   secondmate-effort) resolve_secondmate_effort "${2:-}" ;;
+  secondmate-recovery)
+    [ "$#" -eq 5 ] || exit 2
+    resolve_secondmate_recovery "$2" "$3" "$4" "$5"
+    ;;
   *) detect_own ;;
 esac

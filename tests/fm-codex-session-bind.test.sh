@@ -87,7 +87,8 @@ printf '%s\n' -c 'project_doc_fallback_filenames=["CLAUDE.md"]' --approve-for-me
 [ "$(head -n 1 "$TMP_ROOT/server-args")" = app-server ]
 cmp "$TMP_ROOT/expected-args" "$TMP_ROOT/args"
 [ "$(cat "$workspace/result")" = editable ]
-grep -Fq 'Unsupported: Codex native skill-root registration unavailable' "$TMP_ROOT/fallback.log"
+grep -Fq 'Codex private worker initialization unavailable (' "$TMP_ROOT/fallback.log"
+grep -Fq 'continuing with the configured approval.' "$TMP_ROOT/fallback.log"
 printf 'ok - newer Codex attempts native registration; unavailable API retains editable configured launch\n'
 
 # A newer capable server has no qualified activity binding, but its primary

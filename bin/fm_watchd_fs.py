@@ -57,15 +57,18 @@ class DirSpec(object):
     declares a watched subdirectory. literals, when given, is the complete
     tuple of names the directory can declare (no globs, no children): such a
     directory is read with one lstat per name instead of being listed, which
-    matters for the thousands of data/<task>/ folders.
+    matters for the thousands of data/<task>/ folders. Set poll_literals
+    for a small set of active controls that must be checked on every
+    fallback scan instead of waiting for the full sweep.
     """
 
-    def __init__(self, path, interest, hot=None, child=None, literals=None):
+    def __init__(self, path, interest, hot=None, child=None, literals=None, poll_literals=False):
         self.path = os.path.abspath(path)
         self.interest = interest
         self.hot = hot or (lambda name: False)
         self.child = child or (lambda name: None)
         self.literals = tuple(literals) if literals is not None else None
+        self.poll_literals = poll_literals
         self._relevant = {}
 
     def relevant(self, name):
@@ -253,7 +256,7 @@ class ScanAdapter(object):
 
     def _dir_moved(self, spec):
         if spec.literals is not None:
-            return False  # covered by the rolling pass only
+            return spec.poll_literals
         seen = self.dirs.get(spec.path)
         now = identity(spec.path)
         if seen is None or now != seen[0]:

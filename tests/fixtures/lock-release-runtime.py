@@ -265,6 +265,7 @@ done
                                                "executable": EXECUTABLE, "remote": remote, "proof": owner_proof}))
                 binding.chmod(0o600)
                 transfer = [*command[:2], "transfer", str(mark), str(incoming.pid)]
+                run([*command[:2], "transfer", "--check-owner"], env)
                 queue = state / ".wake-queue"
                 queue.write_text("original bytes\n")
                 original = (state / ".lock").stat().st_ino

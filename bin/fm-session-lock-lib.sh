@@ -266,12 +266,19 @@ fm_win_harness_ancestry_pids() {
 # padded headings to keep spaces in macOS's full executable paths. A full
 # command column may have been truncated, so read that specific name on demand.
 _fm_harness_ancestry_rows() {
-  local heading
+  local heading ps_path
   # Linux exposes the same fields in /proc: read them with builtins instead of
   # listing the whole process table for every hook. A ps other than the
   # system's own, such as one placed first on PATH, stays the source.
   if [ -r "/proc/$$/stat" ] && [ -r "/proc/$$/cmdline" ] && hash ps 2>/dev/null; then
-    case "${BASH_CMDS[ps]-}" in
+    # Bash 3.2 treats [ps] as arithmetic under nounset. Its hash builtin
+    # still reports the selected executable, including a PATH override.
+    if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+      ps_path=${BASH_CMDS[ps]-}
+    else
+      ps_path=$(hash -t ps 2>/dev/null) || ps_path=
+    fi
+    case "$ps_path" in
       /bin/ps|/usr/bin/ps) _fm_harness_proc_rows; return ;;
     esac
   fi

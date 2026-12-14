@@ -1821,11 +1821,11 @@ test_proc_rows_match_the_system_ps() {
   chmod +x "$passthrough/ps"
   # The same process reads its rows twice: once from /proc, once through a ps
   # that is not the system's own path and so stays the source.
-  out=$(exec -a $'odd \x01name\n\xe9 tail' bash -c '
+  out=$(exec -a $'odd \x01name\n\xe9 tail' bash -uc '
     . "$1"
     PATH=$(dirname "$2"):$PATH
     _fm_harness_ancestry_rows > "$3/proc"
-    hash ps && printf "%s\n" "${BASH_CMDS[ps]}" > "$3/source"
+    hash ps && hash -t ps > "$3/source"
     PATH=$4:$PATH
     _fm_harness_ancestry_rows > "$3/ps"
   ' _ "$LIB" "$system_ps" "$odd" "$passthrough" 2>&1) || fail "the ancestry rows could not be read: $out"
@@ -1837,6 +1837,11 @@ test_proc_rows_match_the_system_ps() {
   cmp -s "$odd/proc" "$odd/ps" || fail "the /proc ancestry rows differ from ps: $(diff "$odd/proc" "$odd/ps" | head -5)"
   pass "session-lock ancestry from /proc matches the system ps byte for byte"
 }
+
+if [ "${FM_TEST_ONLY:-}" = test_proc_rows_match_the_system_ps ]; then
+  test_proc_rows_match_the_system_ps
+  exit $?
+fi
 
 test_version_named_session_is_identified_on_both_platforms
 test_proc_rows_match_the_system_ps

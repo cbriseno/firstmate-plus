@@ -231,7 +231,7 @@ status_last_activity_line() {  # <status-file>
 # unchanged log is never refolded. A copy's time says nothing about the original,
 # so in that mode every read is checksummed, and a written memo is kept only
 # while the original log still holds the bytes it describes.
-FM_STATUS_MEMO_FORMAT=2
+FM_STATUS_MEMO_FORMAT=3
 
 _fm_status_memo_file() {  # <status-file> <reader> <out-var>
   local dir
@@ -653,14 +653,19 @@ _fm_status_until_token() {  # <line> <out-var>
   printf -v "$2" '%s' "$found"
 }
 
-# A load wait records its installation-specific threshold in the status line.
-# The watcher asks this of every paused line each pass, so a line without the
-# token answers before any process starts.
+# The verb reader needs the same threshold grammar before it knows whether a
+# line stays paused. Keep this token reader independent of status_is_paused.
+_fm_status_load1_token() {  # <status-line> <out-var>
+  local pattern='.*load1[[:space:]]*<[[:space:]]*([0-9]+([.][0-9]+)?)([^0-9.]|$)'
+  case "$1" in *load1*) ;; *) return 1 ;; esac
+  [[ "$1" =~ $pattern ]] || return 1
+  printf -v "$2" '%s' "${BASH_REMATCH[1]}"
+}
+
 status_paused_load1() {  # <status-line> [<out-var>] -> threshold on stdout or in <out-var>
   local _spl_value
-  case "$1" in *load1*) ;; *) return 1 ;; esac
+  _fm_status_load1_token "$1" _spl_value || return 1
   status_is_paused "$1" || return 1
-  _spl_value=$(printf '%s\n' "$1" | sed -nE 's/.*load1[[:space:]]*<[[:space:]]*([0-9]+([.][0-9]+)?)([^0-9.]|$).*/\1/p' | head -1 | grep -E '^[0-9]+([.][0-9]+)?$') || return 1
   if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_spl_value"; else printf '%s\n' "$_spl_value"; fi
 }
 
@@ -993,6 +998,20 @@ status_note_waits_for_main() {  # <note>
   _fm_classify_matches "$1" '(^|[^[:alnum:]_])(waiting|awaiting|esperando|espera)[[:space:]].*(for|on|in|into|en|a)[[:space:]]+main([^[:alnum:]_-]|$)'
 }
 
+# The watcher checks these triggers independently of decision handling.
+# Match complete job and PID tokens as in fm-pause-job.py. Reading mutable
+# job state here would make a historical status fold change with time.
+_fm_pause_has_trigger() {  # <status-line>
+  local trigger process='\[wait-(job=[A-Za-z0-9_.-]+|pid=[1-9][0-9]*)\]'
+  case "$1" in
+    *'[wait-'*)
+      if [[ "$1" =~ $process ]] || status_wait_task_id "$1" trigger || status_wait_action_key "$1" trigger; then
+        return 0
+      fi ;;
+  esac
+  status_paused_until "$1" trigger || _fm_status_load1_token "$1" trigger
+}
+
 # Printed, or assigned to <out-var> when one is given, so a per-line caller on a
 # hot path can take the verb without forking a command substitution. Under bash's
 # dynamic scope an <out-var> named like one of this function's own locals (v, out,
@@ -1025,10 +1044,9 @@ status_line_verb() {  # <status-line> [<out-var>] -> leading verb word
       ;;
     *) out=$v ;;
   esac
-  # Unstructured pauses about firstmate or main open the decision path.
-  # A named task supplies its own mechanical exit condition.
-  if { [ "$out" = "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}" ] || [ "$out" = blocked ]; } \
-    && ! { [ "$out" != blocked ] && { status_wait_task_id "$1" >/dev/null || status_paused_until "$1" >/dev/null; }; }; then
+  # Only unstructured pauses can become requests based on their wording.
+  if [ "$out" = blocked ] ||
+    { [ "$out" = "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}" ] && ! _fm_pause_has_trigger "$1"; }; then
     _fm_status_unstamped "$1" word
     word=${word#*:}
     if status_note_waits_for_main "$word" || _fm_classify_matches "$word" \
@@ -1626,10 +1644,11 @@ _fm_open_decisions_cursor_path() {  # <status-file> [<output-variable>]
 # 11: addressed blockers use the same main-only decision routing as pauses.
 # 12: an explicit task dependency stays a pause even when its note mentions main.
 # 14: historical nested status headers are folded under their intended keys.
+# 15: a checkable pause mentioning main or firstmate stays a pause.
 # Version 4 was already spent on the bracketed-tag parser change above, and a
 # cursor persisted under that reading predates this one, so it must still be
 # discarded and rebuilt from byte 0 under the new reading.
-FM_OPEN_DECISIONS_FOLD_VERSION=14
+FM_OPEN_DECISIONS_FOLD_VERSION=15
 
 # Portable device:inode identity for the rotation/recreation check below.
 _fm_open_decisions_file_ident() {  # <file> -> strongest available identity

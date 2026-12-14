@@ -1,25 +1,52 @@
 #!/usr/bin/env bash
 # Voluntary handoff, initiated by the live outgoing primary.
-# Use the existing relay start file and the waiting successor's harness PID.
+# Check the launcher's ancestry before opening a pane. A real transfer
+# checks again under the claim with the start file and waiting successor PID.
 # The caller must have finished its fleet work. This command closes no pane.
 set -eu
 
 script_dir=${BASH_SOURCE[0]%/*}
+usage='usage: fm-lock.sh transfer --check-owner | START_FILE SUCCESSOR_PID'
 case "${1:-}" in
-  --help|-h) echo 'usage: fm-lock.sh transfer START_FILE SUCCESSOR_PID'; exit 0 ;;
+  --help|-h) echo "$usage"; exit 0 ;;
+  --check-owner) [ "$#" -eq 1 ] || { echo "$usage" >&2; exit 2; } ;;
+  *)
+    [ "$#" -eq 2 ] || { echo "$usage" >&2; exit 2; }
+    start=$1 successor=$2
+    case "$successor" in ''|*[!0-9]*|0|1) exit 2 ;; esac ;;
 esac
-[ "$#" -eq 2 ] || { echo 'usage: fm-lock.sh transfer START_FILE SUCCESSOR_PID' >&2; exit 2; }
-start=$1 successor=$2
-case "$successor" in ''|*[!0-9]*|0|1) exit 2 ;; esac
 FM_HOME=${FM_HOME:-${FM_ROOT_OVERRIDE:-$(dirname "$script_dir")}}
 export FM_HOME
-# shellcheck source=bin/fm-wake-lib.sh
-. "$script_dir/fm-wake-lib.sh"
 # shellcheck source=bin/fm-session-lock-lib.sh
 . "$script_dir/fm-session-lock-lib.sh"
+refuse() { printf 'lock transfer: %s\n' "$*" >&2; exit 1; }
+
+read_transfer_caller() {
+  local ancestry
+  ancestry=$(fm_harness_ancestry_pids) || refuse 'outgoing harness ancestry is unavailable'
+  retired_owner=$(fm_session_lock_retired "$STATE" "$ancestry") || retired_owner=
+  [ -z "$retired_owner" ] || return 0
+  fm_session_lock_inspect "$STATE"
+  owner=$FM_LOCK_INSPECT_PID
+  if [ "$FM_LOCK_INSPECT_STATE" != held ] || [ "$(cat "$STATE/.lock")" != "$owner" ] ||
+    ! fm_harness_pid_listed "$owner" "$ancestry"; then
+    refuse 'the caller must be inside the live outgoing lock owner'
+  fi
+}
+
+# A probe does not acquire a claim, create the state directory or prepare
+# a transfer. Retired callers may replay a transfer but cannot start one.
+if [ "$1" = --check-owner ]; then
+  STATE=${FM_STATE_OVERRIDE:-${STATE:-$FM_HOME/state}}
+  read_transfer_caller
+  [ -z "$retired_owner" ] || refuse 'outgoing session already transferred'
+  exit 0
+fi
+
+# shellcheck source=bin/fm-wake-lib.sh
+. "$script_dir/fm-wake-lib.sh"
 # shellcheck source=bin/fm-lock-transfer-ack-lib.sh
 . "$script_dir/fm-lock-transfer-ack-lib.sh"
-refuse() { printf 'lock transfer: %s\n' "$*" >&2; exit 1; }
 
 claim="$STATE/.lock.acquire"
 fm_lock_acquire_wait_max "$claim" 5 || refuse 'session-lock claim is busy; retry the same successor'
@@ -62,10 +89,9 @@ if [ -n "$release_dir" ] && { [ -e "$release_dir" ] || [ -L "$release_dir" ]; };
   native_release
   exit 0
 fi
-ancestry=$(fm_harness_ancestry_pids) || refuse 'outgoing harness ancestry is unavailable'
-owner=$(fm_session_lock_retired "$STATE" "$ancestry") || owner=
-if [ -n "$owner" ]; then
-  { read -r _; read -r previous; read -r marker; IFS= read -r recorded_next; } < "$STATE/.lock-retired.$owner"
+read_transfer_caller
+if [ -n "$retired_owner" ]; then
+  { read -r _; read -r previous; read -r marker; IFS= read -r recorded_next; } < "$STATE/.lock-retired.$retired_owner"
   [ "$previous" = "$successor" ] && [ "$marker" = "$start" ] ||
     refuse 'outgoing session already transferred to another attempt'
   [ "$(cat "$STATE/.lock")" = "$successor" ] &&
@@ -75,25 +101,19 @@ if [ -n "$owner" ]; then
   exit 0
 fi
 
-fm_session_lock_inspect "$STATE"
-owner=$FM_LOCK_INSPECT_PID
-if [ "$FM_LOCK_INSPECT_STATE" != held ] || [ "$(cat "$STATE/.lock")" != "$owner" ] ||
-  ! fm_harness_pid_listed "$owner" "$ancestry"; then
-  refuse 'the caller must be inside the live outgoing lock owner'
-fi
 [ -f "$start" ] && [ ! -L "$start" ] && [ "$(cat "$start")" = started ] ||
   refuse 'the official relay command has not marked this attempt started'
 if [ "$owner" = "$successor" ] || ! fm_harness_pid_alive "$successor"; then
   refuse 'a different live successor harness is required'
 fi
-args=$(fm_ps_args "$owner") || refuse 'outgoing harness command is unavailable'
-case "$args" in
+command_line=$(fm_ps_args "$owner") || refuse 'outgoing harness command is unavailable'
+case "$command_line" in
   *' app-server'|*' app-server '*)
     native_release
     exit 0 ;;
 esac
-args=$(fm_ps_args "$successor") || refuse 'successor harness command is unavailable'
-case "$args" in
+command_line=$(fm_ps_args "$successor") || refuse 'successor harness command is unavailable'
+case "$command_line" in
   *' app-server'|*' app-server '*) refuse 'use the successor pane foreground process for the transfer' ;;
 esac
 identity=$(fm_session_lock_retirement_identity "$owner") || refuse 'outgoing identity is unavailable'

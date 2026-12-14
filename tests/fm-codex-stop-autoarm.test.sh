@@ -975,7 +975,10 @@ PY
         jq '.turn_id = "turn-two"' "$CASE_HOME/payload" > "$CASE_HOME/next-payload"
         mv "$CASE_HOME/next-payload" "$CASE_HOME/payload"
         rc=0
-        guarded=$(run_owner --guard < "$CASE_HOME/payload" 2>&1) || rc=$?
+        # A command substitution forks the Bash process named codex. The
+        # nearest such process would then be a different, non-owning session.
+        run_owner --guard < "$CASE_HOME/payload" > "$CASE_HOME/legacy-guard.out" 2>&1 || rc=$?
+        guarded=$(cat "$CASE_HOME/legacy-guard.out")
         assert_equals 2 "$rc" 'legacy guard allowed an unproved delivery'
         assert_contains "$guarded" 'bin/fm-primary-launch.sh codex' 'legacy guard did not explain the upgrade'
         run_owner < "$CASE_HOME/payload" || fail 'legacy Stop replay failed'

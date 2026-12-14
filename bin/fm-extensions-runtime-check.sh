@@ -55,13 +55,13 @@ def check():
     doctor = source / "bin/fm-extension"
     if not source.is_absolute() or doctor.resolve() != doctor or not doctor.is_file():
         return "source_unavailable"
-    status = compare(doctor)
+    status = compare(doctor, configured)
     if configured and status not in ("current", "not_installed") and upgrade(doctor):
-        status = compare(doctor)
+        status = compare(doctor, configured)
     return status
 
 
-def compare(doctor):
+def compare(doctor, configured):
     try:
         result = subprocess.run(
             [sys.executable, "-I", str(doctor), "doctor", "--home", str(home)],
@@ -77,6 +77,11 @@ def compare(doctor):
     if record.get("installed") is False and status == "not_installed":
         return status
     if record.get("installed") is True:
+        # A doctor may compare against the checkout from the last install.
+        # A verdict about that checkout cannot establish that the newly
+        # configured source is installed. Only its own installer may rebind it.
+        if configured and "source" in comparison and comparison["source"] != str(doctor.parent.parent):
+            return "source_unavailable"
         if status == "current":
             return status
         fingerprint = comparison.get("fingerprint")

@@ -19,6 +19,7 @@ while read -r step args; do
     case "$step" in
         wait) bin/fm-lock.sh wait-release >/dev/null 2>&1 & ;;
         acquire) "$lock" ;;
+        check) "$lock" transfer --check-owner ;;
         transfer) "$lock" transfer "$MARK" "$args" ;;
         interrupt) FAIL_LOCK_SWAP=1 "$lock" transfer "$MARK" "$args" ;;
         proof) "$lock" transfer-ack "$MARK" "$args" ;;
@@ -54,7 +55,6 @@ def run(outgoing_name, portable, scoped=False):
     for directory in (state, home / "config", home / "data", home / "bin"):
         directory.mkdir(parents=True)
     mark = state / "relay-start.same"
-    mark.touch()
     for name in ("claude", "codex"):
         (home / "bin" / name).symlink_to(shutil.which("bash"))
     fake_herdr = home / "bin/herdr"
@@ -156,6 +156,14 @@ exec "$REAL_PS" "$@"
 
 
 def exercise(old, new, home, state, mark, env, empty, scoped):
+    # No pane, launch record, marker or writable claim is needed for admission.
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in state.iterdir() if p.is_file()}
+    names = set(state.iterdir())
+    assert not invoke(old, "check", 0)
+    assert "caller must be inside" in invoke(new, "check", 1)
+    assert set(state.iterdir()) == names
+    assert all((p.stat().st_ino, p.read_bytes()) == value for p, value in before.items())
+    mark.touch()
     (home / "panes").write_text(f"w1:p-old {old.pid}\nw1:p-new {new.pid}\n")
     started = subprocess.check_output(["ps", "-o", "lstart=", "-p", str(old.pid)],
                                       text=True, env=dict(os.environ, LC_ALL="C", TZ="UTC")).rstrip("\n")
@@ -221,6 +229,8 @@ def exercise(old, new, home, state, mark, env, empty, scoped):
     assert not sidecar.exists()
     assert queue.read_bytes() == pending
     assert "lock already transferred" in invoke(old, transfer, 0)
+    assert "already transferred" in invoke(old, "check", 1)
+    assert not invoke(new, "check", 0)
     invoke(old, "owner", 1)
     invoke(new, "owner", 0)
     proof = f"proof {new.pid}"

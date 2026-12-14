@@ -53,6 +53,28 @@ test_paused_firstmate_wait_surfaces_as_open_decision() {
 
 test_paused_firstmate_wait_surfaces_as_open_decision
 
+test_named_jobs_do_not_request_a_decision() {
+  local dir state out cursor
+  dir=$(make_case named-jobs)
+  state="$dir/state"
+  printf 'paused [at=100]: waiting on comparison (must fail on main) [wait-job=base]\n' > "$state/compare.status"
+  printf 'paused [at=101]: waiting for tests (same failure on main) [wait-job=branch]\n' > "$state/check.status"
+  out=$(FM_STATE_OVERRIDE="$state" "$DRAIN") || fail 'job wait drain failed'
+  assert_not_contains "$out" 'OPEN DECISIONS' 'a job description asked for a decision'
+  # Before the change a cursor could keep that false request indefinitely.
+  cursor="$state/.compare.open-decisions-cursor"
+  sed 's/^version=[0-9]*:/version=14:/' "$cursor" > "$dir/legacy" || fail 'no job cursor'
+  printf 'default\tneeds-decision\twaiting on comparison (must fail on main) [wait-job=base]' >> "$dir/legacy"
+  mv "$dir/legacy" "$cursor"
+  printf 'needs-decision: pick the fix\n' >> "$state/check.status"
+  out=$(FM_STATE_OVERRIDE="$state" "$DRAIN") || fail 'explicit decision drain failed'
+  assert_contains "$out" 'check needs-decision: pick the fix' 'the next genuine request was lost'
+  assert_not_contains "$out" 'compare needs-decision' 'the old cursor resurrected a job wait'
+  pass 'the decision drain ignores job waits and still surfaces a later real request'
+}
+
+test_named_jobs_do_not_request_a_decision
+
 test_buried_decision_still_surfaces() {
   local dir state out
   dir=$(make_case buried)

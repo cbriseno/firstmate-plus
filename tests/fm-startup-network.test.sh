@@ -136,11 +136,17 @@ EOF
   pass "fm-startup-network: wait fails when no deferred stage publishes before its deadline"
 }
 
-run_stage() {  # <home> <root> <args...>
+run_as_startup_owner() {  # <home> <root> <command> <args...>
   local home=$1 root=$2
   shift 2
   PATH="$root/bin:$PATH" FM_FAKE_HARNESS_PID="${FM_FAKE_HARNESS_PID_OVERRIDE:-$$}" \
-    FM_HOME="$home" FM_ROOT_OVERRIDE="$root" "$root/bin/fm-startup-network.sh" "$@"
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$root" "$@"
+}
+
+run_stage() {  # <home> <root> <args...>
+  local home=$1 root=$2
+  shift 2
+  run_as_startup_owner "$home" "$root" "$root/bin/fm-startup-network.sh" "$@"
 }
 
 wait_for_startup_network_wake() {  # <home> [tenths]
@@ -447,14 +453,14 @@ EOF
       "$kind marker fixture unexpectedly depended on the network report"
 
     err="$home/drain.err"
-    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$DRAIN" > "$home/drain.out" 2> "$err"
+    FM_STATE_OVERRIDE="$home/state" run_as_startup_owner "$home" "$root" "$DRAIN" > "$home/drain.out" 2> "$err"
     seq=$(fm_test_single_wake_sequence "$home/drain.out")
     # A checkout off its default branch adds a TANGLE section with its own
     # acknowledgement line; the notice's own line comes first.
     generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\).*/\1/p' "$err" | head -n 1)
     [ -n "$seq" ] && [ -n "$generation" ] \
       || fail "$kind marker wake did not issue a durable acknowledgement"
-    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$DRAIN" \
+    FM_STATE_OVERRIDE="$home/state" run_as_startup_owner "$home" "$root" "$DRAIN" \
       --ack "$seq" --recovery-generation "$generation" >/dev/null
     assert_no_grep 'inactive-reconcile-diagnostic:invalid-secondmate-home' "$home/state/.wake-queue" \
       "$kind marker wake could not be acknowledged"
@@ -464,12 +470,13 @@ EOF
 
 acknowledge_extensions_wake() {
   local home=$1 root=$2 sequence generation
-  FM_HOME="$home" FM_ROOT_OVERRIDE="$root" "$DRAIN" > "$home/drain.out" 2> "$home/drain.err"
-  assert_grep 'Firstmate Extensions difiere' "$home/drain.out" "the translated wake was not delivered"
+  run_as_startup_owner "$home" "$root" "$DRAIN" > "$home/drain.out" 2> "$home/drain.err" \
+    || fail "cannot read the Extensions wake: $(cat "$home/drain.err")"
+  assert_grep 'Firstmate Extensions difiere' "$home/drain.out" "the translated wake was not delivered: $(cat "$home/drain.err")"
   sequence=$(fm_test_single_wake_sequence "$home/drain.out")
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\).*/\1/p' "$home/drain.err" | head -n 1)
   [ -n "$sequence" ] && [ -n "$generation" ] || fail "drift wake had no native acknowledgement"
-  FM_HOME="$home" FM_ROOT_OVERRIDE="$root" "$DRAIN" --ack "$sequence" --recovery-generation "$generation" >/dev/null ||
+  run_as_startup_owner "$home" "$root" "$DRAIN" --ack "$sequence" --recovery-generation "$generation" >/dev/null ||
     fail "drift wake could not be acknowledged"
 }
 
@@ -557,6 +564,7 @@ EOF
   printf '%s\n' $$ > "$home/state/.lock"
   printf '{"harness": "claude"}\n' > "$runtime/installation.json"
   cat > "$checkout/bin/fm-extension" <<'FAKE'
+import json
 import os
 from pathlib import Path
 import sys
@@ -565,7 +573,8 @@ calls = Path(os.environ["FM_FAKE_EXTENSIONS_CALLS"])
 calls.write_text((calls.read_text() if calls.exists() else "") + " ".join(sys.argv[1:]) + "\n")
 doctor = Path(os.environ["FM_FAKE_EXTENSIONS_DOCTOR"])
 if sys.argv[1] == "install":
-    doctor.write_text('{"installed":true,"runtime_comparison":{"status":"current"}}\n')
+    doctor.write_text(json.dumps({"installed": True, "runtime_comparison": {
+        "status": "current", "source": str(Path(__file__).parent.parent)}}))
     sys.exit(0)
 print(doctor.read_text())
 FAKE
@@ -575,10 +584,21 @@ FAKE
   run_stage "$home" "$root" run --locked 1 || fail "startup failed while upgrading Extensions"
   grep -Eq '^install --home /.+ --harness claude$' "$FM_FAKE_EXTENSIONS_CALLS" ||
     fail "drift from a configured checkout did not run its installer with the recorded harness"
-  assert_no_grep 'extensions-runtime-drift:' "$home/state/.wake-queue" "an upgraded runtime still queued a drift warning"
+  [ ! -f "$home/state/.wake-queue" ] ||
+    assert_no_grep 'extensions-runtime-drift:' "$home/state/.wake-queue" "an upgraded runtime still queued a drift warning"
   : > "$FM_FAKE_EXTENSIONS_CALLS"
   run_stage "$home" "$root" run --locked 1 || fail "startup failed with a current runtime"
   ! grep -q '^install' "$FM_FAKE_EXTENSIONS_CALLS" || fail "a current runtime was reinstalled"
+  # The old checkout can still be present and identical to the runtime
+  # after the operator switches to a different trusted checkout.
+  printf '%s\n' '{"installed":true,"runtime_comparison":{"status":"current","source":"/previous/source"}}' > "$FM_FAKE_EXTENSIONS_DOCTOR"
+  : > "$FM_FAKE_EXTENSIONS_CALLS"
+  run_stage "$home" "$root" run --locked 1 || fail "startup failed after changing the Extensions source"
+  grep -Eq '^install --home /.+ --harness claude$' "$FM_FAKE_EXTENSIONS_CALLS" ||
+    fail "the previous checkout masked the configured Extensions upgrade"
+  : > "$FM_FAKE_EXTENSIONS_CALLS"
+  run_stage "$home" "$root" run --locked 1 || fail "startup failed after rebinding Extensions"
+  ! grep -q '^install' "$FM_FAKE_EXTENSIONS_CALLS" || fail "the new checkout was repeatedly reinstalled"
   pass "fm-startup-network: a configured checkout upgrades a drifted Extensions runtime"
 )
 

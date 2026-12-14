@@ -644,9 +644,8 @@ test_spawn_backward_compat_crew_fallback() {
   pass "B3 spawn: an absent secondmate-harness falls back to the crew harness (backward-compat)"
 }
 
-# Bare backward-compat: no config at all. The secondmate falls through to its own
-# harness (claude here), and with no inheritable file the home is left untouched -
-# no config/ side effects.
+# Without a primary override the secondmate still launches on the caller's
+# harness. Its own crew receives the packaged settings for future launches.
 test_spawn_bare_backward_compat() {
   local w sm meta
   w="$TMP_ROOT/spawn-bare"
@@ -658,9 +657,11 @@ test_spawn_bare_backward_compat() {
   meta="$w/home/state/sm.meta"
   [ "$(meta_harness "$meta")" = claude ] \
     || fail "bare: secondmate launched on '$(meta_harness "$meta")', expected own harness claude"
-  [ -e "$sm/config/crew-dispatch.json" ] && fail "bare: an unset primary still created a home crew-dispatch.json"
-  [ -e "$sm/config/crew-harness" ] && fail "bare: an unset primary still created a home crew-harness"
-  pass "B4 spawn: no config at all -> own harness and no propagation side effects"
+  cmp -s "$ROOT/defaults/config/crew-dispatch.json" "$sm/config/crew-dispatch.json" \
+    || fail "bare: crew dispatch differs from the packaged rules"
+  cmp -s "$ROOT/defaults/config/crew-harness" "$sm/config/crew-harness" \
+    || fail "bare: crew harness differs from the packaged default"
+  pass "B4 spawn: an unset primary launches on its own harness and passes packaged crew defaults"
 }
 
 # An explicit per-spawn harness arg wins over config/secondmate-harness.

@@ -30,13 +30,41 @@ esac
 # primary actions already resolved, and obligations already cleared: no actor
 # can consume them, and kept rows were re-evaluated on every poll forever.
 # A test attempt whose probe failed returns 2: keep it for revalidation.
-fm_wake_result_retired() { # <check-key> [<payload> [ack]]
-  local task rest meta marker identity current verb head='' rc=0
+fm_wake_result_retired() { # <check-key> [<payload> [ack [epoch sequence]]]
+  local task rest meta marker identity current verb head='' rc=0 epoch=${4:-} sequence=${5:-} stamp
   if [[ "$1" =~ $FM_WAKE_RETIRED_CHECK_PATTERN ]]; then
     [ "${3:-}" != ack ]
     return
   fi
   case "$1" in
+    worker-message:*)
+      [ "${3:-}" != ack ] || return 1
+      task=${1#worker-message:}
+      case "$task" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+      case "$epoch:$sequence" in *[!0-9:]*|:*|*:) return 1 ;; esac
+      case "$epoch" in 0[0-9]*) return 1 ;; esac
+      [ "${#epoch}" -le 12 ] || return 1
+      case "${2:-}" in "check: worker $task stopped without declared status; last message: "*) ;; *) return 1 ;; esac
+      # A native snapshot can already be in flight even before its receipt is
+      # confirmed. Its exact row remains available for that confirmation.
+      marker="$STATE/.wake-worker-offers"
+      [ ! -L "$marker" ] || return 1
+      if [ -e "$marker" ]; then
+        [ -f "$marker" ] && [ -r "$marker" ] || return 1
+        grep -Fxq -- "$epoch-$sequence" "$marker" && return 1 || rc=$?
+        [ "$rc" -eq 1 ] || return 1
+      fi
+      # A row already presented or without a trustworthy clock may still have
+      # a receipt in flight. Only a known unpresented row can be retired.
+      [ -f "$FM_WAKE_PRESENTED_FILE" ] && [ ! -L "$FM_WAKE_PRESENTED_FILE" ] || return 1
+      awk -v id="$epoch-$sequence" '$1 == id { count++; if ($2 == "0") unshown=1 } END { exit !(count == 1 && unshown) }' "$FM_WAKE_PRESENTED_FILE" || return 1
+      [ -f "$STATE/$task.status" ] && [ -r "$STATE/$task.status" ] && [ ! -L "$STATE/$task.status" ] || return 1
+      _fm_wake_require_classify
+      current=$(last_status_line "$STATE/$task.status") || return 1
+      status_line_verb "$current" verb
+      case "$verb" in working|paused) ;; *) return 1 ;; esac
+      stamp=$(status_line_at_epoch "$current") || return 1
+      [ "$stamp" -gt "$epoch" ]; return ;;
     test-run-stall:*)
       [ "${3:-}" != ack ] || return 1
       python3 -B "$FM_WAKE_LIB_DIR/fm_test_progress.py" "$STATE" "${FM_TEST_LOCK_DIR:-/tmp}" eligible "$1" || rc=$?
@@ -301,13 +329,13 @@ fm_wake_pause_held() { # <kind> <key> <payload>
 
 # One eligibility decision for queue consumers. A batch member can be
 # presented with due work without requesting a turn of its own.
-fm_wake_row_decide() { # <kind> <key> <payload> [ack]; sets FM_WAKE_ROW_STATE
+fm_wake_row_decide() { # <kind> <key> <payload> [ack [epoch sequence]]; sets FM_WAKE_ROW_STATE
   local kind=$1 key=$2 payload=$3 mode=${4:-} retired=0
   FM_WAKE_ROW_STATE=due
   if fm_wake_pause_held "$kind" "$key" "$payload"; then
     FM_WAKE_ROW_STATE=held
   elif [ "$kind" = check ]; then
-    fm_wake_result_retired "$key" "$payload" "$mode" || retired=$?
+    fm_wake_result_retired "$key" "$payload" "$mode" "${5:-}" "${6:-}" || retired=$?
     if [ "$retired" -eq 0 ]; then
       FM_WAKE_ROW_STATE=retired
     else
@@ -329,7 +357,7 @@ fm_wake_print_presentable_notices() { # <queue-file> [<clock-observations>]
   local line epoch seq kind key payload observations=${2:-/dev/null}
   while IFS= read -r line || [ -n "$line" ]; do
     IFS=$'\t' read -r epoch seq kind key payload <<< "$line"
-    if fm_wake_notice_presentable "$kind" "$key" "$payload"; then
+    if fm_wake_notice_presentable "$kind" "$key" "$payload" '' "$epoch" "$seq"; then
       printf '%s\n' "$line" || return 1
     fi
     [ "$observations" = /dev/null ] ||
@@ -3303,7 +3331,7 @@ _fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>]
         # its task paused again (row 28270, 10 Dec).
         if [ "$mode" != ack ]; then
           IFS=$'\t' read -r epoch sequence kind key payload <<< "$row"
-          fm_wake_row_decide "$kind" "$key" "$payload"
+          fm_wake_row_decide "$kind" "$key" "$payload" '' "$epoch" "$sequence"
           [ "$observations" = /dev/null ] ||
             printf '%s-%s %s\n' "$epoch" "$sequence" "$FM_WAKE_ROW_STATE" 2>/dev/null >> "$observations" || true
           case "$FM_WAKE_ROW_STATE" in held|retired) continue ;; esac
@@ -3374,6 +3402,83 @@ _fm_wake_purge_retired_locked() {  # <clock-observations>
   return 1
 }
 
+# Pin worker-message rows while holding the queue lock, before a delivery
+# snapshot can leave it. Failed or unconfirmed transport remains ambiguous and
+# therefore stays pinned. A later snapshot drops pins for rows already removed.
+fm_wake_pin_worker_offers_locked() { # <eligible rows>
+  local marker="$STATE/.wake-worker-offers" old=/dev/null tmp
+  [ ! -L "$marker" ] || return 1
+  if [ -e "$marker" ]; then
+    [ -f "$marker" ] && [ -r "$marker" ] || return 1
+    old=$marker
+  elif ! LC_ALL=C awk -F '\t' '$3 == "check" && $4 ~ /^worker-message:/ { found=1; exit } END { exit !found }' "$1"; then
+    return 0
+  fi
+  [ -e "$FM_WAKE_QUEUE" ] || return 0
+  [ -f "$FM_WAKE_QUEUE" ] && [ -r "$FM_WAKE_QUEUE" ] && [ ! -L "$FM_WAKE_QUEUE" ] || return 1
+  tmp=$(mktemp "$STATE/.wake-worker-offers.XXXXXX") || return 1
+  if LC_ALL=C awk -F '\t' -v old="$old" -v queue="$FM_WAKE_QUEUE" '
+    BEGIN {
+      while ((rc = (getline line < old)) > 0) pinned[line]=1
+      if (rc < 0) exit 1
+      while ((rc = (getline line < queue)) > 0) {
+        split(line, f, "\t"); if (f[1] ~ /^[0-9]+$/ && f[2] ~ /^[0-9]+$/) queued[f[1] "-" f[2]]=1
+      }
+      if (rc < 0) exit 1
+    }
+    $3 == "check" && $4 ~ /^worker-message:/ { pinned[$1 "-" $2]=1 }
+    END { for (id in pinned) if (id in queued) print id }
+  ' "$1" > "$tmp" && chmod 600 "$tmp"; then
+    if [ ! -s "$tmp" ]; then rm -f -- "$tmp" "$marker"; return 0; fi
+    if [ -f "$marker" ] && cmp -s "$tmp" "$marker"; then rm -f -- "$tmp"; return 0; fi
+    _fm_atomic_replace "$tmp" "$marker" && return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+# Every writer of this scratch holds the queue lock, so remnants here belong
+# to interrupted writers. Never remove the durable ledger itself here.
+fm_wake_clean_worker_offer_scratch_locked() {
+  local scratch
+  for scratch in "$STATE"/.wake-worker-offers.??????; do
+    [ -e "$scratch" ] || [ -L "$scratch" ] || continue
+    rm -f -- "$scratch" || return 1
+  done
+}
+
+# If pins cannot be persisted, retain workers in the queue and offer only
+# unrelated rows. The caller supplies two private files under the queue lock.
+fm_wake_pin_or_filter_worker_offers_locked() { # <view> <scratch>
+  local view=$1 scratch=$2 mode=${3:-fallback} marker="$STATE/.wake-worker-offers"
+  FM_WAKE_WORKERS_WITHHELD=0
+  if ! LC_ALL=C awk -F '\t' '$3 == "check" && $4 ~ /^worker-message:/ { found=1; exit } END { exit !found }' "$view"; then
+    fm_wake_pin_worker_offers_locked /dev/null || true
+    return 0
+  fi
+  fm_wake_pin_worker_offers_locked "$view" && return 0
+  # Read by the fallback drain after this shared helper returns.
+  # shellcheck disable=SC2034
+  FM_WAKE_WORKERS_WITHHELD=1
+  echo 'wake delivery: worker notices held because offer protection is unavailable' >&2
+  if [ "$mode" = native ] && { [ -e "$marker" ] || [ -L "$marker" ]; }; then
+    # A previously pinned offer can carry authenticated partial progress. Keep
+    # it eligible without rewriting the ledger; if the ledger cannot be read,
+    # fail the snapshot rather than erase that progress in an adapter.
+    [ -f "$marker" ] && [ -r "$marker" ] && [ ! -L "$marker" ] || return 1
+    LC_ALL=C awk -F '\t' -v pins="$marker" '
+      BEGIN { while ((rc = (getline line < pins)) > 0) pinned[line]=1; if (rc < 0) exit 1 }
+      !($3 == "check" && $4 ~ /^worker-message:/) || (($1 "-" $2) in pinned)
+    ' "$view" > "$scratch" || return 1
+    cat "$scratch" > "$view"
+    return $?
+  fi
+  LC_ALL=C awk -F '\t' '!($3 == "check" && $4 ~ /^worker-message:/)' "$view" > "$scratch" || return 1
+  # The fallback drain needs the original rows to retain earlier claims.
+  [ "$mode" != fallback-swap ] || return 0
+  cat "$scratch" > "$view"
+}
+
 # Native adapter API. Manifest records contain sequence, row_sha256,
 # and body. Transport the UTF-8 body verbatim and retain the attempted entries
 # in the adapter's own session/generation record. Selection grants no receipt.
@@ -3383,10 +3488,12 @@ fm_wake_delivery_snapshot() (  # <actor> > manifest.jsonl
   trap 'rm -rf -- "$scratch"; if [ "$locked" = 1 ]; then fm_lock_release "$FM_WAKE_QUEUE_LOCK"; fi' EXIT
   fm_lock_acquire_wait_bounded "$FM_WAKE_QUEUE_LOCK" "${FM_STATUS_PRESENTATION_LOCK_TIMEOUT:-10}" || exit "$?"
   locked=1
+  fm_wake_clean_worker_offer_scratch_locked || true
   : > "$scratch/states" || true
   _fm_wake_delivery_rows_locked "$1" view "$scratch/states" > "$scratch/eligible" || exit 1
   [ "$1" != main ] || _fm_wake_purge_retired_locked "$scratch/states" || true
   fm_wake_clock_locked "$scratch/states" /dev/null || true
+  fm_wake_pin_or_filter_worker_offers_locked "$scratch/eligible" "$scratch/filtered" native || exit 1
   [ ! -e "$FM_WAKE_QUEUE" ] || cat "$FM_WAKE_QUEUE" > "$scratch/queue" || exit 1
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   locked=0
@@ -3453,6 +3560,7 @@ fm_wake_delivery_retire() (  # <actor> <attempt> <confirmed> <verifier> [<presen
     marker_token=$FM_RECOVERY_MARKER_TOKEN
   fi
   _fm_atomic_replace "$scratch/remaining" "$FM_WAKE_QUEUE" || exit 1
+  fm_wake_pin_worker_offers_locked /dev/null || true
   acknowledged=$(date +%s) || acknowledged=''
   acks=$(fm_wake_ack_diagnostics_locked "$acknowledged" < "$scratch/retired") || acks=''
   [ -s "$FM_WAKE_QUEUE" ] || rm -f -- "$FM_WAKE_PRESENTED_FILE" 2>/dev/null || true
@@ -3659,7 +3767,7 @@ _fm_wake_actor_pending() {
     [ -n "$epoch" ] || continue
     if [ -n "$seq" ]; then
       [ -z "$trace" ] || row_start=${EPOCHREALTIME//[.,]/}
-      if ! fm_wake_notice_presentable "$kind" "$key" "$payload" ||
+      if ! fm_wake_notice_presentable "$kind" "$key" "$payload" '' "$epoch" "$seq" ||
         { [ "$mode" != count ] && [ "$FM_WAKE_ROW_STATE" = companion ]; }; then
         [ -z "$trace" ] || _fm_wake_trace_row "$kind" "$key" 1 "$row_start"
         continue

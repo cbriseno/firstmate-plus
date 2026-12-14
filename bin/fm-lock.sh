@@ -49,6 +49,9 @@
 #        fm-lock.sh release --authority TEXT --receipt DIR
 #                             Supported outgoing handoff; fm-lock-release.sh
 #                             owns the proof, receipt and supported limits.
+#        fm-lock.sh transfer --check-owner
+#                             Check the outgoing launcher's process ancestry
+#                             without acquiring, transferring or retiring a lock.
 #        fm-lock.sh transfer START_FILE SUCCESSOR_PID
 #                             Voluntary relay to the same successor after
 #                             its official command starts.

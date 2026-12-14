@@ -25,8 +25,13 @@ def main():
         "HOME": str(home / "user"), "TMPDIR": str(home / "tmp"), "FM_HOME": str(home),
         "FM_ROOT_OVERRIDE": str(home), "FM_STATE_OVERRIDE": str(state),
         "FM_CONFIG_OVERRIDE": str(config), "FM_DATA_OVERRIDE": str(data),
-        "FM_DIAGNOSTICS": "0", "FM_POLL": "1", "FM_SIGNAL_GRACE": "0",
+        "FM_DIAGNOSTICS": "0", "FM_LIVE": "0", "FM_POLL": "1", "FM_SIGNAL_GRACE": "0",
         "FM_CHECK_INTERVAL": "600", "FM_TEST_REARM_HARNESS": harness,
+        # The suite already holds a host grant. Keep its isolation settings
+        # across the clean environment shared by both wakes and dispatch.
+        "FM_USAGE_PROFILE": os.environ.get("FM_USAGE_PROFILE", "off"),
+        "FM_GOVERNOR_DIR": str(home / "tmp" / "governor"),
+        "FM_CLEANUP_AUTO": "0", "FM_BUDGETS": "0", "FM_TEST_REMOTE": "0",
     }
     if change_detail:
         env["FM_TEST_CHANGE_DETAIL"] = "1"
@@ -50,6 +55,11 @@ def main():
             raise RuntimeError(f"{args[1:]}: {result.returncode}\n{result.stdout}\n{result.stderr}")
         return result
 
+    # Check before the watcher can start a resource controller. A capacity
+    # override on the last command alone would leave the watcher unprotected.
+    profile = run(sys.executable, "-B", code / "fm-governor.py", "profile").stdout.strip()
+    assert profile == "off FM_USAGE_PROFILE", f"rearm lost the suite profile: {profile}"
+
     def append_wake(kind, key, payload):
         run("bash", "-c", '. "$1"; fm_wake_append "$2" "$3" "$4"',
             "_", code / "fm-wake-lib.sh", kind, key, payload)
@@ -62,6 +72,7 @@ def main():
 
     wrap("fm-capacity.sh", r"""touch "$FM_HOME/beat.json"
 printf 'capacity %s\n' "$*" >> "$FM_HOME/trace"
+# Exercise max-load1 against the supplied beat under the watcher's profile.
 bash "$FM_HOME/bin/fm-capacity.sh.original" "$@"
 rc=$?
 printf 'capacity-rc %s\n' "$rc" >> "$FM_HOME/trace"

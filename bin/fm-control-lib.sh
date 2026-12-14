@@ -206,8 +206,10 @@ fm_control_watch_owns_retirement() {  # <task> <owner pid> <owner identity> <obs
   fi
   # A relay may publish after releasing control. Its request lock remains
   # held until publication, so check it before reading the result again.
+  # shellcheck disable=SC2153 # fm-control.sh supplies the task and home paths.
   fm_backlog_meta_spawn_gen_optional "$META" "$STATE" || return 1
   [ "$FM_BACKLOG_META_SPAWN_GEN" = "$gen" ] || return 1
+  # shellcheck disable=SC2153 # DATA is the calling control command's data root.
   for relay_request in "$DATA/$task"/relay-request-*; do
     [ -f "$relay_request" ] || continue
     relay_rc=0
@@ -219,7 +221,7 @@ fm_control_watch_owns_retirement() {  # <task> <owner pid> <owner identity> <obs
   fm_watcher_lock_matches_pid "$STATE" "$SCRIPT_DIR/fm-watch.sh" "$owner" "$FM_HOME" || return 1
   [ "$FM_WATCHER_MATCHED_IDENTITY" = "$identity" ] || return 1
   [ "$(cat "$STATE/.watch.lock/pid" 2>/dev/null)" = "$owner" ] || return 1
-  for relay_marker in "$STATE/$task.relay-ready" "$STATE/$task.relay-result"; do
+  for relay_marker in "$STATE/$task.relay-ready" "$STATE/$task.relay-result" "$STATE/$task.relay-result.reading"; do
     [ ! -e "$relay_marker" ] && [ ! -L "$relay_marker" ] || return 1
   done
 }

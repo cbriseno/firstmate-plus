@@ -613,15 +613,11 @@ test_rearm_resurfaces_durable_queue_and_remote_open_decision() {
   pass "watch-arm: re-arm surfaces every queued wake and an open remote decision after downtime"
 }
 
-# A contended host starves the short-lived processes a recovery cycle runs while
-# this suite's own poll loops, which mostly sleep, keep their pace, so a re-arm
-# that is still surfacing its recovery can look like one that stayed live.
-# Reproduce that on any host: once the re-armed watcher has published its
-# liveness beacon, every mktemp and readlink it runs - the lock and marker steps
-# of its first poll and its exit - is delayed, so the cycle outlasts the roughly
-# 8s that a fixed 80-poll wait allows on an idle host.
+# Keep the first recovery cycle open beyond the former fixed wait. Delay
+# exactly one beacon publication after writing it, independent of how many
+# helper commands an optimized recovery path still needs.
 test_slow_rearm_recovery_is_still_surfaced() {
-  local dir home state fakebin armout first_arm watcher_pid tool real started status
+  local dir home state fakebin armout first_arm watcher_pid real started status
   dir=$(make_case slow-rearm-recovery)
   home="$dir/home"
   state="$dir/state"
@@ -637,19 +633,17 @@ test_slow_rearm_recovery_is_still_surfaced() {
   wait "$first_arm" 2>/dev/null || true
   append_wake "$state" check startup-network 'check: startup-network before a slow re-arm'
 
-  # Removing the dead watcher's beacon makes the delay start exactly when the
-  # re-armed watcher publishes its own, so its startup and the arm's confirmation
-  # stay at full speed and only the work after confirmation is slowed.
   rm -f "$state/.last-watcher-beat"
-  for tool in mktemp readlink; do
-    real=$(command -v "$tool") || fail "no $tool to delay"
-    cat > "$fakebin/$tool" <<SH
+  real=$(command -v touch) || fail "no touch to delay"
+  cat > "$fakebin/touch" <<SH
 #!/bin/sh
-[ -e "$state/.last-watcher-beat" ] && sleep 0.6
-exec "$real" "\$@"
+"$real" "\$@" || exit 1
+if [ "\$1" = "$state/.last-watcher-beat" ] && mkdir "$dir/delay-once" 2>/dev/null; then
+  sleep 13
+  : > "$dir/delay-finished"
+fi
 SH
-    chmod +x "$fakebin/$tool"
-  done
+  chmod +x "$fakebin/touch"
 
   started=$(date +%s)
   start_rearm_arm "$home" "$state" "$fakebin" "$armout"
@@ -662,8 +656,8 @@ SH
     || fail "slow re-arm did not report the durable recovery wake: $(cat "$armout")"
   # Without this, a change that stopped the delay from applying would pass here
   # while no longer testing a slow cycle at all.
-  [ $(( $(date +%s) - started )) -ge 12 ] \
-    || fail "the delayed tools did not hold the re-arm past the old fixed wait"
+  [ -e "$dir/delay-finished" ] && [ $(( $(date +%s) - started )) -ge 12 ] \
+    || fail "the first recovery cycle did not outlast the old fixed wait"
   FM_HOME="$home" FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/drain.out" \
     || fail "slow re-arm recovery drain failed"
   grep "$(printf '\tcheck\tstartup-network\t')" "$dir/drain.out" >/dev/null \
@@ -2323,6 +2317,11 @@ fi
 
 if [ "${FM_TEST_ONLY:-}" = recovered-stop-wake ]; then
   test_continuity_delivers_one_pending_batch recovered-stop
+  exit $?
+fi
+
+if [ "${FM_TEST_ONLY:-}" = slow-rearm ]; then
+  test_slow_rearm_recovery_is_still_surfaced
   exit $?
 fi
 

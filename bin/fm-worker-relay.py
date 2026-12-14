@@ -153,9 +153,28 @@ def event(env, task, result, reason):
                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
 
+def publish_marker(path, message, *, only_missing=False):
+    """Readers must see a complete generation even if the writer is interrupted."""
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix='.relay-', delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(message)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if only_missing:
+                try:
+                    os.link(pending, path)
+                except FileExistsError:
+                    pass  # The native callback published its own safe point.
+            else:
+                os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
 def status(state, task, message):
     # Session mechanics do not change the worker's declared intent or wait.
-    (state / (task + '.relay-result')).write_text('working: context relay ' + message)
+    publish_marker(state / (task + '.relay-result'), 'working: context relay ' + message)
 
 
 def main():
@@ -237,7 +256,7 @@ def main():
             if probe.returncode == 0 and probe.stdout.startswith('idle '):
                 ready = Path(state) / (task + '.relay-ready')
                 if not ready.exists():
-                    ready.write_text(json.dumps([gen, '', 0]))
+                    publish_marker(ready, json.dumps([gen, '', 0]), only_missing=True)
             elif probe.returncode != 0 or not probe.stdout.startswith('busy '):
                 message = ('failed: worker context relay ' + task + ' incomplete; activity=' +
                            (probe.stdout.strip() or 'probe-failed') + '; note=' + str(note))
@@ -253,7 +272,7 @@ def main():
                         request.seek(0)
                         request.truncate()
                         request.write(message + '\n')
-                        (Path(state) / (task + '.relay-result')).write_text(message)
+                        publish_marker(Path(state) / (task + '.relay-result'), message)
                         event(dict(os.environ, FM_HOME=home), task, 'incomplete', 'activity-unavailable')
         checker = checker_path(home)
         for path in Path(state).glob('*.meta'):
@@ -323,7 +342,7 @@ def main():
     if mode in ([], ['--midturn']):
         midturn = bool(mode)
         if not midturn and (data / ('relay-request-' + gen)).exists() and note.exists() and note.read_text().strip():
-            (state / (task + '.relay-ready')).write_text(json.dumps([gen, checker, os.getpid()]))
+            publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]))
             return
         config = read_config(home)
         if config is None or config.get('enabled') is False:
@@ -343,7 +362,7 @@ def main():
             return
         if note.exists() and note.read_text().strip():
             if not midturn:
-                (state / (task + '.relay-ready')).write_text(json.dumps([gen, checker, os.getpid()]))
+                publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]))
             return
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:6],
                           '--request', str(0 if midturn else os.getpid())], env=env, start_new_session=True,
@@ -423,23 +442,23 @@ def main():
             event(env, task, 'deferred', 'background-work')
         return
     if control.returncode:
-        status(state, task, 'incomplete; work and note preserved; diagnostic=' + str(log))
-        (state / (task + '.relay-result')).write_text('failed: worker context relay ' + task + ' incomplete; diagnostic=' + str(log))
+        publish_marker(state / (task + '.relay-result'),
+                       'failed: worker context relay ' + task + ' incomplete; diagnostic=' + str(log))
         event(env, task, 'incomplete', 'control-relaunch-failed')
         return
     deferred.unlink(missing_ok=True)
     if control.stdout.strip() == 'relay-parked ' + task + ' backlog-blocked':
-        status(state, task, 'parked until its backlog blockers clear; note=' + str(note))
-        (state / (task + '.relay-result')).write_text('working: worker context relay ' + task + ' parked until its backlog blockers clear')
+        publish_marker(state / (task + '.relay-result'),
+                       'working: worker context relay ' + task + ' parked until its backlog blockers clear')
         event(env, task, 'parked', 'backlog-blocked')
         return
     if control.stdout.strip() == 'relay-parked ' + task:
-        status(state, task, 'parked for plan alignment; note=' + str(note))
-        (state / (task + '.relay-result')).write_text('working: worker context relay ' + task + ' parked for plan alignment')
+        publish_marker(state / (task + '.relay-result'),
+                       'working: worker context relay ' + task + ' parked for plan alignment')
         event(env, task, 'parked', 'plan-alignment')
         return
-    status(state, task, 'replacement launched; session history=' + record['sessions_file'])
-    (state / (task + '.relay-result')).write_text('working: worker context relay ' + task + ' replacement launched; session history=' + record['sessions_file'])
+    publish_marker(state / (task + '.relay-result'),
+                   'working: worker context relay ' + task + ' replacement launched; session history=' + record['sessions_file'])
     event(env, task, 'launched', 'safe-point')
 
 
@@ -449,6 +468,5 @@ if __name__ == '__main__':
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
         print('worker context relay unavailable: ' + type(error).__name__, file=sys.stderr)
         if len(sys.argv) >= 6 and not sys.argv[1].startswith('--'):
-            status(Path(sys.argv[2]), sys.argv[3], 'incomplete: ' + type(error).__name__)
-            (Path(sys.argv[2]) / (sys.argv[3] + '.relay-result')).write_text(
-                'failed: worker context relay ' + sys.argv[3] + ' incomplete: ' + type(error).__name__)
+            publish_marker(Path(sys.argv[2]) / (sys.argv[3] + '.relay-result'),
+                           'failed: worker context relay ' + sys.argv[3] + ' incomplete: ' + type(error).__name__)

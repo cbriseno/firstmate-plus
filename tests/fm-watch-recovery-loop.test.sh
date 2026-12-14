@@ -1476,7 +1476,8 @@ SH
 # T4: a check row already queued when a watcher arms is delivered before the
 # poll's scanners run. Live 2026-11-23: a ready-work row queued during a long
 # turn waited 233 s after the turn ended while the first poll scanned under
-# load, and its acknowledged age reached 761 s. The scanner is made slow here.
+# load, and its acknowledged age reached 761 s. Observe the foreground scan
+# command separately from imports by the independent budget sampler.
 test_queued_check_row_resurfaces_before_scanners() {
   local dir home state fakebin codebin child out started
   dir=$(make_case queued-check-before-scan)
@@ -1485,12 +1486,15 @@ test_queued_check_row_resurfaces_before_scanners() {
   cp -R "$ROOT/bin" "$codebin"
   mkdir -p "$dir/test-slots"
   touch "$dir/test-slots/firstmate-testrun-fixture.root"
-  cat > "$codebin/fm_test_progress.py" <<'PY'
-import os
-from pathlib import Path
-
-Path(os.environ["FM_FIXTURE_STALL_PROBE"]).touch()
+  {
+    cat <<'PY'
+if __name__ == "__main__":
+    import os
+    from pathlib import Path
+    Path(os.environ["FM_FIXTURE_STALL_PROBE"]).touch()
 PY
+    cat "$ROOT/bin/fm_test_progress.py"
+  } > "$codebin/fm_test_progress.py"
   printf '%s\t1\tcheck\tready-work\tcheck: ready work with 4 free lanes: review and dispatch eligible queued tasks (demo)\n' \
     "$(date +%s)" > "$state/.wake-queue"
   printf '1\n' > "$state/.wake-queue.seq"
@@ -1512,7 +1516,49 @@ PY
   grep "$(printf '\tcheck\tready-work\t')" "$state/.wake-queue" >/dev/null \
     || fail "the resurfaced row must stay queued for main"
   [ ! -e "$dir/stall-probed" ] || fail "the watcher started a foreground scan before offering the due row"
+  FM_FIXTURE_STALL_PROBE="$dir/stall-probed" python3 -B "$codebin/fm_test_progress.py" \
+    "$state" "$dir/test-slots" 600 || fail "the control scan failed"
+  [ -e "$dir/stall-probed" ] || fail "the control scan did not record a foreground invocation"
   pass "a check row queued before arming is delivered before the poll scanners"
+}
+
+test_relay_result_handoff() {
+  local dir state
+  dir=$(make_case relay-result-handoff)
+  state="$dir/state"
+  # A new result lands between reading the first one and appending its wake.
+  # shellcheck disable=SC2016 # Use the isolated watcher's state directory.
+  FM_HOME="$dir/home" FM_STATE_OVERRIDE="$state" FM_DIAGNOSTICS=0 bash -c '
+    . "$1"
+    target="$STATE/owner.relay-result"
+    printf "failed: first result\n" > "$target"
+    watch_event_append_try() {
+      [ "$1" = check ] && [ "$2" = "$target" ] || return 1
+      printf "failed: next result\n" > "$target"
+      return 75
+    }
+    wake() { return 1; }
+    watch_relay_results || exit 1
+    [ "$(cat "$target.reading")" = "failed: first result" ] &&
+      [ "$(cat "$target")" = "failed: next result" ] || exit 2
+  ' _ "$WATCH" || fail 'a busy queue failed to retain both relay results'
+  # shellcheck disable=SC2016 # Simulate a separate succeeding watcher.
+  FM_HOME="$dir/home" FM_STATE_OVERRIDE="$state" FM_DIAGNOSTICS=0 bash -c '
+    . "$1"
+    watch_event_append_try() {
+      [ "$1" = check ] && [ "$2" = "$STATE/owner.relay-result" ] || return 1
+      printf "%s\n" "$3" >> "$STATE/offers"
+    }
+    wake() { printf "%s\n" "$1" >> "$STATE/wakes"; }
+    watch_relay_results && watch_relay_results
+  ' _ "$WATCH" || fail 'successor could not finish relay results'
+  printf 'check: failed: first result\ncheck: failed: next result\n' > "$dir/expected"
+  if ! cmp -s "$dir/expected" "$state/offers" || ! cmp -s "$dir/expected" "$state/wakes"; then
+    fail 'the successor lost, repeated or reordered a relay result'
+  fi
+  [ ! -e "$state/owner.relay-result" ] && [ ! -e "$state/owner.relay-result.reading" ] \
+    || fail 'the completed relay kept an unread result'
+  pass 'a busy queue preserves the newer relay result while the successor retries the first'
 }
 
 # On 10 Dec a resurfaced reminder ended every cycle before the relay dispatch,
@@ -2170,6 +2216,7 @@ test_ready_result_reuses_its_acceptance_verdict
 test_handling_successor_does_not_go_blind
 test_handling_successor_resurfaces_a_row_appended_during_startup
 test_queued_check_row_resurfaces_before_scanners
+test_relay_result_handoff
 test_relay_work_precedes_a_resurfaced_row
 test_overdue_ready_pass_runs_before_a_resurfaced_row
 test_new_backlog_row_reaches_next_watcher

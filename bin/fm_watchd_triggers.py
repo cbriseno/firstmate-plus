@@ -119,8 +119,8 @@ def producers(env=None):
         Producer(
             "relay-results", ("round",),
             rows=[("check", r".*\.relay-result")],
-            inputs=[W("state", "*.relay-result")],
-            level=["*.relay-result"],
+            inputs=[W("state", "*.relay-result"), W("state", "*.relay-result.reading")],
+            level=["*.relay-result", "*.relay-result.reading"],
             note="relay results read at the top of the round"),
         Producer(
             "budget-alarms", ("round",),

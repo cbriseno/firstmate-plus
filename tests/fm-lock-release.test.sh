@@ -11,6 +11,11 @@ for module in fm-codex-native-rpc.py fm-lock-transfer.py fm-lock-release.py; do
 done
 echo 'ok - lock release modules load by path in isolated Python'
 scratch=$(fm_test_tmproot fm-lock-release)
+if FM_HOME="$scratch/missing" FM_STATE_OVERRIDE="$scratch/missing/state" \
+  bash "$ROOT/bin/fm-lock.sh" transfer --check-owner >/dev/null 2>&1; then
+  fail 'a missing state directory passed the launch check'
+fi
+[ ! -e "$scratch/missing" ] || fail 'the launch check created a missing home'
 if [ "${FM_LOCK_RELEASE_CASE:-}" != qualified ]; then
   python3 "$ROOT/tests/fixtures/lock-release-direct.py" "$ROOT" "$scratch" ||
     fail 'voluntary direct lock transfer regression'
