@@ -26,8 +26,23 @@
 # --request-from <task-id> to reuse that task's declared request for another
 # step of the same request, including work in another repository.
 # A dependency or a shared project alone never implies a shared request.
+# For a delegated piece pass --delegated-from <parent-task> at add on its
+# destination home. Use <remote-secondmate>:<parent-task> when the parent's
+# lineage must be read from a registered remote home. fm-on carries proven
+# lineage when submitting an add from the parent's home.
+# This records the direct parent in data/.delegations/<id>
+# and reuses its declared request when locally available. During a general
+# pause the piece follows explicit exemptions of its delegation ancestors.
+# If the destination is paused and covers the resulting lineage, creation
+# exits 75 before adding the backlog row. An invalid or unreadable reference
+# exits 2. fm-pause-general.sh --help owns how exemptions reach other homes.
+# The flag also binds an existing or recreated piece to its known parent.
+# The full task view displays the registered direct parent as delegated_from.
+# A shared request, dependency or project alone never grants a pause exemption.
 # bin/fm-teardown.sh --residual files its follow-up with --request-from the
 # closed task when that task declares a request.
+# Pass --disposable when creating an internal test task with no captain deliverable.
+# Its immutable creation receipt suppresses review notices; duplicate adds cannot reclassify it.
 # Existing duplicate adds retain their presentation unchanged.
 #
 # Accept a captain request that has closure criteria:
@@ -193,10 +208,25 @@
 #   work bootstrap  Canonical activation base plus ledger cut; fm_work_projection.py owns replay semantics.
 #   work capabilities | snapshot [--runtime] [--order recent|manual]  Fresh endpoint liveness; --runtime adds full crew evidence.
 #   work preview | apply                 One bounded operation JSON on stdin.
+#   apply dispatch_first                  Use task:ID or request:ID with a reason for an explicit latest order.
+# Explicit next dispatch precedes earlier placements and inherited priority.
+# Paused or blocked work remains ineligible. Ordinary priority changes keep
+# the normal placement and inheritance rules.
 #   work request-status --request-id ID   Durable receipt; retries never repeat effects.
 #   work close --request-id ID            Close only workers at that pause's safe point.
 #   work reconcile                        Advance safe closes and queued resumes in «Mi orden».
-#   work continuations                    Read eligible queued and in-flight tasks in request priority, dependency and age order.
+#   work continuations                    Read eligible worker tasks and separate primary_tasks in request priority, dependency and age order.
+#                                         Each worker row includes its canonical kind (task for an untyped row).
+#     --details [--tasks ID...]        Add a fresh review of capacity, yielding, and the named cards.
+# The review contains crew and yields (the same rules as snapshot), yield_label,
+# the display-ready sigue, and rev for pause/resume controls. Use the top-level
+# tasks and dispatch_revision for launch selection: active continuations,
+# implementation-plan waits and parked work have their own dispatch rules.
+# A busy response requires a new read before using those decisions.
+#     --poll                           Internal watcher/Stop read; reuse the same successful projection for up to 30s while its inputs match.
+#     --settle                         Internal Stop read; retry a busy answer for up to FM_WORK_SETTLE_SECS (default 8, at most 10).
+#     --admitted-lane TASK WAIT_TASK     Review a candidate for an observed lane waiting externally.
+#     --admitted-candidate TASK         Recheck one specific candidate for one observed lane.
 #   work pause.preview | pause.request | pause.cancel
 #   work resume.preview | resume.request | resume.dequeue
 # Signal verbs read JSON {scope, rev, request_id, actor?, reason?}; previews
@@ -267,7 +297,31 @@
 # Captures source texts under a nonblocking shared work lock, then parses and
 # probes outside it. A busy or unreadable snapshot cannot exempt a task.
 # No history or alias writes.
-#   work dispatch-check --task ID         Nonzero if group pause/dependency prevents launch.
+#   work dispatch-check --task ID [--order-revision REV]  Check selected launch eligibility and order.
+#   work dispatch-plan --task ID          Exact subject for an implementation plan review.
+#   work dispatch-verdict --task ID       Record the review subject, verdict and report SHA-256 from JSON stdin.
+# The --review-before-implementation help in fm-brief.sh owns the review workflow.
+#   work plan.status [--task ID]          Current plan, revision token and parked work, or the selected task's scope token.
+#   work plan.set                         JSON {expected_rev, source, path|revision}.
+#   work plan.review                      JSON {expected_rev, task, task_revision, aligned, reason}.
+# Register the captain's current plan before reviewing tasks. Use a physical
+# absolute file path to follow live changes or identify an immutable revision.
+# Read plan.status --task ID before recording a review. A verdict
+# applies to that plan and current task scope only. Workers older than seven
+# days, or with no verifiable creation date, require a current positive verdict
+# to start or resume. Reviewing a task
+# preserves its other waits and pauses. Reconfirm the current rev before each
+# change; this authority belongs to the owning primary.
+# On other backlog adapters, query plan.status --task ID for the native row.
+#   work wait.primary                    JSON {expected_rev, task, action, request_id}.
+#   work wait.release                    JSON {expected_rev, task, action}.
+# Link an already held task to a concrete, checked primary action. The work
+# owner keeps the exact original hold as its condition and projects it as
+# primary-owned. A pause and this condition can be added in either order.
+# Use wait.release after checking the proof; it resolves the linked action
+# and the exact condition, preserving separate pauses and dependencies.
+# Prefer an actual backlog dependency or dated hold when those express the wait.
+# Reuse the request_id when retrying the same action.
 #   work normalize-plan --map FILE --additions FILE   Read-only current-source manifest.
 #   work normalize-plan --metadata-only --map FILE   Only project visibility, zero task operations.
 #   work normalize-plan --hierarchy-only --map FILE  Only declared owner display topology.
@@ -442,11 +496,27 @@ run_owner() {
   if [ -e "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/fleet-ledger" ]; then
     FM_HOME="$FM_HOME" python3 "$SCRIPT_DIR/fm_work_lock.py" "$DATA" \
       python3 "$SCRIPT_DIR/fm_delivery.py" ledger-mutation "$DATA" -- "$@"
-  elif [ -e "$DATA/.work.lock" ] || [ -L "$DATA/.work.lock" ]; then
+  elif [ -d "$DATA" ] || [ -L "$DATA" ]; then
     python3 "$SCRIPT_DIR/fm_work_lock.py" "$DATA" "$@"
   else
     "$@"
   fi
+}
+
+show_delegation() {
+  local line id FM_DELEGATION_LINEAGE
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line"
+    case "$line" in
+      '  id: '*)
+        id=${line#'  id: '}
+        if fm_delegation_lineage "$DATA" "$id" && [[ $FM_DELEGATION_LINEAGE = */* ]]; then
+          id=${FM_DELEGATION_LINEAGE#*/}
+          printf '  delegated_from: %s\n' "${id%%/*}"
+        fi
+        ;;
+    esac
+  done
 }
 
 usage() {
@@ -481,6 +551,26 @@ case "${1:-}" in
 esac
 
 case "${1:-}" in
+  delegation-lineage)
+    # Read-only transport used by fm-on and qualified delegation. The remote
+    # lookup reads a bare ID, so a registry cannot start a recursive probe.
+    [ "$#" -eq 2 ] || fail 'delegation-lineage requires one parent task'
+    ref=$2
+    if [[ "$ref" =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,127}):([A-Za-z0-9][A-Za-z0-9._-]{0,127})$ ]]; then
+      FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" exec bash "$SCRIPT_DIR/fm-on.sh" \
+        "${BASH_REMATCH[1]}" fm-tasks-axi.sh delegation-lineage "${BASH_REMATCH[2]}"
+    fi
+    # shellcheck source=bin/fm-autodispatch-pause-lib.sh
+    . "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
+    fm_delegation_lineage "$DATA" "$ref" || fail "invalid ancestry for $ref"
+    if [[ "$FM_DELEGATION_LINEAGE" != */* ]]; then
+      parent_state=0
+      fm_backlog_task_wait_state "$DATA" "$ref" || parent_state=$?
+      [ "$parent_state" -lt 2 ] || fail "cannot verify parent $ref in this home"
+    fi
+    printf '%s\n' "$FM_DELEGATION_LINEAGE"
+    exit 0
+    ;;
   progress-contract)
     [ "$#" -eq 2 ] || fail 'progress-contract requires one exact task id'
     # The delivery reader resolves FM_HOME physically before checking containment.
@@ -494,6 +584,25 @@ case "${1:-}" in
     ;;
   work)
     shift
+    unset FM_WORK_ADAPTER_PLAN
+    case "${1:-}" in
+      plan.status|plan.set|plan.review|dispatch-check|dispatch-plan|dispatch-verdict)
+        work_root=$(fm_backlog_root "$DATA") || fail 'cannot resolve the work backlog'
+        work_backend=$(fm_tasks_axi_backend "$work_root") || fail 'cannot resolve the work backend'
+        if [ "$work_backend" != markdown ] || [ "$DATA" != "$FM_HOME/data" ] ||
+          [ "${FM_STATE_OVERRIDE:-$FM_HOME/state}" != "$FM_HOME/state" ] ||
+          [ "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" != "$FM_HOME/config" ]; then
+          export FM_WORK_ADAPTER_PLAN=1
+        fi ;;
+    esac
+    case "${1:-}" in
+      plan.set|plan.review|wait.primary|wait.release)
+        [ -z "${FM_TASK_ID:-}" ] && [ "${FM_AUTODISPATCH:-0}" != 1 ] ||
+          fail 'only the owning primary can register a plan, review alignment or convert a primary wait'
+        # shellcheck source=bin/fm-lease-lib.sh
+        . "$SCRIPT_DIR/fm-lease-lib.sh"
+        fm_lease_forbid_branch 'register the plan, review task alignment or convert a primary wait' ;;
+    esac
     export FM_HOME
     exec python3 "$SCRIPT_DIR/fm_work.py" "$@"
     ;;
@@ -511,13 +620,7 @@ case "${1:-}" in
     presentation_id=$1
     shift
     export FM_HOME
-    if [ -e "$DATA/.work.lock" ] || [ -L "$DATA/.work.lock" ]; then
-      python3 "$SCRIPT_DIR/fm_work_lock.py" --wait-seconds 5 "$DATA" \
-        python3 "$SCRIPT_DIR/fm_delivery.py" presentation --task "$presentation_id" --data "$DATA" "$@"
-    else
-      python3 "$SCRIPT_DIR/fm_delivery.py" presentation --task "$presentation_id" --data "$DATA" "$@"
-    fi
-    exit $?
+    exec python3 "$SCRIPT_DIR/fm_delivery.py" presentation --task "$presentation_id" --data "$DATA" "$@"
     ;;
 esac
 
@@ -593,6 +696,10 @@ if [ "${1:-}" = hold ]; then
     case "$FM_BACKLOG_ROW_STATE" in *' yes') fail 'a dependency is not a future hold; use block and clear the hold' ;; esac
     [ -n "$hold_until" ] || fail 'a future hold requires --until; use block for a dependency or ask the captain now'
   fi
+  # bin/fm-primary-wake-lib.sh fm_primary_hold_review_tick owns the release.
+  if { [ "$hold_kind" = external ] || [ -z "$hold_kind" ]; } && [ -z "$hold_until" ]; then
+    printf '%s\n' 'fm-tasks-axi.sh: note: an external hold with no --until lifts about an hour after the watcher first sees it, and the task is dispatched to check its reason; give a later date for a longer wait, block --by for a task dependency, work wait.primary for a primary action, bin/fm-captain-hold.sh for the captain. Checking, measuring or verifying is work: leave it queued.' >&2
+  fi
 fi
 if [ "${1:-}" = block ] && ! printf '%s\n' "$@" | grep -qxE -- '-h|--help'; then
   BLOCK_ARGS=() block_reason='' block_have_reason=0 block_by='' previous_arg=''
@@ -658,19 +765,28 @@ case "${1:-}" in
       case "$arg" in --repo|--repo=*|-h|--help) repo_or_help=1 ;; esac
     done
     [ "$repo_or_help" = 1 ] || echo 'warning: no --repo supplied; task will have no project (valid for host work)' >&2
-    python3 "$SCRIPT_DIR/fm_work_lock.py" "$CREATION_DATA" \
+    FM_HOME="$FM_HOME" python3 "$SCRIPT_DIR/fm_work_lock.py" "$CREATION_DATA" \
       python3 "$SCRIPT_DIR/fm_delivery.py" create-task "$CREATION_DATA" -- tasks-axi ${ARGS[@]+"${ARGS[@]}"}
     exit $?
     ;;
   public-followup)
     if [ "${2:-}" = add ]; then
-      python3 "$SCRIPT_DIR/fm_work_lock.py" "$CREATION_DATA" \
+      FM_HOME="$FM_HOME" python3 "$SCRIPT_DIR/fm_work_lock.py" "$CREATION_DATA" \
         python3 "$SCRIPT_DIR/fm_delivery.py" create-task "$CREATION_DATA" -- tasks-axi ${ARGS[@]+"${ARGS[@]}"}
       exit $?
     fi
     ;;
   show|view|list)
     set -o pipefail
+    if [ "$1" != list ]; then
+      for arg in "${ARGS[@]}"; do
+        [ "$arg" = --full ] || continue
+        # shellcheck source=bin/fm-autodispatch-pause-lib.sh
+        . "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
+        tasks-axi "${ARGS[@]}" | fm_hold_reason_decode_stream | show_delegation
+        exit $?
+      done
+    fi
     tasks-axi ${ARGS[@]+"${ARGS[@]}"} | fm_hold_reason_decode_stream
     exit $?
     ;;
@@ -690,10 +806,12 @@ case "${1:-}" in
       previous_state=${FM_BACKLOG_ROW_STATE%% *}
       previous_hold=$FM_BACKLOG_ROW_HOLD_KIND
     fi
+    fm_backlog_check_close_requirements "$DATA" "$2" "$previous_state" "$FM_BACKLOG_ROW_KIND" \
+      || fail "$FM_BACKLOG_TRANSITION_ERROR"
     run_owner tasks-axi ${ARGS[@]+"${ARGS[@]}"}
     result=$?
     if [ "$result" -eq 0 ] && [ -n "$previous_state" ] && [ "$previous_state" != 'done' ] && [ "$previous_hold" != captain ]; then
-      fm_backlog_record_completion "$DATA" "$2" ''
+      fm_backlog_record_completion "$DATA" "$2" "${@:3}"
     fi
     if [ "$result" -eq 0 ] && ! fm_backlog_backend_manual "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"; then
       FM_DATA_OVERRIDE="$DATA" bash "$SCRIPT_DIR/fm-captain-hold.sh" sweep-moot >&2 || {
@@ -726,8 +844,4 @@ case "${1:-}" in
     ;;
 esac
 run_owner tasks-axi ${ARGS[@]+"${ARGS[@]}"}
-result=$?
-if [ "$result" -eq 0 ] && [ "${1:-}" = hold ] && [ "${hold_kind:-}" = future ]; then
-  rm -f -- "${FM_STATE_OVERRIDE:-$FM_HOME/state}/.future-hold-${2:-}"
-fi
-exit "$result"
+exit $?

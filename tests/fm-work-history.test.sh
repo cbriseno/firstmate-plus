@@ -140,37 +140,42 @@ assert (home/'data/upgrades/applied').read_text() == 'v11b\nfixture\n'
 print('PASS: upgrade hold, no implicit migration, acceptance, decline, command failure and successful ids')
 PYTHON
 
-# The shipped official-overseer entry is offered once to a home without config/overseer,
-# never to a home that already has it, and applying it leaves the home unconfigured.
+# The shipped overseer-retirement entry is offered once, only to a home that still
+# has config/overseer, and applying it deletes that file and nothing else.
 python3 - "$ROOT" "$TASK_HOME" <<'PYTHON'
 import os, pathlib, subprocess, sys
 root, base = map(pathlib.Path, sys.argv[1:])
 code = base/'overseer-release'; code.mkdir(); (code/'bin').symlink_to(root/'bin', target_is_directory=True)
-entry = (root/'UPGRADING.md').read_text().split('## official-overseer', 1)[1]
-(code/'UPGRADING.md').write_text('## official-overseer' + entry)
-def make(name, official):
+entry = (root/'UPGRADING.md').read_text().split('## overseer-retirement', 1)[1].split('\n## ', 1)[0]
+(code/'UPGRADING.md').write_text('## overseer-retirement' + entry)
+def make(name, configured):
     home = base/name
     for sub in ('data', 'state', 'config'):
         (home/sub).mkdir(parents=True)
     (home/'data/backlog.md').write_text('## Queued\n\n## In flight\n\n## Done\n')
-    if official:
-        (home/'config/overseer').write_text('enabled=on\ndirectory=/somewhere/overseer\n')
+    if configured:
+        (home/'config/overseer').write_text('enabled=off\ndirectory=/somewhere/overseer\n')
+        (home/'state/overseer').mkdir()
+        (home/'state/overseer/handoff.md').write_text('kept\n')
     return home, dict(os.environ, FM_HOME=str(home), FM_ROOT_OVERRIDE=str(code))
 def call(env, *args, status=0):
     p = subprocess.run(['bash', str(root/'bin/fm-upgrade.sh'), *args], env=env, capture_output=True, text=True)
     assert p.returncode == status, (args, p.stdout, p.stderr)
     return p.stdout
 home, env = make('overseer-plain', False)
-assert 'upgrade-official-overseer' in call(env, 'check')
-assert call(env, 'check') == ''
-answer = base/'overseer-answer.txt'; answer.write_text('Aplicarlas - fixture acceptance\n')
-subprocess.run(['bash', str(root/'bin/fm-captain-hold.sh'), 'answer', 'upgrade-official-overseer',
-                '--decision-file', str(answer)], env=env, check=True, capture_output=True)
-assert 'configured: off' in call(env, 'apply')
-assert (home/'data/upgrades/applied').read_text() == 'official-overseer\n'
-assert not (home/'config/overseer').exists()
-home, env = make('overseer-official', True)
 assert call(env, 'check') == '' and call(env, 'apply') == ''
 assert not (home/'data/upgrades').exists()
-print('PASS: official overseer offered once, skipped when config/overseer exists, apply changes nothing')
+home, env = make('overseer-configured', True)
+assert 'upgrade-overseer-retirement' in call(env, 'check')
+assert call(env, 'check') == ''
+assert (home/'config/overseer').exists()
+answer = base/'overseer-answer.txt'; answer.write_text('Aplicarlas - fixture acceptance\n')
+subprocess.run(['bash', str(root/'bin/fm-captain-hold.sh'), 'answer', 'upgrade-overseer-retirement',
+                '--decision-file', str(answer)], env=env, check=True, capture_output=True)
+call(env, 'apply')
+assert (home/'data/upgrades/applied').read_text() == 'overseer-retirement\n'
+assert not (home/'config/overseer').exists()
+assert (home/'state/overseer/handoff.md').read_text() == 'kept\n'
+assert call(env, 'check') == '' and call(env, 'apply') == ''
+print('PASS: overseer retirement offered once only where config/overseer exists, and apply deletes only that file')
 PYTHON

@@ -29,6 +29,44 @@ set -u
 
 TMP_ROOT=$(fm_test_tmproot fm-classify-decision-key-tests)
 
+test_no_subshell_per_status_transition() (
+  local log="$TMP_ROOT/transitions.status" trace="$TMP_ROOT/transitions.trace"
+  local folded before after i
+  printf '%s\n' 'blocked [key=keep]: keep this decision' > "$log"
+  : > "$trace"
+  (
+    local depth=$BASH_SUBSHELL
+    set -T
+    trap 'if [ "$BASH_SUBSHELL" -gt "$depth" ]; then printf ".\n" >> "$trace"; fi' DEBUG
+    status_open_decisions "$log" ship folded
+    trap - DEBUG
+    [ "$folded" = $'keep\tblocked\tkeep this decision' ] || fail 'cold decision fold differed'
+  ) || return 1
+  before=$(wc -l < "$trace")
+  : > "$trace"
+  for ((i=0; i<12; i++)); do
+    printf '%s\n' 'needs-decision: [key=temporary] decide this' \
+      'resolved [key=temporary]: resolved this' >> "$log"
+  done
+  (
+    local depth=$BASH_SUBSHELL
+    set -T
+    trap 'if [ "$BASH_SUBSHELL" -gt "$depth" ]; then printf ".\n" >> "$trace"; fi' DEBUG
+    status_open_decisions "$log" ship folded
+    trap - DEBUG
+    [ "$folded" = $'keep\tblocked\tkeep this decision' ] || fail 'append changed an unrelated decision'
+  ) || return 1
+  after=$(wc -l < "$trace")
+  [ "$after" -le "$before" ] || fail "status transitions spawned more subshell work ($before -> $after)"
+  pass 'adding decision transitions adds no subshell work to a fold'
+)
+
+if [ "${FM_TEST_ONLY:-}" = no-subshell-per-status-transition ]; then
+  test_no_subshell_per_status_transition
+  exit $?
+fi
+test_no_subshell_per_status_transition || exit 1
+
 # Fresh per-case dir so each case's incremental cursor sidecar cannot leak into
 # another case.
 case_dir() {  # <name>
@@ -397,6 +435,64 @@ test_closing_verb_filters_unrelated_history_without_subshell_growth() {
   pass "per-key reads retain resolutions without subprocess work growing with unrelated history"
 }
 
+test_incremental_open_decisions_skip_routine_history() {
+  local dir f i level size small large fork_trace routine_trace removal_trace
+  for size in 0 16; do
+    dir=$(case_dir "incremental-decision-processes-$size")
+    f="$dir/task.status"
+    printf 'kind=ship\n' > "$dir/task.meta"
+    printf 'blocked [key=old]: already answered\n' > "$f"
+    for ((i = 0; i < size; i++)); do
+      printf 'working [at=1700000000]: observation %s\n' "$i" >> "$f"
+    done
+    printf 'resolved [key=old]: answered\nneeds-decision [key=current]: new decision\n' >> "$f"
+    fork_trace="$dir/forks"
+    routine_trace="$dir/routine"
+    removal_trace="$dir/removals"
+    : > "$fork_trace"
+    : > "$routine_trace"
+    : > "$removal_trace"
+    (
+      rm() {
+        printf 'removed\n' >> "$removal_trace"
+        command rm "$@"
+      }
+      level=$BASH_SUBSHELL
+      set -T
+      trap '
+        if [ "$BASH_SUBSHELL" -gt "$level" ]; then printf x >> "$fork_trace"; fi
+        case "$BASH_COMMAND:${line:-}" in
+          status_line_verb*":working "*) printf x >> "$routine_trace" ;;
+        esac
+      ' DEBUG
+      status_open_decisions_incremental "$f" > "$dir/output"
+    )
+    [ "$(cat "$dir/output")" = $'current\tneeds-decision\tnew decision' ] \
+      || fail "incremental read lost the new decision or reopened the old one"
+    [ ! -s "$routine_trace" ] || fail "incremental read parsed the head of routine history"
+    [ ! -s "$removal_trace" ] || fail "successful incremental read removed a separate span staging file"
+  done
+  small=$(wc -c < "$(case_dir incremental-decision-processes-0)/forks")
+  large=$(wc -c < "$(case_dir incremental-decision-processes-16)/forks")
+  [ "$large" -eq "$small" ] || fail "incremental read forked for routine status lines ($small -> $large)"
+  pass "incremental decision reads preserve transitions without parsing routine history"
+}
+
+test_incremental_open_decisions_skip_routine_history
+
+test_fold_preserves_indentation_and_multiword_overrides() {
+  local dir f
+  dir=$(case_dir fold-prefix-compatibility)
+  f="$dir/task.status"
+  printf 'kind=ship\n' > "$dir/task.meta"
+  printf '  blocked [key=old]: waiting\nanswered today [key=old]: settled\n  needs-decision [key=current]: new decision\n' > "$f"
+  FM_CLASSIFY_RESOLVE_VERB='answered today' \
+    assert_fold "$f" $'current\tneeds-decision\tnew decision' 'indented and overridden transitions'
+  pass "decision reads retain indented records and multiword transition verbs"
+}
+
+test_fold_preserves_indentation_and_multiword_overrides
+
 test_closing_verb_filter_preserves_terminal_chronology() {
   local dir f kind want tag terminal expected
   dir=$(case_dir closing-verb-terminals)
@@ -539,8 +635,8 @@ test_keyless_wait_survives_stated_default_retraction() {
 }
 
 # The supervisors' declared-wait read keeps a pause standing behind answers
-# for other keys even when those answers outrun the bounded tail window, and a
-# resolved line for the pause's own key still retracts it from there.
+# for other keys and notes even when they outrun the bounded tail window.
+# A resolution for the pause's own key still retracts it from there.
 test_declared_wait_survives_answers_past_the_event_window() {
   local dir f i
   dir=$(case_dir declared-wait-window)
@@ -548,16 +644,18 @@ test_declared_wait_survives_answers_past_the_event_window() {
   printf 'needs-decision: which color\npaused: waiting on the vendor release\n' > "$f"
   i=0
   while [ "$i" -le "$FM_CLASSIFY_EVENT_WINDOW_LINES" ]; do
-    printf 'resolved [key=q%s]: answered\n' "$i" >> "$f"
+    printf 'resolved [key=q%s]: answered\nnote: additional context\n' "$i" >> "$f"
     i=$((i + 1))
   done
-  printf 'resolved [key=default]: answered: blue\n' >> "$f"
+  printf 'resolved [key=default]: answered: blue\nnote: additional context\n' >> "$f"
+  [ "$(last_status_line "$f")" = 'note: additional context' ] || fail 'the event reader lost its latest note'
   [ "$(status_declared_wait_line "$f")" = 'paused: waiting on the vendor release' ] \
     || fail "answers past the event window cancelled the wait: '$(status_declared_wait_line "$f")'"
-  printf 'resolved: the vendor shipped\n' >> "$f"
+  printf 'resolved: the vendor shipped\nnote: result details\n' >> "$f"
   [ -z "$(status_declared_wait_line "$f")" ] \
     || fail "the worker's own keyless resolved line did not retract the wait past the window"
-  pass "a declared wait outlives answers for other keys beyond the event window, and its own resolved line retracts it"
+  [ "$(status_current_line "$f" scout)" = 'resolved: the vendor shipped' ] || fail 'the note hid the resolved state'
+  pass "a declared wait outlives notes and unrelated answers, and its own resolved line retracts it"
 }
 
 test_keyless_wait_survives_stated_default_retraction
@@ -642,14 +740,106 @@ EOF
 
 test_firstmate_and_main_waits_open_decisions
 
+test_status_command_emits_one_header() {
+  local dir file
+  dir=$(case_dir status-command)
+  mkdir "$dir/state"
+  file="$dir/state/example.status"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state"
+  if bash "$ROOT/bin/fm-task-status.sh" example needs-decision \
+    'needs-decision [key=choice] [at=100]: pick a route' > "$dir/error" 2>&1; then
+    fail 'command accepted a duplicate status header'
+  fi
+  [ ! -e "$file" ] || fail 'rejected status created a log entry'
+  assert_contains "$(cat "$dir/error")" '--key' 'rejection did not show how to report a keyed status'
+  if bash "$ROOT/bin/fm-task-status.sh" example resolved '[key=] invalid legacy key' > "$dir/error" 2>&1; then
+    fail 'command treated an empty legacy key as a keyless resolution'
+  fi
+  [ ! -e "$file" ] || fail 'rejected empty key created a log entry'
+  bash "$ROOT/bin/fm-task-status.sh" example needs-decision 'pick a route' --key choice || fail 'keyed status rejected'
+  grep -Eq '^needs-decision \[key=choice\] \[at=[0-9]+\]: pick a route$' "$file" \
+    || fail 'key and timestamp were not written once in the header'
+  bash "$ROOT/bin/fm-task-status.sh" example resolved '[key=choice] selected' || fail 'existing note-head API rejected'
+  assert_fold "$file" '' 'new keyed status closes through the historical CLI form'
+  pass 'the status command emits structured keys and rejects nested declarations without appending'
+}
+( test_status_command_emits_one_header ) || exit 1
+
+test_nested_status_history() {
+  local dir file
+  dir=$(case_dir nested)
+  file="$dir/history.status"
+  printf '%s\n' \
+    'needs-decision [at=100]: legitimate keyless decision' \
+    'blocked [at=101]: blocked [key=route] [at=100]: waiting on a response' \
+    'working [at=102]: blocked [key=other]: quoted status' > "$file"
+  assert_fold "$file" "$(printf 'default\tneeds-decision\tlegitimate keyless decision\nroute\tblocked\twaiting on a response')" \
+    'nested opener retains its own key'
+  printf '%s\n' 'resolved [at=103]: resolved [at=102] [key=route]: response received' >> "$file"
+  assert_fold "$file" "$(printf 'default\tneeds-decision\tlegitimate keyless decision')" \
+    'nested resolution closes only its own key'
+  [ "$(status_key_closing_verb "$file" route)" = resolved ] || fail 'keyed closing reader missed a nested resolution'
+  pass 'historical nested blockers and resolutions preserve unrelated decisions and quoted text'
+}
+test_nested_status_history
+
 line='paused [at=1795574075]: [until=2026-11-25T03:30Z] Esperando la verificación que falló contra main; firstmate integra.'
 [ "$(status_line_verb "$line")" = paused ] || fail 'dated pause became a decision'
 [ "$(status_paused_until "$line")" = 1795577400 ] || fail 'bracketed deadline was not parsed'
+deadline=''
+status_paused_until "$line" deadline && [ "$deadline" = 1795577400 ] ||
+  fail 'date did not reach the caller through the out-var'
 printf '%s\n' "$line" > "$TMP_ROOT/dated-wait.status"
 [ -z "$(status_open_decisions "$TMP_ROOT/dated-wait.status")" ] || fail 'dated wait opened a decision'
 pass 'dated status wait remains a pause and supplies its deadline'
+
+# Times are read without date(1); impossible calendar times are refused.
+[ "$(fm_utc_iso_to_epoch 2024-02-29T00:00Z)" = 1709164800 ] || fail 'leap day was misread'
+[ "$(fm_utc_iso_to_epoch 2026-12-31T23:59:59Z)" = 1798761599 ] || fail 'year end was misread'
+for bad in 2023-02-29T00:00Z 2026-04-31T10:00Z 2026-01-32T00:00Z 2026-01-01T24:00Z 2026-13-01T00:00Z; do
+  ! fm_utc_iso_to_epoch "$bad" >/dev/null || fail "impossible time $bad was accepted"
+done
+[ "$(status_paused_until 'paused: hasta 2026-11-25T03:30Z y until 2026-11-26T03:30Z')" = 1795663800 ] ||
+  fail 'the last declared time did not win'
+pass 'declared times parse in shell and refuse impossible dates'
+
+# Latest-event reads reuse a memo only while the log is unchanged.
+memo_log="$TMP_ROOT/memo.status"
+printf '%s\n' 'working: first step' > "$memo_log"
+[ "$(last_status_line "$memo_log")" = 'working: first step' ] || fail 'first read was wrong'
+[ -n "$(ls -A "$TMP_ROOT/.status-memo" 2>/dev/null)" ] || fail 'the read left no memo'
+[ "$(last_status_line "$memo_log")" = 'working: first step' ] || fail 'memo read was wrong'
+printf '%s\n' 'paused: hasta 2026-12-07T10:00Z espera' >> "$memo_log"
+[ "$(last_status_line "$memo_log")" = 'paused: hasta 2026-12-07T10:00Z espera' ] || fail 'an append kept the stale memo'
+[ "$(status_declared_wait_line "$memo_log")" = 'paused: hasta 2026-12-07T10:00Z espera' ] || fail 'declared wait missed the append'
+printf '%s\n' 'done: listo' >> "$memo_log"
+[ -z "$(status_declared_wait_line "$memo_log")" ] || fail 'declared wait kept a stale memo'
+kind_out=
+_fm_status_kind "$memo_log" scout kind_out
+[ "$kind_out" = scout ] || fail 'kind out-var did not reach the caller'
+kind=
+_fm_status_kind "$memo_log" secondmate kind
+[ "$kind" = secondmate ] || fail 'an out-var named kind did not reach the caller'
+pass 'status reads reuse unchanged results and see every append'
+# A reader of a private copy shares the original log's memo, never trusts the
+# copy's time, and keeps a memo only while the original still holds its bytes.
+shared_log="$TMP_ROOT/shared.status"
+mkdir -p "$TMP_ROOT/capture"
+printf '%s\n' 'needs-decision [key=pick]: choose a library' > "$shared_log"
+cp -p "$shared_log" "$TMP_ROOT/capture/shared.status"
+captured_open=$(FM_STATUS_MEMO_STATE="$TMP_ROOT" status_open_decisions "$TMP_ROOT/capture/shared.status" ship)
+[ -n "$captured_open" ] || fail 'the copy read missed the open decision'
+[ ! -e "$TMP_ROOT/capture/.status-memo" ] || fail 'the copy read kept its memo beside the copy'
+[ -s "$TMP_ROOT/.status-memo/shared.status.open.ship" ] || fail 'the copy read left no memo for the original'
+[ "$(status_open_decisions "$shared_log" ship)" = "$captured_open" ] || fail 'the original disagreed with the shared memo'
+printf '%s\n' 'resolved [key=pick]: chose the library' >> "$shared_log"
+[ -z "$(status_open_decisions "$shared_log" ship)" ] || fail 'the original kept a resolved decision'
+[ "$(FM_STATUS_MEMO_STATE="$TMP_ROOT" status_open_decisions "$TMP_ROOT/capture/shared.status" ship)" = "$captured_open" ] ||
+  fail 'the copy read reused the newer memo of the changed original'
+[ -z "$(status_open_decisions "$shared_log" ship)" ] || fail 'a stale copy read replaced the original memo'
+pass 'copies share the original memo without trusting their own time'
 # A cursor written by the former fold must be rebuilt on upgrade.
 ident=$(_fm_open_decisions_file_ident "$TMP_ROOT/dated-wait.status")
-printf 'version=12:unknown\noffset=%s\nident=%s\ndefault\tneeds-decision\told interpretation\n' "$(wc -c < "$TMP_ROOT/dated-wait.status" | tr -d ' ')" "$ident" > "$TMP_ROOT/.dated-wait.open-decisions-cursor"
+printf 'version=13:unknown\noffset=%s\nident=%s\ndefault\tneeds-decision\told interpretation\n' "$(wc -c < "$TMP_ROOT/dated-wait.status" | tr -d ' ')" "$ident" > "$TMP_ROOT/.dated-wait.open-decisions-cursor"
 [ -z "$(status_open_decisions_incremental "$TMP_ROOT/dated-wait.status")" ] || fail 'upgrade retained a phantom decision'
 pass 'upgrade rebuilds existing decision cursors'

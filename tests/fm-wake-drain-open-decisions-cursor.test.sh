@@ -8,6 +8,7 @@
 # property, not the fold's own source text. tests/fm-wake-drain-open-decisions.test.sh
 # already covers the fold's single-drain correctness; this file covers the
 # cursor's cross-drain persistence and cost bound.
+# FM_WAKE_DECISION_CURSOR_CASE=first-presentation isolates the initial scan.
 set -u
 
 # shellcheck source=tests/wake-helpers.sh
@@ -407,6 +408,51 @@ test_kind_changes_invalidate_folded_decisions() {
   done
   pass "folded decisions are rebuilt when task-kind evidence changes"
 }
+
+test_first_presentation_batches_new_logs_and_reads_legacy_cursors() {
+  local dir state task real_perl out
+  dir=$(make_case first-presentation)
+  state="$dir/state"
+  for task in a b c d e f; do
+    printf 'working: ordinary history\nnote: new message for %s\n' "$task" > "$state/$task.status"
+  done
+  printf 'note: legacy already presented\n' > "$state/legacy.status"
+  bash -c '. "$1"; status_open_decisions_incremental "$2"' \
+    _ "$ROOT/bin/fm-classify-lib.sh" "$state/legacy.status" >/dev/null || fail 'could not seed the legacy cursor'
+  [ -s "$state/.legacy.open-decisions-cursor" ] || fail 'missing legacy cursor fixture'
+  [ ! -e "$state/.status-presentation-cursor" ] || fail 'the first scan must have no manifest'
+  printf 'note: legacy only new line\n' >> "$state/legacy.status"
+  real_perl=$(command -v perl) || fail 'perl is required'
+  "$real_perl" -e 'print "working: ", "x" x (1024 * 1024), "\nnote: long history still surfaces\n"' \
+    > "$state/large.status" || fail 'could not seed long history'
+  mkdir -p "$dir/readers"
+  cat > "$dir/readers/perl" <<'SH'
+#!/usr/bin/env bash
+printf 'read\n' >> "$FM_SPAN_TEST_CALLS"
+exec "$FM_SPAN_TEST_PERL" "$@"
+SH
+  chmod +x "$dir/readers/perl"
+  out=$(FM_SPAN_TEST_CALLS="$dir/calls" FM_SPAN_TEST_PERL="$real_perl" bash -c '
+    . "$1"
+    snapshot=$(status_presentation_snapshot "$2") || exit 1
+    PATH="$3:$PATH"
+    status_scan_presented_snapshot "$2" "$snapshot" || exit 1
+    printf "%s" "$STATUS_SCAN_UNREAD"
+  ' _ "$ROOT/bin/fm-classify-lib.sh" "$state" "$dir/readers") || fail 'initial presentation scan failed'
+  for task in a b c d e f; do
+    assert_contains "$out" "$task"$'\t'"note: new message for $task" "missing unread message for $task"
+  done
+  assert_contains "$out" 'legacy only new line' 'missing unread legacy append'
+  assert_not_contains "$out" 'legacy already presented' 'replayed previously presented legacy bytes'
+  assert_contains "$out" 'long history still surfaces' 'missing note from long history'
+  [ "$(wc -l < "$dir/calls")" -eq 3 ] || fail 'initial presentation did not batch the short new logs together'
+  pass 'first presentation reads new logs together and preserves legacy offsets'
+}
+
+test_first_presentation_batches_new_logs_and_reads_legacy_cursors
+if [ "${FM_WAKE_DECISION_CURSOR_CASE:-}" = first-presentation ]; then
+  exit 0
+fi
 
 test_terminal_supersession_reaches_cached_drains
 test_kind_changes_invalidate_folded_decisions

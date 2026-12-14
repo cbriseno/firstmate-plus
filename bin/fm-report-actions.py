@@ -88,14 +88,6 @@ def main():
     deck_file = Path(os.environ.get('FM_CONFIG_OVERRIDE', home / 'config')) / 'deck-url'
     data = Path(os.environ.get('FM_DATA_OVERRIDE', home / 'data'))
     deck = args.deck if args.deck is not None else deck_file.read_text().strip() if deck_file.is_file() else ''
-    if not deck and args.deck is None and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', args.task) and args.task not in ('.', '..'):
-        for name in ('launch-brief.md', 'brief.md'):
-            brief = data / args.task / name
-            if brief.is_file():
-                match = re.search(r'^Deck address for report links: (\S+)\s*$', brief.read_text(), re.M)
-                if match:
-                    deck = match.group(1)
-                    break
     if deck and (urlsplit(deck).scheme not in ('http', 'https') or not urlsplit(deck).netloc
                  or urlsplit(deck).query or urlsplit(deck).fragment):
         parser.error('Deck address must be an absolute HTTP(S) URL without query or fragment')

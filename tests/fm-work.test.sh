@@ -125,7 +125,8 @@ exec /bin/bash "$@"
                 time.sleep(.1)
             check(current_poll_count()==1, 'report review poller starts before the first close')
             trigger.write_text('session:\n  status: browser_disconnected\n  session_ended: false\n')
-            for _ in range(300):
+            disconnect_deadline=time.monotonic()+180
+            while time.monotonic()<disconnect_deadline:
                 if current_poll_count()==2: break
                 time.sleep(.1)
             check(current_poll_count()>=2,
@@ -180,11 +181,29 @@ exec /bin/bash "$@"
             check(not sources[0].exists(), 'terminal capture retires the primary-owned listener')
             pending=subprocess.check_output(['bash',str(root/'bin/fm-procevent.sh'),'pending-lavish'],env=env,text=True)
             check(source+'.3.result' in pending, 'retired terminal capture remains available to the primary')
-            subprocess.run(['bash',str(root/'bin/fm-procevent.sh'),'handled',source,'3'],env=env,check=True,capture_output=True)
+            pe=['bash',str(root/'bin/fm-procevent.sh')]
+            terminal_bytes=second_capture.stat().st_size
+            acknowledgers=[subprocess.Popen(pe+['handled',source,'3'],env=env,stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE,text=True) for _ in range(2)]
+            reports=[]
+            for process in acknowledgers:
+                out, err=process.communicate(timeout=60)
+                check(process.returncode==0, 'concurrent acknowledgement succeeds: '+err)
+                reports.append(out.strip())
+            check(sorted(reports)==['already-handled: '+source+' 3','handled: '+source+' 3'],
+                  'only one concurrent acknowledgement handles the exact capture')
+            check(not second_capture.exists() and second_capture.with_suffix('.handled').is_file(),
+                  'normal acknowledgement retires the body but preserves the sequence')
+            check(first_capture.exists(), 'an earlier acknowledged capture without effect evidence is retained')
+            print('Lavish fixture bytes: %d -> 0 (new terminal result body)' % terminal_bytes)
             subprocess.run(['bash',str(root/'bin/fm-procevent.sh'),'sweep-home'],env=env,check=True,capture_output=True)
             reopened=cli('work','outcome.review',payload=dict(target='task:a',occurrence=occurrence,
                                                               review='needed',expected_review='done'))
             check(reopened.get('state')=='applied', 'review mark can be undone before a second review')
+            repeated=subprocess.check_output(pe+['handled',source,'3'],env=env,text=True)
+            check(repeated.strip()=='already-handled: '+source+' 3'
+                  and cli('presentation','a','--json')['presentation']['outcome']['review']=='needed',
+                  'retry after body retirement does not reapply the review effect')
             poll_count_before=current_poll_count()
             empty_end=cli('work','report.review',payload={'target':'task:a'})
             check(empty_end.get('ok') is True and empty_end.get('url')==first['url'], 'empty End reuses the same review session')
@@ -204,6 +223,12 @@ exec /bin/bash "$@"
             while sources[0].exists() and time.monotonic()<retire_deadline:
                 time.sleep(.1)
             check(not sources[0].exists(), 'empty End retires the primary-owned listener')
+            fourth=second_capture.parent/(source+'.4.result')
+            while fourth.exists() and time.monotonic()<retire_deadline:
+                time.sleep(.1)
+            check((second_capture.parent/(source+'.4.handled')).exists()
+                  and not fourth.exists(),
+                  'the next review consumes a new sequence and retires its body on automatic acknowledgement')
             (home/'state/a.meta').write_text('window=fixture:fm-a\nworktree='+str(home)+'\nproject=alpha\nkind=scout\n')
             (home/'state/a.parked').write_text('park_phase=parked\n')
             env['REVIEW_FAIL_RESUME']='1'
@@ -230,10 +255,17 @@ exec /bin/bash "$@"
                 if after_undo=='done': break
                 time.sleep(.1)
             check(after_undo=='done', 'End after Undo records the version opened while it was reviewed')
-            captures=list((home/'state/procevent-inbox').glob(source+'.*.result'))
-            sequence=max(int(path.name.removeprefix(source+'.').removesuffix('.result')) for path in captures)
-            subprocess.run(['bash',str(root/'bin/fm-procevent.sh'),'handled',source,str(sequence)],
-                           env=env,check=True,capture_output=True)
+            fifth=second_capture.parent/(source+'.5.result')
+            deadline=time.monotonic()+30
+            while not fifth.exists() and time.monotonic()<deadline:
+                time.sleep(.1)
+            check(fifth.exists() and not fifth.with_suffix('.handled').exists(),
+                  'the re-opened review receives a new sequence and stays pending for its author')
+            closing=subprocess.check_output(pe+['handled',source,'5'],env=env,text=True)
+            check('retired: '+source in closing, 'the author acknowledgement retires the source')
+            subprocess.run(pe+['reconcile'],env=env,check=True,capture_output=True)
+            check(not fifth.exists() and fifth.with_suffix('.handled').exists(),
+                  'the author close retains the acknowledgement and retires the body')
         finally:
             subprocess.run(['bash',str(root/'bin/fm-procevent.sh'),'sweep-home'],env=env,check=True,capture_output=True)
         print('PASS: report review (%d checks)' % checks)
@@ -433,6 +465,9 @@ exec /bin/bash "$@"
         write_lines(codex_path.parent/'rollout-child.jsonl',codex_rows)
         subprocess.run(refresh,check=True)
         check(next(r for r in json.loads(cache.read_text())['by'] if r['harness']=='codex')['tokens']==220, 'new sibling thread invalidates cache and is counted')
+        rollout_ids = json.loads((uh/'data/.codex-rollout-index.json').read_text())[str(codex_path.parent.parent)]
+        check(rollout_ids.get(str(codex_path))=='shared' and rollout_ids.get(str(codex_path.parent/'rollout-child.jsonl'))=='shared',
+              'rollout session ids persist so sibling lookup reads only new rollouts')
         with claude_path.open('a') as stream:
             stream.write(json.dumps(dict(type='cost-state',modelUsage={'claude-haiku-5-5':dict(costUSD=.77,inputTokens=100001,outputTokens=2)}))+'\n')
         subprocess.run(refresh,check=True)
@@ -1100,7 +1135,8 @@ exec /bin/bash "$@"
     home.mkdir()
     for name in ('data','state','config','fakebin','wt'):
         (home/name).mkdir()
-    env.update(FM_HOME=str(home),PATH=str(home/'fakebin')+os.pathsep+env['PATH'])
+    # These controls exercise lane capacity, not the machine's live governor.
+    env.update(FM_HOME=str(home), FM_USAGE_PROFILE='off', PATH=str(home/'fakebin')+os.pathsep+env['PATH'])
     (home/'data/projects.md').write_text('- alpha [local-only] - Example\n')
     (home/'data/backlog.md').write_text('## In flight\n\n## Queued\n\n## Done\n')
     mode=home/'endpoint-mode'
@@ -1285,6 +1321,13 @@ exit 1
     stable=snapshot()
     cli('work','reconcile')
     check(snapshot()['events']==stable['events'],'reconciliation does not repeat confirmation events')
+    # With nothing pending the drain's reconcile does not load the model.
+    backlog=home/'data/backlog.md'; aside=home/'data/backlog.md.aside'; backlog.rename(aside)
+    try:
+        idle=cli('work','reconcile')
+    finally:
+        aside.rename(backlog)
+    check(idle=={'state':'applied','results':[]},'reconciliation with nothing pending does not load the work model')
     # A queued resume keeps its pause; dequeue neither launches nor clears it.
     signal('pause.request')
     signal('pause.request','project:alpha')
@@ -1304,7 +1347,7 @@ exit 1
     signal('resume.request','project:alpha')
     signal('resume.request','task:idle')
     queued=signal('resume.request')
-    check(queued['pause_state']=='queued' and queued['reason']=='cap','resume at capacity stays queued')
+    check(queued['pause_state']=='queued' and queued['reason']=='cap','resume at capacity stays queued: %r' % queued)
     check(task(snapshot(),'idle')['pause']['inherited'] is not None,'queued resume preserves selected pause')
     check(any(e['event']=='resume.refused' for e in snapshot()['events']),'queue refusal event is exposed')
     cli('add','aside','Another set-aside task','--repo','alpha',raw=True)

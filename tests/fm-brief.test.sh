@@ -18,6 +18,22 @@ set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+test_worker_wait_ownership() {
+  local contract="$ROOT/worker/AGENTS.md"
+  assert_grep 'End the turn and let the watcher park and wake the worker' "$contract" \
+    'a clock-only pause must hand the turn to the watcher'
+  assert_grep 'Leave no sleep, polling loop, or other timer running for that wake' "$contract" \
+    'a redundant timer must not keep the pane open'
+  assert_grep 'Start long-running work as a durable task job' "$contract" \
+    'durable work must be submitted before the worker yields'
+  # shellcheck disable=SC2016 # Literal Markdown backticks.
+  assert_grep 'For an ordinary background process, include `[wait-pid=PID]`' "$contract" \
+    'genuine pane-local work must be named in the pause'
+  pass 'the worker contract hands timed wakes to the watcher and declares real work'
+}
+
+test_worker_wait_ownership
+
 TMP_ROOT=$(fm_test_tmproot fm-brief)
 BRIEF_HOME="$TMP_ROOT/home"
 mkdir -p "$BRIEF_HOME/data"
@@ -215,9 +231,24 @@ test_ship_modes_generate_clean_briefs() {
     assert_grep "## Firstmate spec" "$brief" "$id: brief missing Firstmate spec subsection"
     assert_grep 'regression test that fails without the change' "$brief" "$id: brief missing change-specific regression"
     assert_grep "the project's check, and a short run of the critical flow" "$brief" "$id: brief missing local checks"
-    assert_grep '--publish --changed --base origin/main' "$brief" "$id: brief missing the prioritized Firstmate publication check"
-    assert_grep 'once per batch before publication' "$brief" "$id: brief missing the boundary for the publication check"
+    if [ "$mode" = local-only ]; then
+      # A local-only delivery publishes nothing, so it carries no publication run.
+      ! grep -q -- '--publish --changed' "$brief" || fail "$id: a local-only brief asks for a publication run"
+      grep -q "critical flow.$" "$brief" || fail "$id: the local checks line lost its ending"
+    else
+      assert_grep '--publish --changed --base origin/main' "$brief" "$id: brief missing the prioritized Firstmate publication check"
+      assert_grep 'once per batch before publication' "$brief" "$id: brief missing the boundary for the publication check"
+    fi
+    assert_grep 'is not contact with another machine' "$brief" "$id: a rule against remote contact turns the test host off"
+    assert_grep 'is not contact with another machine' "$ROOT/worker/AGENTS.md" "$id: a worker launched from an older brief turns the test host off"
     assert_grep 'never a bare number such as "PR 108"' "$ROOT/worker/AGENTS.md" "$id: brief missing the full-PR-URL rule"
+    assert_grep 'Firstmate fault: <command>: <error>' "$ROOT/worker/AGENTS.md" "$id: worker contract missing the Firstmate fault report"
+    assert_grep 'cite that line and never run the base for it' "$ROOT/worker/AGENTS.md" \
+      "$id: a known pre-existing failure still costs a new base run"
+    assert_grep 'so new work never holds back verified work' "$ROOT/worker/AGENTS.md" \
+      "$id: a steered addition can still hold back a verified step"
+    assert_grep 'Firstmate then parks your session and resumes it when the job ends' "$ROOT/worker/AGENTS.md" "$id: a waited suite keeps the worker session open instead of running as a parkable task job"
+    assert_grep "is its configuration's call, not a brief's" "$ROOT/worker/AGENTS.md" "$id: a brief can still switch the configured test host off"
     assert_grep "mid-task \`working:\` line (including setup complete) is nonterminal" "$ROOT/worker/AGENTS.md" \
       "$id: brief missing nonterminal working:/setup-complete gate protection"
     assert_grep 'attribute the deterioration to the change before reverting' "$ROOT/worker/AGENTS.md" "$id: global metrics trigger an unattributed rollback"
@@ -226,7 +257,7 @@ test_ship_modes_generate_clean_briefs() {
     assert_grep 'decide reversible actions within the task scope and record the decision and reason' "$ROOT/worker/AGENTS.md" "$id: reversible decisions still require intervention"
     assert_grep 'stop retrying that path' "$ROOT/worker/AGENTS.md" "$id: no bounded retry rule"
     assert_grep 'Continue independent authorized work' "$ROOT/worker/AGENTS.md" "$id: an optional obstacle parks the whole ship"
-    assert_grep 'failed path; evidence; affected work; next action needed from firstmate' "$ROOT/worker/AGENTS.md" "$id: technical escalation has no scope or action owner"
+    assert_grep 'failed path, evidence, affected work and next action needed from firstmate' "$ROOT/worker/AGENTS.md" "$id: technical escalation has no scope or action owner"
     assert_grep 'This does not relax safety gates, required validation' "$ROOT/worker/AGENTS.md" "$id: independent progress bypasses safety or validation"
     assert_no_grep "EOF" "$brief" "$id: brief leaked a heredoc EOF marker (unterminated heredoc)"
   done
@@ -681,7 +712,7 @@ test_herdr_lab_contract_is_explicit_and_complete() {
     "Herdr lab brief missing the per-call session option contract"
   assert_grep "direct \`herdr server stop\`" "$brief" \
     "Herdr lab brief missing the forbidden server-global command list"
-  assert_grep "records the live default session before provisioning" "$brief" \
+  assert_grep "records the active fleet session resolved by the calling home before provisioning" "$brief" \
     "Herdr lab brief missing the before tripwire"
   assert_grep "verifies the identical fleet state after teardown" "$brief" \
     "Herdr lab brief missing the after tripwire"
@@ -793,9 +824,9 @@ test_secondmate_no_projects_charter() {
     "secondmate charter no longer says the chat is unread"
   assert_grep 'in this home it IS the captain' "$brief" \
     "secondmate charter no longer names the parent channel as the captain"
-  assert_grep 'working [key=<work-slug>]' "$brief" \
+  assert_grep "state \`working\` with \`--key <work-slug>\`" "$brief" \
     "secondmate charter did not key material routed-work phases"
-  assert_grep 'resolved [key=<work-slug>]' "$brief" \
+  assert_grep "report \`resolved\` with that key" "$brief" \
     "secondmate charter did not close a quietly ended routed-work phase"
   assert_grep 'use the same key on its later' "$brief" \
     "secondmate charter did not supersede working phases with later states"
@@ -838,11 +869,11 @@ test_secondmate_marked_request_reporting_contract() {
     "secondmate charter retained the unconditional working opener"
   assert_grep 'When a routed-work phase has a supervisor-actionable material change worth reporting under the rule above' "$brief" \
     "secondmate charter did not limit keyed phases to reportable material changes"
-  assert_grep "If its first reportable event is \`working [key=<work-slug>]: {material phase}\`" "$brief" \
+  assert_grep "state \`working\` with \`--key <work-slug>\`" "$brief" \
     "secondmate charter lost keyed working syntax for a reportable material phase"
   assert_grep "use the same key on its later \`paused\`, \`done\`, \`failed\`, \`needs-decision\`, or \`blocked\` event" "$brief" \
     "secondmate charter lost same-key closure for a reportable material phase"
-  assert_grep 'resolved [key=<work-slug>]' "$brief" \
+  assert_grep "report \`resolved\` with that key" "$brief" \
     "secondmate charter lost resolved closure for a keyed material phase"
 
   assert_grep 'include that exact token in your parent status reply' "$brief" \
@@ -976,11 +1007,9 @@ test_herdr_lab_contract_applies_to_scouts_but_not_secondmates() {
 }
 
 test_pause_verb_override_renders_all_brief_scaffolds() {
-  local home kind id brief append now end epoch templates template line signals rc
+  local home kind id brief append now end epoch templates template line rc
   home="$TMP_ROOT/pause-verb-home"
   mkdir -p "$home/data"
-  # The ship and scout status commands also publish the task card, which needs
-  # a backlog row for the task.
   fm_test_tasks_toml "$home/.tasks.toml"
   {
     printf '## In flight\n\n## Queued\n'
@@ -1014,25 +1043,19 @@ test_pause_verb_override_renders_all_brief_scaffolds() {
       sed 's/paused/awaiting/g' "$ROOT/worker/AGENTS.md" >> "$home/data/$id/effective-contract"
       brief="$home/data/$id/effective-contract"
     fi
-    # Run the generated status command and check its timestamp and payload.
+    # Execute the generated command with the worker contract's key option.
     # shellcheck disable=SC2016 # The backticks belong to the generated brief.
     append=$(sed -n '/`FM_HOME=.*fm-task-status\.sh/s/.*`\(FM_HOME=.*\)`.*/\1/p' "$brief")
     [ -n "$append" ] || fail "$kind scaffold omitted its status command"
     now=$(date +%s)
-    append=${append//\{state\}/done}
+    append=${append//\{state\}/needs-decision}
     append=${append//\{one short line\}/test event}
-    append=${append//\{what is happening now\}/Probando el estado}
     case "$append" in
       *"\$("*) fail "$kind scaffold left an unevaluated command in its status-append line" ;;
     esac
     mkdir -p "$home/state"
     rc=0
-    bash -c "$append" >/dev/null 2>&1 || rc=$?
-    # Exit 3 records the status line without the card; that is expected only
-    # where the card owner's tools are missing.
-    if [ "$rc" = 3 ] && ! { command -v tasks-axi && command -v node; } >/dev/null 2>&1; then
-      rc=0
-    fi
+    bash -c "$append --key brief-check" >/dev/null 2>&1 || rc=$?
     expect_code 0 "$rc" "generated status command failed"
     end=$(date +%s)
     epoch=$(bash -c '. "$1"; status_line_at_epoch "$(cat "$2")"' _ \
@@ -1040,17 +1063,13 @@ test_pause_verb_override_renders_all_brief_scaffolds() {
     case "$epoch" in ''|*[!0-9]*) fail "$kind scaffold did not record a numeric event time" ;; esac
     [ "$epoch" -ge "$now" ] && [ "$epoch" -le "$end" ] \
       || fail "$kind scaffold recorded an event time outside the command's execution"
-    assert_grep "done [at=$epoch]: test event" "$home/state/$id.status" \
-      "$kind scaffold did not record the requested event"
-    # Every status signal the brief instructs a worker to append is a template
-    # the worker fills in and writes verbatim, with or without a shell, not only
-    # rule 4's echo: substitute each one's named placeholders and read the stamp
-    # back. Extracting by "append" as well as by the stamp means dropping a stamp
-    # from any instruction fails here rather than shrinking the set.
+    assert_grep "needs-decision [key=brief-check] [at=$epoch]: test event" "$home/state/$id.status" \
+      "$kind scaffold did not record the key and message in a single status"
+    # Some delivery contracts still specify direct appends. Check their
+    # stamps without requiring raw templates for the status command's events.
     templates=$(grep -o -e "append \`[^\`]*: [^\`]*\`" \
       -e "\`[^\`]*\[at=<epoch>\][^\`]*\`" "$brief" \
       | sed 's/^append //' | tr -d '`' | sort -u)
-    signals=0
     while IFS= read -r template; do
       [ -n "$template" ] || continue
       case "$template" in
@@ -1067,12 +1086,9 @@ test_pause_verb_override_renders_all_brief_scaffolds() {
       epoch=$(bash -c '. "$1"; status_line_at_epoch "$2"' _ \
         "$ROOT/bin/fm-classify-lib.sh" "$line")
       [ "$epoch" = "$now" ] || fail "$kind signal carries no worker-written stamp: $template"
-      signals=$((signals + 1))
     done <<SIGNALS
 $templates
 SIGNALS
-    [ "$signals" -ge 4 ] \
-      || fail "$kind brief instructed only $signals stamped status signals"
     assert_grep "States: working, needs-decision, blocked, awaiting, done, failed." "$brief" \
       "$kind brief did not render the configured pause verb in its states list"
     # shellcheck disable=SC2016 # Literal backticks and braces must remain unexpanded.
@@ -1133,8 +1149,8 @@ test_scout_and_secondmate_load_decision_hold_policy() {
   assert_grep "load \`captain-hold-lifecycle\`" "$scout" \
     "scout brief did not name the captain-call skill before done"
   assert_no_grep '/.agents/skills/' "$scout" "scout brief primed a home-based skill path; the worker contract arrives at launch"
-  assert_grep "pass its shared completion gate for the report and any visual review" "$scout" \
-    "scout brief did not cross-reference visual-review completion"
+  assert_grep "record any outstanding decisions and follow-ups" "$scout" \
+    "scout brief did not retain the decision and follow-up inventory"
   FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_SECONDMATE_CHARTER='sample reviews' \
     "$ROOT/bin/fm-brief.sh" sample-mate --secondmate --no-projects >/dev/null 2>&1
   charter="$home/data/sample-mate/brief.md"
@@ -1143,41 +1159,20 @@ test_scout_and_secondmate_load_decision_hold_policy() {
   pass "fm-brief.sh: investigation and visual-review completions load the shared decision policy"
 }
 
-# A scout brief offers the Lavish review loop for every compatible board version,
-# including older builds that use the legacy reply path.
-test_scout_lavish_line_follows_presentation_floor() {
-  local base label version expect case_dir fakebin brief n=0
-  local hosting='use the lavish-axi rule'
-  local html_required='still deliver the required standalone HTML report'
-  local ask_firstmate='ask firstmate to arrange any requested review'
-  base=$(fm_test_base_path_sans "${FM_TEST_BASE_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}" lavish-axi)
-  while IFS='^' read -r label version expect; do
-    [ -n "$label" ] || continue
-    n=$((n + 1))
-    case_dir="$TMP_ROOT/scout-lavish-$n"
-    mkdir -p "$case_dir/home/data"
-    fakebin=$(fm_fakebin "$case_dir")
-    [ "$version" = absent ] || fm_fake_version_tool "$fakebin" lavish-axi FM_FAKE_LAVISH_AXI_VERSION "$version"
-    PATH="$fakebin:$base" FM_HOME="$case_dir/home" \
-      "$ROOT/bin/fm-brief.sh" scout-lavish alpha --scout >/dev/null \
-      || fail "$label: scout scaffold failed"
-    brief="$case_dir/home/data/scout-lavish/brief.md"
-    if [ "$expect" = hosting ]; then
-      assert_grep "$hosting" "$brief" "$label: scout brief did not offer the Lavish review loop"
-    else
-      assert_grep "$html_required" "$brief" "$label: scout brief did not require HTML"
-      assert_grep "$ask_firstmate" "$brief" "$label: scout brief did not provide the review fallback"
-      assert_no_grep "$hosting" "$brief" "$label: scout brief offered a below-floor Lavish"
-    fi
-  done <<'ROWS'
-lavish-axi at the board compatibility floor^0.1.77^hosting
-lavish-axi below the reply feature floor^0.1.79^hosting
-lavish-axi at the reply feature floor^0.1.80^hosting
-lavish-axi above the reply feature floor^0.2.0^hosting
-lavish-axi below the board compatibility floor^0.1.76^text
-absent lavish-axi^absent^text
-ROWS
-  pass "fm-brief.sh: scout HTML is required while Lavish hosting follows the bootstrap version floor"
+# Even when a visual service is configured, a routine scout has no visual work.
+test_scout_brief_has_no_visual_delivery_obligation() {
+  local home brief
+  home="$TMP_ROOT/scout-no-visuals"
+  mkdir -p "$home/config"
+  printf '%s\n' 'https://deck.example' > "$home/config/deck-url"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" scout-routine alpha --scout >/dev/null \
+    || fail "routine scout scaffold failed"
+  brief="$home/data/scout-routine/brief.md"
+  assert_grep 'give a brief result with evidence' "$brief" "scout brief must ask for a result"
+  assert_no_grep 'report.html' "$brief" "routine scout was assigned HTML"
+  assert_no_grep 'lavish-axi' "$brief" "routine scout was assigned Lavish"
+  assert_no_grep 'https://deck.example' "$brief" "routine scout received a Deck link"
+  pass "fm-brief.sh: routine scouts have no visual delivery obligation"
 }
 
 # Scout and secondmate paths still scaffold well-formed briefs.
@@ -1192,7 +1187,6 @@ test_scout_and_secondmate_scaffold() {
     "scout diagnosis must leave reviewable and reproducible evidence"
   assert_no_grep 'report is the only thing that survives' "$brief" "scout brief denies recoverable backups"
   assert_grep "report.md" "$brief" "scout brief must point at the report deliverable"
-  assert_grep "report.html" "$brief" "scout brief must request an offline HTML report"
   assert_grep "## Captain's intent" "$brief" "scout brief missing Captain's intent subsection"
   assert_grep "## Firstmate spec" "$brief" "scout brief missing Firstmate spec subsection"
   assert_no_grep 'simplicity rules' "$brief" "scout brief copied the simplicity rules, which load natively"
@@ -1224,7 +1218,7 @@ test_inbox_listing_command_is_safe_on_empty_inbox() {
     || fail "fm-brief.sh ship scaffold exited non-zero"
   brief="$home/data/brief-inbox-list/brief.md"
   # shellcheck disable=SC2016
-  cmd=$(sed -n 's/.*list them with `\(find [^`]*\)`.*/\1/p' "$brief" | head -1)
+  cmd=$(sed -n 's/.*list messages with `\(find [^`]*\)`.*/\1/p' "$brief" | head -1)
   [ -n "$cmd" ] || fail "the brief does not give a find-based inbox listing command"
   inbox="$home/state/brief-inbox-list.inbox"
   for shell_name in bash zsh; do
@@ -1245,8 +1239,8 @@ test_inbox_listing_command_is_safe_on_empty_inbox() {
   pass "fm-brief: inbox listing is silent on empty/absent inbox and numerically ordered"
 }
 
-# A decision wait ends the turn; active monitoring checks the inbox between
-# bounded waits while other external waits retain their harness-specific limits.
+# Decision and watcher-owned waits yield the turn; active monitoring checks
+# the inbox between waits bounded by the harness.
 test_workers_wait_without_spending_turns() {
   local home id brief
   home="$TMP_ROOT/wait-home"
@@ -1260,14 +1254,16 @@ test_workers_wait_without_spending_turns() {
     brief="$home/data/$id/brief.md"
     assert_grep "end your turn at once" "$brief" "$id: a decision wait must end the turn"
     assert_grep 'When rule 5 or 6 requires stopping' "$brief" "$id: Waiting overrides the scoped retry boundary"
-    assert_grep "with ONE blocking shell command that returns when the state changes" "$brief" \
-      "$id: an external wait must sleep in one blocking shell command"
+    assert_grep "For timed rechecks and durable jobs, follow the watcher-owned wait procedure in the worker contract." "$brief" \
+      "$id: timed and durable waits must yield to the watcher"
+    assert_grep "When you must actively hold an external operation in this turn, use its blocking command" "$brief" \
+      "$id: a blocking command must be confined to active monitoring"
     assert_grep "gh pr checks <pr> --watch" "$brief" "$id: the CI wait primitive is missing"
     assert_grep "a \`timeout\` of at most 2700 seconds" "$brief" "$id: the Pi ceiling is missing"
     assert_grep "its maximum \`timeout\` of 600000 ms" "$brief" "$id: the Claude Code ceiling is missing"
     assert_grep "empty \`write_stdin\` polls of up to 300000 ms" "$brief" "$id: the Codex ceiling is missing"
-    assert_grep "is the sanctioned foreground wait" "$brief" \
-      "$id: the wait a Claude Code worker may use is not named"
+    assert_no_grep 'until <condition>; do sleep' "$brief" \
+      "$id: a generic polling loop conflicts with watcher-owned waits"
     assert_grep "reattach with \`no-mistakes axi run --wait\` instead, and never send the same \`respond\` again" "$brief" \
       "$id: a timed-out respond must reattach with axi run, never resend its answer"
     assert_grep "During active monitoring, check the inbox between bounded waits" "$brief" \
@@ -1643,7 +1639,7 @@ test_crewmate_scaffolds_forbid_pool_administration() {
     assert_grep "sibling slot" "$brief" \
       "$mode ship brief did not forbid writing into a sibling slot"
     # shellcheck disable=SC2016 # Literal backticks and braces must remain unexpanded.
-    assert_grep 'blocked [at=<epoch>]: {what you need}' "$brief" \
+    assert_grep "a \`blocked\` status describing what you need and stop" "$brief" \
       "$mode ship brief gave the prohibition no exit for a genuine second-checkout need"
   done
 
@@ -1654,7 +1650,7 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   brief="$ROOT/worker/AGENTS.md"
   assert_grep "worktree pool" "$brief" "scout brief did not name the shared worktree pool"
   # shellcheck disable=SC2016 # Literal backticks and braces must remain unexpanded.
-  assert_grep 'blocked [at=<epoch>]: {what you need}' "$brief" "scout brief gave the prohibition no exit"
+  assert_grep "a \`blocked\` status describing what you need and stop" "$brief" "scout brief gave the prohibition no exit"
 
   # One shared string, not two copies: the emitted rule must be byte-identical
   # across the ship and scout scaffolds so a later edit cannot fix one and miss
@@ -1679,7 +1675,7 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   # The daemon half of the rule survived the fold.
   assert_grep "no-mistakes" "$brief" "scout brief lost the shared no-mistakes daemon rule"
   # shellcheck disable=SC2016 # Literal backticks and braces must remain unexpanded.
-  assert_grep 'blocked [at=<epoch>]: {the daemon error}' "$brief" \
+  assert_grep "the daemon error as a \`blocked\` status" "$brief" \
     "scout brief lost the daemon-error reporting instruction"
 
   # A secondmate runs its own home and legitimately allocates and returns slots
@@ -1694,11 +1690,9 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   pass "fm-brief.sh: every crewmate scaffold forbids administering the shared worktree pool"
 }
 
-# A worker keeps its card current with the command its brief renders, so that
-# command must reach this home's card from any directory and stay one shared
-# rule across ship and scout scaffolds; a secondmate charter is not a task card.
-test_crewmate_card_command_writes_the_task_card() {
-  local home brief ship_rule scout_rule command out rc
+# A status from the generated command carries forward the current progress plan.
+test_crewmate_status_refreshes_progress_without_card_copy() {
+  local home brief command out rc
   home="$TMP_ROOT/card-home"
   mkdir -p "$home/data" "$home/state" "$home/config"
   fm_test_tasks_toml "$home/.tasks.toml"
@@ -1710,32 +1704,26 @@ test_crewmate_card_command_writes_the_task_card() {
   FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-card-scout alpha --scout >/dev/null 2>&1 \
     || fail "fm-brief.sh --scout exited non-zero"
   brief="$home/data/brief-card/brief.md"
-  assert_grep "'brief-card' '{state}' '{one short line}' --card-status '{what is happening now}'" "$brief" \
-    "ship brief status command did not carry the card"
-  assert_no_grep "Card command:" "$brief" "ship brief must not render a separate card write"
-  assert_no_grep "Card command:" "$home/data/brief-card-scout/brief.md" "scout brief must not render a separate card write"
-  assert_grep "add \`--summary" "$ROOT/worker/AGENTS.md" "ship brief did not ask for the summary with done"
-  assert_grep "status, card, and steering-inbox records authorized" "$ROOT/worker/AGENTS.md" \
-    "scout brief did not authorize its card write outside the worktree"
-  assert_no_grep "worker-contract" "$brief" "brief must not copy the worker contract, which arrives at launch"
+  assert_no_grep '--card-status' "$brief" "ship brief assigns card copy"
+  assert_no_grep '--card-status' "$home/data/brief-card-scout/brief.md" "scout brief assigns card copy"
   assert_no_grep "worker-contract" "$home/data/brief-card-scout/brief.md" "brief must not copy the worker contract, which arrives at launch"
 
   if command -v tasks-axi >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
     # A plan published once is carried forward by each later status report.
-    printf '%s\n' '{"phase":"implementation","progress":{"steps":[{"label":"Cambios","state":"active"},{"label":"Pruebas","state":"todo"}]}}' \
+    printf '%s\n' '{"phase":"implementation","card_status":"Earlier card","progress":{"steps":[{"label":"Cambios","state":"active"},{"label":"Pruebas","state":"todo"}]}}' \
       > "$TMP_ROOT/card-plan.json"
     FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" presentation brief-card --presentation-file "$TMP_ROOT/card-plan.json" >/dev/null 2>&1 \
       || fail "could not publish the fixture plan"
     # shellcheck disable=SC2016 # The backticks and dollar sign match literal brief text.
     command=$(sed -n 's/^Status command: `\(.*\)`$/\1/p' "$brief" \
-      | sed -e 's/{state}/working/' -e 's/{one short line}/card trial/' -e 's/{what is happening now}/Probando los cambios/')
+      | sed -e 's/{state}/working/' -e 's/{one short line}/card trial/')
     out=$( (cd "$TMP_ROOT" && env -u FM_HOME -u FM_DATA_OVERRIDE bash -c "$command") 2>&1)
     rc=$?
     expect_code 0 "$rc" "rendered status command ($out)"
     grep -Eq '^working \[at=[0-9]+\]: card trial$' "$home/state/brief-card.status" \
       || fail "rendered status command did not record the status line"
     out=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" presentation brief-card --json 2>&1)
-    assert_contains "$out" '"card_status": "Probando los cambios"' "rendered status command did not reach the task card"
+    assert_contains "$out" '"card_status": "Earlier card"' "operational status changed an existing card"
     assert_contains "$out" '"label": "Pruebas"' "status report dropped the published steps"
     out=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lifecycle"]["evidence"]["current"])')
     assert_contains "$out" "True" "status report left the progress checkpoint behind its own status line"
@@ -1748,7 +1736,7 @@ test_crewmate_card_command_writes_the_task_card() {
     || fail "fm-brief.sh --secondmate exited non-zero"
   assert_no_grep "--card-status" "$home/data/brief-card-mate/brief.md" \
     "secondmate charter must not carry a task card command"
-  pass "fm-brief.sh: one rendered status command writes the status line, the card and the checkpoint"
+  pass "fm-brief.sh: one rendered status command writes the status line and renews the checkpoint"
 }
 
 test_task_temporary_storage() {
@@ -1763,11 +1751,14 @@ test_task_temporary_storage() {
       FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" "$id" sample --mode local-only >/dev/null
     fi
     brief="$home/data/$id/brief.md"
-    assert_grep 'labs, installations, copies, and other scratch output' "$brief" "$kind: missing lab storage rule"
-    assert_grep "parent of \`\$GOTMPDIR\`" "$brief" "$kind: missing task temp location"
+    assert_grep "later steps or resume in \`\$FM_TASK_WORK\`" "$brief" "$kind: labs are not sent to the persistent work root"
+    assert_grep 'survives reboots' "$brief" "$kind: missing work root persistence"
+    assert_no_grep 'is deleted when the task closes' "$brief" "$kind: unconditional scratch deletion was advertised"
+    assert_grep 'Delete each item after its step' "$brief" "$kind: missing per-step lab removal"
+    assert_grep "the parent of \`\$GOTMPDIR\`) and other temporary directories hold only throwaway output" "$brief" "$kind: temp is not limited to throwaway output"
     assert_grep 'only reports, logs, and captures' "$brief" "$kind: missing data storage rule"
   done
-  pass "fm-brief.sh: ship and scout use task temp for labs"
+  pass "fm-brief.sh: ship and scout keep resumable labs in the persistent work root, not temp"
 }
 
 test_task_temporary_storage
@@ -1895,7 +1886,7 @@ test_pause_verb_override_renders_all_brief_scaffolds
 test_ship_and_scout_teach_validation_round_pause
 test_scout_and_secondmate_load_decision_hold_policy
 test_scout_and_secondmate_scaffold
-test_scout_lavish_line_follows_presentation_floor
+test_scout_brief_has_no_visual_delivery_obligation
 test_inbox_listing_command_is_safe_on_empty_inbox
 test_workers_wait_without_spending_turns
 test_wait_no_turns_absent_keeps_the_previous_brief
@@ -1908,4 +1899,4 @@ test_branch_prefix_is_refused_where_it_does_not_apply
 test_branch_prefix_value_is_validated
 test_branch_prefix_command_is_shell_safe
 test_crewmate_scaffolds_forbid_pool_administration
-test_crewmate_card_command_writes_the_task_card
+test_crewmate_status_refreshes_progress_without_card_copy

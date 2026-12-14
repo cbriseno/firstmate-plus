@@ -43,6 +43,7 @@ make_spawn_case() {
   launchlog="$case_dir/launch.log"
   fakebin=$(make_spawn_fakebin "$case_dir/fake")
   fm_test_spawn_home "$home" "$harness"
+  printf '{"enabled":false}\n' > "$home/config/relay-lite.json"
   fm_git_worktree "$proj" "$wt" "wt-$name"
   git -C "$proj" config user.name 'Test Worker'
   git -C "$proj" config user.email 'test@example.com'
@@ -117,6 +118,46 @@ assert_meta_profile() {
   assert_grep "effort=$effort" "$meta" "meta missing effort=$effort"
 }
 
+test_worker_relay_factory_startup() {
+  local checkout="$TMP_ROOT/relay-checkout" file harness model id out launch
+  local CASE_DIR HOME_DIR PROJ_DIR WT_DIR FAKEBIN_DIR LAUNCH_LOG ROOT=$ROOT
+  local -x PATH=$PATH XDG_DATA_HOME="$TMP_ROOT/relay-profile" FM_RELAY_CHECK=''
+  mkdir -p "$checkout/bin" "$checkout/defaults/config"
+  for file in "$ROOT"/bin/*; do
+    case "${file##*/}" in
+      fm-worker-relay.py|fm_relay_check.py|fm_relay_config.py) cp "$file" "$checkout/bin/" ;;
+      *) ln -s "$file" "$checkout/bin/" ;;
+    esac
+  done
+  ln -s "$ROOT/worker" "$ROOT/.agents" "$checkout/"
+  cp "$ROOT/defaults/config/relay-lite.json" "$checkout/defaults/config/" || fail 'factory relay configuration missing'
+  if command -v relay-check >/dev/null; then
+    PATH=$(fm_test_base_path_sans "$PATH" relay-check)
+  fi
+  ROOT=$checkout
+  for harness in codex claude; do
+    case "$harness" in
+      codex) model=gpt-6.2-sol ;;
+      claude) model=claude-sonnet-5-5 ;;
+    esac
+    id="factory-relay-$harness"
+    read_case_record "$(make_spawn_case "$id" "$harness" "$id")"
+    rm "$HOME_DIR/config/relay-lite.json"
+    out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" \
+      --mode local-only --yolo on --model "$model" --effort high) || fail "fresh worker startup failed: $out"
+    assert_contains "$out" 'ready for requested model' 'worker startup did not find the factory checker'
+    launch=$(fm_test_launch_payload "$(cat "$LAUNCH_LOG")")
+    assert_contains "$launch" 'export FM_WORKER_RELAY_AUTOMATIC=1;' 'worker launch did not arm automatic relay'
+    if [ "$harness" = claude ]; then
+      launch=$(jq -er '.hooks.Stop[0].hooks[0].command' "$HOME_DIR/state/$id.claude-settings.json")
+    fi
+    assert_contains "$launch" 'fm_relay_check.py' 'the completion hook lost the selected checker'
+    [ ! -e "$HOME_DIR/config/relay-lite.json" ] || fail 'startup created an installation-local override'
+  done
+  [ ! -e "$XDG_DATA_HOME" ] || fail 'startup installed an extension in the user profile'
+  pass 'normal Codex and Claude worker startup enables the factory checker in fresh homes'
+}
+
 test_no_profile_requires_concrete_model_and_effort() {
   local rec id out status launch
   id=profile-off-z1
@@ -140,10 +181,8 @@ test_no_profile_requires_concrete_model_and_effort() {
 }
 
 # Claude Code strips U+2063 from the launch-prompt argument, so a claude launch
-# publishes the launch-brief envelope as a record in the receiving home's
-# operational inbox and passes only a printable doorbell naming it. Parsing the
-# staged launch the way the destination pane's shell would proves the argument
-# it passes and the record it names.
+# passes a printable doorbell naming a typed reference. Execute the launched
+# reader with the environment and command the producer actually delivered.
 test_claude_launch_brief_publishes_record_doorbell() {
   local rec id out status launch doorbell record
   id="brief-doorbell-z1"
@@ -166,12 +205,22 @@ test_claude_launch_brief_publishes_record_doorbell() {
   [ -n "$record" ] || fail "the doorbell names no record: $doorbell"
   [ "$(cd "$(dirname "$record")" && pwd -P)" = "$(cd "$HOME_DIR/state/operational-inbox" && pwd -P)" ] \
     || fail "the launch record is not in this home's operational inbox: $record"
-  grep -q 'Current worker role contract' "$record" \
-    || fail "the launch record lost the worker brief: $(cat "$record")"
-  [ "$(printf '%s' "$doorbell" | FM_STATE_OVERRIDE="$HOME_DIR/state" "$ROOT/bin/fm-operational-input.sh" open "$record")" \
-    = "$(cat "$HOME_DIR/data/$id/launch-brief.md")" ] \
-    || fail "open did not return the launch brief body"
-  pass "a claude launch publishes the brief as an operational-inbox record and passes only the doorbell"
+  local brief="$HOME_DIR/data/$id/launch-brief.md" resolved="$CASE_DIR/resolved"
+  printf '# producer: record=%s brief=%s\n' "$(wc -c <"$record")" "$(wc -c <"$brief")"
+  [ "$(wc -c <"$record")" -lt 1024 ] || fail "the launch record duplicates the brief"
+  cat > "$FAKEBIN_DIR/claude" <<'SH'
+#!/usr/bin/env bash
+for last in "$@"; do :; done
+record=${last#*read \'}; record=${record%%\'*}
+command=$(sed -n 's/^Run `\([^`]*\)` and handle.*/\1/p' "$record")
+[ -n "$command" ] && bash -c "$command"
+SH
+  chmod +x "$FAKEBIN_DIR/claude"
+  fm_eval_launch "$launch" "$WT_DIR" "$FAKEBIN_DIR" \
+    FM_STATE_OVERRIDE=/wrong-state FM_DATA_OVERRIDE=/wrong-data FM_TASK_ID=wrong-id > "$resolved" \
+    || fail "the command delivered to Claude did not resolve the worker's launch reference"
+  cmp -s "$brief" "$resolved" || fail "open did not return the exact launch brief bytes"
+  pass "a Claude launch delivers a typed reference to its own exact launch brief"
 }
 
 # The launch brief lists the task copy's own repository skills with their
@@ -615,36 +664,133 @@ test_chained_raw_launch_strips_ai_trailer_in_every_step() {
 }
 
 test_claude_threads_model_and_effort() {
-  local rec id out status launch
+  local rec id out status launch command
   id=profile-claude-z2
   rec=$(make_spawn_case profile-claude claude "$id")
   read_case_record "$rec"
 
   out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --model sonnet --effort high)
   status=$?
-  expect_code 0 "$status" "claude spawn with profile flags should succeed"
+  expect_code 0 "$status" "claude spawn with profile flags should succeed"$'\n'"$out"
   assert_meta_profile "$HOME_DIR/state/$id.meta" claude sonnet high
   launch=$(fm_test_launch_payload "$(cat "$LAUNCH_LOG")")
   assert_contains "$launch" "$CLAUDE_CONTROL_CHANNEL_FLAG --model 'sonnet' --effort 'high'" \
     "claude launch did not thread model and effort flags"
   assert_not_contains "$launch" "--tui-mode" "non-Pi launches must not receive Pi's TUI mode override"
-  pass "claude receives --model and --effort profile flags"
+  cat >"$FAKEBIN_DIR/claude" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$DISABLE_AUTO_COMPACT" "$@" > "$CAPTURED_ARGS"
+SH
+  chmod +x "$FAKEBIN_DIR/claude"
+  command=$(fm_test_launch_command "$(cat "$LAUNCH_LOG")")
+  (cd "$WT_DIR" && HOME="$HOME_DIR/user-home" PATH="$FAKEBIN_DIR:$PATH" \
+    CAPTURED_ARGS="$CASE_DIR/argv" bash -c "$command") || fail "worker command did not reach Claude"
+  assert_equals 1 "$(head -n 1 "$CASE_DIR/argv")" "Claude worker process must disable auto-compaction"
+  grep -Fxq -- "$HOME_DIR/state/$id.claude-settings.json" "$CASE_DIR/argv" || fail "Claude launch settings argv"
+  jq -e '.autoCompactEnabled == false and (.hooks.Stop | length > 0)' \
+    "$HOME_DIR/state/$id.claude-settings.json" >/dev/null || fail "Claude launch settings lost compaction policy or Stop hook"
+  pass "claude receives the chosen profile and compaction policy"
 }
 
 test_codex_threads_model_and_effort() {
-  local rec id out status launch
+  local rec id out status launch command
   id=profile-codex-z3
   rec=$(make_spawn_case profile-codex codex "$id")
   read_case_record "$rec"
+  printf '%s\n' '{"gpt-5":1000000}' >"$HOME_DIR/config/codex-context-windows.json"
 
   out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --model gpt-5 --effort high)
   status=$?
-  expect_code 0 "$status" "codex spawn with profile flags should succeed"
+  expect_code 0 "$status" "codex spawn with profile flags should succeed"$'\n'"$out"
   assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5 high
   launch=$(fm_test_launch_payload "$(cat "$LAUNCH_LOG")")
   assert_contains "$launch" "codex --model 'gpt-5' -c 'model_reasoning_effort=\"high\"' --dangerously-bypass-approvals-and-sandbox" \
     "codex launch did not thread model, reasoning effort config, and Codex bypass flag"
-  pass "codex receives --model and model_reasoning_effort profile flags"
+  cat >"$FAKEBIN_DIR/codex" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$CAPTURED_ARGS"
+SH
+  chmod +x "$FAKEBIN_DIR/codex"
+  command=$(fm_test_launch_command "$(cat "$LAUNCH_LOG")")
+  (cd "$WT_DIR" && HOME="$HOME_DIR/user-home" CODEX_HOME="$HOME_DIR/user-home" \
+    PATH="$FAKEBIN_DIR:$PATH" CAPTURED_ARGS="$CASE_DIR/argv" bash -c "$command") ||
+    fail "worker command did not reach Codex"
+  grep -Fxq -- 'model_context_window=1000000' "$CASE_DIR/argv" || fail "managed window missing from worker argv"
+  grep -Fxq -- 'model_auto_compact_token_limit=9223372036854775807' "$CASE_DIR/argv" || fail "worker proactive compaction limit"
+  grep -Fxq -- 'model_auto_compact_token_limit_scope="body_after_prefix"' "$CASE_DIR/argv" || fail "worker compaction limit scope"
+  grep -Fxq -- 'model_post_turn_compact_threshold_percent=0' "$CASE_DIR/argv" || fail "worker post-turn compaction"
+  pass "codex receives the chosen profile and managed context policy in argv"
+}
+
+test_codex_weekly_quota_admission() {
+  local rec out rc id weekly_pace status reserved remaining fixture quota_calls
+  local active=pace-active deferred=pace-deferred
+  local -a codex_args
+  rec=$(make_spawn_case codex-weekly codex "$active" "$deferred" pace-slight pace-early pace-far pace-behind pace-unknown pace-claude)
+  read_case_record "$rec"
+  fixture="$CASE_DIR/quota.json"
+  codex_args=(--harness codex --model gpt-6.2-sol --effort high)
+  cat > "$FAKEBIN_DIR/quota-axi" <<'SH'
+#!/usr/bin/env bash
+[[ " $* " == *" --json "* && " $* " == *" --provider codex "* ]] || exit 2
+printf '%s\n' "$*" >> "${FM_TEST_QUOTA:?}.calls"
+cat "$FM_TEST_QUOTA"
+SH
+  chmod +x "$FAKEBIN_DIR/quota-axi"
+
+  for weekly_pace in on_pace low slightly_ahead early_ahead far_ahead behind unknown; do
+    status=$weekly_pace
+    case "$weekly_pace" in
+      on_pace) id=$active; remaining=50; reserved=0 ;;
+      # The captain's rule (8 Dec): only a weekly balance at 6% or less holds.
+      low) id=$deferred; remaining=6; reserved=-30; status=ahead ;;
+      slightly_ahead) id=pace-slight; remaining=48; reserved=-2; status=ahead ;;
+      # Pace alone never holds: hours after a reset (8 Dec: 91% left, 6.6
+      # points ahead) or far ahead with a quarter of the week left.
+      early_ahead) id=pace-early; remaining=91; reserved=-7; status=ahead ;;
+      far_ahead) id=pace-far; remaining=24; reserved=-26; status=ahead ;;
+      behind) id=pace-behind; remaining=76; reserved=26 ;;
+      unknown) id=pace-unknown; remaining=50; reserved=0 ;;
+    esac
+    # Native quota-axi JSON keeps per-window pace in the regular report and
+    # distinguishes which windows bound the account-wide allowance.
+    jq -n --arg pace "$status" --argjson remaining "$remaining" --argjson reserved "$reserved" '
+      {schemaVersion:5, providers:[{provider:"codex", state:{status:"fresh",stale:false},
+       windows:([{id:"five_hour",kind:"session",pace:{status:"ahead"}},
+                 {id:"code_review_weekly",kind:"weekly",pace:{status:"ahead"}},
+                 {id:"weekly",kind:"weekly",percentRemaining:$remaining}]
+                 | if $pace == "unknown" then . else .[2].pace = {status:$pace,reservePercentPoints:$reserved} end),
+       quotaSemantics:{status:"known",effectiveAvailability:[{scope:"all_models",status:"known",
+         effectivePercentRemaining:$remaining,boundedBy:["five_hour","weekly"],
+         runway:{status:(if $pace == "ahead" then "projected_exhaustion" else "through_reset" end)}}]}}]}
+    ' > "$fixture"
+    if [ "$weekly_pace" = low ]; then
+      cp "$HOME_DIR/state/$active.meta" "$CASE_DIR/active.meta"
+      cp "$FAKEBIN_DIR/.spawn-window" "$CASE_DIR/active.window"
+      rc=0
+      out=$(FM_TEST_QUOTA="$fixture" run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" "${codex_args[@]}") || rc=$?
+      expect_code 75 "$rc" "a weekly balance at the floor must keep the new Codex launch queued"
+      assert_contains "$out" 'Codex weekly quota' "the deferral must explain its cause"
+      [ -s "$HOME_DIR/state/$id.spawn-deferred" ] && [ ! -e "$HOME_DIR/state/$id.meta" ] && [ ! -s "$LAUNCH_LOG" ] ||
+        fail "the hold must save the invocation without creating a worker"
+      cmp -s "$CASE_DIR/active.meta" "$HOME_DIR/state/$active.meta" || fail "the hold changed admitted work"
+      cmp -s "$CASE_DIR/active.window" "$FAKEBIN_DIR/.spawn-window" || fail "the hold changed the existing endpoint"
+      quota_calls=$(cat "$fixture.calls")
+      out=$(FM_TEST_QUOTA="$fixture" run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" pace-claude "$PROJ_DIR" --harness claude --model claude-test --effort high) ||
+        fail "a non-Codex launch was held: $out"
+      assert_equals "$quota_calls" "$(cat "$fixture.calls")" "a Claude launch must skip the Codex quota read"
+      continue
+    fi
+    out=$(FM_TEST_QUOTA="$fixture" run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" "${codex_args[@]}") ||
+      fail "a Codex launch with weekly pace $weekly_pace should succeed: $out"
+    assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-6.2-sol high
+    if [ "$weekly_pace" = behind ]; then
+      out=$(FM_TEST_QUOTA="$fixture" FM_AUTODISPATCH=1 FM_SPAWN_DEFERRED_RETRY=1 run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$deferred" "$PROJ_DIR" "${codex_args[@]}") ||
+        fail "the saved dispatch should launch as soon as weekly pace permits: $out"
+      assert_meta_profile "$HOME_DIR/state/$deferred.meta" codex gpt-6.2-sol high
+    fi
+  done
+  pass "a low weekly balance holds new Codex dispatch, pace alone does not, and retry keeps the saved profile"
 }
 
 test_codex_threads_model_and_max_effort() {
@@ -682,6 +828,8 @@ test_codex_omits_max_effort_for_unsupported_model() {
   assert_contains "$launch" "codex --model 'gpt-5' --dangerously-bypass-approvals-and-sandbox" \
     "codex launch did not preserve the model flag and Codex bypass flag when max effort was omitted"
   assert_not_contains "$launch" "model_reasoning_effort" "codex launch must omit unsupported model max reasoning effort"
+  assert_not_contains "$launch" "model_context_window=" \
+    "codex worker launch imposed a window for an unmapped model"
   pass "unsupported effort refuses unless explicitly overridden, then is omitted"
 }
 
@@ -729,6 +877,8 @@ test_codex_secondmate_launch_keeps_the_hook_layer() {
   launch=$(fm_test_launch_payload "$(cat "$LAUNCH_LOG")")
   assert_not_contains "$launch" "--disable hooks" \
     "codex secondmate launch disabled its native project hooks"
+  assert_contains "$launch" "model_post_turn_compact_threshold_percent=0" \
+    "codex secondmate launch must receive the primary compaction policy"
   assert_contains "$launch" "--approve-for-me" \
     "codex secondmate launch did not use automatic approval review"
   assert_not_contains "$launch" "--dangerously-bypass-approvals-and-sandbox" \
@@ -846,16 +996,16 @@ test_claude_forwards_firstmate_config_dir_when_set() {
 }
 
 test_lavish_server_address_is_exported_to_worker_launch() {
-  local rec id out status launch
+  local rec id out status launch server_address=192.0.2.42
   id=profile-lavish-host-z18
   rec=$(make_spawn_case profile-lavish-host claude "$id")
   read_case_record "$rec"
-  printf '%s\n' '192.0.2.42' > "$HOME_DIR/config/lavish-axi-host"
+  printf '%s\n' "$server_address" > "$HOME_DIR/config/lavish-axi-host"
   out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --model claude-test --effort high)
   status=$?
   expect_code 0 "$status" "a configured Lavish server address should allow the worker spawn"
   launch=$(fm_test_launch_payload "$(cat "$LAUNCH_LOG")")
-  assert_contains "$launch" "export LAVISH_AXI_HOST='192.0.2.42';" \
+  assert_contains "$launch" "export LAVISH_AXI_HOST='$server_address';" \
     "worker launch did not export the primary-owned Lavish server address"
   pass "the primary-owned Lavish server address reaches every worker launch"
 }
@@ -1324,14 +1474,6 @@ SH
   done
 }
 
-if [ "${1:-}" != --card-time-only ]; then
-test_launch_environment_allowlist
-test_launch_environment_invalid_config_refuses
-test_launch_environment_inaccessible_config_refuses
-test_launch_environment_inherited_by_secondmate
-test_launch_environment_inheritance_preserves_on_source_errors
-fi
-
 test_worker_launch_delivers_role_scope() {
   local rec id out launch kind prompt envelope encoded brief_kind brief content first_line role_line task_line inbox role
   for brief_kind in heading legacy scaffold; do
@@ -1467,7 +1609,8 @@ claude_expected_launch() {  # <launch> <home> <id> <permission-flag>
   [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || doorbell="not a launch-brief doorbell"
   quoted="'$(printf '%s' "$doorbell" | sed "s/'/'\\\\''/g")'"
-  printf '%s' "${SNAPSHOT_CLEAR_PREFIX}${scope_prefix}export COMPACT_ADVISER_DISABLE=1; unset FM_WORKER_RELAY_AUTOMATIC; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings '$2/state/$3.claude-settings.json' $CLAUDE_CONTROL_CHANNEL_FLAG --model 'claude-test' --effort 'high' $quoted"
+  local brief_scope="export FM_STATE_OVERRIDE='$2/state' FM_DATA_OVERRIDE='$2/data' FM_TASK_ID='$3'; "
+  printf '%s' "${SNAPSHOT_CLEAR_PREFIX}${scope_prefix}export COMPACT_ADVISER_DISABLE=1; unset FM_WORKER_RELAY_AUTOMATIC; $brief_scope$(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI DISABLE_AUTO_COMPACT=1 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings '$2/state/$3.claude-settings.json' $CLAUDE_CONTROL_CHANNEL_FLAG --model 'claude-test' --effort 'high' $quoted"
 }
 
 test_claude_permission_mode_absent_defaults_to_bypass() {
@@ -1609,10 +1752,6 @@ test_non_claude_harness_ignores_claude_permission_mode() {
   pass "config/claude-permission-mode changes claude launches only"
 }
 
-if [ "${1:-}" != --card-time-only ]; then
-test_launch_preserves_inherited_git_config
-test_worker_launch_delivers_role_scope
-fi
 test_spawn_captures_original_attempt_time_and_status_boundary() {
   local rec id out status before first_gen
   id=card-time-attempt
@@ -1665,10 +1804,6 @@ SH
   assert_not_equals "$first_gen" "$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$id.meta")" 'relaunch lost its actual lifecycle identity'
   pass 'spawn and same-second relaunch capture original attempt time and status boundary without historical backfill'
 }
-
-test_spawn_captures_original_attempt_time_and_status_boundary
-[ "${1:-}" != --card-time-only ] || exit 0
-
 
 test_category_profile_guard() {
   local rec id out status
@@ -1767,8 +1902,80 @@ PYHOST
   pass "scaffolded category reaches spawn, uncategorized briefs require the visible override, and rejected host attempts are retryable"
 }
 
+test_pilot_scoped_unit_launch() {
+  local rec id out status fixture
+  local -a haiku=(--harness claude --model claude-haiku-5-5 --effort medium)
+  id=pilot-scoped-z1
+  rec=$(make_spawn_case pilot-scoped claude "$id")
+  read_case_record "$rec"
+  jq '.providers = ["claude"]' "$ROOT/docs/examples/crew-dispatch-pilot.json" > "$HOME_DIR/config/crew-dispatch.json"
+  rm "$HOME_DIR/data/$id/brief.md"
+  out=$(FM_HOME="$HOME_DIR" bash "$ROOT/bin/fm-brief.sh" "$id" project --mode local-only --arm control --category scoped 2>&1); status=$?
+  expect_code 1 "$status" "the control arm has no scoped class: $out"
+  rm -f "$HOME_DIR/data/pilot/units.jsonl"
+  out=$(FM_HOME="$HOME_DIR" bash "$ROOT/bin/fm-brief.sh" "$id" project --mode local-only --arm treatment --category scoped 2>&1); status=$?
+  expect_code 0 "$status" "scaffolding a treatment scoped unit failed: $out"
+  assert_grep 'Dispatch arm: treatment' "$HOME_DIR/data/$id/brief.md" "the brief must record its arm"
+  assert_grep '## Failing tests' "$HOME_DIR/data/$id/brief.md" "a scoped brief carries the unit sections"
+  python3 - "$HOME_DIR/data/$id/brief.md" <<'PYBRIEF'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text().replace("{TASK}", "Fix the parser.").replace("{FIRSTMATE_SPEC}", "Make the red test pass.").replace("{CAPTAIN_REQUIREMENTS}", "1. Fixture requirement.")
+path.write_text(text)
+PYBRIEF
+  fixture="$CASE_DIR/quota.json"
+  cat > "$FAKEBIN_DIR/quota-axi" <<'SH'
+#!/usr/bin/env bash
+cat "$FM_TEST_QUOTA"
+SH
+  chmod +x "$FAKEBIN_DIR/quota-axi"
+  jq -n '{schemaVersion:5, providers:[{provider:"claude", state:{status:"fresh",stale:false},
+    windows:[{id:"seven_day",kind:"weekly",percentRemaining:90,resetsAt:"2099-01-01T00:00:00Z"}]}]}' > "$fixture"
+  out=$(FM_TEST_QUOTA="$fixture" run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --mode local-only --yolo off "${haiku[@]}" 2>&1); status=$?
+  expect_code 1 "$status" "a scoped unit with placeholder sections must be refused: $out"
+  assert_contains "$out" 'failing tests, files and done criterion' "the refusal names the missing unit sections"
+  python3 - "$HOME_DIR/data/$id/brief.md" <<'PYUNIT'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text().replace("{FAILING_TESTS}", "tests/parser.test.sh").replace("{FILES}", "bin/parser.sh").replace("{DONE_CRITERION}", "tests/parser.test.sh passes")
+path.write_text(text)
+PYUNIT
+  jq '.providers[0].windows[0].percentRemaining = 20' "$fixture" > "$fixture.low" && mv "$fixture.low" "$fixture"
+  out=$(FM_TEST_QUOTA="$fixture" run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --mode local-only --yolo off "${haiku[@]}" 2>&1); status=$?
+  expect_code 75 "$status" "the 25% Claude floor must keep the unit queued: $out"
+  assert_contains "$out" 'pace governor' "the deferral names the governor"
+  [ ! -e "$HOME_DIR/state/$id.meta" ] || fail "a deferred unit must not create a worker"
+  jq '.providers[0].windows[0].percentRemaining = 90' "$fixture" > "$fixture.ok" && mv "$fixture.ok" "$fixture"
+  rm -f "$HOME_DIR/state/$id.spawn-deferred"
+  out=$(FM_TEST_QUOTA="$fixture" run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --mode local-only --yolo off "${haiku[@]}" 2>&1); status=$?
+  expect_code 0 "$status" "a filled scoped unit within pace must launch: $out"
+  assert_equals "$(jq -c 'select(.event == "launch") | [.unit, .arm, .model, .effort, .category, .pace]' "$HOME_DIR/data/pilot/units.jsonl")" \
+    "[\"$id\",\"treatment\",\"claude-haiku-5-5\",\"medium\",\"scoped\",\"launch\"]" "the launch must be recorded in the pilot ledger"
+  pass "a treatment scoped unit needs its plan sections, waits on the pace governor and records its launch"
+}
+
+if [ -n "${FM_TEST_ONLY:-}" ]; then
+  "$FM_TEST_ONLY"
+  exit $?
+fi
+
+if [ "${1:-}" = --card-time-only ]; then
+  test_spawn_captures_original_attempt_time_and_status_boundary
+  exit $?
+fi
+
+test_launch_environment_allowlist
+test_launch_environment_invalid_config_refuses
+test_launch_environment_inaccessible_config_refuses
+test_launch_environment_inherited_by_secondmate
+test_launch_environment_inheritance_preserves_on_source_errors
+test_launch_preserves_inherited_git_config
+test_worker_launch_delivers_role_scope
+test_spawn_captures_original_attempt_time_and_status_boundary
 test_scaffold_category_flow
 test_category_profile_guard
+test_pilot_scoped_unit_launch
+test_worker_relay_factory_startup
 test_no_profile_requires_concrete_model_and_effort
 test_claude_launch_brief_publishes_record_doorbell
 test_launch_brief_lists_target_repository_skills
@@ -1786,6 +1993,7 @@ test_active_dispatch_profile_allows_raw_launch_command
 test_chained_raw_launch_strips_ai_trailer_in_every_step
 test_claude_threads_model_and_effort
 test_codex_threads_model_and_effort
+test_codex_weekly_quota_admission
 test_codex_threads_model_and_max_effort
 test_codex_omits_max_effort_for_unsupported_model
 test_codex_crewmate_launch_preserves_the_hook_layer

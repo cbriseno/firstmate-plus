@@ -2,7 +2,7 @@
 """Tell the captain, through the optional notification command, that something waits on them.
 
 Usage:
-  fm-captain-notice.py --home HOME --kind question|approval|action|review|board|published (--task ID | --title TEXT)
+  fm-captain-notice.py --home HOME --kind question|approval|action|review|board|published|fault (--task ID | --title TEXT)
                        [--title TEXT] [--detail TEXT] [--occurrence ID] [--link URL]
   fm-captain-notice.py --home HOME --kind reminder
 
@@ -10,8 +10,10 @@ The owners of each waiting state call it at the transition that creates that sta
 bin/fm-captain-hold.sh when a new hold opens (question, approval, action),
 bin/fm_delivery.py when a result is newly declared outcome.review=needed (review),
 bin/fm-procevent-lavish.sh when a board is first armed for a task (board),
-and bin/fm-publication-gate.py after a push or forge publication it ran succeeds
-(published; --title only, no task).
+a publishing client after a successful delivery (published, --title only), and
+bin/fm-watch.sh when ready work stays
+unlaunched with free lanes or the ready-work view keeps failing (fault; --title
+only, once per stalled set).
 The watcher runs `--kind reminder` once a day; it reads the work snapshot's
 needs-you set, the same set the Deck shows, and sends one summary while it is not empty.
 The text uses the installation language (config/language, bin/fm_progress.py tr).
@@ -33,11 +35,13 @@ from urllib.parse import urlencode
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 from fm_progress import tr  # noqa: E402
+from fm_notice_task import disposable_task  # noqa: E402
 
-KINDS = ('question', 'approval', 'action', 'review', 'board', 'published', 'reminder')
+KINDS = ('question', 'approval', 'action', 'review', 'board', 'published', 'fault', 'reminder')
 PREFIX = {'question': 'Needs your answer', 'approval': 'Needs your approval',
           'action': 'Needs you to act', 'review': 'Ready for your review',
-          'board': 'Review board waiting for you', 'published': 'Published'}
+          'board': 'Review board waiting for you', 'published': 'Published',
+          'fault': 'Firstmate cannot start work'}
 
 
 def one_line(text, limit):
@@ -109,8 +113,10 @@ def main():
             if text is None:
                 return 0
         else:
-            if not args.task and not (args.kind in ('board', 'published') and args.title):
+            if not args.task and not (args.kind in ('board', 'published', 'fault') and args.title):
                 parser.error('--task is required for ' + args.kind + ' (a board without a task needs --title)')
+            if args.kind == 'review' and disposable_task(home, args.task):
+                return 0
             title = args.title or declared_title(home, args.task)
             text = tr(PREFIX[args.kind]) + ': ' + one_line(title, 120)
             if args.detail:
@@ -120,6 +126,8 @@ def main():
             link = args.link or (deck_link(home, task=args.task, **view) if args.task else deck_link(home))
         command = [sys.executable, str(BIN / 'fm-notify.py'), '--home', str(home),
                    '--event', 'captain-' + args.kind, '--text', one_line(text, 240)]
+        if args.kind == 'review' and args.task:
+            command += ['--task', args.task]
         if os.environ.get('FM_NOTIFICATION_COMMAND_FILE'):
             command += ['--command-file', os.environ['FM_NOTIFICATION_COMMAND_FILE']]
         configured = os.environ.get('FM_NOTIFICATION_COMMAND_FILE') or (home / 'config' / 'notification-command.json').exists()

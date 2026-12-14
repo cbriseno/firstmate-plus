@@ -10,6 +10,7 @@
 # FM_CAPTAIN_HOLD_TEST_MOOT=1 selects automatic moot-call retirement.
 # Its core/recovery values split graph eligibility from recovery/compatibility.
 # origin-proof selects the current-row-over-archive failure regression.
+# archive-scope selects the archive read boundary when there is no current call.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -1434,8 +1435,15 @@ test_scout_recommendation_requires_followup() {
   tasks_in "$home" add "$id" "Investigate the issue" --kind scout --repo sample --start >/dev/null
   write_origin_meta "$home" "$id"
   printf 'decisions_reviewed=1\nfollowups_reviewed=0\n' >> "$home/state/$id.meta"
-  printf 'done: investigation complete\n' > "$home/state/$id.status"
+  printf 'working: investigation complete\n' > "$home/state/$id.status"
   printf '# Report\n\nRecommendation: implement the fix.\n' > "$home/data/$id/report.md"
+  if FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" bash "$ROOT/bin/fm-task-status.sh" "$id" "done" 'investigation complete' > "$home/status.out" 2> "$home/status.err"; then
+    fail "scout declared done without a reviewed inventory"
+  fi
+  assert_grep 'inventory its recommendations' "$home/status.err" "done refusal must explain recovery"
+  assert_no_grep '^done' "$home/state/$id.status" "refused done must not modify status"
+  # Reproduce a historic completion written before the new guard.
+  printf 'done: investigation complete\n' >> "$home/state/$id.status"
   if run_teardown "$home" "$id" > "$home/refused.out" 2> "$home/refused.err"; then
     fail "scout closed before its recommendation was routed"
   fi
@@ -1445,8 +1453,14 @@ test_scout_recommendation_requires_followup() {
   fi
   tasks_in "$home" add sample-fix "Implement the fix" --kind ship --repo sample >/dev/null
   run_captain "$home" followups "$id" sample-fix >/dev/null || fail "existing implementation task was refused"
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" bash "$ROOT/bin/fm-task-status.sh" "$id" "done" 'inventory recovered' > "$home/status.out" 2> "$home/status.err" || fail "reviewed inventory did not permit done"
   run_teardown "$home" "$id" > "$home/closed.out" 2> "$home/closed.err" \
     || fail "routed scout could not close: $(cat "$home/closed.err")"
+  id=sample-no-recommendation
+  tasks_in "$home" add "$id" "Investigate without follow-up" --kind scout --repo sample --start >/dev/null
+  write_origin_meta "$home" "$id"
+  run_captain "$home" followups "$id" --none >/dev/null || fail "empty inventory refused"
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" bash "$ROOT/bin/fm-task-status.sh" "$id" "done" 'no recommendations' > "$home/none.out" 2> "$home/none.err" || fail "documented empty inventory did not permit done"
   pass "scout closes only after its recommendation has a task"
 }
 
@@ -1587,7 +1601,7 @@ EOF
   run_teardown "$mate" "$origin" >/dev/null 2> "$mate/teardown.err" \
     || fail "secondmate investigation teardown failed: $(cat "$mate/teardown.err")"
   tasks_in "$mate" "done" "$origin" --report "data/$origin/report.md" --keep 0 >/dev/null
-  grep -Eq "^done \\[key=child-outcome-$origin-done-[0-9a-f]{8}\\] \\[at=[0-9]+\\]: child $origin done: report and visual review complete mode=scout report=data/$origin/report.md$" \
+  grep -Eq "^done \\[key=child-outcome-$origin-done-[0-9a-f]{8}\\] \\[at=[0-9]+\\]: child $origin done: report and visual review complete mode=scout report=data/$origin/report[.]md report=data/$origin/report[.]html$" \
     "$parent/state/sample-mate.status" \
     || fail "the scout's final line did not reach the parent at teardown"
 
@@ -5675,6 +5689,7 @@ SH
     . "$ROOT/bin/fm-wake-lib.sh"
     local lock="$home/state/.control-cas-locked.lock" pid rc=0
     fm_lock_acquire_wait "$lock" || fail "cannot acquire fixture task control"
+    # shellcheck disable=SC2031 # The fixture inherits its identity from the parent shell.
     FM_TEST_CAS_TRACK=1 FM_TEST_CAS_SLEEP="$real_sleep" run_captain "$home" answer cas-locked --decision-file "$home/decision.txt" \
       --expected-identity "$identity" > "$home/lock.out" 2> "$home/lock.err" &
     pid=$!
@@ -6140,6 +6155,40 @@ SH
   pass 'interrupted retirement retries once, preserves pending evidence and refuses incomplete graph reads'
 }
 
+test_moot_sweep_finishes_a_saved_retirement_after_the_graph_grows() {
+  local home out
+  home=$(make_home moot-saved-grown)
+  tasks_in "$home" add origin 'Completed origin' --kind ship --repo sample >/dev/null
+  tasks_in "$home" "done" origin >/dev/null
+  run_captain "$home" hold stale --title 'Obsolete action' --reason 'Act in chat' --repo sample --origin origin --action fixture --category captain-only-fact --challenge fixture \
+    --call-kind action --instruction 'Confirm the obsolete request.' --where chat >/dev/null
+  tasks_in "$home" add gated 'Completed gated work' --kind residual --repo sample >/dev/null
+  tasks_in "$home" block gated --by stale >/dev/null
+  tasks_in "$home" "done" gated --keep 0 >/dev/null
+  cat > "$home/fakebin/tasks-axi" <<'SH'
+#!/usr/bin/env bash
+if [ "$1" = done ] && [ "$2" = stale ] && [ ! -e "$FM_HOME/failed-close" ]; then
+  touch "$FM_HOME/failed-close"
+  exit 1
+fi
+exec "$REAL_TASKS_AXI" "$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  if run_captain "$home" retire-moot stale >/dev/null 2>&1; then fail 'failed close passed retirement'; fi
+  # Work that joins the call's graph after its evidence was saved no longer
+  # proves the call moot, but the saved retirement is still finished.
+  tasks_in "$home" add late 'Later gated work' --kind residual --repo sample >/dev/null
+  tasks_in "$home" block late --by stale >/dev/null
+  out=$(tasks_in "$home" show stale --full)
+  # The saved evidence also says 'Origin state: done', so match the row's line.
+  printf '%s\n' "$out" | grep -qx '  state: queued' || fail 'the interrupted retirement claimed Done'
+  run_captain "$home" sweep-moot >/dev/null || fail 'sweep failed beside a saved retirement'
+  out=$(tasks_in "$home" show stale --full)
+  printf '%s\n' "$out" | grep -qx '  state: done' || fail 'the sweep skipped a saved retirement whose graph grew'
+  assert_equals 1 "$(printf '%s' "$out" | grep -o 'Resolution mode: reconciled' | wc -l | tr -d ' ')" 'the sweep duplicated evidence'
+  pass 'moot sweep finishes a saved retirement after later work joins its graph'
+}
+
 test_teardown_sweeps_moot_calls_with_archived_origins() {
   local home id wt out
   home=$(make_home moot-teardown)
@@ -6195,6 +6244,40 @@ SH
   pass 'origin proof prefers current canonical state and never substitutes an older archive after a failed individual read'
 }
 
+test_moot_sweep_reads_archive_only_for_current_calls() {
+  local home archive
+  home=$(make_home moot-archive-scope)
+  archive="$home/data/done-archive.md"
+  tasks_in "$home" add unrelated 'Unrelated work' --kind ship --repo sample >/dev/null
+  cp "$home/data/backlog.md" "$home/old-backlog.md"
+  ln -s "$home/old-backlog.md" "$archive"
+  run_captain "$home" sweep-moot >/dev/null || fail 'an irrelevant archive prevented an empty sweep'
+  run_captain "$home" hold current-call --title 'A current call' --reason 'Pending choice' --repo sample \
+    "${FM_TEST_CALL[@]}" >/dev/null || fail 'current-call fixture failed'
+  if run_captain "$home" sweep-moot >/dev/null 2>&1; then
+    fail 'an unsafe archive was ignored when checking a current call'
+  fi
+  rm -f -- "$archive"
+  printf '## Archived 2026-01-01\n\n- [x] old-work - Earlier result (kind: ship) (done 2026-01-01)\n' > "$archive"
+  cat > "$home/fakebin/tasks-axi" <<'SH'
+#!/usr/bin/env bash
+case "$*" in list*'fm-captain-hold-archive.'*) : > "$FM_HOME/archive-read" ;; esac
+exec "$REAL_TASKS_AXI" "$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  run_captain "$home" sweep-moot >/dev/null || fail 'sweep over a dependency-free archive failed'
+  assert_absent "$home/archive-read" 'sweep parsed an archive with no dependency edges'
+  printf '%s\n' '- [x] gated - Archived result blocked-by: current-call (kind: ship) (done 2026-01-01)' >> "$archive"
+  run_captain "$home" sweep-moot >/dev/null || fail 'sweep over an archived dependency failed'
+  assert_present "$home/archive-read" 'sweep skipped an archived dependency edge'
+  pass 'moot sweep validates unsafe archives and reads the archive when it can extend a current call graph'
+}
+
+if [ "${FM_CAPTAIN_HOLD_TEST_MOOT:-}" = archive-scope ]; then
+  test_moot_sweep_reads_archive_only_for_current_calls
+  exit 0
+fi
+
 if [ "${FM_CAPTAIN_HOLD_TEST_MOOT:-}" = origin-proof ]; then
   test_moot_origin_proof_never_falls_back_from_current_work_to_an_old_archive
   exit 0
@@ -6202,6 +6285,7 @@ fi
 
 if [ -n "${FM_CAPTAIN_HOLD_TEST_MOOT:-}" ]; then
   if [ "$FM_CAPTAIN_HOLD_TEST_MOOT" != recovery ]; then
+    test_moot_sweep_reads_archive_only_for_current_calls
     test_moot_retirement_waits_for_all_work_and_preserves_evidence
     test_moot_retirement_keeps_standalone_answers_and_unverified_origins
     test_session_reconcile_sweeps_moot_calls_without_worker_records
@@ -6292,6 +6376,7 @@ if [ "${FM_CAPTAIN_HOLD_TEST_PART:-0}" = 3 ]; then
 fi
 if [ "${FM_CAPTAIN_HOLD_TEST_PART:-0}" = 4 ]; then
   test_moot_retirement_recovers_close_failures_and_refuses_unreadable_graphs
+  test_moot_sweep_finishes_a_saved_retirement_after_the_graph_grows
 fi
 if [ "${FM_CAPTAIN_HOLD_TEST_PART:-0}" = 5 ]; then
   test_teardown_sweeps_moot_calls_with_archived_origins
@@ -6583,26 +6668,30 @@ test_question_guard() {
     payload="{\"last_assistant_message\":\"See https://example.test/?view=details\",\"stop_hook_active\":false}"
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
     [ "$?" = 0 ] || exit 27
-    payload="{\"last_assistant_message\":\"¿Seguimos?\",\"stop_hook_active\":false}"
+    for offer in "¿Seguimos?" "Should I continue?" "Listo:\\n1. Arreglé A\\n2. Probé B\\n\\n¿Quieres que siga?"; do
+      payload="{\"last_assistant_message\":\"$offer\",\"stop_hook_active\":false}"
+      printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>"$FM_HOME/offer.err"
+      [ "$?" = 0 ] || exit 11
+      [ ! -s "$FM_HOME/offer.err" ] || exit 28
+    done
+    cat "$FM_HOME/state/.lock" > "$FM_HOME/state/.captain-question-block"
+    payload="{\"last_assistant_message\":\"¿Cuál prefieres?\\n1. Fusionar ahora (recomendada)\\n2. Esperar\",\"stop_hook_active\":false}"
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
-    [ "$?" = 2 ] || exit 11
+    [ "$?" = 2 ] || exit 29
     context=$(bash "$TEST_CODE/bin/fm-question-turn-reset.sh") || exit 15
     case "$context" in *"remove clean idle copy"*) ;; *) exit 17 ;; esac
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
     [ "$?" = 2 ] || exit 16
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
     [ "$?" = 0 ] || exit 12
-    printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
-    [ "$?" = 0 ] || exit 23
     bash "$TEST_CODE/bin/fm-question-turn-reset.sh" >/dev/null || exit 20
     payload="{\"last_assistant_message\":\"Dime si debo continuar.\",\"stop_hook_active\":false}"
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
     [ "$?" = 0 ] || exit 26
-    payload="{\"last_assistant_message\":\"Should I continue?\",\"stop_hook_active\":false}"
+    payload="{\"last_assistant_message\":\"Which option?\\n  a) Merge\\n  b) Wait\",\"stop_hook_active\":false}"
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
     [ "$?" = 2 ] || exit 21
-    printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
-    [ "$?" = 0 ] || exit 22
+    bash "$TEST_CODE/bin/fm-question-turn-reset.sh" >/dev/null || exit 22
     bash "$TEST_CODE/bin/fm-captain-hold.sh" hold guard-call --action test --reason test \
       --title Test --category product-design --challenge test --question Test --option yes=Yes --option no=No >/dev/null || exit 13
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
@@ -6611,8 +6700,8 @@ test_question_guard() {
     bash "$TEST_CODE/bin/fm-captain-hold.sh" hold guard-call --action test --reason repeat --category product-design >/dev/null || exit 18
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
     [ "$?" = 2 ] || exit 19
-  ' || fail 'question guard did not block once or allow a held question'
-  pass 'question guard blocks once and permits a held question'
+  ' || fail "question guard: offers must end silently; an unheld decision with options blocks once (exit $?)"
+  pass 'question guard lets offers end silently and blocks an unheld decision with options once'
 }
 
 if [ "${FM_CAPTAIN_HOLD_TEST_PART:-0}" = 64 ]; then

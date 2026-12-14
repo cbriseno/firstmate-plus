@@ -68,6 +68,8 @@ make_home() {  # <name> [task-id...]
   mkdir -p "$home/state" "$home/config" "$home/data" "$home/projects"
   touch "$home/state/.last-watcher-beat"
   printf '%s\n' claude > "$home/config/crew-harness"
+  # These cases test dispatch, not admission: the host's own load must not defer them.
+  printf '%s\n' 'max-load1-per-core 1000' > "$home/config/lane-capacity-policy"
   printf '%s\n' '# Backlog' '' '## In flight' '' '## Queued' '' '## Done' \
     > "$home/data/backlog.md"
   # Pin the adapter per case: without it fm_tasks_axi_backend would fall through
@@ -151,27 +153,6 @@ row_state() {  # <case-dir> <id>
     sed -n 's/^  state: *//p' | head -1
 }
 
-configure_env_backend_tasks_axi() {  # <case-dir>
-  local case_dir=$1
-  rm -f "$(backlog_of "$case_dir")"
-  cat > "$case_dir/fakebin/tasks-axi" <<SH
-#!/usr/bin/env bash
-case "\${1:-}" in
-  --version) printf '0.2.6\n' ;;
-  update) printf '%s\n' '--archive-body' ;;
-  mv) printf '%s\n' '[<id>...]' ;;
-  show)
-    printf 'task:\n  state: queued\n  held: no\n  blocked: no\n'
-    ;;
-  start)
-    printf '%s\n' "\$*" > "$case_dir/env-backend-start"
-    ;;
-  *) exit 2 ;;
-esac
-SH
-  chmod +x "$case_dir/fakebin/tasks-axi"
-}
-
 # Shadow tasks-axi with a wrapper that fails one verb and delegates every other
 # verb to the real binary, so a test can drive a genuine mid-transition failure
 # without faking the reads around it.
@@ -204,8 +185,8 @@ SH
   chmod +x "$case_dir/fakebin/tasks-axi"
 }
 
-make_beads_tasks_axi_stub() {  # <case-dir> <id>
-  local case_dir=$1 id=$2
+make_beads_tasks_axi_stub() {  # <case-dir> <id> [created; empty omits the field]
+  local case_dir=$1 id=$2 created=${3-$(date +%F)}
   cat > "$case_dir/fakebin/tasks-axi" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$case_dir/tasks-axi-calls"
@@ -230,7 +211,17 @@ case "\${1:-}" in
     fi
     printf '%s\n' 'task:'
     printf '  id: %s\n' "$id"
-    printf '%s\n' '  state: in_flight' '  held: no' '  blocked: no'
+    if [ ! -f "$case_dir/beads-started" ]; then
+      printf '%s\n' '  state: queued'
+    else
+      printf '%s\n' '  state: in_flight'
+    fi
+    printf '%s\n' '  held: no' '  blocked: no' '  title: "Portable legacy task"' '  kind: ship'
+    [ -z "$created" ] || printf '%s\n' '  created: $created'
+    ;;
+  start)
+    [ "${2:-}" = "$id" ] || exit 1
+    : > "$case_dir/beads-started"
     ;;
   *)
     exit 1
@@ -791,6 +782,281 @@ test_dispatch_moves_the_item_in_flight_in_the_same_run() {
   pass "dispatch publishes the record and moves the backlog item In flight in one run"
 }
 
+# A launch that cannot defer waits out a work lock another writer holds past
+# the five-second acquisition, instead of failing after its preparation.
+test_launch_waits_out_work_lock_contention() {
+  local case_dir home id out order rc budget
+  for budget in 180 0; do
+    id=atomic-busy-$budget
+    case_dir=$(make_home "busy-$budget" "$id")
+    home=$(home_of "$case_dir")
+    add_item "$case_dir" "$id"
+    jq -n --arg home "$home" '{schema:"fm-work-alias-seed.v1",home:$home,entries:[]}' > "$case_dir/aliases.json"
+    FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work aliases-init \
+      --map "$case_dir/aliases.json" --request-id work-lock-busy-aliases > "$case_dir/aliases.out" 2>&1 || :
+    jq -e '.state == "applied"' "$case_dir/aliases.out" >/dev/null 2>&1 || fail "could not activate aliases: $(cat "$case_dir/aliases.out")"
+    order=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work continuations | jq -er '.dispatch_revision') ||
+      fail 'could not capture the dispatch revision'
+    mv "$case_dir/fakebin/tmux" "$case_dir/fakebin/tmux-base"
+    cat > "$case_dir/fakebin/tmux" <<SH
+#!/usr/bin/env bash
+set -u
+case "\$1:\$*" in
+  send-keys:*COMPACT_ADVISER_DISABLE*)
+    if [ ! -f "$case_dir/held" ]; then
+      python3 -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_WRONLY, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(9)' "$home/data/.work.lock" "$case_dir/held" </dev/null >/dev/null 2>&1 &
+      while [ ! -f "$case_dir/held" ]; do sleep 0.05; done
+    fi ;;
+  send-keys:*launch.*.sh*) printf 'typed\n' >> "$case_dir/launch-typed" ;;
+esac
+exec "$case_dir/fakebin/tmux-base" "\$@"
+SH
+    chmod +x "$case_dir/fakebin/tmux"
+    rc=0
+    out=$(FM_SPAWN_WORK_BUSY_SECS=$budget FM_WORK_DISPATCH_ORDER="$order" run_ship_spawn "$case_dir" "$id") || rc=$?
+    if [ "$budget" = 0 ]; then
+      assert_contains "$out" 'work mutation busy:' "the fixture lock did not contend with the launch (exit $rc)"
+      [ "$rc" -ne 0 ] || fail 'a launch without a contention budget succeeded through a held lock'
+      assert_absent "$case_dir/launch-typed" 'a refused launch reached the transport'
+    else
+      assert_contains "$out" 'work controls are busy; waiting up to 180s' "the fixture lock did not contend with the launch (exit $rc)"
+      [ "$(grep -c 'work controls are busy' <<< "$out")" -eq 1 ] || fail "the wait was announced more than once: $out"
+      [ "$rc" -eq 0 ] || fail "the launch failed instead of waiting out the held lock: $out"
+      [ "$(wc -l < "$case_dir/launch-typed")" -eq 1 ] || fail 'the launch was not typed exactly once'
+      [ "$(row_state "$case_dir" "$id")" = in_flight ] || fail 'the launched task did not move In flight'
+    fi
+  done
+  pass 'a launch that cannot defer waits out work-lock contention within its budget'
+}
+
+record_implementation_verdict() {  # <home> <ship-id> <subject-json> <verdict>
+  local home=$1 task=$2 subject=$3 verdict=$4 reviewer report_hash
+  reviewer=$(jq -er '.review_task' <<< "$subject") || return 1
+  report_hash=$(shasum -a 256 "$home/data/$reviewer/report.md") || return 1
+  jq --arg verdict "$verdict" --arg sha "${report_hash%% *}" \
+    '. + {verdict:$verdict, review_report_sha256:$sha}' <<< "$subject" |
+    FM_HOME="$home" FM_TASK_ID="$reviewer" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-verdict --task "$task" |
+    jq -e '.state == "applied"' >/dev/null
+}
+
+test_implementation_dispatch_requires_the_current_review() {
+  local case_dir home id=implementation brief out rc mode subject order launch_ref
+  local args=()
+  case_dir=$(make_home implementation-review "$id" direct diagnostics)
+  home=$(home_of "$case_dir")
+  brief="$home/data/$id/brief.md"
+  args=("$id" "$case_dir/project" --mode local-only --yolo on --harness claude --model claude-test --effort high)
+  printf '%s\n' "- project [local-only +yolo] - Project at $case_dir/project" > "$home/data/projects.md"
+  mv "$case_dir/fakebin/tmux" "$case_dir/fakebin/tmux-base"
+  cat > "$case_dir/fakebin/tmux" <<SH
+#!/usr/bin/env bash
+case "\$1:\$*" in
+  new-window:*)
+    if [ -f "$case_dir/revise-during-launch" ]; then
+      printf 'Plan revised during launch staging.\n' > "$home/data/planner/plan.md"
+      unlink "$case_dir/revise-during-launch"
+    fi ;;
+  send-keys:*launch.*.sh*)
+    printf '%s\n' "\$*" >> "$case_dir/launches"
+    if [ -f "$case_dir/revise-at-delivery" ]; then
+      printf 'Unreviewed concurrent plan.\n' > "$home/data/planner/plan.md"
+      printf 'Unreviewed concurrent report.\n' > "$home/data/reviewer/report.md"
+      unlink "$case_dir/revise-at-delivery"
+    fi ;;
+esac
+exec "$case_dir/fakebin/tmux-base" "\$@"
+SH
+  chmod +x "$case_dir/fakebin/tmux"
+  for id in implementation direct diagnostics; do
+    cat > "$home/data/$id/brief.md" <<EOF
+# Task
+## Captain's intent
+Exercise the dispatch prerequisite.
+## Firstmate spec
+Run the authorized stage for $id.
+
+# Definition of done
+Delivery contract: mode=local-only
+Ship branch: fm/$id
+Dispatch harness: claude
+Dispatch model: claude-test
+Dispatch effort: high
+EOF
+  done
+  id=implementation
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" add "$id" 'Implementation under review' --repo project --kind ship >/dev/null ||
+    fail 'fixture: add the implementation'
+  for mode in native speckit; do
+    printf '\n# Implementation dispatch\npending\n' >> "$brief"
+    printf '%s\n' "$mode" > "$home/config/planning-mode"
+    rc=0
+    out=$(run_spawn "$case_dir" "${args[@]}") || rc=$?
+    [ "$rc" -ne 0 ] || fail "implementation with a pending $mode plan reached the receiver"
+    assert_contains "$out" 'implementation_plan' "pending $mode plan has no typed dispatch refusal"
+    sed '/^# Implementation dispatch$/,$d' "$brief" > "$brief.next" && mv "$brief.next" "$brief"
+  done
+  printf '\n# Implementation dispatch\npending\n' >> "$brief"
+  mkdir -p "$home/user-home"
+  rc=0
+  out=$(FM_HOME="$home" HOME="$home/user-home" CLAUDE_CONFIG_DIR='' PATH="$case_dir/fakebin:$PATH" \
+    FM_FAKE_PANE_PATH="$case_dir/wt" TMUX=fake,1,0 bash "$ROOT/bin/fm-autodispatch.sh" "$id" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "automatic dispatch launched pending work: $out"
+  assert_contains "$out" 'implementation_plan' 'automatic dispatch must encounter the native review gate'
+  assert_absent "$case_dir/launches" 'pending implementation reached the terminal receiver'
+  assert_absent "$home/state/$id.meta" 'pending implementation published a worker'
+  [ "$(row_state "$case_dir" "$id")" = queued ] || fail 'pending implementation left the queue'
+  rm -f -- "$home/state/$id.spawn-deferred" "$home/state/$id.spawn-deferred.reason"
+
+  add_item "$case_dir" planner scout
+  add_item "$case_dir" reviewer scout
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" block "$id" --by reviewer --because 'Implementation requires its independent review' >/dev/null ||
+    fail 'fixture: native edge'
+  sed 's/^pending$/planner reviewer/' "$brief" > "$brief.next" && mv "$brief.next" "$brief"
+  rc=0
+  out=$(run_spawn "$case_dir" "${args[@]}") || rc=$?
+  [ "$rc" -ne 0 ] || fail "implementation launched with an open native dependency: $out"
+  mkdir -p "$home/data/planner" "$home/data/reviewer"
+  printf 'First version of the plan.\n' > "$home/data/planner/plan.md"
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" 'done' planner >/dev/null || fail 'fixture: finish planning'
+  subject=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-plan --task "$id") ||
+    fail "could not read the review subject: $subject"
+  printf 'Independent review exercise of the plan and requirements.\n' > "$home/data/reviewer/report.md"
+  record_implementation_verdict "$home" "$id" "$subject" changes-requested || fail 'fixture: record a returned review'
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" 'done' reviewer >/dev/null || fail 'fixture: finish review'
+  rc=0
+  out=$(run_spawn "$case_dir" "${args[@]}") || rc=$?
+  [ "$rc" -ne 0 ] || fail "a returned plan was dispatched: $out"
+  assert_contains "$out" 'implementation_plan' 'a closed review with changes requested is still a prerequisite'
+  # An upgraded installation may still carry an approval without a report hash.
+  jq '. + {verdict:"approved"}' <<< "$subject" > "$home/data/reviewer/plan-verdict.json"
+  out=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-check --task "$id") &&
+    fail 'a legacy verdict authorized an unbound report'
+  assert_contains "$out" 'implementation_plan' 'an unbound legacy verdict must keep the prerequisite open'
+  record_implementation_verdict "$home" "$id" "$subject" approved || fail 'the reviewer could not renew a retained verdict'
+  out=$(run_spawn "$case_dir" "$id" "$case_dir/project" --mode local-only --yolo on \
+    --harness 'claude --raw-fixture' --model claude-test --effort high) &&
+    fail 'a custom launch admitted reviewed work without carrying the brief reference'
+  assert_contains "$out" 'requires a launch command that carries the pinned brief reference' 'the rejection must name the missing launch reference'
+  assert_absent "$case_dir/launches" 'the custom launch reached the receiver without its reviewed brief'
+  assert_absent "$home/state/$id.meta" 'the refused custom launch leaked a worker record'
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work continuations --poll |
+    jq -e --arg id "$id" 'any(.tasks[]; .id == $id)' >/dev/null || fail 'the renewed verdict did not release automatic selection'
+  cp "$home/data/reviewer/report.md" "$case_dir/approved-report.md"
+  printf 'An edit to the report alone invalidates its verdict.\n' > "$home/data/reviewer/report.md"
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work continuations --poll |
+    jq -e --arg id "$id" '(.implementation_wait | has($id)) and all(.tasks[]; .id != $id)' >/dev/null ||
+    fail 'the automatic selection cache admitted a report that no longer matches the verdict'
+  out=$(FM_HOME="$home" FM_TASK_ID=reviewer bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-verdict --task "$id" \
+    < "$home/data/reviewer/plan-verdict.json") && fail 'the producer accepted a stale report digest'
+  assert_contains "$out" 'stale_revision' 'recording a verdict for different report bytes must fail'
+  mv "$case_dir/approved-report.md" "$home/data/reviewer/report.md"
+  sed 's/Exercise the dispatch prerequisite./Exercise the changed dispatch prerequisite./' "$brief" > "$brief.next"
+  mv "$brief.next" "$brief"
+  out=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-check --task "$id") &&
+    fail 'a favorable verdict carried over to a changed task scope'
+  assert_contains "$out" 'implementation_plan' 'the changed scope did not require another review'
+  subject=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-plan --task "$id") ||
+    fail "could not read the changed scope: $subject"
+  record_implementation_verdict "$home" "$id" "$subject" approved || fail 'fixture: record the review of the changed scope'
+  order=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work continuations --poll |
+    jq -er --arg id "$id" 'select(any(.tasks[]; .id == $id)) | .dispatch_revision') || fail 'current review did not release automatic selection'
+
+  # The original invocation survives a machine restart. Its selection and
+  # favorable verdict cease to authorize it as soon as the plan changes.
+  { printf '%s\n' "$case_dir/project"; printf '%s\0' "${args[@]}"; } > "$home/state/$id.spawn-deferred"
+  printf 'Second version of the plan.\n' > "$home/data/planner/plan.md"
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work continuations --poll |
+    jq -e --arg id "$id" '(.implementation_wait | has($id)) and all(.tasks[]; .id != $id)' >/dev/null ||
+    fail 'cached automatic selection still offered the obsolete verdict'
+  rc=0
+  out=$(FM_AUTODISPATCH=1 FM_SPAWN_DEFERRED_RETRY=1 FM_WORK_DISPATCH_ORDER="$order" \
+    run_spawn "$case_dir" "${args[@]}") || rc=$?
+  [ "$rc" -eq 75 ] || fail "stale saved dispatch did not stay deferred: $out"
+  assert_present "$home/state/$id.spawn-deferred" 'the deferred invocation was lost'
+  assert_absent "$case_dir/launches" 'the obsolete verdict reached the launch transport'
+
+  subject=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-plan --task "$id") ||
+    fail "could not read the revised review subject: $subject"
+  record_implementation_verdict "$home" "$id" "$subject" approved || fail 'fixture: record the revised plan review'
+  : > "$case_dir/revise-during-launch"
+  rc=0
+  out=$(FM_AUTODISPATCH=1 FM_SPAWN_DEFERRED_RETRY=1 run_spawn "$case_dir" "${args[@]}") || rc=$?
+  [ "$rc" -eq 78 ] || fail "a plan revised during staging was not rejected at delivery: $out"
+  assert_absent "$case_dir/revise-during-launch" 'fixture must revise the plan between preflight and delivery'
+  assert_absent "$case_dir/launches" 'staging delivered a launch for an obsolete plan'
+  assert_absent "$home/state/$id.meta" 'staging left a provisional task record after refusing delivery'
+  subject=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work dispatch-plan --task "$id") ||
+    fail "could not read the final review subject: $subject"
+  record_implementation_verdict "$home" "$id" "$subject" approved || fail 'fixture: record the final plan review'
+  find "$home/state/operational-inbox" -name '*-launch-ref.msg' -print | LC_ALL=C sort > "$case_dir/prior-refs"
+  : > "$case_dir/revise-at-delivery"
+  out=$(FM_AUTODISPATCH=1 FM_SPAWN_DEFERRED_RETRY=1 run_spawn "$case_dir" "${args[@]}") ||
+    fail "saved dispatch could not use the current review: $out"
+  [ "$(row_state "$case_dir" "$id")" = in_flight ] || fail 'reviewed implementation did not start'
+  assert_absent "$case_dir/revise-at-delivery" 'fixture must edit the two documents after the final work check'
+  assert_grep 'Unreviewed concurrent plan.' "$home/data/planner/plan.md" 'the concurrent plan edit must reach the mutable source'
+  assert_grep 'Unreviewed concurrent report.' "$home/data/reviewer/report.md" 'the concurrent report edit must reach the mutable source'
+  launch_ref=$(find "$home/state/operational-inbox" -name '*-launch-ref.msg' -print | LC_ALL=C sort |
+    LC_ALL=C comm -13 "$case_dir/prior-refs" -)
+  FM_HOME="$home" FM_TASK_ID="$id" bash "$ROOT/bin/fm-operational-input.sh" open "$launch_ref" > "$case_dir/received-brief" ||
+    fail 'the receiver could not open the pinned launch record'
+  assert_grep "$(jq -r '.plan_sha256' <<< "$subject")" "$case_dir/received-brief" 'the receiver lacks the exact reviewed revision'
+  assert_grep 'Plan revised during launch staging.' "$case_dir/received-brief" 'delivery did not preserve the reviewed plan after the concurrent write'
+  assert_grep 'Independent review exercise of the plan and requirements.' "$case_dir/received-brief" 'delivery did not preserve the reviewed report after the concurrent write'
+  assert_no_grep 'Unreviewed concurrent' "$case_dir/received-brief" 'the receiver opened an unreviewed document'
+  [ "$(wc -l < "$case_dir/launches")" -eq 1 ] || fail 'the reviewed order did not launch exactly once'
+
+  add_item "$case_dir" direct
+  sed 's/Exercise the dispatch prerequisite./Require review before integration./' "$home/data/direct/brief.md" > "$brief.next"
+  mv "$brief.next" "$home/data/direct/brief.md"
+  out=$(run_spawn "$case_dir" direct "$case_dir/project" --mode local-only --yolo on --model claude-test --effort high) ||
+    fail "direct ship with inherited Spec Kit mode failed: $out"
+  add_item "$case_dir" diagnostics scout
+  sed '/^# Definition of done$/,$d' "$home/data/diagnostics/brief.md" > "$brief.next"
+  mv "$brief.next" "$home/data/diagnostics/brief.md"
+  out=$(run_spawn "$case_dir" diagnostics "$case_dir/project" --scout --model claude-test --effort high) ||
+    fail "planning scout required its own review: $out"
+  FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" fresh project --mode local-only --review-before-implementation >/dev/null ||
+    fail 'fixture: scaffold a new implementation with a review prerequisite'
+  add_item "$case_dir" fresh
+  FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work continuations |
+    jq -e '.implementation_wait | has("fresh")' >/dev/null || fail 'new scaffold did not carry its pending prerequisite'
+  pass 'direct, automatic and deferred dispatch preserve the current independent plan review'
+}
+
+test_dispatch_checks_the_current_plan_for_a_legacy_row() {
+  local case_dir home id out rev task_rev rc=0
+  id=atomic-dispatch-legacy-b1
+  case_dir=$(make_home dispatch-legacy "$id")
+  home=$(home_of "$case_dir")
+  printf '# Backlog\n\n## In flight\n\n## Queued\n\n- [ ] %s - Legacy work (kind: ship) (since 2000-01-01)\n\n## Done\n' \
+    "$id" > "$(backlog_of "$case_dir")"
+  out=$(run_ship_spawn "$case_dir" "$id") || rc=$?
+  [ "$rc" -ne 0 ] || fail "spawn admitted an old row with no plan verdict"
+  assert_contains "$out" 'plan_alignment' 'the rejection must name plan review'
+  assert_absent "$home/state/$id.meta" 'an ineligible old row published an endpoint'
+  [ "$(row_state "$case_dir" "$id")" = queued ] || fail 'an ineligible old row left the queue'
+
+  rev=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.status | jq -er '.rev') ||
+    fail 'could not read the plan revision token'
+  rev=$(jq -nc --arg rev "$rev" '{expected_rev:$rev, source:"Legacy plan fixture", revision:"current-v1"}' |
+    FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.set | jq -er 'select(.state == "applied") | .rev') ||
+    fail 'could not register the plan'
+  task_rev=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.status --task "$id" | jq -er '.task_revision') ||
+    fail 'could not read the scope revision token'
+  jq -nc --arg rev "$rev" --arg task_rev "$task_rev" --arg id "$id" '{expected_rev:$rev, task:$id, task_revision:$task_rev, aligned:true, reason:"Current plan deliverable A"}' |
+    FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.review |
+    jq -e '.state == "applied"' >/dev/null || fail 'could not approve the legacy task against the plan'
+  out=$(run_ship_spawn "$case_dir" "$id") || fail "aligned legacy work refused: $out"
+  assert_contains "$out" "spawned $id" 'an aligned legacy row can start'
+  [ "$(row_state "$case_dir" "$id")" = in_flight ] || fail 'the admitted old row did not move in flight'
+  pass 'a legacy row needs a current plan review before its first launch'
+}
+
 test_dispatch_omits_the_file_for_a_beads_show() {
   local case_dir home id out
   id=atomic-dispatch-beads-b1
@@ -807,6 +1073,189 @@ test_dispatch_omits_the_file_for_a_beads_show() {
   assert_no_grep "show $id --file" "$case_dir/tasks-axi-calls" \
     "Beads dispatch passed the markdown file to show"
   pass "dispatch omits the markdown file when probing a Beads backlog"
+}
+
+check_alternate_backend_review_before_launch() {
+  local case_dir home id out rc=0 rev task_rev
+  id="atomic-dispatch-beads-$1"
+  case_dir=$(make_home "dispatch-beads-$1" "$id")
+  home=$(home_of "$case_dir")
+  printf '%s\n' 'backend = "beads"' '[beads]' 'path = ".beads"' 'prefix = "atomic"' > "$home/.tasks.toml"
+  make_beads_tasks_axi_stub "$case_dir" "$id" "$2"
+  out=$(run_ship_spawn "$case_dir" "$id") || rc=$?
+  [ "$rc" -ne 0 ] || fail 'alternate backend launched old or undated unreviewed work'
+  assert_contains "$out" 'plan_alignment' 'the native adapter row must reach the plan gate'
+  assert_absent "$case_dir/beads-started" 'old unreviewed work changed the adapter row'
+  rev=$(FM_HOME="$home" PATH="$case_dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.status | jq -er '.rev') ||
+    fail 'could not read alternative plan revision'
+  jq -nc --arg rev "$rev" '{expected_rev:$rev, source:"Alternative plan fixture", revision:"v1"}' |
+    FM_HOME="$home" PATH="$case_dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.set |
+    jq -e '.state == "applied"' >/dev/null || fail 'could not register the alternative plan'
+  IFS=$'\t' read -r rev task_rev < <(FM_HOME="$home" PATH="$case_dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" \
+    work plan.status --task "$id" | jq -er '[.rev, .task_revision] | @tsv')
+  jq -nc --arg rev "$rev" --arg task_rev "$task_rev" --arg id "$id" \
+    '{expected_rev:$rev, task:$id, task_revision:$task_rev, aligned:true, reason:"Backend task still serves the plan"}' |
+    FM_HOME="$home" PATH="$case_dir/fakebin:$PATH" bash "$ROOT/bin/fm-tasks-axi.sh" work plan.review |
+    jq -e '.state == "applied"' >/dev/null || fail 'could not review the alternative adapter row'
+  out=$(run_ship_spawn "$case_dir" "$id") || fail "aligned alternate adapter work refused: $out"
+  assert_present "$case_dir/beads-started" 'the reviewed task did not reach its native start transition'
+  assert_no_grep "show $id --file" "$case_dir/tasks-axi-calls" 'the alternate adapter must own its row'
+}
+
+test_alternate_backend_review_before_launch() {
+  check_alternate_backend_review_before_launch legacy '2000-01-01'
+  check_alternate_backend_review_before_launch undated ''
+  pass 'alternate backend gates old and undated work before the first plan write'
+}
+
+check_order_plan_and_pause_at_launch_delivery() {
+  local case_dir home id order timing out rc i change late change_pid
+  for timing in "$@"; do
+    id="atomic-delivery-$timing"
+    case_dir=$(make_home "delivery-$timing" "$id")
+    home=$(home_of "$case_dir")
+    change=${timing#after-}
+    late=0
+    [ "$change" = "$timing" ] || late=1
+    if [ "$change" = plan ]; then
+      printf '## In flight\n\n## Queued\n\n- [ ] %s - Reviewable old task (kind: ship) (since 2000-01-01)\n\n## Done\n' "$id" > "$(backlog_of "$case_dir")"
+    else
+      add_item "$case_dir" "$id"
+    fi
+    add_item "$case_dir" contender
+    jq -n --arg home "$home" '{schema:"fm-work-alias-seed.v1",home:$home,entries:[]}' > "$case_dir/aliases.json"
+    FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work aliases-init \
+      --map "$case_dir/aliases.json" --request-id native-delivery-aliases |
+      jq -e '.state == "applied"' >/dev/null || fail 'could not activate aliases for the delivery'
+    cat > "$case_dir/alter-work" <<SH
+#!/usr/bin/env bash
+set -eu -o pipefail
+invoke() {
+  local input='' result attempt rc
+  case "\$1 \$2" in
+    'work plan.set'|'work plan.review'|'work apply') input=\$(cat) ;;
+  esac
+  for attempt in 1 2; do
+    rc=0
+    result=\$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" "\$@" <<< "\$input" 2>&1) || rc=\$?
+    if [[ "\$result" != 'work mutation busy:'* ]] && ! jq -e '.code == "busy"' <<< "\$result" >/dev/null 2>&1; then
+      printf '%s\n' "\$result"
+      return "\$rc"
+    fi
+    printf '%s %s: owner busy (attempt %s)\n' "\$1" "\$2" "\$attempt" >&2
+    [ "\$attempt" -eq 2 ] || sleep 1
+  done
+  return 1
+}
+tasks() { invoke work "\$@"; }
+case "\$1" in
+  initial) rev=\$(tasks plan.status | jq -er '.rev')
+    jq -nc --arg rev "\$rev" '{expected_rev:\$rev, source:"Delivery fixture", revision:"v1"}' |
+      tasks plan.set | jq -e '.state == "applied"' >/dev/null
+    IFS=\$'\\t' read -r rev task_rev < <(tasks plan.status --task "$id" | jq -er '[.rev, .task_revision] | @tsv')
+    jq -nc --arg rev "\$rev" --arg tr "\$task_rev" '{expected_rev:\$rev, task:"$id", task_revision:\$tr, aligned:true, reason:"Active deliverable"}' |
+      tasks plan.review | jq -e '.state == "applied"' >/dev/null ;;
+  plan) rev=\$(tasks plan.status | jq -er '.rev')
+    jq -nc --arg rev "\$rev" '{expected_rev:\$rev, source:"Delivery fixture", revision:"v2"}' |
+      tasks plan.set | jq -e '.state == "applied"' >/dev/null
+    [ "$late" = 0 ] || : > "$case_dir/changed" ;;
+  presentation)
+    invoke presentation "$id" --card-title 'Concurrent progress' |
+      jq -e '.state == "published"' >/dev/null
+    : > "$case_dir/changed" ;;
+  pause|order|dependency)
+    for attempt in 1 2; do
+      rev=\$(tasks plan.status | jq -er '.rev')
+      case "\$1" in
+        pause) op=set_pause target=task:$id ;;
+        order) op=dispatch_first target=task:contender ;;
+        dependency) op=add_dep target=task:$id ;;
+      esac
+      if jq -nc --arg rev "\$rev" --arg op "\$op" --arg target "\$target" \
+        '{op:\$op, target:\$target, expected_rev:\$rev, request_id:"fixture-native-delivery",
+          reason:"Captain changed the active instruction"} + if \$op == "add_dep" then {on:"task:contender"} else {} end' |
+        tasks apply | jq -e --arg late "$late" '.state == "applied" or (\$late == "1" and .state == "received")' >/dev/null; then
+        [ "$late" = 0 ] || : > "$case_dir/changed"
+        exit 0
+      fi
+    done
+    exit 1 ;;
+esac
+SH
+    if [ "$change" = plan ]; then
+      bash "$case_dir/alter-work" initial || fail 'could not stage an approved legacy task'
+    fi
+    order=$(FM_HOME="$home" bash "$ROOT/bin/fm-tasks-axi.sh" work continuations | jq -er '.dispatch_revision') ||
+      fail 'could not capture the native dispatch revision'
+    mv "$case_dir/fakebin/tmux" "$case_dir/fakebin/tmux-base"
+    cat > "$case_dir/fakebin/tmux" <<SH
+#!/usr/bin/env bash
+set -u
+case "\$1:\$*" in
+  new-window:*)
+    "$case_dir/fakebin/tmux-base" "\$@" || exit 1
+    if [ "$late" = 0 ] && [ ! -f "$case_dir/changed" ]; then
+      bash "$case_dir/alter-work" "$change" || exit 1
+      : > "$case_dir/changed"
+    fi
+    exit 0 ;;
+  send-keys:*launch.*.sh*) printf 'typed\n' >> "$case_dir/launch-typed" ;;
+  send-keys:*Enter)
+    if [ "$late" = 1 ] && [ -f "$case_dir/launch-typed" ] && [ ! -f "$case_dir/at-enter" ]; then
+      : > "$case_dir/at-enter"
+      (exec python3 -c 'import os, sys
+fd = os.environ.pop("FM_WORK_OWNER_FD", None)
+if fd is not None:
+    os.close(int(fd))
+os.execvp("bash", ["bash", sys.argv[1], sys.argv[2]])' "$case_dir/alter-work" "$change") > "$case_dir/change-output" 2>&1 &
+      printf '%s\n' "\$!" > "$case_dir/change-pid"
+      sleep 0.4
+      [ ! -f "$case_dir/changed" ] || exit 1
+      : > "$case_dir/serialized"
+    fi ;;
+esac
+exec "$case_dir/fakebin/tmux-base" "\$@"
+SH
+    chmod +x "$case_dir/fakebin/tmux"
+    rc=0
+    out=$(FM_WORK_DISPATCH_ORDER="$order" run_ship_spawn "$case_dir" "$id") || rc=$?
+    case "$timing" in
+      after-*)
+        [ "$rc" -eq 0 ] || fail "admitted launch failed: $out"
+        assert_present "$case_dir/serialized" 'the work writer must wait during delivery'
+        change_pid=$(cat "$case_dir/change-pid")
+        for ((i=0; i<450; i++)); do
+          [ ! -f "$case_dir/changed" ] || break
+          kill -0 "$change_pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        assert_present "$case_dir/changed" "the $change change must apply after delivery releases its lock ($(cat "$case_dir/change-output"))"
+        [ "$(wc -l < "$case_dir/launch-typed")" -eq 1 ] || fail 'the admitted launch was typed more than once'
+        assert_present "$home/state/$id.meta" 'the first launch did not leave its admission record'
+        [ "$(row_state "$case_dir" "$id")" = in_flight ] || fail 'the admitted task did not start' ;;
+      *)
+        [ "$rc" -ne 0 ] || fail "$timing changed before admission but the task launched"
+        assert_present "$case_dir/changed" 'the fixture must change the native control during staging'
+        assert_absent "$case_dir/launch-typed" 'ineligible work reached the launch transport'
+        assert_absent "$home/state/$id.meta" 'rejected admission leaked a provisional task record'
+        case "$timing" in
+          order) assert_contains "$out" 'dispatch_order_changed' 'the later order supersedes the selected one' ;;
+          plan) assert_contains "$out" 'plan_alignment' 'the new plan invalidates the approval' ;;
+          pause) assert_contains "$out" '"dispatch_wait": "permission"' 'the later pause applies before delivery' ;;
+          dependency) assert_contains "$out" '"dispatch_wait": "dependency"' 'the new prerequisite applies before delivery' ;;
+        esac ;;
+    esac
+  done
+}
+
+test_controls_before_launch_delivery() {
+  check_order_plan_and_pause_at_launch_delivery order pause dependency plan
+  pass 'order, pause, dependency and plan changes before launch prevent the superseded admission with aliases active'
+}
+
+test_controls_after_launch_delivery() {
+  check_order_plan_and_pause_at_launch_delivery after-order after-pause after-plan after-presentation
+  pass 'work controls and publication wait for one atomic delivery and its In-flight transition'
 }
 
 test_a_leftover_markdown_symlink_does_not_brick_a_beads_home() {
@@ -1479,11 +1928,11 @@ test_deferred_signal_verification_outlives_an_unresponsive_tasks_axi() {
 
   # The read-back's own `start` never answers, so the spawn must bound it
   # (FM_TASKS_AXI_TIMEOUT=3), print the attempted wording naming the timeout,
-  # and exit - the outer 30s bound (fm_run_timed, portable to a host with no
+  # and exit - the outer 300s bound (fm_run_timed, portable to a host with no
   # timeout binary) only turns a regression back into the lock-held-forever
-  # hang it exists to catch.
+  # hang it exists to catch. A whole spawn takes over 30s on a loaded host.
   mkdir -p "$case_dir/user-home"
-  out=$(fm_run_timed 30 env FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$(home_of "$case_dir")" \
+  out=$(fm_run_timed 300 env FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$(home_of "$case_dir")" \
     HOME="$case_dir/user-home" FM_SPAWN_NO_GUARD=1 \
     FM_FAKE_PANE_PATH="$case_dir/wt" TMUX="fake,1,0" CLAUDE_CONFIG_DIR='' \
     FM_TASKS_AXI_TIMEOUT=3 PATH="$case_dir/fakebin:$PATH" \
@@ -1755,6 +2204,32 @@ test_space_containing_scout_report_marker_replays() {
     "report path from a space-containing data directory was lost during replay"
   assert_absent "$marker" "space-containing report marker remained after replay"
   pass "space-containing scout report paths round-trip through recovery"
+}
+
+test_committed_scout_result_is_recovered_without_inventing_a_time() {
+  local case_dir home id marker history
+  id=atomic-scout-result
+  case_dir=$(make_home scout-result-replay)
+  home=$(home_of "$case_dir")
+  marker="$home/state/$id.backlog-close"
+  tasks-axi add "$id" 'Check the retained record' --kind scout --start \
+    --file "$(backlog_of "$case_dir")" >/dev/null || fail "could not create the scout"
+  printf 'id=%s\ndata=%s\nspawn_gen=spawn-scout-result\narg=--note\narg=Result: The record was retained.\n' \
+    "$id" "$home/data" > "$marker"
+  # The backend committed, then the close was interrupted before the owner
+  # recorded the result and retired the pending close.
+  tasks-axi 'done' "$id" --note 'Result: The record was retained.' \
+    --file "$(backlog_of "$case_dir")" >/dev/null || fail "could not commit the interrupted close"
+
+  run_bootstrap "$case_dir" >/dev/null || fail "could not replay the interrupted scout close"
+  assert_absent "$marker" "scout close replay did not retire the pending marker"
+  jq -e '.result == "The record was retained." and (.at == null)' "$home/data/$id/completion.json" >/dev/null \
+    || fail "replay did not record the result without an invented instant"
+  history=$(FM_HOME="$home" python3 "$ROOT/bin/fm_delivery.py" history --json)
+  printf '%s' "$history" | jq -e --arg id "$id" '
+    .records | any(.id == $id and .result == "The record was retained." and .card_time.precision == "date")
+  ' >/dev/null || fail "replayed result was missing from retained history"
+  pass "a scout result survives interruption after the backlog closes"
 }
 
 test_trailing_newline_data_path_fails_closed() {
@@ -2708,6 +3183,42 @@ test_bootstrap_stops_when_data_disappears_before_reconciliation() {
   pass "bootstrap stops when backlog data disappears before reconciliation"
 }
 
+test_bootstrap_reads_only_rows_the_queue_listing_can_move() {
+  local case_dir ready flight held log out real id
+  ready=atomic-bootstrap-listing-ready-b11
+  flight=atomic-bootstrap-listing-flight-b11
+  held=atomic-bootstrap-listing-held-b11
+  case_dir=$(make_home bootstrap-listing-filter)
+  for id in "$ready" "$flight" "$held"; do
+    add_item "$case_dir" "$id"
+    write_task_meta "$case_dir" "$id" ship no-mistakes "spawn_gen=spawn-$id"
+  done
+  start_item "$case_dir" "$flight"
+  tasks-axi hold "$held" --reason "captain decision pending" --kind captain \
+    --file "$(backlog_of "$case_dir")" >/dev/null
+  real=$(command -v tasks-axi)
+  log="$case_dir/tasks-axi.log"
+  cat > "$case_dir/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+printf '%s %s\n' "\${1:-}" "\${2:-}" >> "$log"
+exec "$real" "\$@"
+SH
+  chmod +x "$case_dir/fakebin/tasks-axi"
+
+  out=$(FM_DIAGNOSTICS_HOME="$case_dir/diag" run_bootstrap "$case_dir") || fail "bootstrap failed: $out"
+  [ "$(row_state "$case_dir" "$ready")" = in_flight ] \
+    || fail "bootstrap did not move the ready worker's row in flight: $out"
+  grep -q '"operation":"bootstrap","stage":"backlog-reconcile"' \
+    "$case_dir/diag/firstmate/events.jsonl" 2>/dev/null \
+    || fail "bootstrap did not record how long its backlog reconcile took: $(cat "$case_dir/diag/firstmate/events.jsonl" 2>/dev/null)"
+  [ "$(row_state "$case_dir" "$held")" = queued ] || fail "bootstrap started a held row"
+  grep -qx "show $ready" "$log" || fail "bootstrap did not read the ready row: $(cat "$log")"
+  if grep -qx -e "show $flight" -e "show $held" "$log"; then
+    fail "bootstrap read rows the queue listing already ruled out: $(cat "$log")"
+  fi
+  pass "bootstrap reads only the rows the queue listing can move"
+}
+
 test_bootstrap_addressing_exemptions_remain_nonfatal() {
   local manual_case no_backlog_case secondmate_case secondmate_id out
   manual_case=$(make_home bootstrap-manual-exempt)
@@ -3028,11 +3539,12 @@ test_environment_selected_adapter_is_not_forced_to_markdown() {
   local case_dir id out
   id=fm-env-adapter-b15
   case_dir=$(make_home env-adapter "$id")
-  configure_env_backend_tasks_axi "$case_dir"
+  rm -f "$(backlog_of "$case_dir")"
+  make_beads_tasks_axi_stub "$case_dir" "$id"
 
   out=$(TASKS_AXI_BACKEND=beads run_ship_spawn "$case_dir" "$id") \
     || fail "environment-selected adapter spawn failed: $out"
-  [ "$(cat "$case_dir/env-backend-start")" = "start $id" ] \
+  [ "$(sed -n '/^start /p' "$case_dir/tasks-axi-calls")" = "start $id" ] \
     || fail "environment-selected adapter received legacy markdown arguments"
   pass "environment-selected adapters bypass the legacy markdown file override"
 }
@@ -3106,14 +3618,25 @@ test_a_persistent_secondmate_is_never_a_backlog_item() {
   pass "dispatching a persistent secondmate needs no backlog item"
 }
 
+if [ -n "${FM_TEST_ONLY:-}" ]; then
+  "$FM_TEST_ONLY"
+  exit $?
+fi
+
 test_backend_resolution_preserves_config_errors
 test_backend_resolution_preserves_precedence_and_defaults
 test_backlog_callers_refuse_unreadable_backend_config
 test_captain_hold_preserves_relocated_backlog_on_backend_error
 test_dispatch_moves_the_item_in_flight_in_the_same_run
+test_launch_waits_out_work_lock_contention
+test_implementation_dispatch_requires_the_current_review
+test_dispatch_checks_the_current_plan_for_a_legacy_row
 test_dispatch_queues_the_install_followup_blocked_on_the_task
 test_dispatch_refuses_a_malformed_install_link_before_creating_resources
 test_dispatch_omits_the_file_for_a_beads_show
+test_alternate_backend_review_before_launch
+test_controls_before_launch_delivery
+test_controls_after_launch_delivery
 test_a_leftover_markdown_symlink_does_not_brick_a_beads_home
 test_completion_omits_the_file_for_a_beads_done
 test_dispatch_refuses_a_pending_authoritative_close
@@ -3153,6 +3676,7 @@ test_completion_refuses_a_legacy_record_without_an_incarnation
 test_completion_refuses_ambiguous_incarnation_metadata
 test_completion_records_a_relative_report_for_relocated_data
 test_space_containing_scout_report_marker_replays
+test_committed_scout_result_is_recovered_without_inventing_a_time
 test_trailing_newline_data_path_fails_closed
 test_control_character_data_path_is_refused_before_cleanup
 test_completion_preserves_records_when_meta_removal_fails
@@ -3191,6 +3715,7 @@ test_lifecycle_refuses_ancestor_symlinks_outside_home_roots
 test_same_home_state_override_remains_supported
 test_bootstrap_refuses_a_symlinked_state_directory_before_reconciliation
 test_bootstrap_stops_when_data_disappears_before_reconciliation
+test_bootstrap_reads_only_rows_the_queue_listing_can_move
 test_bootstrap_addressing_exemptions_remain_nonfatal
 test_recovery_leaves_a_captain_held_item_alone
 test_no_backlog_teardown_refuses_a_symlinked_task_record_at_entry

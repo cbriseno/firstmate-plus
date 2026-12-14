@@ -71,6 +71,7 @@ FM_BACKLOG_ROW_ERROR=
 FM_BACKLOG_ROW_HOLD_KIND=
 # Set by the same probe for artifact eligibility; absent legacy kind stays empty.
 FM_BACKLOG_ROW_KIND=
+FM_BACKLOG_ROW_CREATED=
 # Set by fm_backlog_close_marker_replay: closed | closed_incomplete | retained |
 # retained_incomplete | answered | stale | noop.
 # shellcheck disable=SC2034 # Output global, read by the sourcing caller.
@@ -81,7 +82,7 @@ FM_BACKLOG_CLOSE_REPLAY_RESULT=
 # re-deriving a deadline here. It is stateless, so the memoisation reason this
 # library does not source fm-tasks-axi-lib.sh does not apply.
 # shellcheck source=bin/fm-timeout-lib.sh disable=SC1091
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-timeout-lib.sh"
+. "$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)/fm-timeout-lib.sh"
 # fm-pr-lib.sh owns which URL is a Gerrit change or a GitLab merge request. It
 # is functions and empty globals only, so it is sourced once rather than
 # re-initialising a caller's parsed identity.
@@ -442,8 +443,10 @@ fm_backlog_row_list() {  # <resolved-data-dir> [flag...]
   fi
 }
 
-fm_backlog_row_probe() {  # <data-dir> <id>
+fm_backlog_row_probe() {  # <data-dir> <id> [--full]
   local data authorized_data=$1 id=$2 out state held blocked hold_kind command_status source_status
+  FM_BACKLOG_ROW_SHOWN_BODY=
+  FM_BACKLOG_ROW_SHOWN_ID=
   if ! data=$(fm_backlog_data_absolute "$1"); then
     FM_BACKLOG_ROW_RESULT=error
     FM_BACKLOG_ROW_STATE=
@@ -454,6 +457,7 @@ fm_backlog_row_probe() {  # <data-dir> <id>
   FM_BACKLOG_ROW_STATE=
   FM_BACKLOG_ROW_HOLD_KIND=
   FM_BACKLOG_ROW_KIND=
+  FM_BACKLOG_ROW_CREATED=
   FM_BACKLOG_ROW_ERROR=
   fm_backlog_source_present "$data" "$authorized_data"
   source_status=$?
@@ -461,7 +465,7 @@ fm_backlog_row_probe() {  # <data-dir> <id>
     FM_BACKLOG_ROW_ERROR=$FM_BACKLOG_TRANSITION_ERROR
     return "$source_status"
   fi
-  out=$(fm_backlog_row_show "$data" "$id")
+  out=$(fm_backlog_row_show "$data" "$id" ${3:+"$3"})
   command_status=$?
   [ "$command_status" -ne 124 ] || FM_BACKLOG_ROW_SHOW_WEDGED=1
   if [ "$command_status" -ne 0 ]; then
@@ -484,17 +488,41 @@ fm_backlog_row_probe() {  # <data-dir> <id>
   blocked=$(printf '%s\n' "$out" | sed -n 's/^  blocked: *//p' | head -1)
   hold_kind=$(printf '%s\n' "$out" | sed -n 's/^  hold_kind: *//p' | head -1)
   FM_BACKLOG_ROW_KIND=$(printf '%s\n' "$out" | sed -n 's/^  kind: *//p' | head -1)
+  case "$out" in
+    *$'\n  created: '*) FM_BACKLOG_ROW_CREATED=${out#*$'\n  created: '}
+                         FM_BACKLOG_ROW_CREATED=${FM_BACKLOG_ROW_CREATED%%$'\n'*} ;;
+  esac
   if [ -z "$state" ]; then
     FM_BACKLOG_ROW_ERROR="tasks-axi show $id returned no state"
     return 1
   fi
   FM_BACKLOG_ROW_RESULT=found
   FM_BACKLOG_ROW_STATE="$state ${held:-no} ${blocked:-no}"
+  if [ "${3:-}" = --full ]; then
+    FM_BACKLOG_ROW_SHOWN_ID=$(printf '%s\n' "$out" | sed -n 's/^  id: //p')
+    FM_BACKLOG_ROW_SHOWN_BODY=$(printf '%s\n' "$out" | sed -n 's/^  body: //p' | head -1)
+  fi
   case "$hold_kind" in
     ''|'"-"'|-) FM_BACKLOG_ROW_HOLD_KIND= ;;
     *) FM_BACKLOG_ROW_HOLD_KIND=$hold_kind ;;
   esac
   return 0
+}
+
+# Decode the single displayed body field. Older JSON::PP needs allow_nonref
+# for the quoted bare string. Emit UTF-8 bytes so callers can round-trip it.
+fm_backlog_decode_body() {
+  LC_ALL=C perl -MJSON::PP -e '
+    local $/;
+    my $shown = <STDIN>;
+    $shown =~ s/\s+\z//;
+    exit 0 if $shown eq "" || $shown eq "-";
+    my $value = $shown =~ /\A"/
+      ? JSON::PP->new->utf8->allow_nonref->decode($shown) : $shown;
+    binmode STDOUT, ":raw";
+    utf8::encode($value) if utf8::is_utf8($value);
+    print $value unless $value eq "-";
+  '
 }
 
 # Section-aware extraction from a .tasks.toml: only the named keys inside the
@@ -539,57 +567,155 @@ fm_backlog_markdown_archive_setting() {  # <backlog-root>
 # backlog root, else done-archive.md beside the addressed backlog file. Returns
 # 1 when the configured backend keeps no markdown archive.
 fm_backlog_markdown_archive_path() {  # <data-dir>
-  local data root backend archive file
+  local data root backend
   data=$(fm_backlog_data_absolute "$1") || return 1
   root=$(fm_backlog_root "$data") || return 1
   backend=$(fm_tasks_axi_backend "$root" 2>/dev/null) || return 1
   [ "$backend" = markdown ] || return 1
+  fm_backlog_markdown_archive_path_resolved "$data" "$root"
+}
+
+# Use an already resolved data directory and an already validated markdown root.
+fm_backlog_markdown_archive_path_resolved() {  # <absolute-data-dir> <markdown-root>
+  local data=$1 root=$2 archive
   archive=$(fm_backlog_markdown_archive_setting "$root")
   case "$archive" in
-    '')
-      file=$(fm_backlog_file "$data") || return 1
-      archive="${file%/*}/done-archive.md"
-      ;;
+    '') archive="${data%/}/done-archive.md" ;;
     /*) ;;
     *) archive="$root/$archive" ;;
   esac
   printf '%s\n' "$archive"
 }
 
-fm_backlog_archive_rows() {  # <archive-file> <exact-id|--list>
+fm_backlog_archive_rows() {  # <archive-file> <exact-id|--list> [--unique]
   local archive=$1 id=$2
-  LC_ALL=C awk -v id="$id" '
+  LC_ALL=C awk -v id="$id" -v unique="${3:-}" '
     /^- \[.\] / {
       rest = substr($0, 7)
       split(rest, fields, /[[:space:]]/)
       key = fields[1]
       inrow = (id == "--list" || key == id)
-      if (inrow) blocks[key] = $0 "\n"
+      if (inrow) {
+        if (unique == "--unique") occurrences[key]++
+        blocks[key] = $0 "\n"
+      }
       next
     }
     inrow && ($0 == "" || $0 ~ /^[[:space:]]/) { blocks[key] = blocks[key] $0 "\n"; next }
     { inrow = 0 }
     END {
       if (id == "--list") { for (key in blocks) printf "%s", blocks[key] }
+      else if (unique == "--unique" && occurrences[id] > 1) exit 2
       else printf "%s", blocks[id]
     }
   ' "$archive"
 }
 
 # A current row supersedes its archived history, including after reopening.
-fm_backlog_task_wait_state() {  # <data-dir> <exact-id>: 0 closed, 1 open, 2 unreadable, 3 missing
-  local data=$1 id=$2 archive
+fm_backlog_task_wait_state() {  # <data-dir> <exact-id> [archive-distinct]: 0 closed, 1 open, 2 unreadable, 3 missing, 6 archived
+  local data=$1 id=$2 row
   if fm_backlog_row_probe "$data" "$id"; then
-    [ "${FM_BACKLOG_ROW_STATE%% *}" = 'done' ]
+    fm_backlog_wait_state_code "${FM_BACKLOG_ROW_STATE%% *}"
     return
   fi
   [ "$FM_BACKLOG_ROW_RESULT" = not_found ] || return 2
+  row=$(fm_backlog_read_archive "$data" "$id") || return 2
+  case "$row" in
+    '- [x] '*) if [ "${3:-}" = archive-distinct ]; then return 6; fi; return 0 ;;
+    '') return 3 ;;
+    *) return 2 ;;
+  esac
+}
+
+fm_backlog_wait_state_code() {  # <current backend state>
+  case "$1" in
+    done) return 0 ;;
+    queued|in_flight) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# Native backlog results distinguish dependencies and future dates from
+# prose holds. Use only after a successful probe of an open backlog row.
+fm_backlog_open_prerequisite_code() {
+  case "$FM_BACKLOG_ROW_HOLD_KIND:$FM_BACKLOG_ROW_STATE" in
+    future:*' yes '*|*' yes') return 5 ;;
+    captain:*|parked:*|external:*) return 4 ;;
+  esac
+}
+
+fm_backlog_read_archive() {  # <data-dir> <exact-id|--list> [--unique]
+  local data=$1 id=$2 archive
   archive=$(fm_backlog_markdown_archive_path "$data") || return 2
   [ ! -L "$archive" ] || return 2
-  [ -e "$archive" ] || return 3
+  [ -e "$archive" ] || return 0
   [ -f "$archive" ] && [ -r "$archive" ] || return 2
-  fm_backlog_archive_rows "$archive" "$id" |
-    LC_ALL=C awk 'NR == 1 && /^- \[x\] / { closed = 1 } END { exit (closed ? 0 : 3) }'
+  fm_backlog_archive_rows "$archive" "$id" "${3:-}"
+}
+
+# A manual markdown home can read its own current backlog without tasks-axi.
+# Treat anything outside a checked Done row as open, including legacy rows.
+fm_backlog_manual_wait_states() {  # <backlog-file>
+  LC_ALL=C awk '
+    /^## / { done = ($0 ~ /^## Done[[:space:]]*$/); next }
+    /^- \[.\] / {
+      split(substr($0, 7), fields, /[[:space:]]/)
+      id = fields[1]
+      if (id !~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/) next
+      if (id in code || !(done && /^- \[x\] /)) code[id] = 1
+      else code[id] = 0
+    }
+    END { for (id in code) printf "%s\t%s\n", id, code[id] }
+  ' "$1"
+}
+
+# Resolve a set from one complete current listing and one retained archive
+# read. An incomplete current listing cannot certify any archive-only state.
+# Current rows come first and a first occurrence supersedes archived history.
+# A caller that supplies its config dir can use manual markdown when selected.
+fm_backlog_task_wait_states() {  # <data-dir> [config-dir]: <id> TAB <wait-state-code> TAB <close-date>
+  local data=$1 config=${2:-} listing current archived id state closed result root
+  fm_backlog_source_present "$data" "$data" || return 2
+  if [ -n "$config" ] && fm_backlog_backend_manual "$config" &&
+     root=$(fm_backlog_root "$data") &&
+     [ "$(fm_tasks_axi_backend "$root")" = markdown ]; then
+    fm_backlog_manual_wait_states "${data%/}/backlog.md" || return 2
+  else
+    listing=$(FM_TASKS_AXI_TIMEOUT=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10} fm_backlog_row_list "$data" --fields closed) || return 2
+    current=$(printf '%s\n' "$listing" | LC_ALL=C awk -F, '
+      /^count: [0-9]+$/ { count = $0; sub(/^count: /, "", count) }
+      /^tasks\[[0-9]+\]\{id,state,/ { table = 1; next }
+      /^  / && table {
+        id = $1
+        sub(/^  /, "", id)
+        gsub(/^"|"$/, "", id)
+        if (id !~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ || seen[id]++) exit 1
+        print id "\t" $2 "\t" $NF
+        rows++
+        next
+      }
+      { table = 0 }
+      END { if (count == "" || rows != count + 0) exit 1 }
+    ') || return 2
+    while IFS=$'\t' read -r id state closed; do
+      [ -n "$id" ] || continue
+      result=0
+      fm_backlog_wait_state_code "$state" || result=$?
+      printf '%s\t%s\t%s\n' "$id" "$result" "$closed"
+    done <<< "$current"
+  fi
+  if archived=$(fm_backlog_read_archive "$data" --list); then
+    printf '%s\n' "$archived" | LC_ALL=C awk '
+      /^- \[x\] / {
+        date = ""
+        if (match($0, /\((closed|done|merged|reported) [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\)[[:space:]]*$/))
+          date = substr($0, RSTART + index(substr($0, RSTART), " "), 10)
+        print $3 "\t0\t" date
+      }
+      /^- \[.\] / && !/^- \[x\] / { print $3 "\t2" }
+      END { print "*\t3" }
+    '
+  fi
 }
 
 # Run one tasks-axi mutation against <home>'s backlog, capturing its first
@@ -650,6 +776,22 @@ fm_backlog_pr_note_label() {  # <url>
     esac )
 }
 
+# Check before a close that can change backlog state, including a replay.
+# An already closed row can still recover its links without a fresh close.
+fm_backlog_check_close_requirements() {  # <data-dir> <id> <previous-state> <kind>
+  local data=$1 id=$2
+  [ "$3" != "done" ] || return 0
+  case "$id" in ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.-]*) return 0 ;; esac
+  [ -f "$data/$id/brief.md" ] || return 0
+  FM_BACKLOG_TRANSITION_ERROR=$(
+    # The DoD library is linted separately and only loaded in this subshell.
+    # shellcheck source=/dev/null
+    . "${BASH_SOURCE[0]%/*}/fm-dod-lib.sh"
+    fm_brief_task_heading_present "$data/$id/brief.md" "## Captain's requirements" || exit 0
+    FM_DATA_OVERRIDE="$data" fm_dod_accept_requirements "$data/$id/brief.md" "$data/$id/acceptance.json" "$4"
+  )
+}
+
 fm_backlog_done() {  # <data-dir> <id> [flag...]
   local data=$1 id=$2 arg label previous_arg='' previous_state='' previous_hold=''
   local -a done_args=()
@@ -667,24 +809,37 @@ fm_backlog_done() {  # <data-dir> <id> [flag...]
     previous_state=${FM_BACKLOG_ROW_STATE%% *}
     previous_hold=$FM_BACKLOG_ROW_HOLD_KIND
   fi
+  fm_backlog_check_close_requirements "$data" "$id" "$previous_state" "$FM_BACKLOG_ROW_KIND" || return 1
   fm_backlog_mutate "$data" "done" "$id" "${done_args[@]+"${done_args[@]}"}"
   local done_status=$?
   [ "$done_status" -eq 0 ] || return "$done_status"
   if [ -n "$previous_state" ] && [ "$previous_state" != 'done' ] && [ "$previous_hold" != captain ]; then
-    fm_backlog_record_completion "$data" "$id" ''
+    fm_backlog_record_completion "$data" "$id" "${done_args[@]+"${done_args[@]}"}"
   fi
 }
 
-# Preserve the observed success instant at the owner of the close, after the
-# backend confirms a new Done transition. Replay/backfill never invents a time.
+# Preserve the owner close's observed instant and any explicitly supplied result.
+# Replay of an already closed row can recover its result without inventing a time.
 # Optional receipt failure is visible and cannot undo an authoritative close.
 # bin/fm_delivery.py owns the receipt binding and its reader validation.
-fm_backlog_record_completion() {  # <data-dir> <id> <canonical-task-json>
-  local data=$1 id=$2 row=$3 root dir
+fm_backlog_record_completion() {  # <data-dir> <id> [--recover-completion] [close flags...]
+  local data=$1 id=$2 root dir note='' recover=''
+  shift 2
+  if [ "${1:-}" = --recover-completion ]; then recover=$1; shift; fi
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --note) note=${2-}; break ;;
+      --note=*) note=${1#--note=}; break ;;
+      --pr|--report|--keep) shift ;;
+    esac
+    shift
+  done
+  if [ -n "$recover" ] && [[ "$note" != 'Result: '?* ]]; then return 0; fi
   dir=${BASH_SOURCE[0]%/*}
   root=$(fm_backlog_root "$data") || return 0
-  printf '%s' "$row" | FM_HOME="$root" python3 "$dir/fm_delivery.py" record-completion --task "$id" --data "$data" \
-    || printf 'warning: completion time not recorded for %s; retained history will use its canonical date\n' "$id" >&2
+  FM_HOME="$root" python3 "$dir/fm_delivery.py" record-completion --task "$id" --data "$data" \
+    --completion-note="$note" ${recover:+"$recover"} </dev/null \
+    || printf 'warning: completion evidence not recorded for %s; backlog close retained\n' "$id" >&2
 }
 
 fm_backlog_invalidate_completion() {  # <data-dir> <id>
@@ -755,24 +910,8 @@ fm_backlog_retain() {  # <data-dir> <id> [flag...]
         || FM_BACKLOG_TRANSITION_ERROR="tasks-axi show $id failed with no output"
       return "$command_status"
     fi
-    # The leading quote selects a JSON-encoded bare string, which is exactly the
-    # value an older JSON::PP rejects unless allow_nonref is asked for, so the
-    # decoder below requests it rather than inheriting the local default. It then
-    # writes bytes, because printing the decoded characters to a stream with no
-    # :raw layer emits a codepoint at or below U+00FF as one latin-1 byte and
-    # silently corrupts the body this rewrites.
     body=$(printf '%s\n' "$out" | sed -n 's/^  body: //p' | head -1 \
-      | LC_ALL=C perl -MJSON::PP -e '
-        local $/;
-        my $shown = <STDIN>;
-        $shown =~ s/\s+\z//;
-        exit 0 if $shown eq "" || $shown eq "-";
-        my $value = $shown =~ /\A"/
-          ? JSON::PP->new->utf8->allow_nonref->decode($shown) : $shown;
-        binmode STDOUT, ":raw";
-        utf8::encode($value) if utf8::is_utf8($value);
-        print $value unless $value eq "-";
-      ') || {
+      | fm_backlog_decode_body) || {
       FM_BACKLOG_TRANSITION_ERROR="could not decode the task body of $id"
       return 1
     }
@@ -839,63 +978,49 @@ fm_backlog_canonical_existing() {
   ' "$1" 2>/dev/null
 }
 
+# One resolver process checks every boundary of one record. A sweep checks a
+# record per task, and starting perl for each of the four paths cost seconds
+# of every session start on a loaded host. Every path is still resolved
+# fresh on each call, so a boundary swapped between two checks is still seen.
 fm_backlog_record_parent_authorized() {  # <path> <label> <root> [parent-only]
-  local path=$1 label=$2 root=$3 parent_only=${4:-} parent base parent_resolved expected_path
-  local path_resolved root_resolved root_prefix home_resolved final_matches=1
+  local path=$1 label=$2 root=$3 parent_only=${4:-} parent base home='' error
   parent=${path%/*}
   [ "$parent" != "$path" ] || parent=.
   base=${path##*/}
-  root_resolved=$(fm_backlog_canonical_existing "$root") || {
-    FM_BACKLOG_TRANSITION_ERROR="$label authorized directory cannot be resolved at $root"
-    return 1
-  }
-  [ -d "$root_resolved" ] || {
-    FM_BACKLOG_TRANSITION_ERROR="$label authorized directory is not a directory at $root"
-    return 1
-  }
   if [ -n "${FM_HOME:-}" ]; then
     case "$root" in
-      "$FM_HOME"|"$FM_HOME"/*)
-        home_resolved=$(fm_backlog_canonical_existing "$FM_HOME") || {
-          FM_BACKLOG_TRANSITION_ERROR="$label home directory cannot be resolved at $FM_HOME"
-          return 1
-        }
-        case "$root_resolved" in
-          "$home_resolved"|"$home_resolved"/*) ;;
-          *)
-            FM_BACKLOG_TRANSITION_ERROR="$label authorized directory resolves outside this home at $root"
-            return 1
-            ;;
-        esac
-        ;;
+      "$FM_HOME"|"$FM_HOME"/*) home=$FM_HOME ;;
     esac
   fi
-  parent_resolved=$(fm_backlog_canonical_existing "$parent") || {
-    FM_BACKLOG_TRANSITION_ERROR="$label parent directory cannot be resolved at $path"
-    return 1
-  }
-  expected_path=${parent_resolved%/}/$base
-  if [ -z "$parent_only" ] && { [ -e "$path" ] || [ -L "$path" ]; }; then
-    path_resolved=$(fm_backlog_canonical_existing "$path") || {
-      FM_BACKLOG_TRANSITION_ERROR="$label cannot be resolved at $path"
-      return 1
+  error=$(LC_ALL=C perl -MCwd=realpath -e '
+    my ($path, $label, $root, $home, $parent, $base, $parent_only) = @ARGV;
+    sub refuse { print $_[0]; exit 1 }
+    my $root_resolved = realpath($root);
+    refuse("$label authorized directory cannot be resolved at $root") unless defined $root_resolved;
+    refuse("$label authorized directory is not a directory at $root") unless -d $root_resolved;
+    if ($home ne "") {
+      my $home_resolved = realpath($home);
+      refuse("$label home directory cannot be resolved at $home") unless defined $home_resolved;
+      refuse("$label authorized directory resolves outside this home at $root")
+        unless $root_resolved eq $home_resolved || index($root_resolved, "$home_resolved/") == 0;
     }
-    [ "$path_resolved" = "$expected_path" ] || final_matches=0
-  else
-    path_resolved=$expected_path
-  fi
-  root_prefix=${root_resolved%/}/
-  case "$path_resolved" in
-    "$root_prefix"*) ;;
-    *)
-      FM_BACKLOG_TRANSITION_ERROR="$label resolves outside its authorized directory at $path"
-      return 1
-      ;;
-  esac
-  if [ "$final_matches" != 1 ]; then
-    FM_BACKLOG_TRANSITION_ERROR="$label resolves through a different final path at $path"
-    return 1
-  fi
+    my $parent_resolved = realpath($parent);
+    refuse("$label parent directory cannot be resolved at $path") unless defined $parent_resolved;
+    (my $expected = $parent_resolved) =~ s{/\z}{};
+    $expected .= "/$base";
+    my ($path_resolved, $final_matches) = ($expected, 1);
+    if ($parent_only eq "" && (-e $path || -l $path)) {
+      $path_resolved = realpath($path);
+      refuse("$label cannot be resolved at $path") unless defined $path_resolved;
+      $final_matches = $path_resolved eq $expected;
+    }
+    (my $root_prefix = $root_resolved) =~ s{/\z}{};
+    refuse("$label resolves outside its authorized directory at $path")
+      unless index($path_resolved, "$root_prefix/") == 0;
+    refuse("$label resolves through a different final path at $path") unless $final_matches;
+  ' "$path" "$label" "$root" "$home" "$parent" "$base" "$parent_only" 2>/dev/null) && return 0
+  FM_BACKLOG_TRANSITION_ERROR=${error:-"$label boundary cannot be checked at $path"}
+  return 1
 }
 
 fm_backlog_record_present() {
@@ -936,22 +1061,28 @@ fm_backlog_record_publish() {
   return 0
 }
 
-fm_backlog_meta_spawn_gen() {
-  local meta=$1 state=$2 count value
-  FM_BACKLOG_META_SPAWN_GEN=
-  fm_backlog_record_present "$meta" "task record" "$state" || return 1
-  count=$(LC_ALL=C awk -F= '$1 == "spawn_gen" { count++ } END { print count + 0 }' "$meta" 2>/dev/null) || {
-    FM_BACKLOG_TRANSITION_ERROR="unreadable spawn generation in task record $meta"
-    return 1
-  }
+# Count a record's spawn generation fields and keep the last value in one
+# builtin read: a field is a line whose text before its first = is exactly
+# spawn_gen, and a bare spawn_gen line is a field whose value is its name.
+_fm_backlog_meta_spawn_gen_read() {  # <meta>; sets _FM_SPAWN_GEN_COUNT and _FM_SPAWN_GEN_VALUE
+  local line
+  _FM_SPAWN_GEN_COUNT=0 _FM_SPAWN_GEN_VALUE=
+  [ -r "$1" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      spawn_gen) _FM_SPAWN_GEN_COUNT=$((_FM_SPAWN_GEN_COUNT + 1)); _FM_SPAWN_GEN_VALUE=$line ;;
+      spawn_gen=*) _FM_SPAWN_GEN_COUNT=$((_FM_SPAWN_GEN_COUNT + 1)); _FM_SPAWN_GEN_VALUE=${line#*=} ;;
+    esac
+  done < "$1" 2>/dev/null || return 1
+}
+
+# Accept the generation just read, which must be exactly one valid field.
+_fm_backlog_meta_spawn_gen_accept() {  # <meta>
+  local meta=$1 count=$_FM_SPAWN_GEN_COUNT value=$_FM_SPAWN_GEN_VALUE
   if [ "$count" -ne 1 ]; then
     FM_BACKLOG_TRANSITION_ERROR="task record $meta has $count spawn generation fields; exactly one is required"
     return 1
   fi
-  value=$(LC_ALL=C awk -F= '$1 == "spawn_gen" { sub(/^[^=]*=/, ""); print }' "$meta" 2>/dev/null) || {
-    FM_BACKLOG_TRANSITION_ERROR="unreadable spawn generation in task record $meta"
-    return 1
-  }
   case "$value" in
     ''|.*|*[!A-Za-z0-9._-]*)
       FM_BACKLOG_TRANSITION_ERROR="invalid spawn generation in task record $meta"
@@ -961,6 +1092,17 @@ fm_backlog_meta_spawn_gen() {
   FM_BACKLOG_META_SPAWN_GEN=$value
 }
 
+fm_backlog_meta_spawn_gen() {
+  local meta=$1 state=$2
+  FM_BACKLOG_META_SPAWN_GEN=
+  fm_backlog_record_present "$meta" "task record" "$state" || return 1
+  _fm_backlog_meta_spawn_gen_read "$meta" || {
+    FM_BACKLOG_TRANSITION_ERROR="unreadable spawn generation in task record $meta"
+    return 1
+  }
+  _fm_backlog_meta_spawn_gen_accept "$meta"
+}
+
 # The same incarnation, read for a caller that only needs to notice a CHANGE.
 # A record predating the field carries no incarnation to compare, so it yields
 # an empty value and proceeds instead of refusing; comparing that empty value
@@ -968,33 +1110,107 @@ fm_backlog_meta_spawn_gen() {
 # ambiguous or unreadable field is still an error, because a record that cannot
 # name one exact incarnation cannot be compared at all.
 fm_backlog_meta_spawn_gen_optional() {  # <meta> <state>
-  local meta=$1 state=$2 count
+  local meta=$1 state=$2
   FM_BACKLOG_META_SPAWN_GEN=
   fm_backlog_record_present "$meta" "task record" "$state" || return 1
-  count=$(LC_ALL=C awk -F= '$1 == "spawn_gen" { count++ } END { print count + 0 }' "$meta" 2>/dev/null) || {
+  _fm_backlog_meta_spawn_gen_read "$meta" || {
     FM_BACKLOG_TRANSITION_ERROR="unreadable spawn generation in task record $meta"
     return 1
   }
-  [ "$count" -ne 0 ] || return 0
-  fm_backlog_meta_spawn_gen "$meta" "$state"
+  [ "$_FM_SPAWN_GEN_COUNT" -ne 0 ] || return 0
+  _fm_backlog_meta_spawn_gen_accept "$meta"
 }
 
-fm_backlog_row_dispatchable() {
-  case "$1" in
-    in_flight\ no\ no|queued\ no\ no) return 0 ;;
+fm_backlog_row_already_started() {  # <row-state> <relaunch: 0|1> <hold-kind>
+  # An external hold may be waiting for the existing worker's own work.
+  # Replacing that worker leaves the In-flight row and its hold intact.
+  case "$1:$2:$3" in
+    "in_flight no no:"*|"in_flight yes no:1:external") return 0 ;;
     *) return 1 ;;
   esac
 }
 
+fm_backlog_row_dispatchable() {  # <row-state> <relaunch: 0|1> <hold-kind>
+  [ "$1" = "queued no no" ] || fm_backlog_row_already_started "$@"
+}
+
 # Read-only dispatch eligibility shared by a fresh launch and a relaunch.
 # Sets BACKLOG_TRANSITION and BACKLOG_ROW_STATE for the launch owner.
-fm_backlog_dispatch_preflight() { # <config> <data> <state> <kind> <id> [relaunch]
+fm_backlog_has_dispatch_plan() {  # <data> <id>
+  grep -Eq '^# Implementation dispatch[[:space:]]*$' "$1/$2/brief.md"
+}
+
+fm_backlog_dispatch_check_work() {  # <config> <data> <state> <id> <relaunch>
+  local config=$1 data=$2 state=$3 id=$4 gate age code marked=0 noticed=0
+  FM_BACKLOG_DISPATCH_PLAN=
+  FM_BACKLOG_DISPATCH_DOCUMENTS=
+  if fm_backlog_has_dispatch_plan "$data" "$id"; then marked=1; fi
+  local args=(work dispatch-check --task "$id")
+  if [ "${FM_BACKLOG_CAPTURE_REVIEW:-0}" = 1 ]; then
+    args+=(--review-documents)
+  fi
+  [ "$5" -ne 1 ] || args+=(--relaunch)
+  [ -z "${FM_WORK_DISPATCH_ORDER:-}" ] || args+=(--order-revision "$FM_WORK_DISPATCH_ORDER")
+  if [ "$marked" = 0 ] && [ -z "${FM_WORK_DISPATCH_ORDER:-}" ] && [ ! -e "$data/work-structure.json" ] &&
+    [ ! -L "$data/work-structure.json" ]; then
+    # An upgraded home may have old rows and no work overlay yet.
+    age=$(python3 -B "$SCRIPT_DIR/fm_work_alignment.py" "$data" "$id" "$FM_BACKLOG_ROW_CREATED") || return 1
+    [ "$age" = review ] || return 0
+  fi
+  # A lifecycle handoff has no queued dispatch to replay if its old agent
+  # has stopped. Repeat only the owner's read-only contention verdict.
+  while ! gate=$(FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$data" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$config" \
+    bash "$SCRIPT_DIR/fm-tasks-axi.sh" "${args[@]}"); do
+    code=$(jq -r 'select(.state == "rejected") | .code // empty' <<< "$gate" 2>/dev/null) || code=
+    if [ "$code" = busy ] && [ "${FM_BACKLOG_WAIT_ON_WORK_BUSY:-0}" = 1 ]; then
+      FM_BACKLOG_WORK_BUSY_WAITED=1
+      if [ "$noticed" = 0 ]; then
+        printf 'dispatch: work controls are busy; waiting to check %s\n' "$id" >&2
+        noticed=1
+      fi
+      sleep 2
+      continue
+    fi
+    [ -z "$gate" ] || printf '%s\n' "$gate" >&2
+    case "$code" in
+      dispatch_order_changed) FM_BACKLOG_DISPATCH_FACT=work-order-changed; return 78 ;;
+      busy) [ "${FM_AUTODISPATCH:-0}" != 1 ] || return 78 ;;
+    esac
+    case "$(jq -r '.dispatch_wait // empty' <<< "$gate" 2>/dev/null)" in
+      dependency)
+        FM_BACKLOG_DISPATCH_WAIT=dependency
+        FM_BACKLOG_DISPATCH_FACT=$(jq -cr '.dependencies | sort | join(", ")' <<< "$gate") || return 1 ;;
+      permission)
+        FM_BACKLOG_DISPATCH_WAIT=permission
+        FM_BACKLOG_DISPATCH_FACT=$(jq -r 'if .code == "plan_alignment" then "work-plan-alignment" else "work-hierarchy-pause" end' <<< "$gate") || return 1 ;;
+    esac
+    echo "error: work controls prevent dispatch of $id" >&2
+    return 1
+  done
+  FM_BACKLOG_DISPATCH_PLAN=$(jq -c '.implementation_plan | objects' <<< "$gate") || return 1
+  if [ "$marked" = 1 ] && [ -z "$FM_BACKLOG_DISPATCH_PLAN" ]; then
+    echo "error: the native review dependency for $id could not be verified" >&2
+    return 1
+  fi
+  if [ -n "$FM_BACKLOG_DISPATCH_PLAN" ] && [ "${FM_BACKLOG_CAPTURE_REVIEW:-0}" = 1 ]; then
+    FM_BACKLOG_DISPATCH_DOCUMENTS=$(jq -ce '.implementation_documents | objects' <<< "$gate") || return 1
+    gate=$(jq -c 'del(.implementation_documents)' <<< "$gate") || return 1
+  fi
+  [ -z "$gate" ] || printf '%s\n' "$gate" >&2
+}
+
+fm_backlog_dispatch_preflight() { # <config> <data> <state> <kind> <id> [relaunch] [--full]
   local config=$1 data=$2 state=$3 kind=$4 id=$5 relaunch=${6:-0} rc
   BACKLOG_TRANSITION=0
   BACKLOG_ROW_STATE=
+  FM_BACKLOG_ROW_SHOWN_BODY=
+  FM_BACKLOG_DISPATCH_PLAN=
+  FM_BACKLOG_DISPATCH_DOCUMENTS=
+  FM_BACKLOG_DISPATCH_WAIT=internal
+  FM_BACKLOG_DISPATCH_FACT=eligibility-reader
   if fm_backlog_transition_applies "$config" "$data" "$kind"; then
     BACKLOG_TRANSITION=1
-    if fm_backlog_row_probe "$data" "$id"; then
+    if fm_backlog_row_probe "$data" "$id" ${7:+"$7"}; then
       BACKLOG_ROW_STATE=$FM_BACKLOG_ROW_STATE
     elif [ "$FM_BACKLOG_ROW_RESULT" = not_found ]; then
       echo "error: task $id has no backlog item in this home, so dispatching it would leave a worker no record owns; add it first (bin/fm-tasks-axi.sh add $id '<title>' --kind $kind) and re-run" >&2
@@ -1003,28 +1219,30 @@ fm_backlog_dispatch_preflight() { # <config> <data> <state> <kind> <id> [relaunc
       echo "error: task $id's backlog item could not be read before dispatch ($FM_BACKLOG_ROW_ERROR)" >&2
       return 1
     fi
-    if [ "$relaunch" -ne 1 ] && { [ -e "$data/work-structure.json" ] || [ -L "$data/work-structure.json" ]; }; then
-      FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$data" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$config" \
-        bash "$SCRIPT_DIR/fm-tasks-axi.sh" work dispatch-check --task "$id" >&2 || {
-        echo "error: work hierarchy prevents dispatch of $id" >&2
-        return 1
-      }
-    fi
-    if ! fm_backlog_row_dispatchable "$BACKLOG_ROW_STATE"; then
+    if ! fm_backlog_row_dispatchable "$BACKLOG_ROW_STATE" "$relaunch" "$FM_BACKLOG_ROW_HOLD_KIND"; then
+      case "$BACKLOG_ROW_STATE" in
+        *' yes') FM_BACKLOG_DISPATCH_WAIT=dependency; FM_BACKLOG_DISPATCH_FACT=backlog-prerequisite ;;
+        *' yes no') FM_BACKLOG_DISPATCH_WAIT=permission; FM_BACKLOG_DISPATCH_FACT=backlog-hold ;;
+      esac
       echo "error: this home's backlog item $id is not dispatchable in state $BACKLOG_ROW_STATE; refusing before creating its endpoint or local copy" >&2
       return 1
     fi
+    fm_backlog_dispatch_check_work "$config" "$data" "$state" "$id" "$relaunch" || return "$?"
   else
     rc=$?
     if [ "$rc" -eq 2 ]; then
       echo "error: task $id cannot be dispatched because its backlog data directory is inaccessible: $data ($FM_BACKLOG_TRANSITION_ERROR)" >&2
       return 1
     fi
+    if [ "$kind" = ship ] && fm_backlog_has_dispatch_plan "$data" "$id"; then
+      echo "error: $id requires its native plan review dependency before dispatch ($FM_BACKLOG_TRANSITION_SKIP)" >&2
+      return 1
+    fi
   fi
 }
 
-fm_backlog_dispatch_transition() {
-  local meta=$1 data=$2 id=$3 state=$4 row row_status
+fm_backlog_dispatch_transition() {  # <meta> <data> <id> <state> [relaunch: 0|1]
+  local meta=$1 data=$2 id=$3 state=$4 relaunch=${5:-0} row_status
   fm_backlog_record_present "$meta" "task record" "$state" || return 1
   fm_backlog_row_probe "$data" "$id"
   row_status=$?
@@ -1036,15 +1254,15 @@ fm_backlog_dispatch_transition() {
     fi
     return "$row_status"
   fi
-  row=$FM_BACKLOG_ROW_STATE
-  if ! fm_backlog_row_dispatchable "$row"; then
-    FM_BACKLOG_TRANSITION_ERROR="backlog item $id is not dispatchable in state $row"
-    return 1
+  if fm_backlog_row_already_started "$FM_BACKLOG_ROW_STATE" "$relaunch" "$FM_BACKLOG_ROW_HOLD_KIND"; then
+    return 0
   fi
-  case "$row" in
-    in_flight\ no\ no) return 0 ;;
-    queued\ no\ no) fm_backlog_start "$data" "$id" ;;
-  esac
+  if [ "$FM_BACKLOG_ROW_STATE" = "queued no no" ]; then
+    fm_backlog_start "$data" "$id"
+    return $?
+  fi
+  FM_BACKLOG_TRANSITION_ERROR="backlog item $id is not dispatchable in state $FM_BACKLOG_ROW_STATE"
+  return 1
 }
 
 fm_backlog_dispatch_rollback() {
@@ -1190,7 +1408,10 @@ fm_backlog_close_marker_validate() {  # <marker-path> <authorized-data-dir> <exp
     2)
       case "${args[0]}" in
         --note)
+          # A short result is body text on a closed or captain-held row.
           [ "${args[1]}" = "local%20main" ] || {
+            [[ "${args[1]}" == 'Result: '?* ]]
+          } || {
             [ "$mode" = retain ] && case "${args[1]}" in
               preserved-path:*)
                 note_branch=${args[1]#preserved-path:}
@@ -1418,6 +1639,9 @@ fm_backlog_close_marker_replay() {  # <state-dir> <marker-path> <authorized-data
     done:retain) result=answered ;;
     :*) result=stale ;;
     *)
+      if [ "${row_state%% *}:$mode" = done:close ]; then
+        fm_backlog_record_completion "$data" "$id" --recover-completion "${args[@]+"${args[@]}"}"
+      fi
       fm_backlog_apply_close "$mode" "$data" "$id" "${args[@]+"${args[@]}"}" || return 1
       if [ "$mode" = close ]; then result=closed; else result=retained; fi
       [ "$cleanup_incomplete" = 0 ] || result=${result}_incomplete

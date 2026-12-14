@@ -37,3 +37,119 @@ fm_autodispatch_pause_describe() {
     echo "automatic dispatch: running (an earlier pause expired; --resume removes its marker)"
   fi
 }
+
+# Resolve the direct edges registered at delegation. fm-on carries the same
+# chain to the destination when a child is delegated across homes.
+fm_delegation_lineage() {  # <data-dir> <task-id> -> FM_DELEGATION_LINEAGE
+  local directory="$1/.delegations" id=$2 file extra
+  FM_DELEGATION_LINEAGE=''
+  [ ! -L "$directory" ] || return 1
+  while [[ $id =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] && [[ /$FM_DELEGATION_LINEAGE/ != *"/$id/"* ]]; do
+    FM_DELEGATION_LINEAGE="${FM_DELEGATION_LINEAGE:+$FM_DELEGATION_LINEAGE/}$id"
+    file="$directory/$id"
+    [ ! -L "$file" ] || return 1
+    [ -e "$file" ] || return 0
+    [ -f "$file" ] || return 1
+    {
+      IFS= read -r id || [ -n "$id" ] || return 1
+      if IFS= read -r extra || [ -n "$extra" ]; then return 1; fi
+    } < "$file" || return 1
+  done
+  return 1
+}
+
+# A two-line legacy general pause covers every worker. Further lines name
+# captain-exempt task ids, one per line, within this pause only.
+# Another primary is never covered: a secondmate record names a home that
+# applies the pause to its own workers and keeps taking delegated work.
+fm_general_pause_applies() {  # <state-dir> [task-id]
+  local id=${2:-} data=${FM_DATA_OVERRIDE:-${FM_HOME:-${1%/*}}/data} FM_DELEGATION_LINEAGE line kind=''
+  [ -f "$1/.pause-general" ] || return 1
+  case "$id" in ''|*/*) return 0 ;; esac
+  fm_delegation_lineage "$data" "$id" || FM_DELEGATION_LINEAGE=$id
+  fm_general_pause_covers_lineage "$1" "$FM_DELEGATION_LINEAGE" || return 1
+  [ -f "$1/$id.meta" ] || return 0
+  # Builtins only, last value wins as in fm_meta_get: the watcher asks on every pass.
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in kind=*) kind=${line#*=} ;; esac
+  done < "$1/$id.meta"
+  [ "$kind" != secondmate ]
+}
+
+# Also used before creation, when the validated edges have not been written.
+fm_general_pause_covers_lineage() {  # <state-dir> <slash-separated lineage>
+  local record="$1/.pause-general" exempt
+  [ -f "$record" ] || return 1
+  {
+    IFS= read -r exempt && IFS= read -r exempt || return 0
+    while IFS= read -r exempt || [ -n "$exempt" ]; do
+      case "$exempt" in ''|*/*) continue ;; esac
+      case "/$2/" in *"/$exempt/"*) return 1 ;; esac
+    done
+  } < "$record"
+  return 0
+}
+
+fm_general_pause_admit() {  # <state-dir> <task-id>
+  fm_general_pause_applies "$1" "$2" || return 0
+  echo "deferred: general pause covers task $2" >&2
+  return 75
+}
+
+# Directed orders originate in supervision. Background replay and workers
+# consume recorded admission and may never establish a new grant.
+fm_general_pause_order_allowed() {
+  if [ -n "${FM_TASK_ID:-}" ] || [ "${FM_AUTODISPATCH:-0}" = 1 ]; then
+    echo 'a worker or automatic dispatch cannot grant pause admission' >&2
+    return 2
+  fi
+}
+
+fm_general_pause_epoch() {  # <state-dir>, empty when running
+  [ ! -f "$1/.pause-general" ] || head -n 1 "$1/.pause-general"
+}
+
+# Settling the pause parks every covered worker of an agent kind. These read
+# records with builtins only: the watcher asks on every completion pass, and a
+# fleet of parked workers must not cost a process per worker to confirm.
+fm_general_pause_settles() {  # <state-dir> <task-id>
+  local line kind=''
+  fm_general_pause_applies "$1" "$2" || return 1
+  [ -f "$1/$2.meta" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in kind=*) kind=${line#*=} ;; esac
+  done < "$1/$2.meta"
+  case "$kind" in ship|scout|host|'') return 0 ;; esac
+  return 1
+}
+
+# A worker is settled under the pause started at <epoch> once its parking
+# receipt confirms park under that pause and, when it has task jobs, that they
+# were stopped under it. The last value of each key counts, as in fm_meta_get.
+fm_general_pause_task_settled() {  # <state-dir> <task-id> <epoch>
+  local parked="$1/$2.parked" line phase='' pause='' jobs=''
+  [ -f "$parked" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      park_phase=*) phase=${line#*=} ;;
+      park_pause_epoch=*) pause=${line#*=} ;;
+      park_jobs_stopped_epoch=*) jobs=${line#*=} ;;
+    esac
+  done < "$parked"
+  [ "$phase" = parked ] && [ "$pause" = "$3" ] || return 1
+  [ ! -d "$1/$2.jobs" ] || [ "$jobs" = "$3" ]
+}
+
+# Succeeds while the standing pause still has a covered worker to settle.
+fm_general_pause_unsettled() {  # <state-dir>
+  local epoch='' meta task
+  [ -f "$1/.pause-general" ] || return 1
+  IFS= read -r epoch < "$1/.pause-general" || [ -n "$epoch" ] || return 0
+  for meta in "$1"/*.meta; do
+    [ -f "$meta" ] || continue
+    task=${meta##*/}; task=${task%.meta}
+    fm_general_pause_settles "$1" "$task" || continue
+    fm_general_pause_task_settled "$1" "$task" "$epoch" || return 0
+  done
+  return 1
+}

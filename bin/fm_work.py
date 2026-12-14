@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
@@ -17,20 +18,24 @@ import tempfile
 import time
 import fcntl
 
-from fm_work_lock import acquire
+from fm_work_lock import acquire, WorkBusy, WorkLock
+from fm_work_ledger import BATCH_ENV, LedgerBatch, enabled as ledger_enabled
+from fm_work_poll import ContinuationPoll, DispatchInputs, inputs as continuation_inputs
 from fm_work_state import explain
 from fm_work_aliases import Aliases, PATH as ALIAS_PATH
+from fm_work_alignment import needs_review, original_creation, verdict_current
 from fm_task_usage import aggregate as aggregate_usage
 from fm_progress import observed_run, sources as progress_sources, code_head
 
-from fm_delivery import (fleet_event, BIN, canonical_read, home_path, read_text,
+from fm_delivery import (fleet_event, BIN, backlog_worker_holds, canonical_read, home_path, read_text,
                          read_presentation, read_captain_call_record, read_captain_answer, task_creation, completion_receipt, retained_history,
                          reconcile_progress)
 
 VISIBILITIES = ('public', 'private', 'unknown')
-OPS = ['set_priority', 'set_pause', 'clear_pause', 'add_dep', 'remove_dep', 'move', 'request_removal']
+OPS = ['set_priority', 'set_pause', 'clear_pause', 'add_dep', 'remove_dep', 'move', 'dispatch_first', 'request_removal']
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 REQUEST = re.compile(r'[A-Za-z0-9_-]{16,80}')
+SELECTION_RETENTION = 6 * 3600  # seconds a selection keeps the order it was made from
 
 
 def now():
@@ -40,6 +45,7 @@ def now():
 def start_work_observation(env):
     observation_env = dict(env)
     observation_env.pop('FM_WORK_OWNER_FD', None)
+    observation_env.pop(BATCH_ENV, None)
     try:
         return subprocess.Popen(['bash', str(BIN / 'fm-fleet-snapshot.sh'), '--work-observation'],
             env=observation_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -117,6 +123,17 @@ def time_value(value=None, source=None):
     return dict(value=None, precision='unknown', source=None)
 
 
+def receipt_time(receipt):
+    """A completion receipt's time: a ledger receipt carries its own value, and a
+    local close projected by fm_delivery.completion_receipt its delivered_time."""
+    if not isinstance(receipt, dict):
+        return None
+    if receipt.get('value'):
+        return time_value(receipt['value'], 'completion')
+    delivered = receipt.get('delivered_time')
+    return delivered if isinstance(delivered, dict) and delivered.get('value') else None
+
+
 def latest(values):
     known = [v for v in values if v and v.get('value')]
     return max(known, key=lambda v: v['value']) if known else time_value()
@@ -126,17 +143,25 @@ class Owner:
     def __init__(self):
         self.home = home_path()
         # Alternate layouts are not silently interpreted as this home's data.
-        for name, child in [('FM_DATA_OVERRIDE', 'data'), ('FM_STATE_OVERRIDE', 'state'), ('FM_CONFIG_OVERRIDE', 'config')]:
-            refuse(bool(os.environ.get(name)) and Path(os.environ[name]) != self.home / child,
-                   'not_local_home', tr("Controls require this installation's local paths."))
-        self.env = dict(os.environ, FM_HOME=str(self.home))
         self.data = self.home / 'data'
+        if os.environ.get('FM_WORK_ADAPTER_PLAN') == '1':
+            self.data = Path(os.path.abspath(os.environ.get('FM_DATA_OVERRIDE') or self.data))
+            refuse(not self.data.is_relative_to(self.home) or self.data.resolve() != self.data,
+                   'not_local_home', tr("The plan requires physical data paths inside its owning home."))
+        else:
+            for name, child in [('FM_DATA_OVERRIDE', 'data'), ('FM_STATE_OVERRIDE', 'state'), ('FM_CONFIG_OVERRIDE', 'config')]:
+                refuse(bool(os.environ.get(name)) and Path(os.environ[name]) != self.home / child,
+                       'not_local_home', tr("Controls require this installation's local paths."))
+        self.env = dict(os.environ, FM_HOME=str(self.home))
+        self.ledger_batch = None
         self._runtime = {}
         self._workers = {}
+        self._requests = None
         self.observation = dict(main_inventory=None, tasks=[])
         self.include_runtime = False
         self.control_request = False
-        self.structure_path = 'data/work-structure.json'
+        self.adapter_plan = False
+        self.structure_path = (self.data.relative_to(self.home) / 'work-structure.json').as_posix()
 
     def read(self, path, default=None):
         try:
@@ -161,24 +186,44 @@ class Owner:
                 os.fsync(stream.fileno())
             os.replace(temporary, target)
             if path == ALIAS_PATH:
-                fleet_event(self.home, 'work.aliases', 'work', value)
+                self.publish_event('work.aliases', 'work', value)
             elif path == self.structure_path:
-                fleet_event(self.home, 'work.structure', 'work', value)
+                self.publish_event('work.structure', 'work', value)
             elif path.startswith('data/work-requests/'):
-                fleet_event(self.home, 'work.control', 'work', value)
+                self.publish_event('work.control', 'work', value)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def lock(self, *, read_only=False):
+    def publish_event(self, kind, task, value):
+        fleet_event(self.home, kind, task, value, batch_path=self.env.get(BATCH_ENV))
+
+    def lock(self, *, read_only=False, queue_ledger=False):
         refuse(self.data.is_symlink(), 'owner_failed', tr('Unsafe data path.'))
         self.data.mkdir(exist_ok=True)
         try:
             self.lock_fd = acquire(self.data, read_only=read_only)
         except BlockingIOError:
             raise Refusal('busy', tr('Another change is in progress. Try again.'))
+        if queue_ledger and not self.env.get('FM_WORK_OWNER_FD') and ledger_enabled(self.home):
+            try:
+                self.ledger_batch = LedgerBatch(self.data)
+            except BaseException:
+                os.close(self.lock_fd)
+                raise
+            self.env[BATCH_ENV] = str(self.ledger_batch.path)
         self.env['FM_WORK_OWNER_FD'] = str(self.lock_fd)
         return self.lock_fd
+
+    def release(self, lock):
+        os.close(lock)
+        if getattr(self, 'lock_fd', None) == lock:
+            del self.lock_fd
+            self.env.pop('FM_WORK_OWNER_FD', None)
+        if self.ledger_batch is not None:
+            batch, self.ledger_batch = self.ledger_batch, None
+            self.env.pop(BATCH_ENV, None)
+            batch.publish()
 
     def command(self, script, *args, body=None, accepted=(0,)):
         if script == '@unset_priority':
@@ -198,13 +243,21 @@ class Owner:
         refuse(result.returncode not in accepted, 'owner_failed', result.stderr.strip()[:500] or tr('The owner rejected the change.'))
         return result.stdout
 
-    def load(self, include_presentations=True):
+    def backlog_config(self):
         try:
             config = canonical_read({'config': read_text(self.home, '.tasks.toml', 65536)})
         except FileNotFoundError:
             config = {}
         refuse(os.environ.get('TASKS_AXI_BACKEND', config.get('backend', 'markdown')) != 'markdown', 'not_local_home', tr('This backend only supports read access in Deck.'))
-        cfg = config.get('markdown') or {}
+        return config.get('markdown') or {}
+
+    def load(self, include_presentations=True, presentation_ids=None, *, dispatch_only=False):
+        """Load the board. presentation_ids, when given, limits presentation
+        reads to those tasks: a hold-policy view for them alone, as
+        progress_reporting_held reads it, not for whole-board methods.
+        Dispatch reads declarations without reconciling progress or loading
+        the board's display and lifecycle records."""
+        cfg = self.backlog_config()
         self.backlog_path = cfg.get('path') or 'data/backlog.md'
         try:
             self.backlog_text = read_text(self.home, self.backlog_path)
@@ -214,44 +267,231 @@ class Owner:
         self.rows = {r['id']: r for r in rows}
         self.current_ids = set(self.rows)
         refuse(len(self.rows) != len(rows), 'owner_failed', tr('The backlog contains duplicate identities.'))
-        # Pause/resume never change history or declarations while holding the
-        # owner lock. Reload the mutable backlog/controls, not those same facts.
-        history = self._control_history if self.control_request and hasattr(self, '_control_history') else retained_history(self.home, include_non_deliveries=True)
-        if self.control_request:
-            self._control_history = history
-        for row in history['records']:
-            if row['id'] not in self.rows or self.rows[row['id']]['state'] == 'done':
-                self.rows[row['id']] = row
-        self.history_sources = history['sources']
-        self.captain_answers = {i: answer for i, row in self.rows.items()
-                                if (answer := read_captain_answer(self.home, row)) is not None}
-        self.answers_by_origin = {}
-        for answer in self.captain_answers.values():
-            self.answers_by_origin.setdefault(answer['origin'], []).append(answer)
+        # The scoped progress policy reads holds only for its requested tasks.
+        # Current non-Done rows supersede history for each of those tasks.
+        current_policy = presentation_ids is not None and all(
+            i in self.rows and self.rows[i]['state'] != 'done' for i in presentation_ids)
+        self.history_sources = []
+        if not current_policy:
+            # Pause/resume reload the mutable backlog and controls while holding
+            # the owner lock. Those operations leave existing history intact.
+            history = (self._control_history if self.control_request and hasattr(self, '_control_history') else
+                       retained_history(self.home, include_non_deliveries=True, dispatch_rows=dispatch_only))
+            if self.control_request:
+                self._control_history = history
+            for row in history['records']:
+                if row['id'] not in self.rows or self.rows[row['id']]['state'] == 'done':
+                    self.rows[row['id']] = row
+            self.history_sources = history['sources']
         try:
             self.registry_text = read_text(self.home, 'data/projects.md')
         except FileNotFoundError:
             self.registry_text = ''
         self.load_projects()
         saved = getattr(self, 'presentations', {}) if self.control_request else {}
-        self.presentations = {i: saved[i] if i in saved else read_presentation(self.home, i, verify=include_presentations) for i in self.rows}
+        self.presentations = {i: saved[i] if i in saved else read_presentation(
+                                  self.home, i, verify=include_presentations,
+                                  declaration_only=presentation_ids is not None or dispatch_only)
+                              for i in self.rows if presentation_ids is None or i in presentation_ids}
         self.requests = {r['id']: r for p in self.presentations.values() if (r := p['presentation'].get('request'))}
         self.structure = self.read(self.structure_path, dict(schema='fm-work-structure.v1', groups={}, membership={}, order=[], edge_meta={}))
         self.validate_structure()
+        self.plan, self.plan_error = self.effective_plan()
+        if presentation_ids is not None or dispatch_only:
+            return self
+        self.captain_answers = {i: answer for i, row in self.rows.items()
+                                if (answer := read_captain_answer(self.home, row)) is not None}
+        self.answers_by_origin = {}
+        for answer in self.captain_answers.values():
+            self.answers_by_origin.setdefault(answer['origin'], []).append(answer)
         self.aliases = Aliases(self, refuse)
         if hasattr(self, 'lock_fd'):
             self.aliases.sync()
         self.project_visibilities()
-        self.status = {}
-        for i in self.rows:
-            try:
-                self.status[i] = read_text(self.home, 'state/' + i + '.status', 1024 * 1024)
-            except FileNotFoundError:
-                self.status[i] = ''
-        # Every dependency/order/membership change invalidates all revisions.
+        self.status = {i: self.task_status(i) for i in self.rows}
         self._requests = None
-        self.rev = digest([self.registry_text, self.structure, {i:p['presentation'].get('request') for i,p in self.presentations.items()}, {i: {k:r.get(k) for k in ('repo', 'state', 'priority', 'hold', 'deps')} for i,r in self.rows.items()}])
+        self.rev = self.work_revision()
         return self
+
+    def work_revision(self):
+        # Shared with signal verbs so a scoped review can supply their revision.
+        revision_fields = ('repo', 'kind', 'title', 'body', 'created', 'state', 'priority', 'hold', 'deps')
+        return digest([self.registry_text, self.structure, self.plan, {i:p['presentation'].get('request') for i,p in self.presentations.items()},
+                       {i: {k:r.get(k) for k in revision_fields} for i,r in self.rows.items()}])
+
+    def dispatch_read(self, args):
+        # A shared read never waits for the lock, so a writer that holds it
+        # for a few seconds (a presentation publish does) refuses the read as
+        # busy. A Stop-hook caller that would otherwise turn that transient
+        # refusal into an unreadable duty asks to settle: retry a busy answer
+        # for up to FM_WORK_SETTLE_SECS (default 8, at most 10).
+        try:
+            window = float(os.environ.get('FM_WORK_SETTLE_SECS', '8'))
+        except ValueError:
+            window = 8.0
+        deadline = time.monotonic() + (min(max(window, 0.0), 10.0) if args.settle else 0.0)
+        while True:
+            try:
+                return self._dispatch_read(args)
+            except Refusal as exc:
+                remaining = deadline - time.monotonic()
+                if exc.code != 'busy' or remaining <= 0:
+                    raise
+                time.sleep(min(random.uniform(0.1, 0.3), remaining))
+
+    def _dispatch_read(self, args):
+        poll, poll_fd = None, None
+        inherited = bool(self.env.get('FM_WORK_OWNER_FD'))
+        read_only = not inherited
+        if args.verb == 'continuations' and args.poll and not args.details and not args.admitted_lane and args.admitted_candidate is None and read_only:
+            try:
+                candidate = ContinuationPoll(self.home, BIN)
+                poll_fd = candidate.lock()
+                if poll_fd is not None:
+                    environment = candidate.environment()
+                    poll = candidate
+            except (OSError, ValueError):
+                pass  # A reader can calculate a fresh view without a cache.
+        try:
+            with WorkLock(self.data, args.verb, read_only=read_only) as lock:
+                if inherited or self.env.get('FM_WORK_ADAPTER_PLAN') == '1':
+                    # The launcher's descriptor still owns the final recheck,
+                    # delivery and In-flight transition as one transaction.
+                    with lock.held():
+                        return self.dispatch_result(args)
+                saved = poll.load(read_text, environment, ID.fullmatch) if poll is not None else None
+                inputs = poll if poll is not None else DispatchInputs(self.home)
+                tracker = continuation_inputs.set(inputs)
+                try:
+                    with lock.held():
+                        if saved is not None and poll.hit_is_current(saved):
+                            return saved['result']
+                        self.capture_dispatch_input('.tasks.toml', 65536)
+                    config = self.backlog_config()
+                    backlog = config.get('path') or 'data/backlog.md'
+                    archive = config.get('archive') or str(Path(backlog).parent / 'done-archive.md')
+                    with lock.held():
+                        for path in (backlog, archive, self.structure_path, 'data/projects.md'):
+                            self.capture_dispatch_input(path)
+                    try:
+                        result = self.dispatch_result(args)
+                    finally:
+                        # The projection discovers more inputs from parsed
+                        # rows and plans. Certify them together under the
+                        # shared lock, including on an eligibility refusal.
+                        with lock.held():
+                            refuse(not inputs.current(), 'busy', tr('The work view changed. Try again.'))
+                finally:
+                    continuation_inputs.reset(tracker)
+                if poll is not None:
+                    try:
+                        holds = backlog_worker_holds(self.rows[i] for i in self.current_ids)
+                        poll.save(result, holds, environment)
+                    except (OSError, ValueError):
+                        pass
+                return result
+        except WorkBusy:
+            raise Refusal('busy', tr('Another change is in progress. Try again.')) from None
+        finally:
+            if poll_fd is not None:
+                os.close(poll_fd)
+
+    def capture_dispatch_input(self, path, limit=None):
+        try:
+            if limit is None:
+                read_text(self.home, path)
+            else:
+                read_text(self.home, path, limit)
+        except (OSError, ValueError):
+            pass  # The projection applies the source's normal error policy.
+
+    def task_status(self, task_id):
+        try:
+            return read_text(self.home, f'state/{task_id}.status', 1024 * 1024)
+        except FileNotFoundError:
+            return ''
+
+    def dispatch_result(self, args, *, verdict=None):
+        adapter_plan = self.env.get('FM_WORK_ADAPTER_PLAN') == '1'
+        if adapter_plan:
+            self.load_adapter_plan(args.task)
+        else:
+            self.load(include_presentations=False, dispatch_only=True)
+        if args.verb == 'continuations':
+            refuse(any(not ID.fullmatch(i) for pair in args.admitted_lane for i in pair),
+                   'invalid_value', tr('Invalid task identity.'))
+            if args.admitted_candidate is not None:
+                refuse(not ID.fullmatch(args.admitted_candidate) or len(args.admitted_lane) != 1,
+                       'invalid_value', tr('A candidate recheck requires one observed lane and a valid task identity.'))
+            result = self.continuations(args.admitted_lane, args.admitted_candidate)
+            if args.details:
+                result['review'] = self.dispatch_review(args.tasks)
+            return result
+        task = args.task
+        if task not in self.rows and not adapter_plan:
+            task = Aliases(self, refuse).resolve(task).removeprefix('task:')
+        refuse(task not in self.rows, 'unknown_target', tr('Unknown task.'))
+        if args.verb == 'dispatch-plan':
+            return self.dispatch_plan(task, verify=False)
+        if args.verb == 'dispatch-verdict':
+            return self.record_dispatch_verdict(task, verdict)
+        row = self.rows[task]
+        if adapter_plan:
+            external_recovery = args.relaunch and row['state'] == 'in_flight' and row.get('hold_kind') == 'external'
+            refuse(row.get('held') == 'yes' and not external_recovery, 'invalid_value',
+                   tr('The task is held by its backlog adapter.'), dispatch_wait='permission')
+            refuse(row.get('blocked') == 'yes', 'invalid_value',
+                   tr('The task has an open backlog dependency.'), dispatch_wait='dependency', dependencies=[])
+        else:
+            hold = self.current_hold(task)
+            external_recovery = args.relaunch and row['state'] == 'in_flight' and (hold or {}).get('kind') == 'external'
+            inherited = self.inherited(task)
+            # A freeze holds new work. Replacing the worker of an in-flight task
+            # continues work already started; group and task pauses still apply.
+            if inherited and inherited.get('from') == 'freeze' and args.relaunch and row['state'] == 'in_flight':
+                inherited = None
+            paused = (inherited or task in self.structure.get('task_pauses', {})
+                      or (hold and not external_recovery) or self.presentations[task]['presentation'].get('closure'))
+            blockers = [b['ref'] for b in self.blockers(task) if b['open']]
+            refuse(paused or blockers, 'invalid_value', tr('The task has an inherited or direct pause or dependency.'),
+                   dispatch_wait='permission' if paused else 'dependency', dependencies=blockers)
+        refuse(row['state'] not in ('queued', 'in_flight'), 'dispatch_order_changed',
+               tr('The task left the active work after automatic selection.'))
+        hold = self.alignment_hold(task)
+        if hold:
+            raise Refusal('plan_alignment', hold['reason'], dispatch_wait='permission')
+        documents = {} if args.review_documents else None
+        plan = self.dispatch_plan(task, documents=documents)
+        if not adapter_plan:
+            refuse(args.order_revision is not None and not self.selection_stands(task, args.order_revision),
+                   'dispatch_order_changed', tr('The work order changed after automatic selection.'))
+        result = dict(allowed=True)
+        if plan:
+            result['implementation_plan'] = plan
+        if documents:
+            result['implementation_documents'] = documents
+        return result
+
+    def load_adapter_plan(self, task_id):
+        """Use the configured adapter's row when the Markdown board is unavailable."""
+        self.adapter_plan = True
+        self.structure = self.read(self.structure_path, dict(schema='fm-work-structure.v1', groups={}, membership={}, order=[], edge_meta={}))
+        self.plan, self.plan_error = self.effective_plan()
+        self.rev = digest([self.structure, self.plan])
+        self.rows, self.presentations = {}, {}
+        if task_id is not None:
+            self.rows[task_id] = self.adapter_row(task_id)
+            self.presentations[task_id] = read_presentation(self.home, task_id, self.data, verify=False)
+        self.current_ids = set(self.rows)
+        return self
+
+    def adapter_row(self, task_id):
+        refuse(not isinstance(task_id, str) or not ID.fullmatch(task_id), 'invalid_value', tr('Invalid task identity.'))
+        output = self.command('fm-tasks-axi.sh', 'show', task_id, '--full')
+        fields = dict(re.findall(r'^  (id|title|state|created|repo|kind|body|held|hold_kind|blocked|deps): (.*)$', output, re.M))
+        refuse(fields.get('id') != task_id or not fields.get('title') or fields.get('state') not in ('queued', 'in_flight', 'done'),
+               'owner_failed', tr('The configured backlog adapter did not return the requested task.'))
+        return {k: (json.loads(v) if v.startswith('"') else v) for k, v in fields.items()}
 
     def supervision(self, task_ids):
         refuse(any(not ID.fullmatch(i) for i in task_ids), 'invalid_value', tr('Invalid task identity.'))
@@ -292,7 +532,7 @@ class Owner:
         refuse(len(self.rows) != len(rows), 'owner_failed', tr('The backlog contains duplicate identities.'))
         self.registry_text = captured['data/projects.md'] or ''
         self.load_projects()
-        self.presentations = {i: read_presentation(self.home, i, verify=False, reader=reader) for i in task_ids}
+        self.presentations = {i: read_presentation(self.home, i, reader=reader, declaration_only=True) for i in task_ids}
         self.requests = {r['id']: r for p in self.presentations.values() if (r := p['presentation'].get('request'))}
         self.structure = json.loads(captured[self.structure_path]) if captured[self.structure_path] is not None else dict(
             schema='fm-work-structure.v1', groups={}, membership={}, order=[], edge_meta={})
@@ -359,6 +599,12 @@ class Owner:
         for task_id, pause in task_pauses.items():
             refuse(not ID.fullmatch(task_id) or not isinstance(pause, dict) or pause.get('kind') != 'parked'
                    or not plain(pause.get('reason'), 200), 'owner_failed', tr('Invalid task pause.'))
+        refuse(not isinstance(s.get('alignment_reviews', {}), dict),
+               'owner_failed', tr('Invalid plan reviews.'))
+        refuse(not isinstance(s.get('primary_waits', {}), dict),
+               'owner_failed', tr('Invalid primary waits.'))
+        first = s.get('dispatch_first', {})
+        refuse(not isinstance(first, dict), 'owner_failed', tr('Invalid first-dispatch order.'))
         hierarchy = s.get('hierarchy', {})
         refuse(not isinstance(hierarchy, dict), 'owner_failed', tr('Invalid hierarchy.'))
         for key, node in hierarchy.items():
@@ -516,33 +762,308 @@ class Owner:
             return {'from': 'freeze', 'reason': freeze['reason']}
         return None
 
+    def primary_wait_record(self, task_id, hold):
+        record = self.structure.get('primary_waits', {}).get(task_id)
+        return record if isinstance(record, dict) and record.get('hold') == hold else None
+
     def current_hold(self, task_id):
         hold = copy.deepcopy(self.rows[task_id].get('hold'))
         if hold and hold.get('until') and hold['until'] <= dt.date.today().isoformat():
             return None
+        if hold and (owned := self.primary_wait_record(task_id, hold)):
+            return dict(hold, kind='parked', owner='primary', action=owned['action'])
         return hold
 
     def progress_reporting_held(self, task_id):
         return bool(self.current_hold(task_id) or self.inherited(task_id)
                     or task_id in self.structure.get('task_pauses', {}))
 
+    def effective_plan(self):
+        plan = self.structure.get('current_plan')
+        if plan is None:
+            return plan, None
+        unavailable = tr('The registered plan source is unavailable.')
+        if not isinstance(plan, dict) or not plain(plan.get('source'), 300):
+            return None, unavailable
+        if plain(plan.get('revision'), 160) and 'path' not in plan:
+            return plan, None
+        path = plan.get('path')
+        if not plain(path, 1024) or not Path(path).is_absolute():
+            return None, unavailable
+        try:
+            content = read_text(Path('/'), path, 1024 * 1024)
+            if not content.strip():
+                raise ValueError('empty plan')
+        except (OSError, ValueError):
+            return None, unavailable
+        return dict(plan, revision=digest(content)), None
+
+    def alignment_subject(self, task_id):
+        row = self.rows[task_id]
+        created = original_creation(self.data, row)
+        request = self.presentations[task_id]['presentation'].get('request')
+        try:
+            brief = read_text(self.home, (self.data.relative_to(self.home) / task_id / 'brief.md').as_posix(), 1024 * 1024)
+        except FileNotFoundError:
+            brief = None
+        except (OSError, ValueError):
+            return created, None
+        if brief is not None:
+            # fm-control.sh appends progress notes when replacing a worker.
+            # They describe the execution, while the task scope precedes them.
+            brief = re.split(r'(?m)^## Progress note \(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\)$', brief, maxsplit=1)[0].rstrip()
+        return created, digest([task_id, created, row.get('repo'), row.get('kind'),
+                                row['title'], row.get('body'), (request or {}).get('id'), brief])
+
+    def alignment_plan_current(self, decision):
+        """Whether a verdict still answers to the registered plan.
+
+        A plan registered by path is a living document: progress and evidence
+        are recorded in it. A verdict follows those edits for seven days, while
+        registering the plan again (plan.set) replaces it and needs new
+        verdicts. On 8 Dec two evidence notes in the plan file voided 71
+        verdicts recorded minutes earlier and sent 41 tasks back to review.
+        """
+        recorded = decision.get('plan')
+        if not self.plan or not isinstance(recorded, dict):
+            return False
+        if recorded == self.plan:
+            return True
+        if 'path' not in self.plan or any(recorded.get(k) != self.plan.get(k)
+                                          for k in ('source', 'path', 'registered_at')):
+            return False
+        return verdict_current(decision.get('at'), dt.datetime.now(dt.timezone.utc))
+
+    def alignment_hold(self, task_id):
+        row = self.rows[task_id]
+        if row['state'] == 'done' or row.get('kind') in ('captain', 'primary'):
+            return None
+        created = original_creation(self.data, row)
+        if not needs_review(created, dt.datetime.now(dt.timezone.utc)):
+            return None
+        decision = self.structure.get('alignment_reviews', {}).get(task_id)
+        if (isinstance(decision, dict) and self.alignment_plan_current(decision) and isinstance(decision.get('subject'), str)
+                and decision.get('subject') == self.alignment_subject(task_id)[1]):
+            if decision.get('aligned') is True:
+                return None
+            if decision.get('aligned') is False and plain(decision.get('reason'), 240):
+                return dict(kind='parked', from_='plan', reason=decision['reason'], review_due=False)
+        reason = (tr('The task has no documented creation date and needs plan review.') if created in (None, '', '-')
+                  else tr('The task needs review against the current plan before it can start or resume.'))
+        return dict(kind='parked', from_='plan', review_due=True, reason=self.plan_error or reason)
+
+    def dispatch_report(self, review_id):
+        path = self.data / review_id / 'report.md'
+        try:
+            return read_text(self.home, str(path), 1024 * 1024)
+        except (OSError, ValueError):
+            return ''
+
+    def dispatch_plan(self, task_id, *, verify=True, documents=None, prerequisites=None):
+        """Resolve the review attached to this implementation's native dependency."""
+        row = self.rows[task_id]
+        if row.get('kind') in ('scout', 'host', 'primary', 'captain'):
+            return None
+        folder = self.data.relative_to(self.home)
+        try:
+            brief = read_text(self.home, str(folder / task_id / 'brief.md'), 1024 * 1024)
+        except FileNotFoundError:
+            return None
+        sections = re.findall(r'(?ms)^# Implementation dispatch[ \t]*\r?$\n(.*?)(?=^# |\Z)', brief)
+        if not sections:
+            return None
+
+        def pending(message, dependency=None):
+            raise Refusal('implementation_plan', message, dispatch_wait='dependency',
+                          dependencies=[dependency or 'implementation-plan-review'])
+
+        if len(sections) != 1:
+            pending(tr('The implementation dispatch declaration is ambiguous.'))
+        if sections[0].strip() == 'pending':
+            pending(tr('Implementation waits for a plan and independent review.'))
+        tasks = sections[0].split()
+        if len(tasks) != 2 or any(not ID.fullmatch(task) for task in tasks) or len(set(tasks + [task_id])) != 3:
+            pending(tr('Implementation needs distinct plan and review tasks.'))
+        if prerequisites is not None:
+            prerequisites.extend(tasks)
+        plan_id, review_id = tasks
+        dep = 'blocked-by:' + review_id
+        deps = row.get('deps', [])
+        native_edge = (dep in deps.split(',') if self.adapter_plan else
+                       any(edge['type'] == 'blocked-by' and edge['id'] == review_id for edge in deps))
+        if not native_edge:
+            pending(tr('The implementation row must depend on its review task.'), review_id)
+
+        def prerequisite(identifier):
+            if not self.adapter_plan:
+                return self.rows.get(identifier, {})
+            try:
+                return self.adapter_row(identifier)
+            except Refusal:
+                return {}
+
+        planner, reviewer = prerequisite(plan_id), prerequisite(review_id)
+        if (planner.get('kind') != 'scout' or planner.get('state') != 'done'
+                or reviewer.get('kind') != 'scout' or (verify and reviewer.get('state') != 'done')):
+            pending(tr('Implementation waits for the plan and its independent review to finish.'), review_id)
+        scope = re.search(r'(?ms)^# Task\r?$\n(.+?)(?=^# |\Z)', brief)
+        try:
+            plan = read_text(self.home, str(folder / plan_id / 'plan.md'), 1024 * 1024)
+        except (OSError, ValueError):
+            plan = ''
+        if not scope or not plan.strip():
+            pending(tr('The plan or the scope to review is unavailable.'), review_id)
+        subject = dict(task=task_id, plan_task=plan_id, review_task=review_id,
+                       plan_sha256=hashlib.sha256(plan.encode()).hexdigest(),
+                       scope_sha256=hashlib.sha256(scope[1].rstrip().encode()).hexdigest())
+        if verify:
+            try:
+                verdict = self.read(str(folder / review_id / 'plan-verdict.json'))
+            except (OSError, ValueError):
+                verdict = None
+            if verdict == dict(subject, verdict='approved'):
+                pending(tr('The independent reviewer must confirm the current report and record the verdict again.'), review_id)
+            report = self.dispatch_report(review_id)
+            subject['review_report_sha256'] = hashlib.sha256(report.encode()).hexdigest()
+            if verdict != dict(subject, verdict='approved') or not report.strip():
+                pending(tr('Implementation needs a favorable review of the current plan, scope, and report.'), review_id)
+            if documents is not None:
+                # These exact reads accompany the staged revision to the receiver.
+                documents.update(brief=brief, plan=plan, report=report)
+        return subject
+
+    def record_dispatch_verdict(self, task_id, verdict):
+        subject = self.dispatch_plan(task_id, verify=False)
+        refuse(not subject or verdict.get('verdict') not in ('approved', 'changes-requested'),
+               'invalid_value', tr('A plan review subject and a verdict are required.'))
+        review_id = subject['review_task']
+        refuse(self.env.get('FM_TASK_ID') not in (None, '', review_id),
+               'invalid_value', tr('Only the assigned independent review may record this verdict.'))
+        report = self.dispatch_report(review_id)
+        expected = dict(subject, verdict=verdict['verdict'],
+                        review_report_sha256=hashlib.sha256(report.encode()).hexdigest())
+        refuse(verdict != expected or not report.strip(), 'stale_revision',
+               tr('The plan, scope, or review report changed. Review the current documents before recording the verdict.'))
+        path = (self.data / review_id / 'plan-verdict.json').relative_to(self.home)
+        self.atomic(path.as_posix(), expected)
+        return dict(state='applied', **expected)
+
+    def dispatch_plan_wait(self, task_id):
+        prerequisites = []
+        try:
+            self.dispatch_plan(task_id, prerequisites=prerequisites)
+        except Refusal as refusal:
+            return str(refusal), prerequisites
+        except (OSError, ValueError):
+            return tr('The implementation dispatch declaration could not be read.'), prerequisites
+
+    def plan_control(self, verb, op):
+        if verb == 'plan.status':
+            if op['task']:
+                task_id = op['task']
+                refuse(task_id not in self.current_ids, 'unknown_target', tr('Unknown active task.'))
+                return dict(rev=self.rev, plan=self.plan, task_revision=self.alignment_subject(task_id)[1],
+                            pause=self.alignment_hold(task_id), error=self.plan_error)
+            needs = [dict(id=i, **hold) for i in sorted(self.current_ids)
+                     if (hold := self.alignment_hold(i))]
+            return dict(rev=self.rev, plan=self.plan, parked=needs, error=self.plan_error)
+        refuse(op.get('expected_rev') != self.rev, 'stale_revision', tr('The data changed; review it again.'))
+        if verb == 'plan.set':
+            fields = set(op) - {'expected_rev', 'source'}
+            refuse(not plain(op.get('source'), 300) or fields not in ({'path'}, {'revision'}),
+                   'invalid_value', tr('A plan needs a source and an exact revision or a readable file path.'))
+            field = fields.pop()
+            refuse(not plain(op[field], 1024 if field == 'path' else 160)
+                   or (field == 'path' and not Path(op[field]).is_absolute()),
+                   'invalid_value', tr('A plan file must be given by absolute path.'))
+            # Registering a plan replaces the previous one: verdicts recorded
+            # before this instant no longer apply (alignment_plan_current).
+            self.structure['current_plan'] = dict(source=op['source'], **{field: op[field]},
+                                                 registered_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec='microseconds'))
+            _, error = self.effective_plan()
+            refuse(error is not None, 'invalid_value', error)
+        else:
+            refuse(set(op) != {'expected_rev', 'task', 'task_revision', 'aligned', 'reason'} or type(op['aligned']) is not bool
+                   or not plain(op['reason'], 240), 'invalid_value', tr('A task review needs a verdict and a reason.'))
+            task_id = op['task']
+            refuse(not isinstance(task_id, str) or task_id not in self.current_ids or self.rows[task_id]['state'] == 'done',
+                   'unknown_target', tr('Unknown active task.'))
+            refuse(not self.plan, 'invalid_value', tr('Register the current plan before reviewing a task.'))
+            _, subject = self.alignment_subject(task_id)
+            refuse(subject is None or op['task_revision'] != subject, 'stale_revision', tr('The task scope changed or cannot be read; review it again.'))
+            self.structure.setdefault('alignment_reviews', {})[task_id] = dict(
+                plan=self.plan, subject=subject, aligned=op['aligned'], reason=op['reason'], at=now())
+        self.atomic(self.structure_path, self.structure)
+        if self.env.get('FM_WORK_ADAPTER_PLAN') == '1':
+            self.load_adapter_plan(op.get('task'))
+        else:
+            self.load()
+        return dict(state='applied', rev=self.rev, plan=self.plan)
+
+    def primary_wait(self, verb, op):
+        refuse(op.get('expected_rev') != self.rev, 'stale_revision', tr('The data changed; review it again.'))
+        task_id = op.get('task')
+        refuse(not isinstance(task_id, str) or task_id not in self.current_ids or self.rows[task_id]['state'] == 'done',
+               'unknown_target', tr('Unknown active task.'))
+        hold = self.rows[task_id].get('hold') or {}
+        current = self.primary_wait_record(task_id, hold)
+        if verb == 'wait.release':
+            recorded = current or (not hold and self.structure.get('primary_waits', {}).get(task_id))
+            refuse(set(op) != {'expected_rev', 'task', 'action'} or not recorded or recorded.get('action') != op['action'],
+                   'stale_revision', tr('The selected primary wait no longer matches.'))
+            self.command('fm-primary-action.sh', 'resolve', task_id, op['action'])
+            if hold:
+                self.command('fm-tasks-axi.sh', 'unhold', task_id)
+            self.structure['primary_waits'].pop(task_id)
+            self.atomic(self.structure_path, self.structure)
+            self.load()
+            return dict(state='applied', task=task_id, rev=self.rev)
+        refuse(set(op) != {'expected_rev', 'task', 'action', 'request_id'} or not plain(op['action'], 240)
+               or not isinstance(op['request_id'], str) or not REQUEST.fullmatch(op['request_id']),
+               'invalid_value', tr('Identify the task and the concrete action for the primary.'))
+        refuse(hold.get('kind') not in ('external', 'parked') or not hold.get('reason'),
+               'invalid_value', tr('Record or find the task hold before linking an action.'))
+        identity = digest(op['request_id'])[:20]
+        key = 'primary-wait-' + identity
+        refuse(current is not None and current.get('action') != key, 'stale_revision',
+               tr('Resolve the existing primary wait first.'))
+        self.command('fm-primary-action.sh', 'open', task_id, key, op['action'], '--require-check')
+        try:
+            read_text(self.home, f'state/primary-actions/{task_id}/{key}', 4096)
+        except FileNotFoundError:
+            raise Refusal('action_resolved', tr('This action has already been resolved. Use a new request for a new wait.')) from None
+        # Keep the original hold as the exact condition. The work owner
+        # reclassifies it while the linked action applies.
+        self.structure.setdefault('primary_waits', {})[task_id] = dict(hold=hold, action=key)
+        self.atomic(self.structure_path, self.structure)
+        self.load()
+        return dict(state='applied', task=task_id, action=key, rev=self.rev)
+
     def continuation_order(self, candidates):
         """Use the saved request order, then priority, dependency release and age."""
         active = [i for i, row in self.rows.items() if row['state'] != 'done']
-        unit, priorities, explicit_priorities = {}, {}, {}
+        stored = self.structure['order']
+        first = self.structure.get('dispatch_first', {}).get('target')
+        unit, priorities, ranks = {}, {}, {}
         for i in active:
             request = self.presentations[i]['presentation'].get('request')
-            key = 'request:' + request['id'] if request else i
+            request_key = 'request:' + request['id'] if request else i
+            key = i if i in stored and request_key not in stored else request_key
             unit[i] = key
             own = self.rows[i].get('priority')
+            own = 5 if own is None else own
             inherited = [self.structure['groups'].get(k, {}).get('priority') for k in self.ancestors(i)]
-            rank = next((p for p in reversed(inherited) if p is not None), own)
-            priorities[key] = min(priorities.get(key, 5), 5 if rank is None else rank)
-            if request and inherited[-1] is not None:
-                explicit_priorities[key] = inherited[-1]
-        priorities.update(explicit_priorities)
-        placed = [key for key in self.structure['order'] if key in priorities]
+            group = next((p for p in reversed(inherited) if p is not None), own)
+            # A group priority ranks its members against other work; each
+            # member's own priority still orders it within that rank. On 11
+            # Dec the project's priority 0 erased every task priority in the
+            # firstmate home, and two new P0 tasks waited behind older
+            # unprioritized work that only their creation date put first.
+            ranks[i] = group, own
+            priorities[key] = min(priorities.get(key, (5, 5)), ranks[i])
+        placed = [key for key in stored if key in priorities]
         positions = {key: pos for pos, key in enumerate(placed)}
+        individual = {key: pos for pos, key in enumerate(stored) if key in self.rows}
         frees = set()
         edges = self.edges()
         for i in active:
@@ -554,44 +1075,269 @@ class Owner:
         def key(item):
             i, finishes = item
             scope = unit[i]
-            rank = priorities[scope]
+            rank = ranks[i]
             if scope in positions:
                 slot = positions[scope], 1
             else:
                 slot = next((n for n, p in enumerate(placed) if rank < priorities[p]), len(placed)), 0
-            row = self.rows[i]
-            created = (task_creation(self.data, row) or {}).get('value') or row.get('created')
-            age = time_value(created)['value']
+            age = time_value(original_creation(self.data, self.rows[i]))['value']
             if age is None:
                 age = '9999-12-31'
             elif len(age) > 10:
                 instant = dt.datetime.fromisoformat(age.replace('Z', '+00:00'))
                 age = instant.astimezone(dt.timezone.utc).isoformat() if instant.tzinfo else age[:10]
-            return slot, rank, not (i in frees or finishes), age
+            request = self.presentations[i]['presentation'].get('request')
+            chosen = first == 'task:' + i or (request and first == 'request:' + request['id'])
+            return not chosen, slot, individual.get(i, len(stored)), rank, not (i in frees or finishes), age
 
         return [i for i, _ in sorted(candidates, key=key)]
 
-    def continuations(self):
+    def dispatch_revision(self, implementation_wait=None):
+        """Order and eligibility inputs, stable when an eligible task starts."""
+        tasks = {}
+        for i, row in self.rows.items():
+            if row['state'] == 'done':
+                continue
+            presentation = self.presentations[i]['presentation']
+            eligible = not self.progress_reporting_held(i) and not self.alignment_hold(i)
+            if eligible and row['state'] == 'queued' and not presentation.get('closure') and ID.fullmatch(i):
+                eligible = not (self.dispatch_plan_wait(i) if implementation_wait is None else i in implementation_wait)
+            tasks[i] = [row.get('priority'), row.get('repo'), row.get('kind'), row.get('created'),
+                        original_creation(self.data, row), presentation.get('request'),
+                        bool(presentation.get('closure')), eligible]
+        priorities = {k: g['priority'] for k, g in self.structure['groups'].items()
+                      if g.get('priority') is not None}
+        return digest([self.structure['order'], self.structure.get('dispatch_first'), priorities,
+                       self.structure['membership'], self.structure.get('hierarchy'), self.edges(), tasks])
+
+    # The revision changes with any task's order or eligibility inputs, and a
+    # launch reaches delivery minutes after its selection under load. On 11
+    # Dec a deferred launch was refused for an order change on every replay
+    # for over an hour, as running tasks and new rows kept changing the
+    # revision, and every queued task behind it waited, two critical ones
+    # among them. Each revision therefore keeps the order it selected from.
+    # A selection stands while no queued task has come ahead of it.
+    def remember_selection(self, revision, ordered):
+        folder = self.home / 'state' / '.dispatch-selections'
+        path = folder / revision
+        if path.exists():
+            return
+        rows = [[i, self.rows[i]['state'] == 'queued'] for i in ordered]
+        try:
+            folder.mkdir(exist_ok=True)
+            with tempfile.NamedTemporaryFile('w', dir=folder, prefix='.tmp-', delete=False) as handle:
+                json.dump(rows, handle)
+            os.replace(handle.name, path)
+            horizon = time.time() - SELECTION_RETENTION
+            for old in folder.iterdir():
+                if old.stat().st_mtime < horizon:
+                    old.unlink(missing_ok=True)
+        except OSError:
+            pass  # Without a record the selection needs the exact revision.
+
+    def selection_stands(self, task, revision):
+        if revision == self.dispatch_revision():
+            return True
+        try:
+            if not re.fullmatch(r'[0-9a-f]{64}', revision):
+                return False
+            saved = json.loads(read_text(self.home, f'state/.dispatch-selections/{revision}', 1024 * 1024))
+            ids = [i for i, _ in saved]
+            ahead_then = {i for i, queued in saved[:ids.index(task)] if queued}
+        except (OSError, ValueError, TypeError):
+            return False
+        now = [item['id'] for item in self.continuations()['tasks']]
+        if task not in now:
+            return False
+        return {i for i in now[:now.index(task)] if self.rows[i]['state'] == 'queued'} <= ahead_then
+
+    def continuations(self, admitted_lanes=(), admitted_candidate=None):
         edges = self.edges()
         candidates = []
+        alignment = {}
+        implementation_wait = {}
+        uncovered_implementation_wait = []
         for i, row in self.rows.items():
             if not ID.fullmatch(i) or row['state'] not in ('queued', 'in_flight') or self.progress_reporting_held(i):
                 continue
-            if row.get('kind') in ('captain', 'primary') or self.presentations[i]['presentation'].get('closure'):
+            if row.get('kind') == 'captain' or self.presentations[i]['presentation'].get('closure'):
+                continue
+            in_flight = row['state'] == 'in_flight'
+            if not in_flight and (wait := self.dispatch_plan_wait(i)):
+                reason, prerequisites = wait
+                implementation_wait[i] = reason
+                # Before the brief binds a pair, a native scout dependency can
+                # already cover the pending declaration. Finished or missing
+                # rows do not own the next action.
+                if not prerequisites:
+                    prerequisites = [edge['id'] for edge in row.get('deps', []) if edge['type'] == 'blocked-by']
+                if not any(self.rows.get(task, {}).get('kind') == 'scout'
+                           and self.rows[task]['state'] in ('queued', 'in_flight') for task in prerequisites):
+                    uncovered_implementation_wait.append(i)
                 continue
             if any(b['open'] for b in self.blockers(i, edges)):
                 continue
-            in_flight = row['state'] == 'in_flight'
-            if in_flight and not self.status[i]:
+            # A parked worker's resume passes the same plan check as a start. On
+            # 9 Dec six parked remote host workers were refused on resume for hours
+            # while this inventory, listing only queued rows, asked for no review.
+            parked = in_flight and self.worker_parked(i)
+            if (not in_flight or parked) and (hold := self.alignment_hold(i)):
+                alignment[i] = hold
                 continue
+            if in_flight and row.get('kind') != 'primary' and not self.task_status(i):
+                # A worker may finish its first turn, or wedge before it, without
+                # declaring status. A quota or backlog-blocker park keeps its order.
+                try:
+                    receipt = read_text(self.home, f'state/{i}.parked', 65536).splitlines()
+                except (OSError, ValueError):
+                    continue
+                if not {'park_cause=codex-weekly-quota', 'park_cause=backlog-blocked'} & set(receipt):
+                    continue
             candidates.append((i, in_flight))
-        return dict(tasks=[dict(id=i, state=self.rows[i]['state'])
-                           for i in self.continuation_order(candidates)])
+        ordered = self.continuation_order(candidates)
+        # Primary duties never occupy a worker slot. Both projections use the
+        # same canonical holds, dependency order and captain-owned priorities.
+        primary = [dict(id=i, state=self.rows[i]['state']) for i in ordered
+                   if self.rows[i].get('kind') == 'primary' and i in self.current_ids]
+        ordered = [i for i in ordered if self.rows[i].get('kind') != 'primary']
+        reply = dict(tasks=[dict(id=i, state=self.rows[i]['state'], kind=self.rows[i].get('kind') or 'task')
+                            for i in ordered],
+                     primary_tasks=primary, alignment_review=alignment, implementation_wait=implementation_wait,
+                     uncovered_implementation_wait=uncovered_implementation_wait,
+                     dispatch_revision=self.dispatch_revision(implementation_wait))
+        self.remember_selection(reply['dispatch_revision'], ordered)
+        if admitted_lanes:
+            if admitted_candidate is not None:
+                ordered = [task for task in ordered if task == admitted_candidate]
+            selected = []
+            assigned_tasks = set()
+            assigned_lanes = set()
+            for lane, dependency in admitted_lanes:
+                if lane in assigned_lanes:
+                    continue
+                remaining = (task for task in ordered if task not in assigned_tasks)
+                candidate = self.admitted_lane_candidate(remaining, lane, dependency)
+                if candidate:
+                    selected.append(candidate)
+                    assigned_tasks.add(candidate['id'])
+                    assigned_lanes.add(lane)
+            reply['admitted_lane_candidates'] = selected
+        return reply
+
+    def worker_parked(self, task_id):
+        path = self.home / 'state' / (task_id + '.parked')
+        if (inputs := continuation_inputs.get()) is not None:
+            inputs.observe(path)
+        return path.is_file()
+
+    def dispatch_review(self, task_ids):
+        refuse(any(not ID.fullmatch(i) for i in task_ids), 'invalid_value', tr('Invalid task identity.'))
+        refuse(any(i not in self.rows for i in task_ids), 'unknown_target', tr('Unknown task.'))
+        selected = set(task_ids)
+        active = [i for i, row in self.rows.items() if row['state'] != 'done']
+        running = [i for i in active if self.rows[i]['state'] == 'in_flight']
+        self.status = {i: self.task_status(i) for i in selected.union(running)}
+        # Observe the files before probing on other threads. The read certifies
+        # these identities along with backlog, pauses, and declarations.
+        if (inputs := continuation_inputs.get()) is not None:
+            for i in running:
+                for suffix in ('.meta', '.busy-gen'):
+                    inputs.observe(self.home / 'state' / (i + suffix))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            capacity = pool.submit(self.capacity)
+            list(pool.map(self.worker_liveness, running))
+            crew = capacity.result()
+
+        tasks, ready, cards = [], [], {}
+        edges = self.edges()
+        reasons = self.display_hold_reasons(dict(records=[
+            dict(id=i, hold_reason=reason) for i in dict.fromkeys(task_ids)
+            if (reason := (self.rows[i].get('hold') or {}).get('reason')) is not None]))
+        for i, row in self.rows.items():
+            key = 'task:' + i
+            authored = self.presentations[i]
+            p = authored['presentation']
+            task = dict(key=key, state='done', request=p.get('request'))
+            tasks.append(task)
+            if row['state'] == 'done' and i not in selected:
+                continue
+            hold, inherited, own, safe, _, in_flight, worker, stopping = self.pause_facts(i)
+            blocks = self.blockers(i, edges)
+            state, own = self.work_task_state(i, hold, inherited, own, in_flight, worker, stopping, blocks)
+            project, _ = self.display_membership(i)
+            task.update(state=state, priority=priority(row.get('priority')), project=project,
+                        repository_project='project:' + row['repo'] if row.get('repo') else None)
+            if state == 'ready' and row.get('kind') != 'primary':
+                ready.append((i, in_flight))
+            if i in selected:
+                if hold:
+                    hold['reason'] = reasons.get(i)
+                lifecycle = authored.get('lifecycle')
+                if lifecycle is None:
+                    lifecycle, _ = reconcile_progress(self.home, i, p, authored['progress_record'], read_text, verify=False)
+                cards[i] = dict(key=key, title=p.get('card_title') or row['title'], state=state,
+                                backlog_state=row['state'], priority=task['priority'], phase=lifecycle['phase'],
+                                pause=dict(own=own or hold, inherited=inherited, safe_point=safe),
+                                blocked_by=blocks, parked=in_flight and self.worker_parked(i))
+        sigue = ['task:' + i for i in self.continuation_order(ready)]
+        unit, _, placed, order = self.display_work_order(tasks)
+        yields = self.work_yield(tasks, sigue, unit, placed, {k: i for i, k in enumerate(order)}, crew)
+        label = None
+        if yields:
+            i = yields['for_task'][5:]
+            p = self.presentations[i]['presentation']
+            label = (p.get('request') or {}).get('label') or p.get('card_title') or self.rows[i]['title']
+        return dict(sigue=sigue, cards=[cards[i] for i in dict.fromkeys(task_ids)], crew=crew,
+                    yields=yields, yield_label=label, rev=self.work_revision())
+
+    def admitted_lane_candidate(self, ordered, lane, dependency):
+        # This projects one candidate for the primary's review, never an
+        # execution order. The watcher checks the actual lane and its wait.
+        if (lane == dependency or lane not in self.current_ids or dependency not in self.current_ids
+                or self.rows[lane]['state'] != 'in_flight' or self.rows[dependency]['state'] == 'done'
+                or self.progress_reporting_held(lane)
+                or (self.current_hold(dependency) or {}).get('kind') != 'external'):
+            return None
+        scope = self.rows[lane]
+        repo, kind = scope.get('repo'), scope.get('kind')
+        if not repo or kind not in ('ship', 'scout'):
+            return None
+        for task in ordered:
+            # The ordered view already excludes open prerequisites, including
+            # inherited edges. Eligible prerequisites are considered as
+            # independent rows, without a hand-written list of roots.
+            row = self.rows[task]
+            presentation = self.presentations[task]['presentation']
+            if (task == dependency or task not in self.current_ids or row['state'] != 'queued'
+                    or row.get('repo') != repo or row.get('kind') != kind
+                    or self.task_status(task) or presentation.get('outcome')):
+                continue
+            state = self.home / 'state'
+            markers = [state / f'{task}.{suffix}' for suffix in ('meta', 'parked')]
+            inbox = state / f'{task}.inbox'
+            inputs = continuation_inputs.get()
+            if inputs is not None:
+                for path in (*markers, inbox):
+                    inputs.observe(path)
+            if any(path.is_symlink() or path.exists() for path in markers):
+                continue
+            if inbox.is_symlink() or any(inbox.glob('*.msg')):
+                continue
+            try:
+                if not read_text(self.home, f'data/{task}/brief.md', 1024 * 1024).strip():
+                    continue
+            except (OSError, ValueError):
+                continue
+            return dict(id=task, lane=lane, kind=kind, dependency=dependency,
+                        action='review_admitted_lane', owner='primary')
+        return None
 
     def request_records(self):
         if self._requests is not None:
             return self._requests
         folder = self.data / 'work-requests'
+        if (inputs := continuation_inputs.get()) is not None:
+            inputs.observe(folder)
         if not folder.exists():
             return []
         refuse(folder.is_symlink(), 'owner_failed', tr('Unsafe receipt path.'))
@@ -617,7 +1363,7 @@ class Owner:
             value.update(source='backend.agent_state', verdict='unreadable')
             result = subprocess.run(['bash', '-c',
                 '. "$1/fm-backend.sh"; '
-                'fm_backend_validate_task_endpoint "$2" "$3" >/dev/null 2>&1 || exit 1; '
+                'fm_backend_validate_task_endpoint "$2" "$3" parked-archive >/dev/null 2>&1 || exit 1; '
                 'fm_backend_agent_state "$FM_BACKEND_VALIDATED_BACKEND" "$FM_BACKEND_VALIDATED_TARGET"',
                 'fm-work', str(BIN), str(self.home / meta), task_id],
                 env=self.env, text=True, capture_output=True, timeout=8)
@@ -685,7 +1431,7 @@ class Owner:
         task_pause = self.structure.get('task_pauses', {}).get(task_id)
         safe, request_id = self.safe_point(task_id) if (hold or inherited or task_pause) else ('none', None)
         running = row['state'] == 'in_flight'
-        parking = running and bool(task_pause or inherited or (hold and hold.get('kind') == 'parked'))
+        parking = running and bool(task_pause or inherited or (hold and hold.get('kind') == 'parked' and not hold.get('owner')))
         may_be_stopping = parking and (safe != 'reached' or any(
             r.get('signal') == 'pause.request' and not r.get('cancelled') and not r.get('resumed')
             and task_id in r.get('safe_tasks', []) and task_id not in r.get('exited', [])
@@ -696,17 +1442,86 @@ class Owner:
         stopping = may_be_stopping and worker['state'] != 'dead'
         return hold, inherited, task_pause, safe, request_id, running, worker, stopping
 
+    def work_task_state(self, task_id, hold, inherited, task_pause, running, worker, stopping, blocks):
+        if self.rows[task_id]['state'] == 'done':
+            state = 'done'
+        elif stopping:
+            state = 'stopping'
+        elif running and not hold and not inherited and not task_pause and worker['state'] != 'dead':
+            state = 'running'
+        elif task_pause:
+            state = 'paused_own'
+        elif hold and hold.get('kind') == 'captain':
+            state = 'captain'
+        elif hold and hold.get('kind') == 'parked':
+            state = 'paused_own'
+        elif inherited:
+            state = 'paused_inherited'
+        elif any(b['open'] for b in blocks):
+            state = 'waiting_dep'
+        elif hold:
+            state = 'waiting_' + hold.get('kind', 'external')
+        elif task_pause := self.alignment_hold(task_id):
+            state = 'paused_own'
+        else:
+            state = 'ready'
+        return state, task_pause
+
+    @staticmethod
+    def display_hold_reasons(reasons):
+        if not reasons['records']:
+            return {}
+        decoded = subprocess.run(['bash', '-c', '. "$1/fm-hold-reason-lib.sh"; fm_hold_reason_decode_stream json', 'fm-work', str(BIN)],
+                                 input=json.dumps(reasons), text=True, capture_output=True, timeout=10, check=True)
+        return {r['id']: r['hold_reason'] for r in json.loads(decoded.stdout)['records']}
+
+    def display_work_order(self, tasks):
+        def rank(v):
+            return v if v is not None else 5
+        def sort_key(t):
+            own = t['priority']['own']
+            root = t['project'] if self.logical_layout() else t['repository_project']
+            project = self.structure['groups'].get(root, {}).get('priority')
+            sub = self.structure['groups'].get(self.structure['membership'].get(t['key'][5:]), {}).get('priority')
+            manual = self.structure['order']
+            return (0, manual.index(t['key'][5:])) if t['key'][5:] in manual else (1, rank(project if project is not None else own), rank(sub if sub is not None else own), rank(own), t['key'])
+        order = self.structure['order']
+        # «Mi orden» is the work order: placed requests keep the captain's
+        # order; any request not yet placed enters by its priority rank.
+        unit = {t['key']: 'request:' + t['request']['id'] if t['request'] else t['key'] for t in tasks}
+        best = {}
+        for t in tasks:
+            if t['state'] != 'done':
+                best[unit[t['key']]] = min(best.get(unit[t['key']], (9,)), sort_key(t))
+        units = set(unit.values())
+        placed = [k for k in order if k in units]
+        pending = sorted(units - set(placed), key=lambda k: (best.get(k, (9,)), k))
+        work = []
+        for k in placed:
+            while pending and best.get(pending[0], (9,)) < best.get(k, (9,)):
+                work.append(pending.pop(0))
+            work.append(k)
+        work += pending
+        return unit, best, placed, work
+
+    @staticmethod
+    def work_yield(tasks, sigue, unit, placed, position, crew):
+        # Who gives way when there is no room: the running work lowest in the
+        # work order, only for ready work the captain placed above it.
+        running = sorted((t for t in tasks if t['state'] == 'running'), key=lambda t: position[unit[t['key']]])
+        yields = None
+        if sigue and running and unit[sigue[0]] in placed and position[unit[sigue[0]]] < position[unit[running[-1]['key']]]:
+            yields = dict(pause=running[-1]['key'], request=unit[running[-1]['key']], for_task=sigue[0], for_request=unit[sigue[0]],
+                          room=crew.get('reason') is None and (crew.get('agents_cap') is None or crew['agents_running'] < crew['agents_cap']))
+        return yields
+
     def snapshot(self, facts=None, previous=None, affected=None, controls_only=False, crew=None):
         tasks = []
         observations = {t['id']: t for t in self.observation.get('tasks', [])}
         edges = self.edges()
         reasons = dict(records=[dict(id=i, hold_reason=(r.get('hold') or {}).get('reason')) for i,r in self.rows.items()
                                 if (previous is None or affected is None or i in affected) and (r.get('hold') or {}).get('reason') is not None])
-        display_reasons = {}
-        if reasons['records']:
-            decoded = subprocess.run(['bash', '-c', '. "$1/fm-hold-reason-lib.sh"; fm_hold_reason_decode_stream json', 'fm-work', str(BIN)],
-                                     input=json.dumps(reasons), text=True, capture_output=True, timeout=10, check=True)
-            display_reasons = {r['id']: r['hold_reason'] for r in json.loads(decoded.stdout)['records']}
+        display_reasons = self.display_hold_reasons(reasons)
         for task_id, row in self.rows.items():
             if previous is not None and affected is not None and task_id not in affected and task_id in previous:
                 tasks.append(dict(previous[task_id], question=dict(previous[task_id]['question'])))
@@ -718,26 +1533,7 @@ class Owner:
             if hold:
                 hold['reason'] = display_reasons.get(task_id)
             blocks = self.blockers(task_id, edges)
-            if row['state'] == 'done':
-                state = 'done'
-            elif stopping:
-                state = 'stopping'
-            elif running and not hold and not inherited and not task_pause and worker['state'] != 'dead':
-                state = 'running'
-            elif task_pause:
-                state = 'paused_own'
-            elif hold and hold.get('kind') == 'captain':
-                state = 'captain'
-            elif hold and hold.get('kind') == 'parked':
-                state = 'paused_own'
-            elif inherited:
-                state = 'paused_inherited'
-            elif any(b['open'] for b in blocks):
-                state = 'waiting_dep'
-            elif hold:
-                state = 'waiting_' + hold.get('kind', 'external')
-            else:
-                state = 'ready'
+            state, task_pause = self.work_task_state(task_id, hold, inherited, task_pause, running, worker, stopping, blocks)
             if controls_only:
                 project, subproject = self.display_membership(task_id)
                 tasks.append(dict(key='task:' + task_id, state=state, backlog_state=row['state'],
@@ -802,7 +1598,7 @@ class Owner:
                 closure=p.get('closure'), delivery_available=False if p.get('closure') else None, request=p.get('request'), outcome=None if p.get('closure') else p.get('outcome'), outcome_occurrence=authored.get('outcome_occurrence'),
                 created=(facts['created'].get(task_id) if facts is not None else task_creation(self.data, row)) or time_value(row.get('created'), 'backlog.created'), updated=latest(stamps),
                 observed=latest(stamps + [observed_times.get(task_id)]),
-                completed=time_value(receipt['value'], 'completion') if receipt else time_value(row.get('closed'), 'backlog.closed') if row['state'] == 'done' else None,
+                completed=receipt_time(receipt) or (time_value(row.get('closed'), 'backlog.closed') if row['state'] == 'done' else None),
                 rev=self.rev))
         requests = {}
         for task in tasks:
@@ -884,33 +1680,8 @@ class Owner:
                 project=topology['parent'] or key, repository_project='project:' + str(repo), label=topology['label'], note=raw.get('note'), aliases=raw.get('aliases', []), priority=priority(raw.get('priority')),
                 pause=pause, blocked_by=[dict(ref=b, by=a, open=b not in self.keys() or any(self.rows[i]['state'] != 'done' for i in self.members(b))) for k,b,a in self.edges() if k == key],
                 created=time_value(raw.get('created_at'), 'structure'), updated=latest([t['updated'] for t in members] + [time_value(raw.get('updated_at'), 'structure')]), rev=self.rev))
-        def rank(v):
-            return v if v is not None else 5
-        def sort_key(t):
-            own = t['priority']['own']
-            root = t['project'] if self.logical_layout() else t['repository_project']
-            project = self.structure['groups'].get(root, {}).get('priority')
-            sub = self.structure['groups'].get(self.structure['membership'].get(t['key'][5:]), {}).get('priority')
-            manual = self.structure['order']
-            return (0, manual.index(t['key'][5:])) if t['key'][5:] in manual else (1, rank(project if project is not None else own), rank(sub if sub is not None else own), rank(own), t['key'])
         request_groups = [dict(r, key='request:' + r['id']) for r in requests.values()]
-        order = self.structure['order']
-        # «Mi orden» is the work order: placed requests keep the captain's
-        # order; any request not yet placed enters by its priority rank.
-        unit = {t['key']: 'request:' + t['request']['id'] if t['request'] else t['key'] for t in tasks}
-        best = {}
-        for t in tasks:
-            if t['state'] != 'done':
-                best[unit[t['key']]] = min(best.get(unit[t['key']], (9,)), sort_key(t))
-        units = {g['key'] for g in request_groups} | set(unit.values())
-        placed = [k for k in order if k in units]
-        pending = sorted(units - set(placed), key=lambda k: (best.get(k, (9,)), k))
-        work = []
-        for k in placed:
-            while pending and best.get(pending[0], (9,)) < best.get(k, (9,)):
-                work.append(pending.pop(0))
-            work.append(k)
-        work += pending
+        unit, best, placed, work = self.display_work_order(tasks)
         self.work_order = [k for k in work if k.startswith('request:')]
         position = {k: i for i, k in enumerate(work)}
         def unit_slot(k):
@@ -950,23 +1721,13 @@ class Owner:
             if g['kind'] == 'project':
                 g['requests'] = listed.get(g['key'], [])
                 g['derived_blocked_by'] = [dict(ref=ref, open=True, via=via) for ref, via in sorted(derived.get(g['key'], {}).items())]
-        def slot(t):
-            # Placed requests keep their tasks together in the captain's order;
-            # other work enters by its own priority, so an unplaced board is today's order.
-            if unit[t['key']] in placed:
-                return (placed.index(unit[t['key']]), 1)
-            return (next((i for i, k in enumerate(placed) if sort_key(t) < best.get(k, (9,))), len(placed)), 0)
-        sigue = [t['key'] for t in sorted(tasks, key=lambda t: (slot(t), sort_key(t))) if t['state'] == 'ready' and self.rows[t['key'][5:]].get('kind') != 'primary']
+        ready = [(t['key'][5:], self.rows[t['key'][5:]]['state'] == 'in_flight') for t in tasks
+                 if t['state'] == 'ready' and self.rows[t['key'][5:]].get('kind') != 'primary']
+        sigue = ['task:' + i for i in self.continuation_order(ready)]
         if controls_only:
             return dict(tasks=tasks, sigue=sigue)
-        # Who gives way when there is no room: the running work lowest in the
-        # work order, only for ready work the captain placed above it.
         crew = self.capacity() if crew is None else crew
-        running = sorted((t for t in tasks if t['state'] == 'running'), key=lambda t: position[unit[t['key']]])
-        yields = None
-        if sigue and running and unit[sigue[0]] in placed and position[unit[sigue[0]]] < position[unit[running[-1]['key']]]:
-            yields = dict(pause=running[-1]['key'], request=unit[running[-1]['key']], for_task=sigue[0], for_request=unit[sigue[0]],
-                          room=crew.get('reason') is None and (crew.get('agents_cap') is None or crew['agents_running'] < crew['agents_cap']))
+        yields = self.work_yield(tasks, sigue, unit, placed, position, crew)
         controls = [r for r in self.request_records() if r.get('signal') in ('pause.request', 'resume.request')]
         current = {}
         for record in sorted(controls, key=lambda r: r.get('at_ns', 0)):
@@ -1005,11 +1766,31 @@ class Owner:
         name, target = op.get('op'), op.get('target')
         refuse(op.get('actor', 'captain') not in ('captain', 'firstmate'), 'invalid_value', tr('Invalid operation author.'))
         refuse(name not in OPS, 'unsupported_op', tr('Operation unavailable.'))
-        refuse(not isinstance(target, str) or (target not in self.keys() and not (name == 'move' and target in self.request_keys())), 'unknown_target', tr('The item no longer exists.'))
+        refuse(not isinstance(target, str) or (target not in self.keys() and not (name in ('move', 'dispatch_first') and target in self.request_keys())), 'unknown_target', tr('The item no longer exists.'))
         refuse(op.get('expected_rev') != self.rev, 'stale_revision', tr('The data changed; review it again.'))
         task_id = target[5:] if target.startswith('task:') else None
         row = self.rows.get(task_id)
         refuse(row is not None and row['state'] == 'done' and name != 'request_removal', 'task_done', tr('This task is already complete.'))
+        if name == 'dispatch_first':
+            refuse(self.env.get('FM_TASK_ID') or self.env.get('FM_AUTODISPATCH') == '1'
+                   or self.env.get('FM_SUPERVISION_ACTOR', 'main') != 'main',
+                   'invalid_value', tr('Only the primary may record an explicit next-dispatch order.'))
+            refuse(target not in self.request_keys() and row is None, 'invalid_value',
+                   tr('Select an exact task or request to dispatch first.'))
+            before = self.structure.get('dispatch_first')
+            restore = op.get('restore_first')
+            if 'restore_first' in op:
+                refuse(restore is not None and (not isinstance(restore, dict) or
+                       restore.get('target') not in self.keys() | self.request_keys()
+                       or not plain(restore.get('reason'), 240)), 'invalid_value', tr('Invalid saved dispatch order.'))
+                if restore is None:
+                    self.structure.pop('dispatch_first', None)
+                else:
+                    self.structure['dispatch_first'] = restore
+            else:
+                refuse(not plain(op.get('reason'), 240), 'invalid_value', tr('Record the captain’s reason for this dispatch order.'))
+                self.structure['dispatch_first'] = dict(target=target, reason=op['reason'], by=op.get('actor', 'captain'), at=now())
+            return [], before, dict(op='dispatch_first', target=target, restore_first=before)
         if name == 'move' and target in self.request_keys():
             refuse(op.get('adopt_priority') is not None or op.get('restore_unset'), 'invalid_value', tr('Request moves change only the work order.'))
             peers = self.request_keys()
@@ -1033,7 +1814,7 @@ class Owner:
             return [], before, dict(op='move', target=target, restore_order=before)
         group = None
         if target.startswith('req:'):
-            refuse(name not in ('set_pause', 'clear_pause'), 'unsupported_op', tr('Request scopes support pause and resume.'))
+            refuse(name not in ('set_priority', 'set_pause', 'clear_pause'), 'unsupported_op', tr('Request scopes support priority, pause and resume.'))
             group = self.structure['groups'].setdefault(target, dict(kind='request', repo=None, label=self.requests.get(target[4:], {}).get('label', target[4:]), priority=None, pause=None))
         elif task_id is None and name != 'request_removal':
             repo = target[8:] if target.startswith('project:') else self.structure['groups'][target]['repo']
@@ -1052,7 +1833,11 @@ class Owner:
             undo = dict(op='set_priority', target=target, value=before)
         elif name in ('set_pause', 'clear_pause'):
             task_pauses = self.structure.get('task_pauses', {})
-            layered = row is not None and (task_id in task_pauses or (name == 'set_pause' and row.get('hold') and row['hold'].get('kind') != 'parked'))
+            primary_wait = row is not None and self.primary_wait_record(task_id, row.get('hold'))
+            layered = row is not None and (primary_wait or task_id in task_pauses or
+                                           (name == 'set_pause' and row.get('hold') and row['hold'].get('kind') != 'parked'))
+            refuse(name == 'clear_pause' and primary_wait and task_id not in task_pauses, 'invalid_value',
+                   tr('Resolve the primary wait through its action before resuming.'))
             freeze = self.structure.get('freeze')
             if freeze and not layered:
                 resumed = freeze.setdefault('resumed', {})
@@ -1155,7 +1940,10 @@ class Owner:
             after = self.snapshot(previous={t['key'][5:]: t for t in before['tasks']}, affected=set(self.members(op['target'])), controls_only=True)
         else:
             after = self.snapshot()
-        affected = ['task:' + i for i in self.members(op['target']) if self.rows[i]['state'] != 'done']
+        scope = op['target']
+        if scope.startswith('request:'):
+            scope = 'req:' + scope[len('request:'):]
+        affected = ['task:' + i for i in self.members(scope) if self.rows[i]['state'] != 'done']
         impact = dict(affected=self.affected(affected, before['tasks']), sigue_after=after['sigue'], moved_any=before['sigue'] != after['sigue'],
                       offer=None, still_paused=[t['key'] for t in after['tasks'] if t['key'] in affected and (t['pause']['own'] or t['pause']['inherited'])], cycle_path=None)
         if (op['op'] == 'set_priority' or (op['op'] == 'move' and op['target'].startswith('task:'))) and not impact['moved_any']:
@@ -1193,7 +1981,8 @@ class Owner:
     def note(self, op, safe_tasks, consultation=None):
         eligible = [t['key'][5:] for t in self.snapshot()['tasks'] if t['key'][5:] in self.members(op['target'])
                     and not t['pause']['own'] and not t['pause']['inherited'] and not any(b['open'] for b in t['blocked_by'])
-                    and t['backlog_state'] == 'in_flight' and t['worker_liveness']['state'] == 'alive'] if op['op'] == 'clear_pause' else []
+                    and t['backlog_state'] == 'in_flight' and t['worker_liveness']['state'] == 'alive'
+                    and not self.alignment_hold(t['key'][5:])] if op['op'] == 'clear_pause' else []
         body = json.dumps(dict(schema='fm-work-control-note.v1', operation=op, consultation=consultation, safe_tasks=safe_tasks, resume_candidates=eligible,
              instruction=(tr('Reach a safe point, save progress, and use fm-send from the primary. Each worker must record paused [key=safe-point-{request_id}] [at=<epoch>]. Do not interrupt or discard work.').format(request_id=op['request_id']) if safe_tasks else
                           tr('For clear_pause, review resume_candidates and recheck work snapshot before using fm-send to resume; never remove individual holds or the freeze. For request_removal, review without deleting or discarding work and respond through fm-inbox reply.'))),
@@ -1266,7 +2055,9 @@ class Owner:
             actual = self.structure.get('task_pauses', {}).get(target[5:]) or row.get('hold') if row else group.get('pause')
             refuse(not actual or actual.get('reason') != op['reason'], 'owner_failed', tr('The pause was not confirmed.'))
         elif name == 'clear_pause':
-            actual = self.structure.get('task_pauses', {}).get(target[5:]) or (row.get('hold') if row and (row.get('hold') or {}).get('kind') == 'parked' else None) if row else group.get('pause')
+            actual = self.structure.get('task_pauses', {}).get(target[5:]) or (
+                row.get('hold') if row and (row.get('hold') or {}).get('kind') == 'parked'
+                and not self.primary_wait_record(target[5:], row.get('hold')) else None) if row else group.get('pause')
             refuse(bool(actual), 'owner_failed', tr('The pause was not cleared.'))
         elif name in ('add_dep', 'remove_dep'):
             actual = any(a == target and b == op['on'] for a,b,_ in self.edges())
@@ -1365,7 +2156,15 @@ class Owner:
                 state = 'unconfirmed'
             if state == 'reached':
                 try:
-                    stop = subprocess.run(['bash', str(BIN / 'fm-control.sh'), task_id, 'exit'], env=self.env, pass_fds=(self.lock_fd,) if hasattr(self, 'lock_fd') else (), text=True, capture_output=True, timeout=180)
+                    # A memory pause requested by the retired load controller
+                    # (still in flight after an update) parks instead of exiting.
+                    operation = record.get('signal_operation', {})
+                    memory_pause = (record.get('signal') == 'pause.request'
+                                    and operation.get('reason') == 'machine memory reserve'
+                                    and operation.get('request_id', '').startswith('machine-memory-'))
+                    control = ['park', '--when-idle'] if memory_pause else ['exit']
+                    env = dict(self.env, FM_LOAD_SAFE_POINT=request_id) if memory_pause else self.env
+                    stop = subprocess.run(['bash', str(BIN / 'fm-control.sh'), task_id, *control], env=env, pass_fds=(self.lock_fd,) if hasattr(self, 'lock_fd') else (), text=True, capture_output=True, timeout=180)
                     ok = stop.returncode == 0
                     if not ok:
                         errors[task_id] = stop.stderr.strip()[-500:]
@@ -1405,7 +2204,7 @@ class Owner:
         value['outcome_occurrence'] = authored['outcome_occurrence']
         value['observed_at'] = now()
         self.atomic(path, value)
-        fleet_event(self.home, 'task.review', task_id, read_presentation(self.home, task_id))
+        self.publish_event('task.review', task_id, read_presentation(self.home, task_id))
         return dict(ok=True, state='applied', target=target, occurrence=authored['outcome_occurrence'],
                     outcome=value['presentation']['outcome'],
                     undo=dict(target=target, occurrence=authored['outcome_occurrence'],
@@ -1427,6 +2226,7 @@ class Owner:
         env = dict(self.env)
         # Detached listeners must not retain the caller's work mutation lock.
         env.pop('FM_WORK_OWNER_FD', None)
+        env.pop(BATCH_ENV, None)
         def control(script, *args):
             # Local helpers own their condition-based bounds; an outer timeout can cut them off under load.
             timeout = 90 if script == 'fm-control.sh' else None
@@ -1508,14 +2308,15 @@ class Owner:
             for record in sorted(self.request_records(), key=lambda r: r.get('at_ns', 0)):
                 closed.update(record.get('exited', []))
                 closed.difference_update(record.get('started', []))
-            candidates = [i for i in self.members(op['target']) if i in closed and self.rows[i]['state'] == 'in_flight'
-                          and not self.progress_reporting_held(i) and not any(b['open'] for b in self.blockers(i))
-                          and self.worker_liveness(i)['state'] != 'alive']
+            candidates = [i for i in self.members(op['target']) if self.rows[i]['state'] == 'in_flight'
+                          and not self.progress_reporting_held(i) and not any(b['open'] for b in self.blockers(i))]
+            alignment = {i: hold['reason'] for i in candidates if (hold := self.alignment_hold(i))}
+            candidates = [i for i in candidates if i in closed and self.worker_liveness(i)['state'] != 'alive']
             candidates = self.continuation_order((i, False) for i in candidates)
         finally:
             # Only the in-memory pause was simulated; no source needs reloading.
             self.rows, self.structure = rows, structure
-        return dict(impact=impact, agents_needed=len(candidates), candidates=candidates, **self.capacity())
+        return dict(impact=impact, agents_needed=len(candidates), candidates=candidates, alignment_review=alignment, **self.capacity())
 
     def signal(self, verb, op):
         target = op['target']
@@ -1555,7 +2356,8 @@ class Owner:
                 self.atomic('data/work-requests/' + r['operation']['request_id'] + '.json', r)
                 if verb == 'pause.cancel':
                     for task_id in r['safe_tasks']:
-                        if self.progress_reporting_held(task_id) or any(b['open'] for b in self.blockers(task_id)) or self.worker_liveness(task_id)['state'] == 'dead':
+                        if (self.progress_reporting_held(task_id) or any(b['open'] for b in self.blockers(task_id))
+                                or self.alignment_hold(task_id) or self.worker_liveness(task_id)['state'] == 'dead'):
                             continue
                         try:
                             self.command('fm-send.sh', task_id, 'The safe-point request safe-point-' + r['operation']['request_id'] +
@@ -1632,6 +2434,15 @@ class Owner:
             return record['result']
         if preview is None:
             preview = self.resume_preview(dict(op, expected_rev=self.rev))
+        if preview['alignment_review']:
+            record.update(cancelled=True, pause_state='paused')
+            record['result'].update(state='rejected', code='plan_alignment', pause_state='paused',
+                                    reason='other', alignment_review=preview['alignment_review'],
+                                    message=tr('The selected pause remains in place until the task passes plan review.'))
+            self.control_event(record, 'resume.refused', reason='other')
+            record['result']['events'] = record['events']
+            self.atomic(path, record)
+            return record['result']
         cap = preview['agents_cap']
         reason = (preview['reason'] if preview['agents_needed'] else None) or ('cap' if cap is not None and preview['agents_running'] + preview['agents_needed'] > cap else None)
         if reason or defer:
@@ -1648,6 +2459,8 @@ class Owner:
             record['pause_state'] = 'resuming'
             self.atomic(path, record)
             errors = {}
+            copy_wait = None
+            record['result'].pop('pending_reason', None)
             for task_id in preview['candidates']:
                 if task_id in record['started'] or self.progress_reporting_held(task_id) or any(b['open'] for b in self.blockers(task_id)):
                     continue
@@ -1655,9 +2468,23 @@ class Owner:
                     errors[task_id] = 'worker liveness is unknown; no relaunch attempted'
                     break
                 try:
-                    run = subprocess.run(['bash', str(BIN / 'fm-control.sh'), task_id, 'relaunch', '--note',
-                        'Resume the saved work after the confirmed safe pause. The selected scope has resumed; preserve other holds.'],
-                        env=self.env, pass_fds=(self.lock_fd,), capture_output=True, text=True, timeout=300)
+                    automatically_parked = (self.home / 'state' / (task_id + '.parked'))
+                    metadata = dict(line.split('=', 1) for line in
+                                    read_text(self.home, 'state/' + task_id + '.meta', 65536).splitlines()
+                                    if '=' in line)
+                    archived = bool(metadata.get('archive_ref'))
+                    if archived or (automatically_parked.is_file() and
+                                    'park_cause=machine-memory' in automatically_parked.read_text().splitlines()):
+                        control = ['resume']
+                    else:
+                        control = ['relaunch', '--note',
+                                   'Resume the saved work after the confirmed safe pause. The selected scope has resumed; preserve other holds.']
+                    env = dict(self.env, FM_ARCHIVE_RESUME_QUEUE_OWNER='work') if archived else self.env
+                    run = subprocess.run(['bash', str(BIN / 'fm-control.sh'), task_id, *control],
+                        env=env, pass_fds=(self.lock_fd,), capture_output=True, text=True, timeout=300)
+                    if archived and run.returncode == 75:
+                        copy_wait = run.stderr.strip()[-500:] or tr('Waiting for a worktree.')
+                        break
                     if run.returncode:
                         errors[task_id] = run.stderr.strip()[-500:]
                         break
@@ -1666,16 +2493,19 @@ class Owner:
                 except subprocess.TimeoutExpired:
                     errors[task_id] = 'relaunch timed out; inspect the recorded endpoint before retrying'
                     break
-            record['pause_state'] = 'failed' if errors else 'none'
+            record['pause_state'] = 'queued' if copy_wait else 'failed' if errors else 'none'
             if errors:
                 for task_id in set(preview['candidates']) - set(record['started']):
                     self.structure.setdefault('task_pauses', {})[task_id] = dict(kind='parked', reason='Reanudación sin confirmar', set=now(), by='firstmate')
                 self.atomic(self.structure_path, self.structure)
             record['result'].update(state='failed' if errors else 'applied', pause_state=record['pause_state'], reason='other' if errors else None,
                                     agents_started=len(record['started']), running=preview['agents_running'] + len(record['started']), cap=cap, errors=errors)
-            if errors:
+            if copy_wait:
+                record['result'].update(state='received', reason='cap', pending_reason=copy_wait)
+                self.control_event(record, 'resume.refused', reason='cap', running=preview['agents_running'], cap=cap)
+            elif errors:
                 self.control_event(record, 'resume.refused', reason='other', running=preview['agents_running'], cap=cap)
-            if not errors:
+            else:
                 self.control_event(record, 'resume.confirmed', agents_started=len(record['started']))
                 if from_queue:
                     self.control_event(record, 'resume.started_from_queue')
@@ -1688,6 +2518,19 @@ class Owner:
         if not reason and not defer and preview['candidates']:
             self.load()
         return record['result']
+
+    def controls_pending(self):
+        """Whether reconcile_controls has a pause or a queued resume to advance.
+
+        Read before the model loads: the drain reconciles on every wake, and a
+        full load under the owner lock took seconds while nothing was pending.
+        """
+        self._requests = None
+        return any(not record.get('cancelled') and (
+            (record.get('signal') == 'pause.request' and not record.get('resumed')
+             and record.get('pause_state') in ('pending', 'unconfirmed'))
+            or (record.get('signal') == 'resume.request' and record.get('pause_state') == 'queued'))
+            for record in self.request_records())
 
     def reconcile_controls(self):
         results = []
@@ -2015,7 +2858,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('verb', choices=['capabilities', 'supervision', 'bootstrap', 'snapshot', 'preview', 'apply', 'request-status', 'close', 'reconcile',
         'pause.preview', 'pause.request', 'pause.cancel', 'resume.preview', 'resume.request', 'resume.dequeue', 'outcome.review', 'report.review',
-        'assign', 'dispatch-check', 'continuations', 'normalize-plan', 'normalize-apply', 'normalize-rollback', 'aliases-init', 'resolve'])
+        'plan.status', 'plan.set', 'plan.review', 'wait.primary', 'wait.release',
+        'assign', 'dispatch-check', 'dispatch-plan', 'dispatch-verdict', 'continuations', 'normalize-plan', 'normalize-apply', 'normalize-rollback', 'aliases-init', 'resolve'])
     parser.add_argument('--order', choices=['recent', 'manual'], default='recent', help='Request display order: activity or persisted manual order.')
     parser.add_argument('--runtime', action='store_true', help='Include full bounded crew reconciliation in addition to fresh endpoint liveness.')
     parser.add_argument('--freeze-scope', action='store_true', help='Interpret a historical freeze with explicit authority; dry run only until normalize-apply.')
@@ -2026,13 +2870,30 @@ def main():
     parser.add_argument('--additions')
     parser.add_argument('--request-id')
     parser.add_argument('--task')
+    parser.add_argument('--relaunch', action='store_true', help='Check a replacement that preserves an in-flight external hold.')
+    parser.add_argument('--order-revision', help='Check that the automatic selection still has the same work order.')
+    parser.add_argument('--review-documents', action='store_true', help='Capture the reviewed source brief, plan and report with dispatch eligibility.')
+    parser.add_argument('--details', action='store_true', help='Add fresh capacity, yield and selected task facts to continuations.')
     parser.add_argument('--tasks', nargs='*', default=[])
+    parser.add_argument('--admitted-lane', action='append', nargs=2, default=[],
+                        metavar=('TASK', 'WAIT_TASK'), help='Review work for an observed lane waiting externally.')
+    parser.add_argument('--admitted-candidate',
+                        help='Recheck a particular candidate for one observed lane.')
+    parser.add_argument('--poll', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--settle', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--subproject')
     args = parser.parse_args()
     lock = None
     observation_process = None
     try:
         owner = Owner()
+        adapter_plan = owner.env.get('FM_WORK_ADAPTER_PLAN') == '1'
+        plan_op = None
+        if args.verb in ('plan.set', 'plan.review', 'dispatch-verdict'):
+            payload = sys.stdin.read(65537)
+            refuse(len(payload) > 65536, 'invalid_value', tr('Request too large.'))
+            plan_op = json.loads(payload)
+            refuse(not isinstance(plan_op, dict), 'invalid_value', tr('A JSON object is required.'))
         owner.include_runtime = args.runtime
         owner.request_sort = args.order
         owner.control_request = args.verb.startswith(('pause.', 'resume.'))
@@ -2046,10 +2907,15 @@ def main():
                           features=['progress', 'safe_point', 'group_dependencies', 'manual_order', 'priority_unset',
                                     'stable_aliases', 'normalized_hierarchy', 'logical_project_roots', 'question_provenance', 'removal_consultation',
                                     'progress_checkpoints', 'progress_phases', 'verified_progress_gates', 'worker_liveness', 'pause_reconciliation', 'outcome_review', 'explainable_state_counts'])
+        elif args.verb in ('continuations', 'dispatch-check', 'dispatch-plan'):
+            result = owner.dispatch_read(args)
+        elif args.verb == 'dispatch-verdict':
+            lock = owner.lock(queue_ledger=True)
+            result = owner.dispatch_result(args, verdict=plan_op)
         else:
             if args.verb in ('bootstrap', 'snapshot', 'apply', 'request-status', 'close', 'reconcile', 'assign', 'normalize-apply', 'normalize-rollback', 'aliases-init') or '.' in args.verb or (owner.home / ALIAS_PATH).exists() or owner.env.get('FM_WORK_OWNER_FD'):
-                lock = owner.lock()
-            if lock is None and args.verb in ('snapshot', 'preview', 'normalize-plan', 'dispatch-check', 'continuations', 'resolve') and (owner.data / '.work.lock').exists():
+                lock = owner.lock(queue_ledger=True)
+            if lock is None and args.verb in ('preview', 'normalize-plan', 'resolve') and (owner.data / '.work.lock').exists():
                 lock = os.open(owner.data / '.work.lock', os.O_RDONLY | os.O_NOFOLLOW)
                 try:
                     fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -2061,13 +2927,16 @@ def main():
                 owner.ledger_start, owner.ledger_prefix = position(owner.home)
             if args.verb in ('bootstrap', 'snapshot'):
                 observation_process = start_work_observation(owner.env)
-            owner.load(include_presentations=args.verb not in ('snapshot', 'continuations'))
+            idle_reconcile = args.verb == 'reconcile' and not owner.controls_pending()
+            if not idle_reconcile:
+                if adapter_plan:
+                    owner.load_adapter_plan(plan_op.get('task') if args.verb == 'plan.review' else args.task)
+                else:
+                    owner.load(include_presentations=args.verb != 'snapshot')
             if args.verb == 'bootstrap':
                 from fm_work_projection import bootstrap
-                os.close(lock)
-                lock = None
-                del owner.lock_fd
-                owner.env.pop('FM_WORK_OWNER_FD', None)
+                fd, lock = lock, None
+                owner.release(fd)
                 owner.observation = work_observation(observation_process)
                 observation_process = None
                 result = bootstrap(owner, observation=owner.observation)
@@ -2096,10 +2965,8 @@ def main():
                 owner.reconcile_pauses()
                 # Canonical rows, controls, aliases and declarations are captured.
                 # Slow evidence/liveness probes must not hold up owner writes.
-                os.close(lock)
-                lock = None
-                del owner.lock_fd
-                owner.env.pop('FM_WORK_OWNER_FD', None)
+                fd, lock = lock, None
+                owner.release(fd)
                 for task_id, authored in owner.presentations.items():
                     if (authored.get('evidence') or {}).get('available') is not False:
                         authored['lifecycle'], _ = reconcile_progress(owner.home, task_id,
@@ -2118,16 +2985,11 @@ def main():
                 result = owner.snapshot(crew=crew)
                 DIAG['tasks'] = len(result.get('tasks', []))
             elif args.verb == 'reconcile':
-                result = owner.reconcile_controls()
-            elif args.verb == 'continuations':
-                result = owner.continuations()
-            elif args.verb == 'dispatch-check':
-                if args.task not in owner.rows:
-                    args.task = owner.aliases.resolve(args.task).removeprefix('task:')
-                refuse(args.task not in owner.rows, 'unknown_target', tr('Unknown task.'))
-                refuse(bool(owner.inherited(args.task)) or args.task in owner.structure.get('task_pauses', {})
-                       or any(b['open'] for b in owner.blockers(args.task)), 'invalid_value', tr('The task has an inherited or direct pause or dependency.'))
-                result = dict(allowed=True)
+                result = dict(state='applied', results=[]) if idle_reconcile else owner.reconcile_controls()
+            elif args.verb == 'plan.status':
+                result = owner.plan_control(args.verb, dict(task=args.task))
+            elif args.verb in ('plan.set', 'plan.review'):
+                result = owner.plan_control(args.verb, plan_op)
             elif args.verb == 'assign':
                 if args.task not in owner.rows:
                     args.task = owner.aliases.resolve(args.task).removeprefix('task:')
@@ -2160,26 +3022,26 @@ def main():
                 refuse(len(payload) > 65536, 'invalid_value', tr('Request too large.'))
                 op = json.loads(payload)
                 refuse(not isinstance(op, dict), 'invalid_value', tr('A JSON object is required.'))
-                if '.' in args.verb and args.verb not in ('outcome.review', 'report.review'):
+                if '.' in args.verb and args.verb not in ('outcome.review', 'report.review', 'plan.set', 'plan.review', 'wait.primary', 'wait.release'):
                     op['target'] = op.get('target', op.get('scope'))
                     op['expected_rev'] = op.get('expected_rev', op.get('rev'))
                 for field in ('target', 'on', 'before', 'after'):
                     if args.verb in ('outcome.review', 'report.review'):
                         break
                     if op.get(field) is not None:
-                        if op.get('op') == 'move' and isinstance(op[field], str) and op[field] in owner.request_keys():
+                        if op.get('op') in ('move', 'dispatch_first') and isinstance(op[field], str) and op[field] in owner.request_keys():
                             continue
                         op[field] = owner.aliases.resolve(op[field])
                 if args.verb == 'report.review':
                     # Lifecycle controls own their locks. A resumed worker may
                     # immediately publish progress through the work owner.
-                    os.close(lock)
-                    lock = None
-                    del owner.lock_fd
-                    owner.env.pop('FM_WORK_OWNER_FD', None)
+                    fd, lock = lock, None
+                    owner.release(fd)
                     result = owner.review_report(op)
                 elif args.verb == 'outcome.review':
                     result = owner.review_outcome(op)
+                elif args.verb in ('wait.primary', 'wait.release'):
+                    result = owner.primary_wait(args.verb, op)
                 elif '.' in args.verb:
                     op['scope'] = op['target']
                     result = owner.signal(args.verb, op)
@@ -2188,13 +3050,16 @@ def main():
                     result = dict(impact=impact, before=before, undo=undo)
                 else:
                     result = owner.apply(op)
+        if lock is not None:
+            fd, lock = lock, None
+            owner.release(fd)
         print(json.dumps(result, ensure_ascii=False))
         DIAG['result'] = 'ok'
         return 0
     except Refusal as exc:
         DIAG['result'] = exc.code if exc.code == 'busy' else 'rejected'
         print(json.dumps(dict(request_id=locals().get('op', {}).get('request_id', args.request_id), state='conflict' if exc.code in ('stale_revision', 'stale_occurrence', 'review_conflict') else 'rejected', code=exc.code, message=str(exc), **exc.details), ensure_ascii=False))
-        return 1 if args.verb in ('dispatch-check', 'continuations') else 0
+        return 1 if args.verb in ('dispatch-check', 'dispatch-plan', 'dispatch-verdict', 'continuations') else 0
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         print(json.dumps(dict(state='failed', code='owner_failed', message=str(exc)), ensure_ascii=False))
         return 1
@@ -2203,7 +3068,10 @@ def main():
             observation_process.kill()
             observation_process.communicate()
         if lock is not None:
-            os.close(lock)
+            try:
+                owner.release(lock)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print('work ledger publication failed: ' + str(exc), file=sys.stderr)
 
 
 DIAG = dict(started=time.monotonic(), result='failed')

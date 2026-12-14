@@ -53,6 +53,17 @@
 # Remote routes use an outbox handoff: one atomic local tasks-axi mv removes the
 # selected set from the dispatchable backlog into data/handoff/<id>.outbox.md,
 # then an idempotent confined transfer and fm-backlog-receive.sh deliver it.
+# Before ingest, the receiving home checks local links, Source/Evidence paths,
+# named steer records, and the generated shared captain startup context against
+# the primary's inherited-material commitment. A missing source leaves the
+# outbox pending. For an ambiguous citation, add a line to the queued body:
+#   Handoff source for <route>: <citation> => <destination-relative-path>
+# To carry text already authorized for that route, add:
+#   Handoff excerpt for <route>: <citation>
+# followed by the verbatim excerpt as Markdown blockquote lines. Quote only
+# the approved text. A citation alone never authorizes reading or copying a
+# sender file. The same rules apply to an existing pending outbox on retry.
+# A closed steer can be cited at state/steering-history/<task>.inbox/[handled/]NNN.msg.
 # A present outbox remains the remote retry trigger only until backlog receipt
 # is confirmed, then it is released independently of the best-effort receiver
 # wake. The wake remains separately tracked by one pending-reply correlation and
@@ -626,6 +637,7 @@ outbox_item_count() { # <path>
 
 remote_deliver_outbox() { # <secondmate-id> <outbox-path>
   local id=$1 outbox=$2 remote_rel receive_out snapshot bytes hash generation counter counter_tmp current marker wake_rc=0 wake_state=pending
+  local shared_context context_out
   [ -f "$outbox" ] && [ ! -L "$outbox" ] || {
     echo "error: pending outbox is unavailable or unsafe: $outbox" >&2
     return 1
@@ -636,6 +648,21 @@ remote_deliver_outbox() { # <secondmate-id> <outbox-path>
   ) || return 1
   if ! cp -p -- "$outbox" "$snapshot"; then
     rm -f -- "$snapshot"
+    return 1
+  fi
+  # shellcheck source=/dev/null
+  . "$SCRIPT_DIR/fm-config-inherit-lib.sh"
+  if ! python3 "$SCRIPT_DIR/fm-handoff-sources.py" "$snapshot" "$id" ||
+    ! shared_context=$(fm_shared_captain_commitment "$DATA/captain-shared.md"); then
+    rm -f -- "$snapshot"
+    echo "error: remote handoff to $id is incomplete; outbox preserved at $outbox" >&2
+    return 1
+  fi
+  if ! context_out=$("$SCRIPT_DIR/fm-on.sh" "$id" fm-session-start.sh \
+    --check-handoff-context "$shared_context" </dev/null 2>&1); then
+    rm -f -- "$snapshot"
+    [ -z "$context_out" ] || printf '%s\n' "$context_out" >&2
+    echo "error: destination startup context could not be verified; outbox preserved at $outbox" >&2
     return 1
   fi
   bytes=$(LC_ALL=C wc -c <"$snapshot" | tr -d ' ')
@@ -697,7 +724,7 @@ remote_deliver_outbox() { # <secondmate-id> <outbox-path>
   fi
   rm -f -- "$snapshot"
   if ! receive_out=$("$SCRIPT_DIR/fm-on.sh" "$id" fm-backlog-receive.sh \
-    "$remote_rel" "$bytes" "$hash" "$generation" </dev/null 2>&1); then
+    "$remote_rel" "$bytes" "$hash" "$generation" "$shared_context" </dev/null 2>&1); then
     [ -z "$receive_out" ] || printf '%s\n' "$receive_out" >&2
     echo "error: handoff receipt by $id was unavailable or completion is unknown; outbox preserved at $outbox" >&2
     return 1

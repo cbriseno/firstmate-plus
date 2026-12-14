@@ -253,7 +253,32 @@ test_over_long_decision_note_is_capped_with_a_marker() {
   pass "an over-long open decision is cut to its per-item budget with the shared truncation marker"
 }
 
+test_worker_decision_presents_current_home_rules() {
+  local dir state data out
+  dir=$(make_case current-rule)
+  state="$dir/state"
+  data="$dir/data"
+  mkdir -p "$data"
+  printf 'The pilot retirement confirmation is "Retirement confirmed."\n' > "$data/captain.md"
+  printf 'The piece owner delivers their result.\n' > "$data/captain-shared.md"
+  printf 'needs-decision [key=confirmation]: What should I say to confirm pilot retirement?\n' > "$state/pilot.status"
+  printf 'needs-decision [key=color]: Which color should the next view use?\n' >> "$state/pilot.status"
+  out=$(FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" "$DRAIN" 2>/dev/null) || fail 'rule context drain failed'
+  assert_contains "$out" 'The pilot retirement confirmation is "Retirement confirmed."' 'the wake did not present the current home rule'
+  assert_contains "$out" 'The piece owner delivers their result.' 'the wake did not present the shared rule'
+  assert_contains "$out" 'pilot [key=color] needs-decision:' 'decision without a rule was lost'
+  printf 'The pilot retirement confirmation is "Pilot retired."\n' > "$data/captain.md"
+  printf '%.12001d\n%s\n' 0 'End of the long rule' > "$data/captain-extra.md"
+  out=$(FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" "$DRAIN" 2>/dev/null) || fail 'updated rule context drain failed'
+  assert_contains "$out" 'The pilot retirement confirmation is "Pilot retired."' 'an already open decision did not get the updated rule'
+  assert_not_contains "$out" 'Retirement confirmed.' 'the superseded rule was presented'
+  assert_contains "$out" "read current rules directly from $data/captain-extra.md" 'oversized rules have no fallback'
+  assert_not_contains "$out" '0000000000' 'an incomplete rule was presented'
+  pass 'new and existing worker decisions receive the current home rules in their normal drain'
+}
+
 test_technical_blocker_keeps_an_action_owner
+test_worker_decision_presents_current_home_rules
 test_buried_decision_still_surfaces
 test_over_long_decision_note_is_capped_with_a_marker
 test_explicit_resolution_closes_it

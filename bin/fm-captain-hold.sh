@@ -45,6 +45,10 @@
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--standing [--action <class>] [--scope <project>] [--limits <line>]] [--attach <file>]... [--release | --release-in-flight] [--expected-identity <identity>]
 #   fm-captain-hold.sh correct <task-id> --decision-file <path> [--attach <file>]... [--expected-identity <identity>]
 #   fm-captain-hold.sh complete-action <task-id> --evidence-file <path> [--expected-identity <identity>]
+#   fm-captain-hold.sh install-bind <action-id> <ship-id> <checkout> <full-commit>
+#   fm-captain-hold.sh install-assign <action-id> <operator-id> <designation-reference>
+#   fm-captain-hold.sh install-receive <action-id> <operator-id> <full-commit> <receipt-reference>
+#   fm-captain-hold.sh install-reject <action-id> <operator-id> <full-commit> <exit-code> <receipt-reference>
 #   fm-captain-hold.sh action-pending <task-id>   (0 pending action, 1 other/completed, 2 unknown)
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance> [--expected-identity <identity>]   (keyed answers on stdin)
 #   fm-captain-hold.sh reconcile-requests --source-id <source-id> --source <provenance> [--expected-identity <identity>]   (task ids on stdin)
@@ -56,7 +60,7 @@
 #   fm-captain-hold.sh verify <origin-id>
 #   fm-captain-hold.sh followups <origin-id> (--none | <task-id>...)
 #   fm-captain-hold.sh verify-followups <origin-id>
-#   fm-captain-hold.sh open <task-id> [--identity] [--distinguish-absent]
+#   fm-captain-hold.sh open <task-id> [--identity] [--distinguish-absent] [--origin <task-id>]
 #   fm-captain-hold.sh resolved <task-id> <occurrence> [--identity]
 #   fm-captain-hold.sh diverged
 #   fm-captain-hold.sh reconcile list
@@ -170,11 +174,11 @@
 # tasks-axi --archive-body). It closes a question with `tasks-axi done` - or,
 # with `--release`, lifts the hold with `tasks-axi unhold` so a captain-gated
 # WORK item resumes without closing - and restores resolution-first body
-# ordering. An outstanding recorded or preserved branch also forces a release.
-# `--release-in-flight` is the close a caller with no declared mode
-# asks for: it releases when the task's backlog lifecycle state is in flight -
-# dispatched work whose completion belongs to landing and cleanup - and closes
-# anything else, read under the same task control lock as the transition. Kind,
+# ordering. A recorded or preserved branch with outstanding work, or a
+# refusal from fm-dod-lib.sh's requirement gate, also forces a release.
+# `--release-in-flight` is the close a caller with no declared mode asks for:
+# it also releases a task whose backlog lifecycle state is in flight, read
+# under the same task control lock as the transition. Kind,
 # title, and metadata never decide it, because a question-only row can carry
 # any kind and a dispatched row can outlive its worker. An exact retry also completes unfinished ordering normalization and
 # is idempotent only when its requested close mode
@@ -429,7 +433,7 @@ publish_parent_hold() {  # <task-id> <occurrence> <verb> <note>
     0|1) PARENT_HOLD_PUBLISHED=1 ;;
     *) printf 'actionable: task %s is held for the captain in this home but that did not reach the parent channel (rc=%s)\n' "$id" "$rc" >&2 ;;
   esac
-
+  return 0
 }
 
 CAPTAIN_META_LOCK=
@@ -1325,13 +1329,15 @@ refuse_self_inventory() {
 # exactly as tasks-axi shows live rows, replaying the newest archived blocks. A
 # reused id can be archived more than once, and retention appends, so the last
 # block is the newest. Returns 1 when the row is not archived.
-task_show_archived() {  # <id>; sets TASK_SHOW_OUTPUT
-  local id=$1 archive dir status=0 operation=show secs=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10}
+task_show_archived() {  # <id> [<resolved-archive-path>]; sets TASK_SHOW_OUTPUT
+  local id=$1 archive=${2:-} dir status=0 operation=show secs=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10}
   local -a archive_args=("$id" --full)
   TASK_SHOW_OUTPUT=
   case "$secs" in ''|*[!0-9]*) secs=10 ;; esac
   [ "$secs" -gt 0 ] 2>/dev/null || secs=10
-  archive=$(fm_backlog_markdown_archive_path "$DATA") || return 1
+  if [ -z "$archive" ]; then
+    archive=$(fm_backlog_markdown_archive_path "$DATA") || return 1
+  fi
   [ ! -L "$archive" ] || return 2
   [ -f "$archive" ] || return 1
   [ -r "$archive" ] || return 2
@@ -1783,7 +1789,10 @@ close_answered() {  # <task-id> <release-0-or-1>
     tasks_axi unhold "$1" >/dev/null
   else
     apply_pending_retained_artifact "$1" || return 1
-    tasks_axi "done" "$1" "${RETAINED_CLOSE_ARGS[@]+"${RETAINED_CLOSE_ARGS[@]}"}" >/dev/null
+    fm_backlog_done "$DATA" "$1" "${RETAINED_CLOSE_ARGS[@]+"${RETAINED_CLOSE_ARGS[@]}"}" || {
+      printf '%s\n' "$FM_BACKLOG_TRANSITION_ERROR" >&2
+      return 1
+    }
   fi
 }
 
@@ -1863,6 +1872,7 @@ command_answer() {
   if [ "$call_kind" = action ]; then
     [ "$completing" = 1 ] || fail 'an action needs authoritative completion evidence through complete-action; answering or dismissing is not completion'
     [ "$release$release_in_flight" = 00 ] || fail 'complete-action closes the separate attention card, never actual work'
+    install_check_completion "$id" "$state" "$body"
   else
     [ "$completing" = 0 ] || fail 'complete-action requires an explicit action call'
   fi
@@ -1893,7 +1903,8 @@ command_answer() {
   # Read under the control lock with the row the transition acts on.
   if [ "$release_in_flight" = 1 ] && [ "$state" = in_flight ]; then release=1; fi
   if [ "$completing" = 0 ] && [ "$state" != "done" ]; then
-    if answer_preserves_work "$id" "$body"; then
+    if answer_preserves_work "$id" "$body" \
+      || ! fm_backlog_check_close_requirements "$DATA" "$id" "$state" "$(show_field_value "$show" kind)"; then
       release=1
     fi
   fi
@@ -2026,6 +2037,7 @@ command_complete_action() {
   else
     ACTION_COMPLETION=1 command_answer "$id" --decision-file "$evidence"
   fi
+  install_retire_obligation "$id"
 }
 
 # Predicate for the ordinary backlog writer: a generic close/unhold must not
@@ -2049,19 +2061,36 @@ command_action_pending() {  # <task-id>: 0 pending action, 1 other/completed, 2 
 # Read a complete, backend-neutral dependency graph, never truncated titles or
 # the unresolved-only blocked_by view (which loses edges through Done rows).
 moot_graph() {
-  local data listing graph archived root backend archive secs=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10}
+  local mode=${1:-} data listing graph archived root backend archive archive_rc secs=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10}
   data=$(fm_backlog_data_absolute "$DATA") || return 1
   case "$secs" in ''|*[!0-9]*) secs=10 ;; esac
   [ "$secs" -gt 0 ] 2>/dev/null || secs=10
   listing=$(fm_run_timed "$secs" env FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" \
     bash "$SCRIPT_DIR/fm-tasks-axi.sh" list --fields deps,hold_kind) || return 1
-  graph=$(printf '%s\n' "$listing" | parse_moot_graph) || return 1
+  graph=$(printf '%s\n' "$listing" | parse_moot_graph "$mode") || return 1
+  # Archived rows can prove a dependency or origin for a current call. The
+  # sweep has no call to retire when the canonical current list is empty of them.
+  if [ "$mode" = --sweep ] && [ "$graph" = '{}' ]; then
+    printf '%s\n' "$graph"
+    return 0
+  fi
   root=$(fm_backlog_root "$data") || return 1
   backend=$(fm_tasks_axi_backend "$root") || return 1
   if [ "$backend" = markdown ]; then
-    archive=$(fm_backlog_markdown_archive_path "$DATA") || return 1
+    archive=$(fm_backlog_markdown_archive_path_resolved "$data" "$root") || return 1
     if [ -e "$archive" ] || [ -L "$archive" ]; then
-      task_show_archived --list || return 1
+      # Markdown writes every blocked-by edge with this literal marker. An
+      # archive without any edge cannot extend the sweep's descendant sets.
+      # Keep the ordinary parse for unsafe paths, read failures and every hit.
+      if [ "$mode" = --sweep ] && [ -f "$archive" ] && [ ! -L "$archive" ]; then
+        archive_rc=0
+        LC_ALL=C grep -Fq 'blocked-by:' "$archive" || archive_rc=$?
+        if [ "$archive_rc" -eq 1 ]; then
+          printf '%s\n' "$graph"
+          return 0
+        fi
+      fi
+      task_show_archived --list "$archive" || return 1
       archived=$(printf '%s\n' "$TASK_SHOW_OUTPUT" | parse_moot_graph) || return 1
       # A current row always wins over its older archived incarnations.
       graph=$(printf '%s\n%s\n' "$archived" "$graph" | jq -cs add) || return 1
@@ -2099,8 +2128,12 @@ for line in lines[header + 1:header + 1 + count]:
     rows[task] = dict(state=state, kind=kind, hold_kind=hold, blockers=blockers)
 if len(rows) != count:
     raise ValueError("incomplete canonical dependency listing")
+if sys.argv[1:] == ["--sweep"] and not any(
+        r["state"] == "queued" and r["kind"] == "captain" and r["hold_kind"] == "captain"
+        for r in rows.values()):
+    rows = {}
 print(json.dumps(rows, sort_keys=True))
-'
+' "${1:-}"
 }
 
 moot_ineligible() {
@@ -2109,7 +2142,7 @@ moot_ineligible() {
 }
 
 command_retire_moot() {
-  local id=${1:-} superseded='' evidence_file='' supplied='' graph show body origin gated occurrence mode saved hold_set
+  local id=${1:-} superseded='' evidence_file='' supplied='' graph show body origin gated occurrence mode saved='' hold_set
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -2185,8 +2218,10 @@ command_retire_moot() {
   ') || fail 'cannot verify gated work'
   [ "$(printf '%s' "$gated" | jq -r .circular)" = false ] \
     || { moot_ineligible "$id" 'the gated graph contains a cycle'; return 3; }
-  [ "$(printf '%s' "$gated" | jq -r .all_done)" = true ] \
-    || { moot_ineligible "$id" 'gated work remains open'; return 3; }
+  if [ -z "$saved" ]; then
+    [ "$(printf '%s' "$gated" | jq -r .all_done)" = true ] \
+      || { moot_ineligible "$id" 'gated work remains open'; return 3; }
+  fi
   if [ -n "$superseded" ]; then
     task_show "$superseded" || { moot_ineligible "$id" 'superseding task is unavailable'; return 3; }
   else
@@ -2226,12 +2261,50 @@ command_retire_moot() {
   printf 'retired-moot: %s\n' "$id"
 }
 
+# Whether some queued row may hold a saved moot retirement that an
+# interruption left unclosed. Only the markdown backend can be read without
+# starting tasks-axi; any other backend, or an unreadable file, answers yes.
+moot_saved_retirement_possible() {
+  local data root backlog rc=0
+  data=$(fm_backlog_data_absolute "$DATA") || return 0
+  root=$(fm_backlog_root "$data") || return 0
+  [ "$(fm_tasks_axi_backend "$root" 2>/dev/null)" = markdown ] || return 0
+  backlog=$(fm_backlog_file "$data") || return 0
+  [ -f "$backlog" ] && [ -r "$backlog" ] || return 0
+  grep -qF 'Moot retirement evidence (fm-captain-hold.v1)' "$backlog" || rc=$?
+  [ "$rc" -ne 1 ]
+}
+
 command_sweep_moot() {
   local graph ids id output rc failed=0
   [ "$#" -eq 0 ] || { usage >&2; exit 2; }
   require_tasks_axi
-  graph=$(moot_graph) || fail 'cannot read canonical calls for moot retirement'
-  ids=$(printf '%s' "$graph" | jq -r 'to_entries[] | select(.value.state == "queued" and .value.kind == "captain" and .value.hold_kind == "captain") | .key')
+  graph=$(moot_graph --sweep) || fail 'cannot read canonical calls for moot retirement'
+  [ "$graph" != '{}' ] || return 0
+  # retire-moot proves each retirement from scratch in its own process, which
+  # took several seconds per queued call at every session start. A sweep call
+  # can retire there only when all the work it gates is done, or when an
+  # interrupted retirement saved its evidence in the call, so the graph read
+  # here picks the calls worth that proof and the backlog is searched for saved
+  # evidence only when some call is left out.
+  ids=$(printf '%s' "$graph" | jq -r '
+    . as $g | def descendants($seen):
+      [$g | to_entries[] | select(any(.value.blockers[]; . as $b | $seen | index($b))) | .key] as $next
+      | ($seen + $next | unique) as $all
+      | if $all == $seen then $all else descendants($all) end;
+    to_entries[]
+    | select(.value.state == "queued" and .value.kind == "captain" and .value.hold_kind == "captain")
+    | .key as $id | (descendants([$id]) - [$id]) as $work
+    | if ($work | length) > 0 and all($work[]; $g[.].state == "done") then "ready \($id)" else "waiting \($id)" end
+  ') || fail 'cannot read the work the calls gate'
+  case $'\n'"$ids" in
+    *$'\n'waiting\ *)
+      if moot_saved_retirement_possible; then
+        ids=$(printf '%s\n' "$ids" | sed 's/^waiting /ready /')
+      fi
+      ;;
+  esac
+  ids=$(printf '%s\n' "$ids" | sed -n 's/^ready //p')
   for id in $ids; do
     rc=0
     output=$(bash "$0" retire-moot "$id" 2>&1) || rc=$?
@@ -2600,13 +2673,17 @@ publish_parent_resolution_then_retire() {  # <task-id> <occurrence> <note>
 wake_answer_owner() {  # <task-id> <resolution-occurrence>
   local id=$1 occurrence=$2 key rc=0 body origin mode digest request note receipt
   key="captain-answer:$id:$occurrence"
-  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || fail "answer recorded for $id but owner wake lock failed; retry this answer"
-  if ! fm_wake_queued_carries_locked check "$key" 'check: captain-answer '; then
-    fm_wake_append_locked check "$key" \
-      "check: captain-answer task=$id occurrence=$occurrence; owner=firstmate; read the durable resolution with bin/fm-tasks-axi.sh show $id --full, act or relay through fm-send --resolve-key, then acknowledge this wake" || rc=$?
+  # Installation continuations use the durable inbox announcement below. Its
+  # request ID deduplicates even after acknowledgement and across a restart.
+  if [ "${OPERATOR_INSTALL_COMPLETION:-0}" != 1 ]; then
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || fail "answer recorded for $id but owner wake lock failed; retry this answer"
+    if ! fm_wake_queued_carries_locked check "$key" 'check: captain-answer '; then
+      fm_wake_append_locked check "$key" \
+        "check: captain-answer task=$id occurrence=$occurrence; owner=firstmate; read the durable resolution with bin/fm-tasks-axi.sh show $id --full, act or relay through fm-send --resolve-key, then acknowledge this wake" || rc=$?
+    fi
+    fm_lock_release "$FM_WAKE_QUEUE_LOCK" || rc=1
+    [ "$rc" -eq 0 ] || fail "answer recorded for $id but owner wake failed; retry this answer"
   fi
-  fm_lock_release "$FM_WAKE_QUEUE_LOCK" || rc=1
-  [ "$rc" -eq 0 ] || fail "answer recorded for $id but owner wake failed; retry this answer"
   # The question is settled; a separate ordinary inbox receipt tracks the
   # primary's remaining application/review without asking the captain again.
   task_show "$id" || fail "answer recorded for $id but its application receipt could not read the resolution"
@@ -2874,6 +2951,18 @@ reconcile_note() {
 # Scout recommendations are inventoried by the author, not inferred from prose.
 # Each named follow-up must exist in this home's backlog when recorded and at
 # teardown; --none attests that the scout recommends no outstanding work.
+verify_followup_task() {  # <origin-id> <followup-id>
+  local origin=$1 entry=$2 state=0
+  validate_slug task-id "$entry"
+  [ "$entry" != "$origin" ] || fail "the scout cannot be its own follow-up"
+  fm_backlog_task_wait_state "$DATA" "$entry" || state=$?
+  case "$state" in
+    0|1) return 0 ;;
+    3) fail "follow-up task $entry does not exist" ;;
+    *) fail "could not verify follow-up task $entry in this home's backlog" ;;
+  esac
+}
+
 command_followups() {
   local origin=${1:-} meta entry keys=''
   [ "$#" -ge 2 ] || { usage >&2; exit 2; }
@@ -2882,14 +2971,11 @@ command_followups() {
   [ -f "$meta" ] || fail "origin metadata is absent: $meta"
   [ "$(meta_value "$meta" kind)" = scout ] || fail "followups requires a scout"
   shift
-  require_tasks_axi
   if [ "$#" -eq 1 ] && [ "$1" = --none ]; then
     keys=''
   else
     for entry in "$@"; do
-      validate_slug task-id "$entry"
-      [ "$entry" != "$origin" ] || fail "the scout cannot be its own follow-up"
-      task_show_or_fail "$entry" "follow-up task $entry does not exist"
+      verify_followup_task "$origin" "$entry"
       keys="${keys}${keys:+ }$entry"
     done
   fi
@@ -2912,11 +2998,9 @@ command_verify_followups() {
   [ -f "$meta" ] || fail "origin metadata is absent: $meta"
   [ "$(meta_value "$meta" followups_reviewed)" = 1 ] || fail "scout $origin has no reviewed follow-up inventory"
   keys=$(meta_value "$meta" followup_keys)
-  require_tasks_axi
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
-    [ "$entry" != "$origin" ] || fail "the scout cannot be its own follow-up"
-    task_show_or_fail "$entry" "follow-up task $entry does not exist"
+    verify_followup_task "$origin" "$entry"
   done <<EOF
 $(printf '%s\n' "$keys" | tr ',' '\n')
 EOF
@@ -2925,12 +3009,22 @@ EOF
 
 command_complete() {
   local origin=${1:-} meta previous='' supplied='' keys='' entry key status_file open has_meta=0 transfer_rc transfers=() resolved
-  local resolved_how attested_by_prefix='' origin_state unrecorded_origin=''
+  local resolved_how attested_by_prefix='' origin_state unrecorded_origin='' kind
+  local backlog_state=''
   [ "$#" -ge 2 ] || { usage >&2; exit 2; }
   validate_slug origin-id "$origin"
-  fm_dod_accept_requirements "$DATA/$origin/brief.md" "$DATA/$origin/acceptance.json" || return 1
-  shift
   meta="$STATE/$origin.meta"
+  kind=$(meta_value "$meta" kind)
+  if [ -z "$kind" ] && fm_backlog_row_probe "$DATA" "$origin"; then
+    kind=$FM_BACKLOG_ROW_KIND
+    backlog_state=${FM_BACKLOG_ROW_STATE%% *}
+  fi
+  # An inventory for a report that already closed is a review, not a new
+  # acceptance. The owner of a linked study gap may have verified it since.
+  if [ -f "$meta" ] || [ "$backlog_state" != "done" ]; then
+    fm_dod_accept_requirements "$DATA/$origin/brief.md" "$DATA/$origin/acceptance.json" "$kind" || return 1
+  fi
+  shift
   [ -f "$meta" ] && has_meta=1
   if [ "$has_meta" = 1 ]; then
     CAPTAIN_META_LOCK=$(fm_meta_lock_path "$meta") || fail "could not resolve task metadata lock"
@@ -3006,6 +3100,7 @@ EOF
       fi
     fi
   fi
+  # shellcheck disable=SC2031 # The word 'checked' is literal text.
   printf 'complete: %s captain-call inventory reviewed%s%s%s\n' "$origin" "${keys:+ ($keys)}" \
     "${attested_by_prefix:+ [attested through the configured prefix: $attested_by_prefix]}" \
     "${unrecorded_origin:+ [no recorded origin on: $unrecorded_origin; not checked against $origin]}"
@@ -3015,9 +3110,9 @@ command_verify() {
   local origin=${1:-} meta reviewed keys entry key open resolved
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   validate_slug origin-id "$origin"
-  fm_dod_accept_requirements "$DATA/$origin/brief.md" "$DATA/$origin/acceptance.json" || return 1
   meta="$STATE/$origin.meta"
   [ -f "$meta" ] || fail "origin metadata is absent: $meta"
+  fm_dod_accept_requirements "$DATA/$origin/brief.md" "$DATA/$origin/acceptance.json" "$(meta_value "$meta" kind)" || return 1
   require_tasks_axi
   reviewed=$(meta_value "$meta" decisions_reviewed)
   [ "$reviewed" = 1 ] || fail "origin $origin has no completed captain-call inventory"
@@ -3095,23 +3190,9 @@ open_task_ids() {
   '
 }
 
-# Every key token stated anywhere in a status log. A cheap candidate scan: it
-# over-includes tokens that are only prose, and status_key_closing_verb below is
-# what actually decides what the stream says about a key.
-status_log_key_tokens() {  # <status-file>
-  grep -o '\[key=[A-Za-z0-9._-]*\]' "$1" 2>/dev/null |
-    sed 's/^\[key=//; s/\]$//' | LC_ALL=C sort -u
-}
-
-list_has_line() {  # <newline-separated-list> <value>
-  case $'\n'"$1"$'\n' in
-    *$'\n'"$2"$'\n'*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 command_diverged() {
-  local ids resolve f origin tokens id keys key show title
+  local ids resolve f origin id key show title candidates last=''
+  local -a files=()
   [ "$#" -eq 0 ] || { usage >&2; exit 2; }
   # Both records must belong to the SAME home or the comparison is meaningless:
   # tasks-axi reads $FM_HOME's backlog, so a state dir pointed somewhere else
@@ -3123,43 +3204,69 @@ command_diverged() {
   # compatibility floor and its extra probes: a listing this parser cannot read
   # simply yields no candidates and the report stays silent.
   command -v tasks-axi >/dev/null 2>&1 || return 0
-  ids=$(open_task_ids) || return 0
-  [ -n "$ids" ] || return 0
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   for f in "$STATE"/*.status; do
     [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || continue
-    origin=$(basename "$f"); origin=${origin%.status}
-    tokens=$(status_log_key_tokens "$f")
-    [ -n "$tokens" ] || continue
-    while IFS= read -r id; do
-      [ -n "$id" ] || continue
-      # The keys that could name this task in THIS log: the collapsed identity
-      # (the key IS the task id) and, for a pre-collapse row, the legacy derived
-      # one this origin would have minted.
-      keys=$id
-      case "$id" in
-        "$origin-decision-"?*) keys="$keys"$'\n'"${id#"$origin-decision-"}" ;;
-      esac
-      while IFS= read -r key; do
-        list_has_line "$tokens" "$key" || continue
-        [ "$(status_key_closing_verb "$f" "$key")" = "$resolve" ] || continue
-        task_show "$id" || continue
-        show=$TASK_SHOW_OUTPUT
-        [ "$(show_field "$show" state)" != "done" ] || continue
-        [ "$(show_field_value "$show" hold_kind)" = captain ] || continue
-        # The title is the only free-text field here, and the report is
-        # TAB-separated, so it goes through the same sanitizer every other
-        # emitted field uses rather than being trusted to stay one clean line.
-        title=$(sanitize_field "$(show_field_value "$show" title)")
-        printf '%s\t%s\t%s\t%s\n' "$id" "$origin" "$key" "$title"
-        break
-      done <<INNER
-$keys
-INNER
-    done <<EOF
-$ids
-EOF
+    files+=("$f")
   done
+  [ "${#files[@]}" -gt 0 ] || return 0
+  # With no resolution text in any readable log there is nothing to compare.
+  # A read error keeps the authoritative backlog and status fold in play.
+  grep -Fq -- "$resolve" "${files[@]}" || [ "$?" -ne 1 ] || return 0
+  ids=$(open_task_ids) || return 0
+  [ -n "$ids" ] || return 0
+  # One read of every log's key tokens, then only the (log, task, key) triples
+  # that could diverge, in log, task and key order: the keys that could name a
+  # task in a log are the collapsed identity (the key IS the task id) and, for a
+  # pre-collapse row, the legacy derived one that origin would have minted. A
+  # per-log token read crossed with every open task took seconds of each drain.
+  # The token scan over-includes keys that are only prose; status_key_closing_verb
+  # decides what the stream says about a key.
+  candidates=$({
+    printf '%s\n' "$ids"
+    printf '\036\n'
+    grep -o -H '\[key=[A-Za-z0-9._-]*\]' "${files[@]}" 2>/dev/null
+  } | awk '
+    !split_seen && $0 == "\036" { split_seen = 1; next }
+    !split_seen { if ($0 != "") ids[++n] = $0; next }
+    {
+      key = $0; sub(/^.*:\[key=/, "", key); sub(/\]$/, "", key)
+      origin = substr($0, 1, length($0) - length(key) - 7)
+      file = origin
+      sub(/^.*\//, "", origin); sub(/\.status$/, "", origin)
+      if (!(origin in seen)) { seen[origin] = 1; order[++m] = origin; path[origin] = file }
+      token[origin SUBSEP key] = 1
+    }
+    END {
+      for (o = 1; o <= m; o++) {
+        origin = order[o]; prefix = origin "-decision-"
+        for (i = 1; i <= n; i++) {
+          id = ids[i]
+          if ((origin SUBSEP id) in token) print origin "\t" id "\t" id "\t" path[origin]
+          if (index(id, prefix) == 1 && length(id) > length(prefix)) {
+            key = substr(id, length(prefix) + 1)
+            if ((origin SUBSEP key) in token) print origin "\t" id "\t" key "\t" path[origin]
+          }
+        }
+      }
+    }')
+  while IFS=$'\t' read -r origin id key f; do
+    [ -n "$origin" ] || continue
+    [ "$origin"$'\t'"$id" != "$last" ] || continue
+    [ "$(status_key_closing_verb "$f" "$key")" = "$resolve" ] || continue
+    task_show "$id" || continue
+    show=$TASK_SHOW_OUTPUT
+    [ "$(show_field "$show" state)" != "done" ] || continue
+    [ "$(show_field_value "$show" hold_kind)" = captain ] || continue
+    # The title is the only free-text field here, and the report is
+    # TAB-separated, so it goes through the same sanitizer every other
+    # emitted field uses rather than being trusted to stay one clean line.
+    title=$(sanitize_field "$(show_field_value "$show" title)")
+    printf '%s\t%s\t%s\t%s\n' "$id" "$origin" "$key" "$title"
+    last="$origin"$'\t'"$id"
+  done <<EOF
+$candidates
+EOF
 }
 
 # Still an open captain call? Exit 0 yes, 1 no, 2 cannot tell (see the header).
@@ -3168,10 +3275,14 @@ EOF
 # exist holds nothing. Every read failure over a record that DOES exist is a 2,
 # printed to stderr, because a mechanical closer must never read "cannot tell"
 # as permission to close.
-command_open() {  # <task-id> [--identity] [--distinguish-absent]
-  local id='' identity=0 distinguish_absent=0 data state root file backend show shown_body
+command_open() {  # <task-id> [--identity] [--distinguish-absent] [--origin <task-id>]
+  local id='' origin='' identity=0 distinguish_absent=0 data state root file backend show shown_body
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --origin)
+        shift
+        case "${1:-}" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) usage >&2; exit 2 ;; esac
+        origin=$1 ;;
       --identity) identity=1 ;;
       --distinguish-absent) distinguish_absent=1 ;;
       -*) usage >&2; exit 2 ;;
@@ -3211,14 +3322,17 @@ command_open() {  # <task-id> [--identity] [--distinguish-absent]
   if fm_backlog_row_probe "$data" "$id"; then
     state=${FM_BACKLOG_ROW_STATE%% *}
     if [ "$state" != "done" ] && [ "$FM_BACKLOG_ROW_HOLD_KIND" = captain ]; then
-      if [ "$identity" -eq 1 ]; then
+      if [ "$identity" -eq 1 ] || [ -n "$origin" ]; then
         task_show "$id" || {
           printf 'fm-captain-hold: captain call %s is open but its record could not be read\n' "$id" >&2
           exit 2
         }
         show=$TASK_SHOW_OUTPUT
         shown_body=$(show_field "$show" body)
-        hold_lifecycle_identity "$shown_body"
+        if [ -n "$origin" ]; then
+          [ "$(body_hold_origin "$(decode_shown_value "$shown_body")")" = "$origin" ] || return 1
+        fi
+        if [ "$identity" -eq 1 ]; then hold_lifecycle_identity "$shown_body"; fi
       fi
       return 0
     fi
@@ -3253,6 +3367,8 @@ command_resolved() {  # <task-id> <occurrence>
   [ "${3:-}" != --identity ] || hold_lifecycle_identity "$body"
 }
 
+# shellcheck source=bin/fm-operator-install-lib.sh
+. "$SCRIPT_DIR/fm-operator-install-lib.sh"
 case "${1:-}" in
   retire-moot)
     if [ "${FM_CAPTAIN_MOOT_LOCKED:-0}" != 1 ]; then
@@ -3265,6 +3381,11 @@ case "${1:-}" in
   answer) shift; command_answer "$@" ;;
   correct) shift; ANSWER_CORRECTION=1 command_answer "$@" ;;
   complete-action) shift; command_complete_action "$@" ;;
+  install-bind) shift; command_install_bind "$@" ;;
+  install-assign) shift; command_install_update assign "$@" ;;
+  install-receive) shift; command_install_update receive "$@" ;;
+  install-reject) shift; command_install_update reject "$@" ;;
+  install-merge-rejection) shift; command_install_update merge-rejection "$@" ;;
   action-pending) shift; command_action_pending "$@" ;;
   answers) shift; command_answers "$@" ;;
   reconcile-requests) shift; command_reconcile_requests "$@" ;;

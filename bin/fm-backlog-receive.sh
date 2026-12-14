@@ -2,7 +2,7 @@
 # Receive one delivered remote-secondmate outbox into this home's backlog.
 #
 # Usage:
-#   fm-backlog-receive.sh state/handoff/<secondmate-id>.outbox.md <bytes> <sha256> <generation>
+#   fm-backlog-receive.sh state/handoff/<secondmate-id>.outbox.md <bytes> <sha256> <generation> [<shared-context-commitment>]
 #
 # The delivered file must be a non-symlink backlog-format scratch file confined
 # to FM_HOME/state/handoff. Every item must be Queued. Keys already present in
@@ -83,11 +83,12 @@ run_move() { # <keys...>
   tasks-axi mv "$@" --file "$DELIVERED" --to "$DEST" --backend markdown
 }
 
-[ "$#" -eq 4 ] || usage
+[ "$#" -eq 4 ] || [ "$#" -eq 5 ] || usage
 REL=$1
 EXPECTED_BYTES=$2
 EXPECTED_HASH=$3
 GENERATION=$4
+SHARED_CONTEXT=${5-}
 case "$EXPECTED_BYTES" in ''|*[!0-9]*) die "expected bytes must be a nonnegative integer" ;; esac
 [ "${#EXPECTED_BYTES}" -le 10 ] || die "expected bytes are outside the supported range"
 [ "$EXPECTED_BYTES" -le 1048576 ] || die "expected bytes are outside the supported range"
@@ -146,6 +147,16 @@ for key in "${KEYS[@]}"; do
   section=$(backlog_key_section "$DELIVERED" "$key") || die "delivered key disappeared during classification: $key"
   [ "$section" = '## Queued' ] || die "delivered outbox contains non-Queued item $key under $section"
 done
+
+# New senders bind the destination's generated startup context before the
+# backlog becomes visible. Four-argument legacy callers lack that commitment.
+if [ "$#" -eq 5 ]; then
+  FM_HOME="$HOME_REAL" FM_DATA_OVERRIDE="$HOME_REAL/data" \
+    "$SCRIPT_DIR/fm-session-start.sh" --check-handoff-context "$SHARED_CONTEXT" \
+    || die 'destination startup context could not be verified; delivered outbox is preserved'
+fi
+python3 "$SCRIPT_DIR/fm-handoff-sources.py" "$DELIVERED" "$ID" "$HOME_REAL" "$FM_ROOT" \
+  || die 'required sources are unresolved; delivered outbox is preserved'
 
 mkdir -p "$FM_HOME/data"
 DEST_CREATED=0

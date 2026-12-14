@@ -75,7 +75,7 @@ def bootstrap(owner, observation=None):
             elif name == 'task.cleaned_up':
                 launches[task] = False
                 workers[task] = dict(state='dead', source='events', verdict=name)
-            elif name == 'agent.liveness':
+            elif name == 'agent.liveness' and not event.get('superseded'):
                 workers[task] = event['value']
                 launches[task] = event['value']['state'] == 'alive'
     for task, kind in roles.items():
@@ -112,7 +112,8 @@ def bootstrap(owner, observation=None):
     return dict(schema='fm-work-bootstrap.v1', home=str(owner.home),
         position=owner.ledger_start, enabled=(owner.home / 'config/fleet-ledger').exists(),
         rows=owner.rows, presentations=owner.presentations, projects=owner.projects,
-        registry_text=owner.registry_text, structure=owner.structure, status=owner.status,
+        registry_text=owner.registry_text, structure=owner.structure, plan=owner.plan, plan_error=owner.plan_error,
+        status=owner.status,
         captain_answers=owner.captain_answers, requests=owner.request_records(),
         aliases=owner.aliases.value, facts=facts, snapshot=snapshot, selector=selector,
         launches=launches, activity=activity, observation=owner.observation, empty_presentation=read_presentation(owner.home, 'deck-projection-new', verify=False))
@@ -132,6 +133,8 @@ class Projection(Owner):
         for name in ('rows', 'presentations', 'projects', 'registry_text', 'structure', 'status', 'captain_answers', 'facts'):
             setattr(self, name, copy.deepcopy(base[name]))
         self._requests = copy.deepcopy(base['requests'])
+        # Plan checks in the snapshot read the captured plan, never its source file.
+        self.plan, self.plan_error = copy.deepcopy(base.get('plan')), base.get('plan_error')
         aliases = copy.deepcopy(base['aliases'])
         self.aliases = SimpleNamespace(value=aliases)
         self.aliases.alias = lambda key: (self.aliases.value or {}).get('forward', {}).get(key)
@@ -244,10 +247,13 @@ class Projection(Owner):
             if reporting and token is not None:
                 self.status_tokens.setdefault(task, set()).add(token)
             if not observation:
-                for observed in self.observation.get('tasks', []):
-                    if observed.get('id') == task:
-                        observed['wait_until'] = None
-                        observed['run_step'] = None
+                observed = next((o for o in self.observation.get('tasks', []) if o.get('id') == task), None)
+                if observed is None and event.get('wait_until') is not None:
+                    observed = dict(id=task)
+                    self.observation.setdefault('tasks', []).append(observed)
+                if observed is not None:
+                    observed['wait_until'] = event.get('wait_until')
+                    observed['run_step'] = None
             if task in self.presentations:
                 self.presentations[task] = copy.deepcopy(self.presentations[task])
                 evidence = self.presentations[task]['lifecycle']['evidence']
@@ -280,6 +286,8 @@ class Projection(Owner):
                 if self.activity.get(task, {}).get('gen') == value.get('gen'):
                     self.activity.pop(task, None)
             elif name == 'agent.liveness':
+                if event.get('superseded'):
+                    return True
                 self.workers[task] = value
                 self.launches[task] = value['state'] == 'alive'
                 if value['state'] == 'dead':

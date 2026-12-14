@@ -125,6 +125,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'Deck address missing' in missing.stdout
     assert 'Firstmate' in report.read_text()
     (home/'data/task/launch-brief.md').write_text('Deck address for report links: https://deck.example/base\n')
+    run()
+    assert 'Deck address missing' in run('--check').stdout
+    assert 'https://deck.example/base' not in report.read_text()
     # A supplied route works for both an existing report and a new report, even
     # when no destination is configured. Reopening retains its actions.
     for lang, label, title in [('en', 'Reviewed', 'Report'), ('es', 'Revisado', 'Informe')]:
@@ -132,13 +135,13 @@ with tempfile.TemporaryDirectory() as tmp:
         new = f'<html lang="{lang}"><body><header>{title}</header></body></html>'
         for body in (existing, new):
             report.write_text(body)
-            run('--language', lang)
-            run('--language', lang, '--check')
+            run('--deck', 'https://deck.example/base', '--language', lang)
+            run('--deck', 'https://deck.example/base', '--language', lang, '--check')
             reopened = report.read_text()
             assert label in reopened and 'Old</nav>' not in reopened
             assert 'do=reviewed' in reopened and 'do=lavish' in reopened
 
-print('PASS: missing, visible, stale and hidden actions; encoded decisions; idempotence; brief route without configuration')
+print('PASS: missing, visible, stale and hidden actions; encoded decisions; idempotence; stale brief and explicit route')
 PY
 
 # Exercise the report checker with the short informational answer in both languages.

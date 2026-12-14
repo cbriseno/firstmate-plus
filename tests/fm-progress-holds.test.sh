@@ -78,10 +78,79 @@ with tempfile.TemporaryDirectory(prefix='fm-progress-holds-') as tmp:
     baseline = {path:(home / path).read_bytes() for path in protected}
     first = notices()
     check(set(first) == {'active'}, ('held records and declared waits suppressed; active kept', first))
+    for name in ('startup', 'relaunch'):
+        for suffix in ('meta', 'status'):
+            (home / 'state' / (name + '.' + suffix)).unlink()
+    archive = home / 'data/done-archive.md'
+    archive.write_text('## Archived 2026-01-01\n\n'
+                       '- [x] retained-progress - Archived work (repo: alpha) (kind: scout) '
+                       '(done 2026-01-01) (hold: Old decision) (hold-kind: captain)\n')
+    def observe_archive():
+        return json.loads(execute(['python3', '-c', '''
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import fm_delivery, fm_work
+
+original = fm_delivery.canonical_read
+archive_reads = 0
+def observed(payload):
+    global archive_reads
+    archive_reads += int(bool(payload.get('archive')))
+    return original(payload)
+
+fm_delivery.canonical_read = fm_work.canonical_read = observed
+lines = fm_delivery.progress_check(pathlib.Path(sys.argv[2]))
+print(json.dumps(dict(archive_reads=archive_reads, ids=[line.split(':', 1)[0] for line in lines])))
+''', str(root / 'bin'), str(home)]))
+    check(observe_archive() == dict(archive_reads=0, ids=['active']),
+          'current worker records must not require retained history')
+    archived_meta = home / 'state/retained-progress.meta'
+    archived_status = home / 'state/retained-progress.status'
+    archived_meta.write_text('kind=scout\n')
+    archived_status.write_text('working: retained worker\n')
+    check(observe_archive() == dict(archive_reads=1, ids=['active']),
+          'an archived worker must preserve its retained hold policy')
+    archived_meta.unlink()
+    archived_status.unlink()
+    archive.unlink()
+    pause = home / 'state/.pause-general'
+    pause.write_text('1\nfixture\n')
+    check(notices() == {}, 'general pause suppresses a preexisting progress obligation')
+    pause.write_text('1\nfixture\nactive\n')
+    check(set(notices()) == {'active'}, 'general pause preserves an exempt task obligation')
+    pause.unlink()
+    check(set(notices()) == {'active'}, 'lifting the general pause restores the obligation')
     check(all((home / path).read_bytes() == value for path,value in baseline.items()),
           'notice read preserves all holds, groups, aliases and backlog bytes')
     check(all(not (home / 'data' / name / 'presentation.json').exists() for name in names),
           'notice filtering never fabricates a legacy checkpoint')
+    # Unrelated retained work may have a status log beyond the board's read
+    # bound. Progress and supervision use the owner policy without reading it.
+    (home / 'data/backlog.md').write_text((home / 'data/backlog.md').read_text()
+                                         + '\n## Done\n- [x] retained - Old work\n')
+    with (home / 'state/retained.status').open('wb') as status:
+        status.truncate(1024 * 1024 + 1)
+    (home / 'state/unplanned.meta').write_text('kind=ship\nworktree=' + str(home) + '\n')
+    (home / 'state/unplanned.status').write_text('working: a plan is still owed\n')
+    fakebin = home / 'bin'
+    fakebin.mkdir()
+    git = fakebin / 'git'
+    git.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FM_HOME/git-probes"\nexit 1\n')
+    git.chmod(0o700)
+    original_path = env['PATH']
+    env['PATH'] = str(fakebin) + ':' + original_path
+    active = notices()
+    check(set(active) == {'active', 'unplanned'}, 'unrelated history must not block active progress')
+    check(all(line.endswith('missing (initial-plan-required)') for line in active.values()),
+          ('routine status should produce the checkpoint obligation', active))
+    view = cli('work', 'supervision', '--tasks', 'unplanned')
+    check(view['tasks'] == [dict(id='unplanned', needed=True)], 'unplanned work needs supervision')
+    check(not (home / 'git-probes').exists(), 'a task with no checkpoint head needs no Git probe')
+    env['PATH'] = original_path
+    (home / 'state/unplanned.meta').unlink()
+    (home / 'state/unplanned.status').unlink()
+    (home / 'state/retained.status').unlink()
+    (home / 'data/backlog.md').write_bytes(baseline['data/backlog.md'])
     # A real owner resume removes the hold. The obligation now resurfaces,
     # without sending anything to a worker or altering the remaining holds.
     apply('clear_pause', 'task:resumed')
@@ -100,10 +169,18 @@ with tempfile.TemporaryDirectory(prefix='fm-progress-holds-') as tmp:
     current = notices()
     check(set(current) == {'active'} and all('stale' in line for line in current.values()),
           'active missed checkpoints remain actionable; paused background stays quiet')
+    receipt = home / 'state/active.parked'
+    receipt.write_text('park_phase=stopping\n')
+    check('active' in notices(), 'incomplete park retains the checkpoint obligation')
+    receipt.write_text('park_phase=stopping\npark_phase=parked\n')
+    check('active' not in notices(), 'confirmed park suppresses the stale checkpoint obligation')
+    receipt.unlink()
+    check('active' in notices(), 'completed resume restores the checkpoint obligation')
     background = home / 'state/background.status'
     with background.open('a') as stream:
         stream.write('resolved [key=other]: unrelated answer\n')
-    check('background' not in notices(), 'unrelated resolution preserves the declared pause')
+    after_resolution = notices()
+    check('background' not in after_resolution, ('unrelated resolution preserves the declared pause', after_resolution))
     with background.open('a') as stream:
         stream.write('working: validation finished; resumed\n')
     check('background' in notices(), 'resumed background without checkpoint must report')

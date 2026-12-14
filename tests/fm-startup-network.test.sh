@@ -19,6 +19,7 @@
 #     locked request supersedes an in-flight probe-only worker
 #   - a publish lock a live process holds past the budget ends the worker with a
 #     failed-rerun record instead of an unbounded wait
+# FM_STARTUP_NETWORK_CASE=extensions-runtime isolates the doctor-to-wake flow.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -448,7 +449,9 @@ EOF
     err="$home/drain.err"
     FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$DRAIN" > "$home/drain.out" 2> "$err"
     seq=$(fm_test_single_wake_sequence "$home/drain.out")
-    generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\).*/\1/p' "$err")
+    # A checkout off its default branch adds a TANGLE section with its own
+    # acknowledgement line; the notice's own line comes first.
+    generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\).*/\1/p' "$err" | head -n 1)
     [ -n "$seq" ] && [ -n "$generation" ] \
       || fail "$kind marker wake did not issue a durable acknowledgement"
     FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$DRAIN" \
@@ -458,6 +461,126 @@ EOF
   done
   pass "fm-startup-network: deferred invalid secondmate markers produce durable wakes"
 }
+
+acknowledge_extensions_wake() {
+  local home=$1 root=$2 sequence generation
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$root" "$DRAIN" > "$home/drain.out" 2> "$home/drain.err"
+  assert_grep 'Firstmate Extensions difiere' "$home/drain.out" "the translated wake was not delivered"
+  sequence=$(fm_test_single_wake_sequence "$home/drain.out")
+  generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\).*/\1/p' "$home/drain.err" | head -n 1)
+  [ -n "$sequence" ] && [ -n "$generation" ] || fail "drift wake had no native acknowledgement"
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$root" "$DRAIN" --ack "$sequence" --recovery-generation "$generation" >/dev/null ||
+    fail "drift wake could not be acknowledged"
+}
+
+# shellcheck disable=SC2030,SC2031 # Each case exports its own fixture inside its subshell.
+test_extensions_runtime_drift() (
+  local rec home root log runtime checkout fingerprint changed key
+  rec=$(new_world extensions-runtime)
+  IFS='|' read -r home root log <<EOF
+$rec
+EOF
+  export XDG_DATA_HOME="$home/user data" FM_FAKE_BOOTSTRAP_LOG="$log"
+  export FM_CONFIG_OVERRIDE="$home/config" FM_LANGUAGE=es-MX
+  export FM_FAKE_EXTENSIONS_DOCTOR="$home/doctor.json"
+  # The sibling inactive-outcome scan has its own deferred-stage tests.
+  unlink "$root/bin/fm-inactive-reconcile.sh"
+  fm_fake_exit0 "$root/bin" fm-inactive-reconcile.sh
+  runtime="$XDG_DATA_HOME/firstmate-extensions/runtime"
+  checkout="$home/trusted checkout"
+  mkdir -p "$checkout/bin" "$home/config"
+  printf '%s\n' $$ > "$home/state/.lock"
+  cat > "$checkout/bin/fm-extension" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+if sys.argv[1] != "doctor":
+    sys.exit(2)
+print(Path(os.environ["FM_FAKE_EXTENSIONS_DOCTOR"]).read_text())
+PY
+  fingerprint=$(printf 'a%.0s' {1..64})
+  changed=$(printf 'b%.0s' {1..64})
+  printf '{"installed":true,"runtime_comparison":{"status":"drifted","code":"installed_runtime_drift","fingerprint":"%s"}}\n' "$fingerprint" > "$FM_FAKE_EXTENSIONS_DOCTOR"
+  printf '%s\n' "$checkout" > "$home/config/extensions-source"
+  run_stage "$home" "$root" run --locked 1 || fail "startup failed without Extensions"
+  assert_no_grep 'extensions-runtime-drift:' "$home/state/.wake-queue" "absent Extensions queued a warning"
+
+  mkdir -p "$runtime/bin"
+  printf '{}\n' > "$runtime/installation.json"
+  cat > "$runtime/bin/fm-extension" <<'PY'
+print('{"installed": true, "warnings": []}')
+PY
+  run_stage "$home" "$root" run --locked 0 || fail "probe-only run failed"
+  assert_no_grep 'extensions-runtime-drift:' "$home/state/.wake-queue" "probe-only run queued a warning"
+
+  run_stage "$home" "$root" run --locked 1 || fail "startup failed with Extensions"
+  key="extensions-runtime-drift:$fingerprint"
+  assert_grep "$key" "$home/state/.wake-queue" "verified Extensions drift did not reach the native wake queue"
+  acknowledge_extensions_wake "$home" "$root"
+
+  mv "$home/config/extensions-source" "$home/source-setting"
+  run_stage "$home" "$root" run --locked 1 || fail "legacy doctor broke startup"
+  mv "$home/source-setting" "$home/config/extensions-source"
+  run_stage "$home" "$root" run --locked 1 || fail "drift recheck failed"
+  assert_no_grep "$key" "$home/state/.wake-queue" "legacy uncertainty rearmed the acknowledged fingerprint"
+
+  printf '{"installed":true,"runtime_comparison":{"status":"drifted","code":"installed_runtime_drift","fingerprint":"%s"}}\n' "$changed" > "$FM_FAKE_EXTENSIONS_DOCTOR"
+  run_stage "$home" "$root" run --locked 1 || fail "changed drift recheck failed"
+  key="extensions-runtime-drift:$changed"
+  assert_grep "$key" "$home/state/.wake-queue" "changed drift did not queue a new wake"
+  acknowledge_extensions_wake "$home" "$root"
+  printf '{"installed":true,"runtime_comparison":{"status":"current"}}\n' > "$FM_FAKE_EXTENSIONS_DOCTOR"
+  run_stage "$home" "$root" run --locked 1 || fail "current doctor result broke startup"
+  printf '{"installed":true,"runtime_comparison":{"status":"drifted","code":"installed_runtime_drift","fingerprint":"%s"}}\n' "$changed" > "$FM_FAKE_EXTENSIONS_DOCTOR"
+  run_stage "$home" "$root" run --locked 1 || fail "recurring drift recheck failed"
+  assert_grep "$key" "$home/state/.wake-queue" "drift recurring after verified recovery did not queue again"
+  pass "fm-startup-network: Extensions drift reaches native acknowledgement and changes rearm it"
+)
+
+# A configured trusted checkout upgrades a drifted runtime instead of warning.
+# shellcheck disable=SC2030,SC2031 # Each case exports its own fixture inside its subshell.
+test_extensions_runtime_upgrades_from_configured_source() (
+  local rec home root log runtime checkout fingerprint
+  rec=$(new_world extensions-upgrade)
+  IFS='|' read -r home root log <<EOF
+$rec
+EOF
+  export XDG_DATA_HOME="$home/user data" FM_FAKE_BOOTSTRAP_LOG="$log"
+  export FM_CONFIG_OVERRIDE="$home/config" FM_FAKE_EXTENSIONS_DOCTOR="$home/doctor.json"
+  export FM_FAKE_EXTENSIONS_CALLS="$home/extension-calls"
+  unlink "$root/bin/fm-inactive-reconcile.sh"
+  fm_fake_exit0 "$root/bin" fm-inactive-reconcile.sh
+  runtime="$XDG_DATA_HOME/firstmate-extensions/runtime"
+  checkout="$home/trusted checkout"
+  mkdir -p "$checkout/bin" "$home/config" "$runtime"
+  printf '%s\n' $$ > "$home/state/.lock"
+  printf '{"harness": "claude"}\n' > "$runtime/installation.json"
+  cat > "$checkout/bin/fm-extension" <<'FAKE'
+import os
+from pathlib import Path
+import sys
+
+calls = Path(os.environ["FM_FAKE_EXTENSIONS_CALLS"])
+calls.write_text((calls.read_text() if calls.exists() else "") + " ".join(sys.argv[1:]) + "\n")
+doctor = Path(os.environ["FM_FAKE_EXTENSIONS_DOCTOR"])
+if sys.argv[1] == "install":
+    doctor.write_text('{"installed":true,"runtime_comparison":{"status":"current"}}\n')
+    sys.exit(0)
+print(doctor.read_text())
+FAKE
+  fingerprint=$(printf 'c%.0s' {1..64})
+  printf '{"installed":true,"runtime_comparison":{"status":"drifted","code":"installed_runtime_drift","fingerprint":"%s"}}\n' "$fingerprint" > "$FM_FAKE_EXTENSIONS_DOCTOR"
+  printf '%s\n' "$checkout" > "$home/config/extensions-source"
+  run_stage "$home" "$root" run --locked 1 || fail "startup failed while upgrading Extensions"
+  grep -Eq '^install --home /.+ --harness claude$' "$FM_FAKE_EXTENSIONS_CALLS" ||
+    fail "drift from a configured checkout did not run its installer with the recorded harness"
+  assert_no_grep 'extensions-runtime-drift:' "$home/state/.wake-queue" "an upgraded runtime still queued a drift warning"
+  : > "$FM_FAKE_EXTENSIONS_CALLS"
+  run_stage "$home" "$root" run --locked 1 || fail "startup failed with a current runtime"
+  ! grep -q '^install' "$FM_FAKE_EXTENSIONS_CALLS" || fail "a current runtime was reinstalled"
+  pass "fm-startup-network: a configured checkout upgrades a drifted Extensions runtime"
+)
 
 # The worker outlives the command that launched it. If another session took the
 # lock meanwhile, running the mutating sweeps would sweep underneath that
@@ -904,6 +1027,12 @@ EOF
   pass "fm-startup-network: a held publish lock ends the worker inside its budget with a failed-rerun record"
 }
 
+if [ "${FM_STARTUP_NETWORK_CASE:-}" = extensions-runtime ]; then
+  test_extensions_runtime_drift && test_extensions_runtime_upgrades_from_configured_source
+  exit "$?"
+fi
+test_extensions_runtime_drift
+test_extensions_runtime_upgrades_from_configured_source
 test_wait_fails_without_a_published_stage
 test_start_returns_without_holding_the_callers_stdout
 test_harvest_acknowledgement_suppresses_the_wake_and_no_claim_produces_it

@@ -7,6 +7,8 @@ set -u
 
 command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; exit 0; }
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+# shellcheck source=bin/fm-remote-job-lib.sh
+. "$ROOT/bin/fm-remote-job-lib.sh"
 TMP_ROOT=$(fm_test_tmproot fm-remote-handoff)
 mkdir -p "$TMP_ROOT"
 PARENT="$TMP_ROOT/parent"
@@ -30,12 +32,8 @@ fm_remote_handoff_teardown() {
   if [ -f "$TMP_ROOT/remote-jobs/worker.pid" ]; then
     worker_pid=$(cat "$TMP_ROOT/remote-jobs/worker.pid" 2>/dev/null || true)
     if [ -n "$worker_pid" ]; then
-      kill "$worker_pid" 2>/dev/null || true
-      i=0
-      while [ "$i" -lt 500 ] && kill -0 "$worker_pid" 2>/dev/null; do
-        sleep 0.01
-        i=$((i + 1))
-      done
+      fm_remote_job_stop_worker_tree "$worker_pid" || true
+
     fi
   fi
   wait 2>/dev/null || true
@@ -52,6 +50,9 @@ printf 'fixture\n' > "$REMOTE_ROOT/AGENTS.md"
 cp "$ROOT/bin/fm-remote-entrypoint.sh" "$ROOT/bin/fm-remote-job-lib.sh" \
   "$ROOT/bin/fm-remote-job-worker.sh" "$ROOT/bin/fm-remote-file.sh" \
   "$ROOT/bin/fm-backlog-receive.sh" "$ROOT/bin/fm-tasks-axi-lib.sh" \
+  "$ROOT/bin/fm-handoff-sources.py" "$ROOT/bin/fm-session-start.sh" \
+  "$ROOT/bin/fm-platform-lib.sh" "$ROOT/bin/fm-config-inherit-lib.sh" \
+  "$ROOT/bin/fm-startup-memory-budget-lib.sh" "$ROOT/bin/fm-role-lib.sh" \
   "$ROOT/bin/fm-wake-lib.sh" "$ROOT/bin/fm-path-lib.sh" "$REMOTE_ROOT/bin/"
 ln -s "$(command -v tasks-axi)" "$REMOTE_ROOT/bin/tasks-axi"
 ln -s "$(command -v node)" "$REMOTE_ROOT/bin/node"
@@ -214,6 +215,93 @@ $1
 EOF
 }
 
+# A queued brief travels through the normal sender and receiver. The receiver
+# must have the cited bytes and the inherited preferences before it can see it.
+write_backlog $'- [ ] ios-sources - review two decisions (repo: alpha)\n  See [the report](data/decisions/report.md), `004.msg` and rules 1 and 4.\n  Write `data/decisions/new-notes.md`.\n  Handoff source for ios: 004.msg => state/steering-history/prior.inbox/handled/004.msg\n  Handoff excerpt for ios: rules 1 and 4\n  > Rules approved for this destination.'
+mkdir -p "$PARENT/data/decisions" "$REMOTE/data/decisions"
+printf 'approved evidence\n' > "$PARENT/data/decisions/report.md"
+cp "$PARENT/data/decisions/report.md" "$REMOTE/data/decisions/report.md"
+cat > "$PARENT/data/captain-shared.md" <<'EOF'
+# Shared preferences
+
+main-authoritative, read-only in secondmate homes, and must not be edited there.
+Use a marked status from main firstmate.
+
+Shared preference fixture.
+EOF
+if handoff_env "$ROOT/bin/fm-backlog-handoff.sh" ios ios-sources > "$TMP_ROOT/sources.out" 2>&1; then
+  fail "handoff admitted a brief with a missing shared header and steer"
+fi
+assert_grep 'shared captain' "$TMP_ROOT/sources.out" 'missing preferences had no diagnostic'
+assert_present "$PARENT/data/handoff/ios.outbox.md" 'missing preferences lost the outbox'
+assert_absent "$REMOTE/state/handoff/ios.outbox.md" 'transfer preceded startup context verification'
+assert_absent "$REMOTE/data/backlog.md" 'incomplete brief reached the destination backlog'
+printf '# Shared preferences\n' > "$REMOTE/data/captain-shared.md"
+if handoff_env "$ROOT/bin/fm-backlog-handoff.sh" --resume-pending > "$TMP_ROOT/sources.out" 2>&1; then
+  fail 'handoff accepted a truncated preferences file'
+fi
+cat "$PARENT/data/captain-shared.md" > "$REMOTE/data/captain-shared.md"
+printf 'Wrong home version.\n' >> "$REMOTE/data/captain-shared.md"
+if handoff_env "$ROOT/bin/fm-backlog-handoff.sh" --resume-pending > "$TMP_ROOT/sources.out" 2>&1; then
+  fail 'handoff accepted a valid header with different preferences'
+fi
+cp "$PARENT/data/captain-shared.md" "$REMOTE/data/captain-shared.md"
+if handoff_env "$ROOT/bin/fm-backlog-handoff.sh" --resume-pending > "$TMP_ROOT/sources.out" 2>&1; then
+  fail 'handoff admitted a brief missing a cited steer'
+fi
+assert_grep '004.msg' "$TMP_ROOT/sources.out" 'unresolved steer had no diagnostic'
+assert_absent "$REMOTE/data/backlog.md" 'brief reached recipient before steer was available'
+mkdir -p "$REMOTE/state/steering-history/prior.inbox/handled"
+printf 'schema=fm-task-inbox.v1\nat=2026-11-25T12:00:00Z\n--\nexact prior steer' \
+  > "$REMOTE/state/steering-history/prior.inbox/handled/004.msg"
+handoff_env "$ROOT/bin/fm-backlog-handoff.sh" --resume-pending > "$TMP_ROOT/sources.out" 2>&1 \
+  || fail "resolved handoff refused: $(cat "$TMP_ROOT/sources.out")"
+assert_grep 'Handoff source for ios: 004.msg' "$REMOTE/data/backlog.md" 'handoff changed the brief'
+assert_grep 'Rules approved for this destination.' "$REMOTE/data/backlog.md" 'handoff lost the authorized rules'
+assert_grep 'exact prior steer' "$REMOTE/state/steering-history/prior.inbox/handled/004.msg" 'archived source was changed'
+assert_grep 'startup context verified: shared captain preferences' "$TMP_ROOT/sources.out" 'missing startup receipt'
+assert_absent "$PARENT/data/handoff/ios.outbox.md" 'complete receipt kept a pending outbox'
+rm -f "$PARENT/data/captain-shared.md" "$REMOTE/data/captain-shared.md" "$REMOTE/data/backlog.md"
+pass 'handoff retries missing preferences and resolves a cited steer after close'
+
+write_backlog $'- [ ] ios-private - verify a cited document (repo: alpha)\n  Evidence: `data/private/report.md`.'
+mkdir -p "$PARENT/data/private" "$TMP_ROOT/private"
+printf 'private origin-only bytes\n' > "$PARENT/data/private/report.md"
+printf 'private external bytes\n' > "$TMP_ROOT/private/report.md"
+ln -s "$TMP_ROOT/private" "$REMOTE/data/private"
+if handoff_env "$ROOT/bin/fm-backlog-handoff.sh" ios ios-private > "$TMP_ROOT/private.out" 2>&1; then
+  fail 'handoff resolved a private citation through a symlink outside the destination'
+fi
+assert_grep 'cannot resolve' "$TMP_ROOT/private.out" 'private source refusal had no diagnostic'
+assert_absent "$REMOTE/data/backlog.md" 'private reference reached the destination queue'
+if grep -Fq 'private origin-only bytes' "$REMOTE/state/handoff/ios.outbox.md"; then
+  fail 'citation authorized copying bytes from a private origin file'
+fi
+# A retry can use an operator-approved excerpt without granting access to the
+# original document. A route-bound excerpt must fail locally on a wrong route.
+outbox="$PARENT/data/handoff/ios.outbox.md"
+sed '/  Evidence:/a\
+  Handoff excerpt for other: data/private/report.md\
+  > Approved paragraph only.
+' "$outbox" > "$TMP_ROOT/with-excerpt"
+mv "$TMP_ROOT/with-excerpt" "$outbox"
+before_wrong_route=$(cat "$SSH_COUNT")
+if handoff_env "$ROOT/bin/fm-backlog-handoff.sh" --resume-pending > "$TMP_ROOT/private.out" 2>&1; then
+  fail 'handoff sent an excerpt to an unauthorized route'
+fi
+[ "$(cat "$SSH_COUNT")" = "$before_wrong_route" ] || fail 'wrong-route excerpt reached transport'
+sed 's/excerpt for other:/excerpt for ios:/' "$outbox" > "$TMP_ROOT/with-excerpt"
+mv "$TMP_ROOT/with-excerpt" "$outbox"
+handoff_env "$ROOT/bin/fm-backlog-handoff.sh" --resume-pending > "$TMP_ROOT/private.out" 2>&1 \
+  || fail "approved excerpt was refused: $(cat "$TMP_ROOT/private.out")"
+assert_grep 'Approved paragraph only.' "$REMOTE/data/backlog.md" 'the approved excerpt did not arrive'
+if grep -q 'private .* bytes' "$REMOTE/data/backlog.md"; then fail 'the private file was copied'; fi
+rm -f "$REMOTE/data/backlog.md" "$REMOTE/data/private"
+pass 'handoff carries route-approved excerpts without copying the cited private file'
+
+[ "${FM_TEST_HANDOFF_SOURCES_ONLY:-0}" != 1 ] || exit 0
+: > "$WAKE_LOG"
+
 # Completion can become unknown after the remote atomic move. The local outbox
 # remains the whole recovery record, the primary dispatch queue is already
 # empty, and a blind retry is not performed inside the transport call.
@@ -237,7 +325,7 @@ if ! grep -F ios-a "$REMOTE/data/backlog.md" >/dev/null; then
   fail "remote atomic receipt did not deliver ios-a before the dropped acknowledgement"
 fi
 assert_grep 'ios-b' "$REMOTE/data/backlog.md" "remote atomic receipt did not deliver ios-b before the dropped acknowledgement"
-[ "$(cat "$SSH_COUNT")" -eq 2 ] || fail "transport retried an ambiguously completed command"
+[ "$(cat "$SSH_COUNT")" -eq 3 ] || fail "transport retried an ambiguously completed command"
 pass "ambiguous receipt leaves one durable outbox and no duplicate dispatchable source"
 
 out=$(handoff_env "$ROOT/bin/fm-backlog-handoff.sh" --resume-pending)

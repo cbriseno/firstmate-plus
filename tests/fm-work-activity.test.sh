@@ -220,6 +220,27 @@ with tempfile.TemporaryDirectory(prefix='fm-work-activity-') as directory:
 
     # A checkpoint covers exact canonical prefixes, regardless of capture order.
     # Use the real writers: presentation publication deliberately precedes capture.
+    ledger = home / 'state/fleet-ledger.jsonl'
+
+    def ledger_events_since(offset):
+        # A concurrent append can leave an incomplete final line.
+        for line in ledger.read_bytes().split(b'\n')[offset:-1]:
+            yield json.loads(line)
+
+    def wait_for_presentation(receipt, offset):
+        # The receipt confirms the checkpoint on disk. Its ledger event is
+        # published separately by the work journal drainer.
+        token = receipt['progress_record']['status_token']
+        deadline = time.monotonic() + 60
+        while True:
+            for event in ledger_events_since(offset):
+                if (event['event'] == 'task.presentation' and event['task'] == 'activity'
+                        and event['value']['progress_record']['status_token'] == token):
+                    return event
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'activity checkpoint {token} did not reach {ledger}')
+            time.sleep(0.1)
+
     (home / 'state/activity.meta').write_text('kind=scout\n')
     checkpoint_base = json.loads(run('fm-tasks-axi.sh', 'work', 'bootstrap'))
     run('fm-fleet-ledger.sh', 'capture')  # Cleanup retired the old capture offset.
@@ -230,13 +251,12 @@ with tempfile.TemporaryDirectory(prefix='fm-work-activity-') as directory:
     draft = home / 'data/checkpoint-input.json'
     draft.write_text(json.dumps(dict(phase='investigation', progress=dict(steps=[
         dict(label='Observe', state='done'), dict(label='Fix', state='active'), dict(label='Verify', state='todo')]))))
-    offset = len((home / 'state/fleet-ledger.jsonl').read_text().splitlines())
+    offset = ledger.read_bytes().count(b'\n')
     receipt = json.loads(run('fm-tasks-axi.sh', 'presentation', 'activity', '--presentation-file', str(draft)))
     assert receipt['ok'] and receipt['lifecycle']['evidence']['current']
+    publication = wait_for_presentation(receipt, offset)
     run('fm-fleet-ledger.sh', 'capture')
-    captured = [json.loads(s) for s in (home / 'state/fleet-ledger.jsonl').read_text().splitlines()[offset:]]
-    publication = next(e for e in captured if e['event'] == 'task.presentation')
-    covered = [e for e in captured if e['event'] == 'task.status']
+    covered = [e for e in ledger_events_since(offset) if e['event'] == 'task.status']
     assert len(covered) == 2
     projections = []
     for events in ([publication] + covered, covered + [publication]):
@@ -275,9 +295,10 @@ with tempfile.TemporaryDirectory(prefix='fm-work-activity-') as directory:
     for event in (covered[-1], resolved_event):
         assert projection.apply(event)
         assert not projection.value['tasks'][0]['progress_evidence']['current'], 'old replay revived stale evidence'
+    offset = ledger.read_bytes().count(b'\n')
     refreshed = json.loads(run('fm-tasks-axi.sh', 'presentation', 'activity', '--presentation-file', str(draft)))
     assert refreshed['ok'] and refreshed['lifecycle']['evidence']['current']
-    refresh_event = json.loads((home / 'state/fleet-ledger.jsonl').read_text().splitlines()[-1])
+    refresh_event = wait_for_presentation(refreshed, offset)
     assert projection.apply(refresh_event)
     assert projection.value['tasks'][0]['progress_evidence']['current'], 'fresh checkpoint must cover the new boundary'
     # Existing non-status invalidity also survives a covered status.
@@ -300,15 +321,20 @@ with tempfile.TemporaryDirectory(prefix='prueba-worker-death-') as directory:
     for part in ('data', 'state', 'config'): (home / part).mkdir()
     (home / '.tasks.toml').write_text('backend = "markdown"\n[markdown]\npath = "data/backlog.md"\n')
     task = 'prueba-worker.dotted'
-    (home / 'data/backlog.md').write_text('# Tasks\n\n## In flight\n\n- [ ] ' + task + ' - Process death (repo: firstmate)\n\n## Queued\n\n## Done\n')
+    # A current creation date keeps the row out of the plan review for old work.
+    (home / 'data/backlog.md').write_text('# Tasks\n\n## In flight\n\n- [ ] ' + task + ' - Process death (repo: firstmate) (since '
+                                          + time.strftime('%Y-%m-%d') + ')\n\n## Queued\n\n## Done\n')
     (home / 'config/fleet-ledger').touch()
     env['FM_HOME'] = str(home)
     run('fm-fleet-ledger.sh', 'dispatched', task, 'ship', 'firstmate', 'codex', '')
     model = Projection(json.loads(run('fm-tasks-axi.sh', 'work', 'bootstrap')))
     ledger = home / 'state/fleet-ledger.jsonl'
     offset = len(ledger.read_text().splitlines())
+    def capture():
+        run('fm-fleet-ledger.sh', 'capture')
     def consume():
         global offset
+        capture()
         events = [json.loads(s) for s in ledger.read_text().splitlines()[offset:]]
         offset += len(events)
         for event in events: assert model.apply(event), event
@@ -323,6 +349,7 @@ with tempfile.TemporaryDirectory(prefix='prueba-worker-death-') as directory:
                                   env=dict(env, FM_WORKER_PROCESS_SCOPE=scope))
         try:
             for _ in range(100):
+                capture()
                 if pidfile.exists() and any(e['event'] == 'agent.liveness' and e['value']['gen'] == gen
                                           for e in map(json.loads, ledger.read_text().splitlines())):
                     return worker, int(pidfile.read_text())
@@ -380,11 +407,13 @@ with tempfile.TemporaryDirectory(prefix='prueba-worker-death-') as directory:
     scope = f'{home}/state/{task}:first'
     subprocess.run([sys.executable, str(root / 'bin/fm-worker-processes.py'), 'run', scope, 'exit 0'],
                    env=dict(env, FM_WORKER_PROCESS_SCOPE=scope), check=True, timeout=15)
+    capture()
     assert ledger.read_bytes() == before, 'old incarnation published against new metadata'
     (home / 'config/fleet-ledger').unlink()
     scope = f'{home}/state/{task}:relaunch'
     subprocess.run([sys.executable, str(root / 'bin/fm-worker-processes.py'), 'run', scope, 'exit 0'],
                    env=dict(env, FM_WORKER_PROCESS_SCOPE=scope), check=True, timeout=15)
+    capture()
     assert ledger.read_bytes() == before, 'disabled publication changed the ledger'
 print('ok - real worker kill and wrapper stop publish death; count, row, recovery, relaunch and incarnation isolation')
 with tempfile.TemporaryDirectory(prefix='prueba-liveness-paths-') as directory:
@@ -396,10 +425,87 @@ with tempfile.TemporaryDirectory(prefix='prueba-liveness-paths-') as directory:
     (state / 'prueba-worker.meta').write_text(f'process_scope={scope}\nspawn_gen=test\n')
     subprocess.run([sys.executable, str(root / 'bin/fm-worker-processes.py'), 'run', scope, 'exit 0',
                     str(home), str(config)], env=dict(env, FM_WORKER_PROCESS_SCOPE=scope), check=True, timeout=15)
+    (state / '.fleet-ledger.compacted').touch()
+    capture_env = dict(env, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state), FM_CONFIG_OVERRIDE=str(config))
+    subprocess.run(['bash', str(root / 'bin/fm-fleet-ledger.sh'), 'capture'],
+                   env=capture_env, check=True, timeout=30)
     events = list(map(json.loads, (state / 'fleet-ledger.jsonl').read_text().splitlines()))
     assert [e['value']['state'] for e in events] == ['alive', 'dead']
     assert all(e['home'] == str(home) and e['task'] == 'prueba-worker' for e in events)
 print('ok - explicit home and config preserve liveness with external state paths')
+with tempfile.TemporaryDirectory(prefix='prueba-liveness-silent-') as directory:
+    # The wrapper must finish even when the ledger is unwritable. The next
+    # capture retries both edges of a worker shorter than a watcher poll.
+    home = pathlib.Path(directory).resolve()
+    for part in ('data', 'state', 'config'): (home / part).mkdir()
+    (home / 'config/fleet-ledger').touch()
+    ledger = home / 'state/fleet-ledger.jsonl'
+    ledger.mkdir()
+    spool = home / 'state/.fleet-liveness'
+    (home / 'state/.fleet-ledger.compacted').touch()
+    scope = f'{home}/state/prueba-worker:silent'
+    (home / 'state/prueba-worker.meta').write_text(f'process_scope={scope}\nspawn_gen=silent\n')
+    case_env = dict(env, FM_HOME=str(home), FM_WORKER_PROCESS_SCOPE=scope)
+    result = subprocess.run([sys.executable, str(root / 'bin/fm-worker-processes.py'), 'run', scope, 'exit 0'],
+                            env=case_env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result
+    assert result.stdout == '' and result.stderr == '', ('wrapper wrote to the agent terminal', result.stdout, result.stderr)
+    staged = {p.name: p.read_bytes() for p in spool.glob('*.json')}
+    assert len(staged) == 2, staged
+    command = ['bash', str(root / 'bin/fm-fleet-ledger.sh'), 'capture']
+    failed = subprocess.run(command, env=case_env, capture_output=True, timeout=30)
+    assert failed.returncode == 1 and b'fleet liveness capture' in failed.stderr, failed
+    assert len(list(spool.glob('*.json'))) == 2
+    ledger.rmdir()
+    subprocess.run(command, env=case_env, check=True, timeout=30)
+    events = ledger.read_bytes()
+    assert [json.loads(line)['value']['state'] for line in events.splitlines()] == ['alive', 'dead']
+    # Emulate a crash after append and before unlink. The capture has synced
+    # the ledger and must acknowledge the replay without another append.
+    for name, content in staged.items():
+        (spool / name).write_bytes(content)
+    subprocess.run(command, env=case_env, check=True, timeout=30)
+    assert ledger.read_bytes() == events and not list(spool.glob('*.json'))
+print('ok - short worker stages both edges while the ledger is unavailable; retries are quiet and idempotent')
+
+with tempfile.TemporaryDirectory(prefix='prueba-liveness-overlap-') as directory:
+    home = pathlib.Path(directory).resolve()
+    for part in ('state', 'config'): (home / part).mkdir()
+    (home / 'config/fleet-ledger').touch()
+    task = 'overlap'
+    meta = home / 'state' / (task + '.meta')
+    case_env = dict(env, FM_HOME=str(home))
+    capture = ['bash', str(root / 'bin/fm-fleet-ledger.sh'), 'capture']
+    ledger = home / 'state/fleet-ledger.jsonl'
+    workers = []
+    try:
+        for gen in ('older', 'successor'):
+            scope = f'{home}/state/{task}:{gen}'
+            meta.write_text(f'process_scope={scope}\nspawn_gen={gen}\n')
+            worker = subprocess.Popen([sys.executable, str(root / 'bin/fm-worker-processes.py'),
+                                       'run', scope, 'exec sleep 60'],
+                                      env=dict(case_env, FM_WORKER_PROCESS_SCOPE=scope))
+            workers.append(worker)
+            for _ in range(100):
+                subprocess.run(capture, env=case_env, check=True, timeout=30)
+                if ledger.exists() and json.loads(ledger.read_bytes().splitlines()[-1])['value']['gen'] == gen:
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError(f'missing live transition for {gen}')
+        workers[0].terminate()
+        assert workers[0].wait(timeout=30) == 143
+        subprocess.run(capture, env=case_env, check=True, timeout=30)
+        older_exit = json.loads(ledger.read_bytes().splitlines()[-1])
+        assert older_exit['value']['gen'] == 'older' and older_exit['value']['state'] == 'dead', older_exit
+        assert older_exit['superseded'] is True, older_exit
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.terminate()
+                worker.wait(timeout=30)
+print('ok - a late exit is retained without retiring the successor generation')
+
 PY
 
 # A real-sized backlog must retain observation and capacity when those reads

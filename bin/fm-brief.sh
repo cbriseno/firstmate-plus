@@ -2,6 +2,20 @@
 # --requirements <brief> prints the numbered original intent for insertion into
 # ## Captain's requirements after filling the task. Regenerate on added asks.
 # Acceptance format and semantics are owned by bin/fm-dod-lib.sh.
+# --record-source <task-id> <captain|firstmate|unknown> <reference> [--retrospective]
+# records exact source text on stdin and prints its receipt ID. Use "captain"
+# only for words verified by Firstmate against their original source. Keep the
+# actual author of a retrospective record and add the retrospective flag.
+# List the IDs on separate lines under ## Captain's sources when attributing
+# intent. Intent lines may retain guillemets as quotation framing. An absent section or the
+# exact value "unknown" preserves legacy intake and supplies no new authority.
+# --authorize <task-id> <promotion|scope-change> <source-id|grant:task|grant:project>
+# records the exact authorized change on stdin (use printf %s for a steer).
+# Check that the source permits the proposed effect, object and limits before
+# recording it. A standing grant must match the task or its recorded project
+# and the action promote-to-ship or expand-task-scope, respectively. For a
+# scope change update the durable brief before recording and sending the delta.
+# bin/fm-task-authority.py owns the decision's brief, phase and generation binding.
 # Scaffold a crewmate brief or persistent secondmate charter at
 # data/<task-id>/brief.md under the active firstmate home.
 # Ship, scout, and host briefs carry only task-specific facts; fm-spawn.sh hands
@@ -25,10 +39,8 @@
 #        fm-brief.sh <task-id> --scout --installation [--effect <line>]
 #        fm-brief.sh <task-id> --host --path <absolute-or-HOME-relative-path> [--path <path>...] [--effect <line>] [--publish]
 #        fm-brief.sh <task-id> --secondmate {<project>...|--no-projects}
-#   --scout writes the scout contract instead: the deliverable is a report at
-#   data/<task-id>/report.md (no branch, no push, no PR) and the worktree is scratch.
-#   It offers the Lavish review loop only when `fm-bootstrap.sh lavish-compatible`
-#   confirms the legacy board-compatibility floor; otherwise it asks for a text report.
+#   --scout writes the scout contract instead: record a brief result and any
+#   needed evidence (no branch, no push, no PR); the worktree is scratch.
 #   --secondmate writes a persistent secondmate charter. The project list
 #   is cloned into the secondmate home, while the natural-language scope
 #   tells the main firstmate when to route work there; routine churn stays in its own home;
@@ -75,10 +87,37 @@
 #   assessment. A configured diagnosis_scope map selects diagnostic categories;
 #   not-diagnostic requires --category. Older matrices retain the original
 #   standard/hard mapping. An explicit --category is checked at launch.
+# --arm <auto|control|treatment> puts the unit in the model-chain pilot
+#   (bin/fm-pilot.py assign; auto alternates) and records "Dispatch arm:";
+#   --category is then checked against that arm's effective matrix, and a
+#   scoped category adds its failing-tests, files and done-criterion sections.
+#   --pilot-work <plan|self-repair> (default plan) tells the pace governor
+#   whether the unit advances a plan point or repairs Firstmate itself.
 # --dispatch-effort <level> records the selected effort for automatic dispatch
 #   when the configured profile does not already fix it.
 # --dispatch-harness <name> and --dispatch-model <name> record the other axes
 #   when no configured profile supplies them.
+# --review-before-implementation (ship only) records a pending implementation
+#   prerequisite in the brief. Use it whenever the task requires a plan and
+#   independent review before implementation, even if planning has not started.
+#   For a retained brief add the same "# Implementation dispatch" section with
+#   a body of "pending". Replace that body with "<plan-task> <review-task>" when
+#   both scout assignments exist. The ship's native blocked-by edge must name
+#   the review task. The plan scout writes data/<plan-task>/plan.md. Include
+#   the full plan there, or pin the versioned planning artifacts in it.
+#   The independent review scout takes the subject from
+#   fm-tasks-axi.sh work dispatch-plan --task <ship-id>, reviews that plan and
+#   task scope, and writes data/<review-task>/report.md.
+#   Pipe that exact subject plus "verdict" ("approved" or "changes-requested")
+#   and "review_report_sha256" (SHA-256 of the report bytes, computed with
+#   shasum -a 256) to fm-tasks-axi.sh work dispatch-verdict --task <ship-id>.
+#   This records plan-verdict.json under the admission lock.
+#   For a new plan revision use a fresh review and update the ship's dependency.
+#   For a retained verdict without a report hash, the independent reviewer
+#   confirms the current documents and records the verdict with that command.
+#   The launcher verifies the current evidence and pins a copy of the approved
+#   documents in the launch record. Direct work and review required at
+#   integration use their normal brief without this section.
 #   A ship brief whose category has one profile requires --dispatch-model and
 #   --dispatch-effort for whichever axis that profile leaves open.
 # --base-branch <branch> starts the task from origin's <branch> instead of the
@@ -157,10 +196,7 @@
 # bin/fm-classify-lib.sh; each scaffold renders the stamp as a literal <epoch>
 # placeholder the worker replaces with a numeric Unix time as it appends, so a
 # scaffold never emits a substitution a file-write tool would copy through.
-# Ship, scout and host status commands carry --card-status, so one report
-# writes the status line, the card and the progress checkpoint together
-# (bin/fm-task-status.sh owns that call; bin/fm-tasks-axi.sh presentation owns
-# the card fields and their bounds). Secondmate charters keep the plain append.
+# Ship, scout and host statuses use bin/fm-task-status.sh to record progress.
 # Every scaffold also carries the steering-inbox receive-and-ack section:
 # process state/<id>.inbox/*.msg in order and acknowledge each by moving it to
 # handled/ (record, doorbell, and ladder owned by bin/fm-task-inbox-lib.sh).
@@ -186,15 +222,21 @@
 # anything is written. Secondmate charters never take it.
 # Refuses to overwrite an existing brief.
 set -eu
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+case "${1:-}" in
+  --record-source|--authorize)
+    command=${1#--}
+    shift
+    exec python3 -I "$SCRIPT_DIR/fm-task-authority.py" "$command" "$@"
+    ;;
+esac
 if [ "${1:-}" = --requirements ]; then
   [ "$#" = 2 ] || { echo 'usage: fm-brief.sh --requirements <brief>' >&2; exit 2; }
   # shellcheck source=bin/fm-dod-lib.sh
-  . "$(cd -- "${BASH_SOURCE[0]%/*}" && pwd)/fm-dod-lib.sh"
+  . "$SCRIPT_DIR/fm-dod-lib.sh"
   fm_brief_requirements "$2"
   exit
 fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   awk '
@@ -216,10 +258,12 @@ esac
 . "$SCRIPT_DIR/fm-dod-lib.sh"
 # shellcheck source=bin/fm-role-lib.sh
 . "$SCRIPT_DIR/fm-role-lib.sh"
+# shellcheck source=bin/fm-dispatch-matrix-lib.sh
+. "$SCRIPT_DIR/fm-dispatch-matrix-lib.sh"
 PAUSED_VERB=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}
 IFS= read -r -d '' CREWMATE_PAUSE_INSTRUCTIONS <<EOF || true
    Use \`$PAUSED_VERB: {why}\` - distinct from \`blocked:\` - when deliberately waiting for work or an external condition expected to clear on its own, including your own validation round.
-   Before ending your turn with your own background shell or monitor still running, or before waiting on your own pipeline run or a long foreground command, append \`$PAUSED_VERB [at=<epoch>]: {job and completion condition}\` to the status file.
+   Before ending your turn with your own background shell or monitor still running, or before waiting on your own pipeline run or a long foreground command, report state \`$PAUSED_VERB\` with the job and completion condition as the message.
    Name what you are waiting for and what will let you resume; do not repeat the declaration on every poll.
    A load wait below the current admission ceiling is rejected; choose another exit condition.
    Do not declare active implementation or reasoning as a wait.
@@ -287,6 +331,9 @@ RATIONALE=
 DISPATCH_EFFORT=
 DISPATCH_HARNESS=
 DISPATCH_MODEL=
+DISPATCH_ARM=
+PILOT_WORK=plan
+REVIEW_BEFORE_IMPLEMENTATION=0
 POS=()
 want_value=
 for a in "$@"; do
@@ -310,6 +357,8 @@ for a in "$@"; do
       dispatch-effort) DISPATCH_EFFORT=$a ;;
       dispatch-harness) DISPATCH_HARNESS=$a ;;
       dispatch-model) DISPATCH_MODEL=$a ;;
+      arm) DISPATCH_ARM=$a ;;
+      pilot-work) PILOT_WORK=$a ;;
       *) echo "error: internal parser state for --$want_value" >&2; exit 1 ;;
     esac
     want_value=
@@ -350,6 +399,11 @@ for a in "$@"; do
     --dispatch-harness=*) DISPATCH_HARNESS=${a#--dispatch-harness=} ;;
     --dispatch-model) want_value=dispatch-model ;;
     --dispatch-model=*) DISPATCH_MODEL=${a#--dispatch-model=} ;;
+    --arm) want_value=arm ;;
+    --arm=*) DISPATCH_ARM=${a#--arm=} ;;
+    --pilot-work) want_value=pilot-work ;;
+    --pilot-work=*) PILOT_WORK=${a#--pilot-work=} ;;
+    --review-before-implementation) REVIEW_BEFORE_IMPLEMENTATION=1 ;;
     --publish) PUBLISH=1 ;;
     --effect) want_value=effect ;;
     --effect=*) EFFECT=${a#--effect=}; EFFECT_SET=1 ;;
@@ -361,20 +415,39 @@ for a in "$@"; do
   esac
 done
 [ -z "$want_value" ] || { echo "error: --$want_value requires a value" >&2; exit 1; }
+[ "$REVIEW_BEFORE_IMPLEMENTATION" = 0 ] || [ "$KIND" = ship ] || {
+  echo "error: --review-before-implementation requires a ship brief" >&2
+  exit 1
+}
+
+# A model-chain pilot unit takes its arm from the ledger (bin/fm-pilot.py
+# assign), and its category is checked against that arm's effective matrix.
+case "$PILOT_WORK" in plan|self-repair) ;; *) echo 'error: --pilot-work requires plan or self-repair' >&2; exit 1 ;; esac
+if [ -n "$DISPATCH_ARM" ]; then
+  case "$DISPATCH_ARM" in auto|control|treatment) ;; *) echo 'error: --arm requires auto, control or treatment' >&2; exit 1 ;; esac
+  [ "$KIND" != secondmate ] && [ -f "$CONFIG/crew-dispatch.json" ] || { echo 'error: --arm requires a worker dispatch matrix' >&2; exit 1; }
+  fm_task_id_creation_valid "${POS[0]:-}" || { echo 'error: invalid task id' >&2; exit 2; }
+  DISPATCH_ARM=$(FM_HOME=$FM_HOME FM_CONFIG_OVERRIDE=$CONFIG FM_DATA_OVERRIDE=$DATA \
+    python3 -I "$SCRIPT_DIR/fm-pilot.py" assign "${POS[0]}" --arm "$DISPATCH_ARM" --work "$PILOT_WORK") || exit 1
+fi
+DISPATCH_MATRIX=
+if [ "$KIND" != secondmate ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
+  DISPATCH_MATRIX=$(fm_dispatch_matrix "$CONFIG" "$DISPATCH_ARM") || { echo 'error: invalid dispatch matrix' >&2; exit 1; }
+fi
 
 # Resolve a diagnosis from its declared scope, before validating the category.
 if [ "$DIAGNOSIS_SCOPE_SET" = 1 ]; then
-  [ "$KIND" != secondmate ] && [ -f "$CONFIG/crew-dispatch.json" ] || {
+  [ "$KIND" != secondmate ] && [ -n "$DISPATCH_MATRIX" ] || {
     echo 'error: --diagnosis-scope requires a worker dispatch matrix' >&2; exit 1
   }
-  if [ -n "$CATEGORY" ] && ! jq -e 'has("diagnosis_scope")' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+  if [ -n "$CATEGORY" ] && ! printf '%s\n' "$DISPATCH_MATRIX" | jq -e 'has("diagnosis_scope")' >/dev/null 2>&1; then
     echo 'error: --diagnosis-scope replaces --category without a diagnosis_scope mapping' >&2; exit 1
   fi
   case "$DIAGNOSIS_SCOPE" in
     bounded|long|ambiguous)
       if [ -z "$CATEGORY" ]; then
-        if jq -e 'has("diagnosis_scope")' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
-          CATEGORY=$(jq -er --arg scope "$DIAGNOSIS_SCOPE" '.diagnosis_scope[$scope] | select(type == "string" and length > 0)' "$CONFIG/crew-dispatch.json") || { echo 'error: invalid diagnosis_scope mapping' >&2; exit 1; }
+        if printf '%s\n' "$DISPATCH_MATRIX" | jq -e 'has("diagnosis_scope")' >/dev/null 2>&1; then
+          CATEGORY=$(printf '%s\n' "$DISPATCH_MATRIX" | jq -er --arg scope "$DIAGNOSIS_SCOPE" '.diagnosis_scope[$scope] | select(type == "string" and length > 0)') || { echo 'error: invalid diagnosis_scope mapping' >&2; exit 1; }
         else
           case "$DIAGNOSIS_SCOPE" in bounded) CATEGORY=standard ;; *) CATEGORY=hard ;; esac
         fi
@@ -397,23 +470,23 @@ else
     [ -n "$DISPATCH_EFFORT" ] && [ -n "$DISPATCH_HARNESS" ] && [ -n "$DISPATCH_MODEL" ] || { echo 'error: without a category record all three dispatch axes' >&2; exit 1; }
   fi
   [ -z "$RATIONALE" ] || [ -n "$CATEGORY$DISPATCH_HARNESS" ] || { echo 'error: --rationale requires a category or dispatch profile' >&2; exit 1; }
-  if [ -f "$CONFIG/crew-dispatch.json" ]; then
-    categories=$(jq -r 'if ((.rules // []) | type) != "array" then error("invalid rules") else any((.rules // [])[]; has("category")) end' "$CONFIG/crew-dispatch.json" 2>/dev/null) || { echo 'error: invalid dispatch categories' >&2; exit 1; }
+  if [ -n "$DISPATCH_MATRIX" ]; then
+    categories=$(printf '%s\n' "$DISPATCH_MATRIX" | jq -r 'if ((.rules // []) | type) != "array" then error("invalid rules") else any((.rules // [])[]; has("category")) end' 2>/dev/null) || { echo 'error: invalid dispatch categories' >&2; exit 1; }
     if [ "$categories" = true ] || [ "$DIAGNOSIS_SCOPE_SET" = 1 ]; then
-      if ! jq -e --arg category "$CATEGORY" --arg rationale "$RATIONALE" '
+      if ! printf '%s\n' "$DISPATCH_MATRIX" | jq -e --arg category "$CATEGORY" --arg rationale "$RATIONALE" '
         (if $category == "default" and has("default") then [{use: .default}] else [.rules[] | select(.category == $category)] end) as $rules |
         ($category | test("^[a-z0-9-]+$")) and ($rules | length == 1) and
         (($rules[0].reason_required // false) != true or ($rationale | test("[^[:space:]]")))
-      ' "$CONFIG/crew-dispatch.json" >/dev/null 2>&1; then
+      ' >/dev/null 2>&1; then
         echo 'error: choose a configured --category and supply --rationale when required' >&2; exit 1
       fi
       # Automatic dispatch launches a ship from its brief alone, so the brief
       # records each axis the category's single profile leaves to the task.
       if [ "$KIND" = ship ]; then
-        open_axes=$(jq -r --arg category "$CATEGORY" '
+        open_axes=$(printf '%s\n' "$DISPATCH_MATRIX" | jq -r --arg category "$CATEGORY" '
           (if $category == "default" and has("default") then .default else [.rules[] | select(.category == $category)][0].use end)
           | if type == "object" then [["model", "effort"][] as $a | select((.[$a] // "") == "") | $a] | join(" ") else "" end
-        ' "$CONFIG/crew-dispatch.json")
+        ')
         case " $open_axes " in *" model "*) [ -n "$DISPATCH_MODEL" ] && [ "$DISPATCH_MODEL" != default ] || { echo "error: dispatch category '$CATEGORY' leaves the model to the task; record the selected one with --dispatch-model <name>" >&2; exit 1; } ;; esac
         case " $open_axes " in *" effort "*) [ -n "$DISPATCH_EFFORT" ] || { echo "error: dispatch category '$CATEGORY' leaves the effort to the task; record the selected one with --dispatch-effort <low|medium|high|xhigh|max>" >&2; exit 1; } ;; esac
       fi
@@ -600,19 +673,10 @@ shell_quote() {
 STATUS_FILE=$(shell_quote "$STATE/$ID.status")
 # Status publication owns its immediate wake; a watcher is only the backstop.
 STATUS_APPEND="FM_HOME=$(shell_quote "$FM_HOME") FM_STATE_OVERRIDE=$(shell_quote "$STATE") FM_CONFIG_OVERRIDE=$(shell_quote "$CONFIG") bash $(shell_quote "$FM_ROOT/bin/fm-task-status.sh") $(shell_quote "$ID") '{state}' '{one short line}'"
-# The worker's report command: the status append plus its card, so the
-# presentation reaches the same data directory the brief names.
+# Status and progress must reach the same owning data directory.
 REPORT_ENV=
 [ "$DATA" = "$FM_HOME/data" ] || REPORT_ENV="FM_DATA_OVERRIDE=$(shell_quote "$DATA") "
-STATUS_REPORT="$REPORT_ENV$STATUS_APPEND --card-status '{what is happening now}'"
-# The host brief's card rule; ship and scout workers read it in worker/AGENTS.md rule 4.
-IFS= read -r -d '' CARD_RULE <<EOF || true
-   The status command's \`--card-status\` also refreshes the card the captain's board shows for this task and renews your progress checkpoint in the same call; there is no separate card write.
-   Write \`{what is happening now}\` as one plain line of at most 120 characters that states a fact about the work rather than a message, in the language of the captain's own words under \`## Captain's intent\`, without repeating the card title and without ids, paths, hashes, or tool names.
-   When you report done, add \`--summary '{what this delivers, in one or two plain sentences}'\` to the same command, in the same language.
-   Exit 3 means the status line was recorded but the card was not: never repeat the status line.
-EOF
-CARD_RULE=${CARD_RULE%$'\n'}
+STATUS_REPORT="$REPORT_ENV$STATUS_APPEND"
 INBOX_DIR=$(shell_quote "$STATE/$ID.inbox")
 PROGRESS_CONTRACT=
 if [ "$KIND" != secondmate ]; then
@@ -635,9 +699,8 @@ When firstmate requests a safe point, preserve work and record paused with its e
 Do not resume from that pause until firstmate explicitly steers resumption.
 
 # Firstmate instruction inbox
-Firstmate steers you through durable message files in $INBOX_DIR.
-When a terminal message says an instruction is waiting there - and at any natural checkpoint when you are unsure - list them with \`find $INBOX_DIR -maxdepth 1 -name '*.msg' 2>/dev/null | sort -V\`, read and act on each message in numeric order, then acknowledge each handled message by moving it: \`mv $INBOX_DIR/NNN.msg $INBOX_DIR/handled/\`.
-The move IS the acknowledgement: without it firstmate rings again and eventually treats you as stuck. An empty or absent inbox needs no action.
+At an inbox notification or a natural checkpoint, list messages with \`find $INBOX_DIR -maxdepth 1 -name '*.msg' 2>/dev/null | sort -V\`.
+Read and act on each message in numeric order, then move it to acknowledge it with \`mv $INBOX_DIR/NNN.msg $INBOX_DIR/handled/\`.
 EOF
 if [ "$KIND" = secondmate ]; then
   INBOX_SECTION=${INBOX_SECTION#*"# Firstmate instruction inbox"}
@@ -653,9 +716,8 @@ fi
 INBOX_SECTION=${INBOX_SECTION%$'\n'}
 SHORT_INBOX="# Firstmate instruction inbox${INBOX_SECTION#*"# Firstmate instruction inbox"}"
 
-# How a crewmate or scout waits. A decision wait ends the turn; active
-# monitoring checks the inbox between bounded waits while other external
-# waits use a blocking shell command sized to the harness.
+# How a crewmate or scout waits. The worker contract owns watcher-managed
+# waits; active monitoring checks the inbox between bounded waits.
 # Emitted only when config/wait-no-turns is present.
 IFS= read -r -d '' WAIT_SECTION <<'EOF' || true
 # Waiting
@@ -663,13 +725,13 @@ Every turn you take resends your whole context, so a decision wait must cost no 
 When rule 5 or 6 requires stopping, end your turn at once: do not check the inbox, the status file, or anything else, because the answer arrives as a terminal message that starts your next turn.
 For active monitoring of a running build or other task, bound each blocking wait to 30 seconds and check the inbox before the next wait or task step.
 Keep the running work alive while checking; use the harness's bounded process wait or a task job when the work must survive a conversation relaunch.
-Wait on other external conditions with ONE blocking shell command that returns when the state changes: `no-mistakes axi run` or `respond` with `--wait`, `gh pr checks <pr> --watch`, or `until <condition>; do sleep 30; done` for anything else.
-In Claude Code that `until` loop in a single Bash call is the sanctioned foreground wait: when the harness refuses a sleep-then-check command and points you at backgrounding instead, reissue the wait as the loop rather than accepting the background.
+For timed rechecks and durable jobs, follow the watcher-owned wait procedure in the worker contract.
+When you must actively hold an external operation in this turn, use its blocking command: `no-mistakes axi run` or `respond` with `--wait`, or `gh pr checks <pr> --watch`.
 Bound that command by what your harness lets one command run: in Pi pass the bash tool a `timeout` of at most 2700 seconds, because Pi sets none by default; in Claude Code pass the Bash tool its maximum `timeout` of 600000 ms, because its default is 2 minutes; in Codex keep waiting on a still-running command with empty `write_stdin` polls of up to 300000 ms; elsewhere pass your shell tool its largest timeout and assume at most 10 minutes.
 Give any `--wait` a duration a little under that bound.
 When the bound passes with nothing changed, run the same blocking command again; active monitoring follows the inbox check above.
 The one exception is `respond`: it sent its answer before it began waiting, so reattach with `no-mistakes axi run --wait` instead, and never send the same `respond` again, because it would answer whichever gate parks next without you reading it.
-A wait your shell can watch this way needs no `paused:` line, except your own pipeline run, a long foreground command, or your own validation round, which you declare once just before its blocking hold: append `paused:` once just before its first blocking command, then continue the wait, and never append it again as you reissue that command.
+A wait you actively hold this way needs no `paused:` line, except your own pipeline run, a long foreground command, or your own validation round, which you declare once just before its blocking hold: append `paused:` once just before its first blocking command, then continue the wait, and never append it again as you reissue that command.
 EOF
 WAIT_SECTION=${WAIT_SECTION%$'\n'}
 WAIT_BLOCK=
@@ -746,7 +808,9 @@ Handle routine work yourself.
 Report only true captain-relevant outcomes or a declared external wait by appending one line:
    \`$STATUS_APPEND\`
 States: working, needs-decision, blocked, $PAUSED_VERB, done, failed.
-Substitute \`<epoch>\` with the current Unix time in seconds - run \`date +%s\` and write the number it printed; a stamp that is not plain digits records no time at all.
+Give the command the state and the message separately.
+Add \`--key SLUG\` for a keyed report.
+The command writes the timestamp.
 Use \`$PAUSED_VERB: {why}\` (distinct from \`blocked:\`) only when your domain is deliberately idling on a known external wait you expect to clear on its own, naming when it clears with \`until <YYYY-MM-DDTHH:MMZ>\` (UTC) when you know; use \`blocked:\` when you are stuck and need firstmate to act.
 Use this only for material phase changes, a captain decision, a real blocker, a failure, work ready for review, or work you landed.
 Work you landed includes a merge you performed yourself under standing merge authority and one the captain merged on the forge: under that authority nothing is ever \"ready for review\", so a landed merge that goes unreported reaches the captain as silence.
@@ -754,10 +818,11 @@ This is also how you return the answer to a marked from-firstmate request above.
 A marked request requires one correlated answer after the work; it does not require a separate receipt or start acknowledgement.
 Never append \`working:\` merely to acknowledge receipt or announce that a marked request has started.
 When a routed-work phase has a supervisor-actionable material change worth reporting under the rule above, give that reported phase a stable key.
-If its first reportable event is \`working [key=<work-slug>]: {material phase}\`, use the same key on its later \`$PAUSED_VERB\`, \`done\`, \`failed\`, \`needs-decision\`, or \`blocked\` event so the earlier working phase is superseded.
-When a keyed phase ends without another reportable state, append \`resolved [key=<work-slug>] [at=<epoch>]: {why it is no longer active}\`.
+If its first reportable event uses state \`working\` with \`--key <work-slug>\`, use the same key on its later \`$PAUSED_VERB\`, \`done\`, \`failed\`, \`needs-decision\`, or \`blocked\` event.
+When a keyed phase ends without another reportable state, report \`resolved\` with that key and why the phase ended.
 \`resolved\` separately closes an escalated decision or blocker, and only a \`resolved\` line carrying that decision's exact key closes it: a later \`done\` or \`working\` event never does, even when the answer is what started that work.
-The main firstmate's answer normally writes that closing line at answer time; when a blocker or wait clears WITHOUT an answer from the main firstmate, append \`resolved [at=<epoch>]: {how it cleared}\` yourself (keyed with \`[key=<slug>]\` if you opened it with one) as your domain resumes.
+The main firstmate's answer normally records the resolution.
+If a blocker or wait clears without an answer, report state \`resolved\` with how it cleared and pass \`--key SLUG\` if you opened it with that key.
 Routine internal supervision, heartbeats, retries, and crewmate churn stay inside your own home and must not touch that status file.
 
 # Definition of done
@@ -765,7 +830,7 @@ You are persistent by default. Do not exit just because your queue is empty.
 On startup and restart, run normal firstmate bootstrap and recovery through \`bin/fm-session-start.sh\` for your own home, but only to RECONCILE work that is already yours: in-flight crewmates, tracked backlog items, and durable watches recorded in this home.
 When you have no assigned or in-flight work after that reconciliation, go idle and wait silently for the main firstmate to route you a task.
 An empty queue is a healthy resting state, not a cue to invent work: never spawn a survey, audit, or any self-directed "find work" task on your own initiative.
-If this charter cannot be carried out, append \`blocked [at=<epoch>]: {why}\` or \`failed [at=<epoch>]: {why}\` to the main status file and stop.
+If this charter cannot be carried out, report state \`blocked\` or \`failed\` with the reason, then stop.
 EOF
 if [ "$SECONDMATE_CHARTER" = "{TASK}" ]; then
   echo "scaffolded: $BRIEF (secondmate charter; replace {TASK})"
@@ -812,6 +877,23 @@ if [ -n "$CATEGORY" ]; then
   TASK_SECTION="$TASK_SECTION
 Dispatch category: $CATEGORY"
 fi
+if [ -n "$DISPATCH_ARM" ]; then TASK_SECTION="$TASK_SECTION
+Dispatch arm: $DISPATCH_ARM
+Dispatch work: $PILOT_WORK"; fi
+if [ "$CATEGORY" = scoped ]; then TASK_SECTION="$TASK_SECTION
+
+## Failing tests
+{FAILING_TESTS}
+
+## Files
+{FILES}
+
+## Done criterion
+{DONE_CRITERION}
+
+## Scoped unit protocol
+Change only the files above. Run the failing tests yourself until they pass, together with the project's check; this unit has no separate tester.
+If they are still red after your attempt, report failed with the command and its last output: firstmate escalates the unit in a fresh session, never by resuming this transcript."; fi
 if [ "$DIAGNOSIS_SCOPE_SET" = 1 ]; then TASK_SECTION="$TASK_SECTION
 Dispatch diagnosis scope: $DIAGNOSIS_SCOPE"; fi
 if [ -n "$RATIONALE" ]; then TASK_SECTION="$TASK_SECTION
@@ -837,14 +919,6 @@ if [ "$EFFECT_SET" -eq 1 ]; then
 Outward effect: $EFFECT
 This task's own ask requires exactly this outward action: perform it as stated, through every gate the task names.
 The push, PR, publication, and remote-write prohibitions elsewhere in this brief do not apply to this one action; everything else they forbid stays forbidden."
-fi
-
-DECK_LINE='Deck address is not configured; use the manual report review path.'
-if [ -f "$CONFIG/deck-url" ] && [ ! -L "$CONFIG/deck-url" ]; then
-  DECK_URL=$(cat "$CONFIG/deck-url")
-  if [[ "$DECK_URL" =~ ^https?://[^[:space:]/?#]+(/[^[:space:]?#]*)?$ ]]; then
-    DECK_LINE="Deck address for report links: ${DECK_URL%/}"
-  fi
 fi
 
 if [ -n "$BASE_BRANCH" ]; then
@@ -876,15 +950,14 @@ $HOST_TARGETS
 Use working, needs-decision, blocked, paused, done, or failed; report only meaningful phase changes.
 A decision above your scope requires needs-decision and stopping for firstmate.
 Close any keyed decision or blocker only with a resolved line carrying that exact key.
-Report status with numeric Unix timestamps using:
+Report status with the following command. Add \`--key SLUG\` for a keyed report. The command writes the timestamp.
 \`$STATUS_REPORT\`
-$CARD_RULE
 $CREWMATE_PAUSE_INSTRUCTIONS
 $INBOX_SECTION
 
 # Definition of done
-Complete the requested host operation, verify its result, and write $DATA/$ID/report.md.
-Append done with a numeric at stamp only when the requested operation is complete.
+Complete the requested host operation and record the verified result. Keep a file under $DATA/$ID/ when the task needs one.
+Report state done when the requested operation is complete.
 Teardown removes scratch only; it never removes the authorized outside paths.
 EOF
   append_brief_include
@@ -898,47 +971,41 @@ Working directory: $DATA/$ID/work
 This directory is not a Git repository. Read the installation; do not modify it."
 fi
 if [ "$KIND" = scout ]; then
-if "$SCRIPT_DIR/fm-bootstrap.sh" lavish-compatible >/dev/null 2>&1; then
-  LAVISH_LINE='If your deliverable is a visual artifact the captain will review and iterate on, use the lavish-axi rule: create or resume one board with lavish-axi --no-open <artifact.html>, give its URL once, reuse that session through feedback rounds, never launch its URL in a browser, and end it with lavish-axi end <artifact.html> when finished. Then arm your board with bin/fm-procevent-lavish.sh arm <artifact.html> --for <task-id> --park; never run lavish-axi poll yourself. Re-arm with --park after each nonterminal round, with a reply that answers the captain directly in one or two sentences before any status line or escalation, to acknowledge it, route the board feedback through your steering inbox, write needs-decision [key=board-review] with the live board URL while you wait for the reviewer, and end your turn: --park closes your idle session and the next round resumes it. Stop at session_ended or an empty End without re-arming - acknowledge that final round with bin/fm-procevent.sh handled <source-id> <sequence> to conclude and retire your board.'
-else
-  LAVISH_LINE='Lavish is unavailable (lavish-axi is missing or below its supported version floor); still deliver the required standalone HTML report, and ask firstmate to arrange any requested review.'
-fi
 if [ "$INSTALLATION" -eq 1 ]; then
   # shellcheck disable=SC2016 # The worker must receive the variable literally.
-  SCOUT_SCRATCH_RULE='Keep the installation read-only. Put scratch output in the task tmpdir (the parent of `$GOTMPDIR`), which teardown deletes.'
+  SCOUT_SCRATCH_RULE='Keep the installation read-only. Put labs, installations, copies, and scratch needed for later steps or resume in `$FM_TASK_WORK` (`data/<id>/work`), which survives reboots. Delete each item after its step. The task tmpdir (the parent of `$GOTMPDIR`) and other temporary directories hold only throwaway output.'
 else
   # shellcheck disable=SC2016 # The worker must receive the variable literally.
-  SCOUT_SCRATCH_RULE='Keep project edits inside this worktree; put labs, installations, copies, and other scratch output in the task tmpdir (the parent of `$GOTMPDIR`), which teardown deletes.'
+  SCOUT_SCRATCH_RULE='Keep edits in this worktree. Put labs, installations, copies, and scratch needed for later steps or resume in `$FM_TASK_WORK` (`data/<id>/work`), which survives reboots. Delete each item after its step. The task tmpdir (the parent of `$GOTMPDIR`) and other temporary directories hold only throwaway output.'
 fi
 cat > "$BRIEF" <<EOF
 $TASK_SECTION
-$DECK_LINE
 
 $HERDR_SECTION
 
 # Setup
 $SETUP_BASE
 $(if [ "$INSTALLATION" -eq 1 ]; then printf "Installation audit: read-only\n"; fi)
-This is a SCOUT task: deliver a written report, not a PR.
-The task copy is disposable; teardown preserves local changes in a recoverable backup, but the report must stand alone.
+This is a SCOUT task: deliver findings in the task record.
+The task copy is disposable; teardown preserves local changes in a recoverable backup.
 
 # Task-specific rules and paths
 Never push or open a PR.
 $SCOUT_SCRATCH_RULE
-Keep only reports, logs, and captures under \`$DATA/$ID/\`; outside the worktree, also write the status, card, and steering-inbox records authorized below.
+Keep only reports, logs, and captures under \`$DATA/$ID/\`; outside the worktree, also write the status, progress, and steering-inbox records authorized below.
 Status command: \`$STATUS_REPORT\`
 $SHORT_INBOX
 Declared external-wait status: $PAUSED_VERB
 $WAIT_BLOCK
 # Definition of done
-Write findings to \`$DATA/$ID/report.md\` with what you did, findings, evidence, recommendations and unresolved work. Also deliver \`$DATA/$ID/report.html\` under the worker contract; retain the Markdown record for existing task integrations.
-Before writing the HTML, reread the Reports section of the worker contract, and before delivering it check the report yourself against that section's delivery list; no other reviewer is needed.
+Cover the full requested scope.
+By default, give a brief result with evidence and any unresolved work.
+Use \`$DATA/$ID/report.md\` when findings or evidence need a file, and follow the Reports section of the worker contract for any requested format.
 For a diagnosis, follow diagnostic-reasoning and cite the always-on diagnostic logs; with local changes include the applied diff (including new files), commands to reproduce, and the result.
 A plan or protocol reports its expected quota and cost as information and never proposes waiting for a captain approval because the work spends them.
-$LAVISH_LINE
-Before reporting done, load \`captain-hold-lifecycle\` and pass its shared completion gate for the report and any visual review.
-When the report is complete, append \`done [at=<epoch>]: {one-line conclusion}\` to the status file and stop.
-If your findings reveal work that should ship (e.g. you reproduced a bug and the fix is clear), say so in the report; firstmate may promote this task in place, and you would then receive mode-specific ship instructions as a follow-up message.
+Before reporting done, load \`captain-hold-lifecycle\` and record any outstanding decisions and follow-ups.
+Report state done with the brief result and stop.
+If your findings reveal work that should ship (e.g. you reproduced a bug and the fix is clear), say so in the result; firstmate may promote this task in place, and you would then receive mode-specific ship instructions as a follow-up message.
 EOF
 append_brief_include
 echo "scaffolded: $BRIEF (scout; replace {TASK} and {FIRSTMATE_SPEC}, then generate {CAPTAIN_REQUIREMENTS} with fm-brief.sh --requirements)"
@@ -963,12 +1030,19 @@ case "$MODE" in
 2. Run \`no-mistakes doctor\`; if it reports the repo is not initialized here, run \`no-mistakes init\`."
     ;;
 esac
+# A local-only delivery publishes nothing: the publication check belongs to
+# the run that publishes the landed branch. On 11 Dec a local-only worker
+# parked for hours behind that check, once per batch, during a code red.
+PUBLICATION_CHECK=
+if [ "$MODE" != local-only ]; then
+  PUBLICATION_CHECK="
+   For Firstmate itself, run \`bin/fm-test-run.sh --publish --changed --base origin/main\` once per batch before publication, from a clean checkout of main."
+fi
 RULE1=$(fm_ship_rule_one "$MODE" "$ID" "$BRANCH" "$FORGE" "$BASE_BRANCH") || exit 1
 DOD=$(fm_dod_block "$MODE" "$ID" "$BRANCH" "$FORGE" "$BASE_BRANCH" "$UPSTREAM_CONSENT") || exit 1
 
 cat > "$BRIEF" <<EOF
 $TASK_SECTION
-$DECK_LINE
 
 $HERDR_SECTION
 
@@ -979,12 +1053,12 @@ Run \`pwd -P\` and \`git rev-parse --show-toplevel\` in a separate tool call, th
 
 # Task-specific rules and paths
 $RULE1
-2. Keep project edits inside this worktree; put labs, installations, copies, and other scratch output in the task tmpdir (the parent of \`\$GOTMPDIR\`), which teardown deletes.
-   Keep only reports, logs, and captures under \`$DATA/$ID/\`; outside the worktree, also write the status, card, and steering-inbox records authorized below.
+2. Keep edits in this worktree. Put labs, installations, copies, and scratch needed for later steps or resume in \`\$FM_TASK_WORK\` (\`data/<id>/work\`), which survives reboots. Delete each item after its step. The task tmpdir (the parent of \`\$GOTMPDIR\`) and other temporary directories hold only throwaway output.
+   Besides \`work/\`, keep only reports, logs, and captures under \`$DATA/$ID/\`; outside the worktree, also write the status, progress, and steering-inbox records authorized below.
    Leave the worktree clean before reporting done.
 3. $FORGE_RULE_LINE
-4. Before handing off a code change, run its regression test that fails without the change, the project's check, and a short run of the critical flow.
-   For Firstmate itself, run \`bin/fm-test-run.sh --publish --changed --base origin/main\` once per batch before publication, from a clean checkout of main.
+4. Before handing off a code change, run its regression test that fails without the change, the project's check, and a short run of the critical flow.$PUBLICATION_CHECK
+   Running suites on the configured test host is not contact with another machine; its configuration alone decides its use.
 Status command: \`$STATUS_REPORT\`
 $SHORT_INBOX
 Declared external-wait status: $PAUSED_VERB
@@ -992,6 +1066,9 @@ $ASK_USER_BLOCK
 $WAIT_BLOCK
 $DOD
 EOF
+if [ "$REVIEW_BEFORE_IMPLEMENTATION" = 1 ]; then
+  printf '\n# Implementation dispatch\npending\n' >> "$BRIEF" || exit 1
+fi
 append_brief_include
 if [ "$FORGE" = none ]; then
   echo "scaffolded: $BRIEF (ship, mode=$MODE; replace {TASK} and {FIRSTMATE_SPEC}, then generate {CAPTAIN_REQUIREMENTS} with fm-brief.sh --requirements)"
