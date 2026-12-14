@@ -97,6 +97,54 @@ sys.path.insert(0, str(Path(cli).parent))
 import fm_governor as gov  # noqa: E402
 
 
+def account_short_children():
+    from unittest.mock import patch
+    root = os.getpid()
+    roots = [root]
+    old = gov.raw_sample(roots=roots)
+    # All three children have gone by the second reading. No PID in the
+    # second process table can account for their work on its own.
+    for _ in range(3):
+        subprocess.run([sys.executable, "-B", "-c",
+                        "import time\nend=time.process_time()+0.12\nwhile time.process_time()<end: pass"], check=True)
+    table = gov.processes()
+    new = gov.raw_sample(table, roots)
+    used = gov.pool_cpu(old, new, table, roots) * (new["at"] - old["at"])
+    assert used >= 0.30, ("reaped work was charged to other programs", used)
+
+    # The parent has reaped a child whose earlier time was already counted.
+    # Nested roots must not count its CPU twice. A replaced or unreadable
+    # owner must not cause a previous tree's usage to be subtracted.
+    parent = (1, "S", 1.0, 0, "a")
+    child = (11, "S", 2.0, 0, "b")
+    table = {11: parent, 12: child}
+    with patch.object(gov, "tree_cpu", return_value=3.0) as read:
+        sample = gov.raw_sample(table, [11, 12])
+        assert set(read.call_args.args[0]) == {11, 12} and len(read.call_args.args[0]) == 2
+    with patch.object(gov, "tree_cpu", return_value=None):
+        assert "pool_seconds" not in gov.raw_sample(table, [11])
+    with patch.object(gov.sys, "platform", "darwin"), patch.object(gov.subprocess, "run") as read:
+        read.return_value.stdout = "11 0:01.00\n12 0:02.00\n"
+        assert gov.tree_cpu({11, 12}, complete=True) == 3
+        read.return_value.stdout = "11 0:01.00\n"
+        assert gov.tree_cpu({11, 12}, complete=True) is None
+    before = dict(at=1, cpu={"11": [1.0, "a"], "12": [2.0, "b"]},
+                  pool_owners=[[11, "a"]], pool_seconds=3.0)
+    after = dict(at=2, cpu={"11": [1.25, "a"]}, pool_owners=[[11, "a"]], pool_seconds=3.5)
+    assert gov.pool_cpu(before, after, {11: parent}, [11]) == 0.5
+    for stale in (dict(pool_owners=[[11, "retired"]]), dict(pool_seconds=None),
+                  dict(pool_seconds=4.0), dict(pool_owners=None)):
+        assert gov.pool_cpu(dict(before, **stale), after, {11: parent}, [11]) == 0.25
+    assert gov.pool_cpu(dict(before, cpu={"11": [1, "old"]}, pool_owners=[[11, "old"]]),
+                        dict(after, cpu={"11": [0.5, "a"]}), {11: parent}, [11]) == 0
+
+
+account_short_children()
+print("ok - account for reaped children once and fall back across owner turnover or partial reads")
+if os.environ.get("FM_TEST_ONLY") == "account-short-children":
+    sys.exit(0)
+
+
 def governor_wait_pages(hardware, memory_pressure):
     """Replay admission, exact wait records, autonomy and durable watcher pages."""
     from contextlib import ExitStack

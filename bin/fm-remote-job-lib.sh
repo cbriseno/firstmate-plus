@@ -1164,7 +1164,7 @@ fm_remote_job_worker_owned_alive() {
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   identity_file=$(fm_remote_job_worker_identity_path)
   fm_remote_job_regular_bounded "$identity_file" 256 || return 1
-  fm_remote_job_probe_prepared || return 1
+  fm_remote_job_probe_prepared "$pid" || return 1
   if fm_remote_job_lock_owner_matches_prepared; then
     [ "$pid" = "$FM_REMOTE_JOB_OWNER_PID" ] || return 1
     return 0
@@ -1217,12 +1217,16 @@ fm_remote_job_worker_alive() { # <account-home>
   kill -0 "$pid" 2>/dev/null
 }
 
-fm_remote_job_probe_prepared() { # require a fresh heartbeat in a prepared state
-  local ready lock mtime now
+fm_remote_job_probe_prepared() { # [expected serving pid] in a prepared state
+  local ready lock mtime now owner
   lock=$(fm_remote_job_worker_lock_path)
   [ ! -e "$lock/quarantine" ] && [ ! -L "$lock/quarantine" ] || return 1
   ready=$(fm_remote_job_worker_ready_path)
   [ -f "$ready" ] && [ ! -L "$ready" ] || return 1
+  if [ -n "${1:-}" ]; then
+    owner=$(fm_remote_job_read_single_line "$ready" 64) || return 1
+    [ "$owner" = "$1" ] || return 1
+  fi
   mtime=$(fm_remote_job_path_mtime "$ready" 2>/dev/null || true)
   case "$mtime" in ''|*[!0-9]*) return 1 ;; esac
   now=$(date +%s)
@@ -1239,7 +1243,10 @@ fm_remote_job_probe() { # <account-home>; require a fresh heartbeat outside an a
 fm_remote_job_wait_for_probe() { # <remote-root> <account-home>
   local root=$1 account_home=$2 i=0
   while [ "$i" -lt 200 ]; do
-    fm_remote_job_probe "$account_home" && fm_remote_job_worker_identity_matches "$root" "$account_home" && return 0
+    # A predecessor can leave both a fresh heartbeat and matching code.
+    # Require the running owner of this generation before returning ready.
+    fm_remote_job_worker_owned_alive "$root" "$account_home" &&
+      fm_remote_job_worker_identity_matches "$root" "$account_home" && return 0
     i=$((i + 1))
     sleep 0.1
   done

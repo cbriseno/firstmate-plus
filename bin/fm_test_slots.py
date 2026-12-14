@@ -144,6 +144,37 @@ def slot_available(fd):
     return True
 
 
+def local_fallback_room(slots):
+    """Predict a useful local retry without reserving or waiting for a slot."""
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
+    if not cores or os.getloadavg()[0] >= cores:
+        return False
+    if slots <= 0:
+        return os.environ.get('FM_TEST_SKIP_HOST_LOCK') == '1'
+    directory = Path(os.environ.get('FM_TEST_LOCK_DIR', '/tmp'))
+
+    def available(path, *, numbered=False):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return numbered and directory.is_dir()
+        try:
+            info = os.fstat(fd)
+            return info.st_uid == os.getuid() and stat.S_ISREG(info.st_mode) and slot_available(fd)
+        finally:
+            os.close(fd)
+
+    inherited = os.environ.get('FM_TEST_SLOT_TOKEN')
+    if inherited and available(inherited):
+        return True
+    if not any(available(directory / (prefix() + f'{i}.lock'), numbered=True)
+               for i in range(1, slots + 1)):
+        return False
+    # A newly freed slot can already be owed to a queued run. The receiver
+    # must not shift work back on the strength of that transient gap.
+    return not any(contenders(directory))
+
+
 def reserve_legacy_turn(pool, slot, slots, local):
     # Older senders take one exclusive lock per CPU. A new holder shares
     # the surplus locks with other new holders and covers its own number.
@@ -281,10 +312,17 @@ def hold(slots, ready, notice, runner, owner_pid, cpu_wait, receiver=None):
                               file=sys.stderr, flush=True)
                 except FileExistsError:
                     pass
+                except FileNotFoundError:
+                    # The registered runner can retire its scratch between
+                    # checking its owner and reporting this queued turn.
+                    return abandon(ready)
                 time.sleep(pause)
                 pause = min(pause * 2, POLL_MAX_SECONDS)
         marker.unlink(missing_ok=True)
-        Path(ready).touch()
+        try:
+            Path(ready).touch()
+        except FileNotFoundError:
+            return abandon(ready)
         while alive(owner_pid):
             time.sleep(0.2)
     return 0
@@ -328,6 +366,13 @@ def sample():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--local-fallback-room']:
+        try:
+            room = local_fallback_room(int(sys.argv[2]))
+        except (OSError, AttributeError, IndexError, ValueError):
+            room = False
+        print('yes' if room else 'no')
+        sys.exit(0)
     if len(sys.argv) > 1:
         _, slots, ready, notice, runner, owner_pid, cpu_wait, *receiver = sys.argv
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

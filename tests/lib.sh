@@ -312,6 +312,9 @@ if [ -z "${FM_TEST_HOME_SCOPE:-}" ]; then
   fm_test_home_init "$ROOT" "$FM_TEST_DIRECT_SCOPE" ||
     fm_test_setup_failed 'cannot initialize the isolated home'
 fi
+# Nested fixture processes share an already isolated home, but may have
+# inherited a fresh backlog override from their immediate caller.
+unset TASKS_AXI_FILE TASKS_AXI_BACKEND
 FM_TEST_CLEANUP_REGISTRY=$(mktemp "$FM_TEST_TMPDIR/.fm-test-cleanup.$$.XXXXXX") ||
   fm_test_setup_failed "cannot create the cleanup registry in $FM_TEST_TMPDIR"
 

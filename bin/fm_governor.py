@@ -128,13 +128,18 @@ def home_config():
     return Path(home) / "config" if home else None
 
 
-def profile_source():
-    """Return (profile, source); profile is None when the governor is off."""
-    candidates = [("FM_USAGE_PROFILE", os.environ.get("FM_USAGE_PROFILE"))]
-    config = home_config()
+def profile_source(*, isolated_home=None):
+    """Return the profile and source. An isolated home has its own clean environment."""
+    if isolated_home is None:
+        candidates = [("FM_USAGE_PROFILE", os.environ.get("FM_USAGE_PROFILE"))]
+        config = home_config()
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    else:
+        candidates = []
+        config = Path(isolated_home) / "config"
+        xdg = Path(isolated_home) / ".config"
     if config is not None:
         candidates.append((str(config / "usage-profile"), None))
-    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     candidates.append((os.path.join(xdg, "firstmate", "usage-profile"), None))
     for source, value in candidates:
         if value is None and source != "FM_USAGE_PROFILE":
@@ -328,7 +333,7 @@ def cpu_seconds(text):
     return total + (int(days) * 86400 if days else 0)
 
 
-def tree_cpu(pids):
+def tree_cpu(pids, *, complete=False):
     """CPU seconds the processes PIDS have used, counting the children each
     has reaped, so a tree that works through short-lived children still shows
     its work; None when it cannot be read."""
@@ -352,7 +357,7 @@ def tree_cpu(pids):
             except ValueError:
                 return None
             found += 1
-        return total if found else None
+        return total if found and (not complete or found == len(pids)) else None
     # BSD and macOS ps -S sums every exited child's time into its parent.
     try:
         probe = subprocess.run(["ps", "-S", "-o", "pid=,time=", "-p", ",".join(str(pid) for pid in pids)],
@@ -368,7 +373,7 @@ def tree_cpu(pids):
         except ValueError:
             return None
         found += 1
-    return total if found else None
+    return total if found and (not complete or found == len(pids)) else None
 
 
 def descendants(root, table, children=None):
@@ -432,11 +437,23 @@ def linux_counters():
     return found
 
 
-def raw_sample(table=None):
+def raw_sample(table=None, roots=()):
     if table is None:
         table = processes()
     raw = {"at": time.monotonic(), "ticks": host_ticks(), "load1": os.getloadavg()[0],
            "cpu": {str(pid): [row[2], row[4]] for pid, row in table.items()}}
+    # A shell can start and reap a complete command between two samples.
+    # Count each live process once, including any nested admission roots.
+    owners = sorted(set(roots))
+    if owners and all(pid in table for pid in owners):
+        children = {}
+        for pid, row in table.items():
+            children.setdefault(row[0], []).append(pid)
+        members = {pid for root in owners for pid in descendants(root, table, children)}
+        total = tree_cpu(members, complete=True)
+        if total is not None:
+            raw["pool_owners"] = [[pid, table[pid][4]] for pid in owners]
+            raw["pool_seconds"] = total
     if sys.platform == "linux":
         raw.update(linux_counters())
         info = meminfo()
@@ -465,6 +482,15 @@ def pool_cpu(previous, current, table, roots):
     elapsed = current["at"] - previous["at"]
     if elapsed <= 0:
         return 0.0
+    # A reaped child's time moves into its parent. Difference the entire
+    # population, never add that transfer to a live child's earlier time.
+    # Older samples, partial reads and turnover retain the per-PID estimate.
+    owners = current.get("pool_owners")
+    if (owners and owners == previous.get("pool_owners")
+            and all(isinstance(s.get("pool_seconds"), (int, float)) for s in (current, previous))):
+        delta = current["pool_seconds"] - previous["pool_seconds"]
+        if 0 <= delta <= elapsed * hardware_cached()["cores"]:
+            return delta / elapsed
     used = 0.0
     seen = set()
     for root in roots:
@@ -494,10 +520,10 @@ def measure(roots=(), state=None):
     except (OSError, ValueError, KeyError):
         previous = None
     if previous is None:
-        previous = raw_sample()
+        previous = raw_sample(roots=roots)
         time.sleep(0.5)
     table = processes()
-    current = raw_sample(table)
+    current = raw_sample(table, roots)
     write_json(cache, current)
     elapsed = max(current["at"] - previous["at"], 1e-3)
     busy = None
@@ -1373,8 +1399,8 @@ def runnable_queue(queue, mine, checked, admissible=None):
     return queue
 
 
-def wait_admission(profile, unit, root, quiet=False, give_up=None):
-    """Return None once admitted, or the status give_up() returned."""
+def wait_admission(profile, unit, root, quiet=False, give_up=None, *, once=False):
+    """Return None when admitted. An event owner can defer after one pass with 75."""
     # Only queue holders write wait records. The controller can reload policy
     # from a different installation while running with an older import path.
     from fm_owned_wait import recorded
@@ -1423,6 +1449,8 @@ def wait_admission(profile, unit, root, quiet=False, give_up=None):
         finally:
             if lock is not None:
                 lock.close()
+        if once:
+            return 75
         if not announced and not quiet:
             print(f"firstmate governor: {unit['kind']} waiting ({reason})", file=sys.stderr, flush=True)
             announced = True

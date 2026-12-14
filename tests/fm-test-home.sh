@@ -156,4 +156,12 @@ fm_test_guard_home() {
 # refused child cannot turn the run green by catching the nonzero exit.
 if [ "${BASH_ENV:-}" = "${BASH_SOURCE[0]}" ] && [ -n "${FM_TEST_HOME_VIOLATION:-}" ]; then
   fm_test_guard_home
+  # A simulated SSH login resolves the account after unsetting HOME. Preserve
+  # a suite's explicit login fixture or supply a disposable account here.
+  if [ "${0##*/}" = fm-remote-entrypoint.sh ] &&
+    [ "${FM_FAKE_REMOTE_ENTRYPOINT:-}" = "$0" ] && ! declare -F cd >/dev/null; then
+    # shellcheck source=tests/remote-account-helpers.sh
+    . "$FM_TEST_CHECKOUT/tests/remote-account-helpers.sh" || exit 1
+    fm_test_remote_login "$FM_TEST_HOME_SCOPE/profile" || exit 1
+  fi
 fi

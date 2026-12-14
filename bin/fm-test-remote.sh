@@ -340,6 +340,9 @@ case "$action" in
     # a one-case run ran the whole suite on the host, so callers kept such runs
     # local with FM_TEST_REMOTE=0.
     selectors=()
+    # Carry the caller's opt-out across SSH. A sender cannot opt a
+    # different host into live tests by setting its own FM_LIVE=1.
+    [ "${FM_LIVE:-}" != 0 ] || selectors+=(FM_LIVE=0)
     for name in $(compgen -e | grep -E '^(FM_TEST_ONLY|FM_TEST_SUITE_PART|FM_[A-Z0-9_]+_(CASE|TEST_[A-Z0-9_]+))$'); do
       selectors+=("$name=${!name}")
     done
@@ -347,12 +350,9 @@ case "$action" in
     [ -z "${FM_TEST_REMOTE_PHASE_FILE:-}" ] || monitored=yes
     # Keep work in the receiving queue when both machines are busy.
     # A load-based return still has to pass normal local admission.
-    local_room=$(python3 -c 'import os
-try:
-    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    print("yes" if cores and os.getloadavg()[0] < cores else "no")
-except (OSError, AttributeError):
-    print("no")') || local_room=no
+    helper_dir=${BASH_SOURCE[0]%/*}
+    [ "$helper_dir" != "${BASH_SOURCE[0]}" ] || helper_dir=.
+    local_room=$(python3 -B "$helper_dir/fm_test_slots.py" --local-fallback-room "${FM_TEST_LOCAL_SLOTS:-0}") || local_room=no
     # shellcheck disable=SC2016 # Expanded on the test host.
     remote_attached "$run" run bash -c 'slots=$(bash bin/fm-test-run.sh --host-test-slots) || exit 97; exec python3 -c "$1" "$slots" "$2" "${@:3}"' fm-remote-admit "$ADMIT" "$monitored" "$local_room" \
       env ${selectors[@]+"${selectors[@]}"} bash "$script"

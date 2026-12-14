@@ -1399,76 +1399,6 @@ select_family() {
   [ "$found" -eq 1 ] || die "no tests mapped to family '$want'"
 }
 
-families_for_test_reference() {  # <needle>...
-  local s needle
-  local found=0
-  local -a needles=()
-  for needle in "$@"; do needles+=(-e "$needle"); done
-  while IFS= read -r s; do
-    [ -n "$s" ] || continue
-    if grep -Fq "${needles[@]}" "$s"; then
-      family_for_basename "$(basename "$s")"
-      found=1
-    fi
-  done < <(all_repo_tests)
-  [ "$found" -eq 1 ]
-}
-
-# Tests that name <needle>, selected as individual scripts rather than widened
-# to each referencing test's whole family. A direct reference is per-script
-# evidence, so it selects per script: one real-Herdr E2E sourcing a shared
-# helper must not drag in every other script of that expensive family.
-scripts_for_test_reference() {
-  local needle=$1 s
-  local found=0
-  while IFS= read -r s; do
-    [ -n "$s" ] || continue
-    if grep -Fq "$needle" "$s"; then
-      printf '__script__:%s\n' "$(basename "$s")"
-      found=1
-    fi
-  done < <(all_repo_tests)
-  [ "$found" -eq 1 ]
-}
-
-# bin/ scripts other than <needle> itself that name <needle>.
-bin_consumers_of() {
-  local needle=$1 b
-  for b in bin/*.sh bin/backends/*.sh; do
-    [ -f "$b" ] || continue
-    [ "$(basename "$b")" = "$needle" ] || ! grep -Fq "$needle" "$b" || printf '%s\n' "$b"
-  done
-}
-
-# An unmapped bin/ path has no curated family of its own. Its blast radius is
-# the tests that name it, plus the curated families of the bin/ scripts that
-# consume it. Direct test references resolve per script (above) while consumer
-# scripts resolve back through the curated map, so genuine family-level
-# coupling a maintainer recorded is preserved while an incidental single-script
-# reference no longer selects that script's whole family.
-BIN_FALLBACK_DEPTH=0
-families_for_unmapped_bin() {
-  local path=$1 needle consumer out found=0
-  needle=$(basename "$path")
-  if out=$(scripts_for_test_reference "$needle"); then
-    printf '%s\n' "$out"
-    found=1
-  fi
-  if [ "$BIN_FALLBACK_DEPTH" -lt 2 ]; then
-    BIN_FALLBACK_DEPTH=$((BIN_FALLBACK_DEPTH + 1))
-    while IFS= read -r consumer; do
-      [ -n "$consumer" ] || continue
-      out=$(families_for_changed_path "$consumer" | grep -v '^__unmapped__:' || true)
-      if [ -n "$out" ]; then
-        printf '%s\n' "$out"
-        found=1
-      fi
-    done < <(bin_consumers_of "$needle")
-    BIN_FALLBACK_DEPTH=$((BIN_FALLBACK_DEPTH - 1))
-  fi
-  [ "$found" -eq 1 ]
-}
-
 # Conservative path → family map. Over-selects rather than under-selects.
 # Never expands to the complete suite.
 families_for_changed_path() {
@@ -1476,12 +1406,12 @@ families_for_changed_path() {
   case "$path" in
     tests/fm-captain-hold-lifecycle*.test.sh)
       for test_part in tests/fm-captain-hold-lifecycle*.test.sh; do
-        [ -f "$test_part" ] && printf '%s\n' "__script__:$(basename "$test_part")"
+        [ -f "$test_part" ] && printf '%s\n' "__script__:${test_part##*/}"
       done
       ;;
     tests/fm-pr-merge*.test.sh)
       for test_part in tests/fm-pr-merge*.test.sh; do
-        [ -f "$test_part" ] && printf '%s\n' "__script__:$(basename "$test_part")"
+        [ -f "$test_part" ] && printf '%s\n' "__script__:${test_part##*/}"
       done
       ;;
     tests/fm-backend-herdr-eventwait.test.py)
@@ -1491,7 +1421,7 @@ families_for_changed_path() {
     tests/*.test.sh)
       # A single test file change selects only that script via basename family
       # resolution in the caller; emit a marker family of __script__
-      printf '%s\n' "__script__:$(basename "$path")"
+      printf '%s\n' "__script__:${path##*/}"
       ;;
     bin/fm-busy-render-lib.sh)
       printf '%s\n' __script__:fm-busy-state.test.sh __script__:fm-busy-adapter-wiring.test.sh
@@ -1515,7 +1445,7 @@ families_for_changed_path() {
     bin/fm-test-remote.sh)
       printf '%s\n' __script__:fm-test-run-part10.test.sh
       ;;
-    bin/fm-test-run.sh)
+    bin/fm-test-run.sh|bin/fm_test_selection.py)
       # Deliberately the WHOLE family, not just the two contract tests. This
       # runner executes every pure-contract-unit script, so a change to it is
       # only proven by running them: its own contract test passing says the
@@ -1817,8 +1747,7 @@ families_for_changed_path() {
     tests/git-config-helpers.sh|tests/fm-test-home.sh)
       # The reference scan is not transitive, so match the two helpers that
       # source this one as well: most suites inherit it only through them.
-      families_for_test_reference git-config-helpers.sh fm-test-home.sh lib.sh herdr-test-safety.sh \
-        || printf '%s\n' "__unmapped__:$path"
+      printf '__require__:%s\n' git-config-helpers.sh fm-test-home.sh lib.sh herdr-test-safety.sh
       ;;
     bin/fm-lab-paths.py)
       printf '%s\n' __script__:fm-cleanup.test.sh __script__:fm-gate-refuse.test.sh
@@ -1852,7 +1781,10 @@ families_for_changed_path() {
     bin/fm_integration.py|bin/fm-budgets.py)
       printf '%s\n' __script__:fm-budgets.test.sh __script__:fm-home-summary-budget.test.sh __script__:fm-test-run.test.sh
       ;;
-    bin/fm-notify.py|locales/*)
+    bin/fm_work_poll.py)
+      printf '%s\n' __script__:fm-work-order.test.sh __script__:fm-work.test.sh __script__:fm-overseer-primary.test.sh
+      ;;
+    bin/fm_notice_task.py|bin/fm-notify.py|locales/*)
       printf '%s\n' __script__:fm-notification-command.test.sh
       ;;
     tests/fixtures/*/*)
@@ -1863,8 +1795,7 @@ families_for_changed_path() {
       fixture_ref=${path#tests/fixtures/}
       fixture_ref=${fixture_ref%%/*}
       if [ -d "tests/fixtures/$fixture_ref" ]; then
-        families_for_test_reference "fixtures/$fixture_ref" \
-          || printf '%s\n' "__unmapped__:$path"
+        printf '__require__:fixtures/%s\n' "$fixture_ref"
       fi
       ;;
     tests/lib.sh|tests/*-helpers.sh|tests/fixtures.sh|tests/*-fixture.sh)
@@ -1873,15 +1804,17 @@ families_for_changed_path() {
       # tests/*-fixture.sh would otherwise swallow a nested
       # tests/fixtures/<dir>/<name>-fixture.sh and scan for its basename
       # instead of the fixture directory its readers actually name.
-      families_for_test_reference "$(basename "$path")" \
-        || [ ! -e "$path" ] \
-        || printf '%s\n' "__unmapped__:$path"
+      if [ -e "$path" ]; then
+        printf '__require__:%s\n' "${path##*/}"
+      else
+        printf '__optional__:%s\n' "${path##*/}"
+      fi
       ;;
     docs/*|*.md|*.mdx|*.rst|*.txt)
       printf '%s\n' __script__:fm-documentation-audiences.test.sh
       case "$path" in
         docs/*|README.md|assets/*) ;;
-        *) families_for_test_reference "$path" || true ;;
+        *) printf '__optional__:%s\n' "$path" ;;
       esac
       ;;
     bin/*)
@@ -1889,100 +1822,69 @@ families_for_changed_path() {
       # the fixture case above applies. Refusing on its absent mapping would
       # make every retirement branch unable to select its changed tests.
       if [ -e "$path" ]; then
-        families_for_unmapped_bin "$path" \
-          || printf '%s\n' "__unmapped__:$path"
+        printf '%s\n' __bin__
       fi
       ;;
     LICENSE|assets/*|.gitignore)
       ;;
     *)
       if [ -e "$path" ]; then
-        families_for_test_reference "$path" \
-          || printf '%s\n' "__unmapped__:$path"
+        printf '__require__:%s\n' "$path"
       else
-        # A retired source path with no remaining test consumer cannot select
-        # a runnable suite. Known source paths above retain their mappings,
-        # and a still-referenced removal is found by the same reference scan.
-        families_for_test_reference "$path" || true
+        printf '__optional__:%s\n' "$path"
       fi
       ;;
   esac
 }
 
-select_changed() {
-  local base=$1 path entry fam script_name s
-  local -a wanted_families=()
-  local -a wanted_scripts=()
+# Stream both maps once. The resolver retains family order, per-script
+# references and the bounded consumer walk without a process per file pair.
+changed_inventory() {
+  local base=$1 path
+  while IFS= read -r path; do
+    printf 'test\0%s\0' "$path"
+    family_for_basename "${path##*/}" || return 1
+    printf '\0'
+  done < <(all_repo_tests)
+  for path in bin/*.sh bin/backends/*.sh; do
+    [ -f "$path" ] || continue
+    printf 'consumer\0%s\0' "$path"
+    families_for_changed_path "$path" || return 1
+    printf '\0'
+  done
+  {
+    git diff --name-only -z "${base}...HEAD" &&
+      git diff --name-only -z HEAD &&
+      git ls-files --others --exclude-standard -z
+  } | while IFS= read -r -d '' path; do
+    [[ "$path" != *$'\n'* ]] || die "unsupported newline in changed path"
+    printf 'change\0%s\0' "$path"
+    families_for_changed_path "$path" || return 1
+    printf '\0'
+  done
+}
 
+select_changed() {
+  local base=$1 selected s
   if ! git -C "$ROOT" rev-parse --verify "$base" >/dev/null 2>&1; then
     die "changed-file base ref not found: $base (pass --base <ref>)"
   fi
-
-  while IFS= read -r -d '' path; do
-    [ -n "$path" ] || continue
-    while IFS= read -r entry; do
-      [ -n "$entry" ] || continue
-      case "$entry" in
-        __script__:*)
-          script_name=${entry#__script__:}
-          wanted_scripts+=("$script_name")
-          ;;
-        __unmapped__:*)
-          die "no changed-test mapping for source path: ${entry#__unmapped__:}"
-          ;;
-        *)
-          wanted_families+=("$entry")
-          ;;
-      esac
-    done < <(families_for_changed_path "$path")
-    # A mapped bin/ path also selects each test that names that path: the
-    # map records family coupling, not every direct reader. On 8 Dec
-    # fm-host-task and fm-pause-general sourced bin/fm-watch.sh outside its
-    # watcher family, and changes to it left both red unselected. The full
-    # path is the evidence; a bare file name also matches mere mentions.
-    if [[ $path == bin/* ]] && [ -e "$path" ]; then
-      while IFS= read -r entry; do
-        [ -n "$entry" ] && wanted_scripts+=("${entry#__script__:}")
-      done < <(scripts_for_test_reference "$path" || true)
-    fi
-  done < <(git -C "$ROOT" diff --name-only -z "${base}...HEAD" 2>/dev/null; \
-           git -C "$ROOT" diff --name-only -z HEAD 2>/dev/null; \
-           git -C "$ROOT" ls-files --others --exclude-standard -z 2>/dev/null)
-
-  # Dedup families
-  local f seen_f
-  local -a unique_families=()
-  for f in "${wanted_families[@]+"${wanted_families[@]}"}"; do
-    seen_f=0
-    for u in "${unique_families[@]+"${unique_families[@]}"}"; do
-      [ "$u" = "$f" ] && { seen_f=1; break; }
-    done
-    [ "$seen_f" -eq 0 ] && unique_families+=("$f")
-  done
-
-  for f in "${unique_families[@]+"${unique_families[@]}"}"; do
-    while IFS= read -r s; do
-      [ -n "$s" ] || continue
-      if [ "$(family_for_basename "$(basename "$s")")" = "$f" ]; then
-        add_script "$s"
-      fi
-    done < <(all_repo_tests)
-  done
-
-  for script_name in "${wanted_scripts[@]+"${wanted_scripts[@]}"}"; do
-    if [ -f "tests/$script_name" ]; then
-      add_script "tests/$script_name"
-    fi
-  done
-
+  selected=$(set -o pipefail; changed_inventory "$base" | python3 -B "$ROOT/bin/fm_test_selection.py") \
+    || die "could not resolve changed tests against $base"
+  while IFS= read -r s; do
+    [ -z "$s" ] || SCRIPTS+=("$s")
+  done <<<"$selected"
   if [ "${#SCRIPTS[@]}" -eq 0 ]; then
     log "no tests selected for changes vs $base (map is conservative; use --all for the complete suite)"
   fi
 }
 
 first_suite_output_line() {
-  # The heavy wrapper can report a lock wait before the suite emits anything.
-  awk '
+  # Under machine admission the wait and start records share the captured
+  # stream with the script. Only the first actual test line can mark a skip.
+  awk -v governed="${TEST_LOAD:-0}" '
+    governed && /^firstmate governor: (test|lab) waiting \(.*\)$/ { next }
+    governed && !started && /^FM_TEST_BEGIN [^ ]+ .+ family=[^ ]+ expected_gate_skip=[^ ]+$/ { started=1; next }
     /^fm-heavy-run\.sh: waiting for heavy session held by PID ([0-9]+|unknown); skip: FM_HEAVY_SKIP_HOST_LOCK=1$/ { next }
     NF { print; exit }
   ' "$1" 2>/dev/null || true
@@ -2021,7 +1923,7 @@ apply_exclude_families() {
   local -a kept=()
   [ "${#EXCLUDE_FAMILIES[@]}" -gt 0 ] || return 0
   for s in "${SCRIPTS[@]+"${SCRIPTS[@]}"}"; do
-    fam=$(family_for_basename "$(basename "$s")")
+    fam=$(family_for_basename "${s##*/}")
     keep=1
     for ex in "${EXCLUDE_FAMILIES[@]+"${EXCLUDE_FAMILIES[@]}"}"; do
       if [ "$fam" = "$ex" ]; then
@@ -2648,7 +2550,13 @@ nap() {
         return 0
       fi
     fi
+    # Running the EXIT handler from inside a timed read can abort Bash
+    # during cleanup. Finish the read before handling a cancellation.
+    local interrupted=0
+    trap 'interrupted=1' TERM
     read -r -t "$1" -u "$NAP_FD" _ || :
+    trap - TERM
+    [ "$interrupted" = 0 ] || exit 143
     return 0
   fi
   sleep "$1"
@@ -2667,6 +2575,10 @@ acquire_test_slot() {
     "$RUN_TMP/slot-wait-noticed" "$$" "$owner" "$TEST_LOAD" </dev/null >/dev/null & echo "$!")
   local pause=0.05
   while [ ! -e "$1" ]; do
+    if [ ! -d "$RUN_TMP" ] || [ -e "$RUN_TMP/.closing" ]; then
+      release_test_slot
+      return 130
+    fi
     [ ! -e "$1.abandoned" ] || return 130
     kill -0 "$TEST_SLOT_PID" 2>/dev/null || die "test slot holder exited before acquiring a slot"
     nap "$pause"
@@ -2836,6 +2748,9 @@ stop_live_suites() {
 # Invoked indirectly by the EXIT trap below.
 # shellcheck disable=SC2329
 cleanup_run() {
+  # Close admission before looking for running suites. Concurrent workers
+  # waiting for a slot may outlive their runner by one poll.
+  : > "$RUN_TMP/.closing" || :
   stop_live_suites
   [ -z "${REMOTE_RUN:-}" ] ||
     bash "$ROOT/bin/fm-test-remote.sh" cleanup "$REMOTE_CONFIG" "$REMOTE_RUN" >/dev/null 2>&1 || true
@@ -2984,7 +2899,7 @@ run_script_remote() {  # <suite path in the copy> <out> <stream> <ready-file> <b
   printf '%s\n' connecting >"$2.remote-phase" || return 1
   # shellcheck disable=SC2016 # Expanded by the child bash passed to -c.
   command=(bash -c 'printf "%s\n" "$$" > "$1" && shift && exec "$@"' fm-test-suite \
-    "$2.pid" env FM_TEST_REMOTE_PHASE_FILE="$2.remote-phase" \
+    "$2.pid" env FM_TEST_REMOTE_PHASE_FILE="$2.remote-phase" FM_TEST_LOCAL_SLOTS="$TEST_SLOTS" \
     bash "$ROOT/bin/fm-test-remote.sh" run "$REMOTE_CONFIG" "$REMOTE_RUN" "$1")
   if [ "$TEST_LOAD" -eq 1 ]; then
     touch "$4.running" || return 1
@@ -3041,8 +2956,12 @@ run_script_bounded() (  # <script> <out> <stream> <ready-file> <begin-suffix>
   # Record the suite's pid beside its output for stop_live_suites. Expansion is
   # intentionally deferred to the child bash passed to -c.
   # shellcheck disable=SC2016
-  command=(bash -c 'printf "%s\n" "$$" > "$1" && shift && exec "$@"' fm-test-suite \
-    "$out.pid" "${command[@]}")
+  command=(bash -c '
+    printf "%s\n" "$$" > "$1" || exit 130
+    [ -d "$2" ] && [ ! -e "$2/.closing" ] || exit 130
+    shift 2
+    exec "$@"
+  ' fm-test-suite "$out.pid" "$RUN_TMP" "${command[@]}")
   local rc
   set +e
   if [ "$TEST_LOAD" -eq 1 ]; then
@@ -3176,6 +3095,10 @@ run_one_serial() {
     record_script_result "$script" "$rc" "$SUITE_DURATION_MS" "$out" "$(now_iso)"
 }
 
+# Parse dispatch and final reporting in one compound command. Otherwise
+# Bash resumes reading at a stale file offset after a long suite if an
+# editor updates this launcher in place. A new invocation reads the update.
+{
 # Copy this checkout to the remote test host once, when a selected suite can
 # run there (see the header); any failure keeps the whole run local.
 # The host belongs to the machine like the test slots, so a worker's checkout,
@@ -3309,6 +3232,7 @@ else
       cd "$ROOT" || exit 1
       run_test_with_slot "$script" "$work/output" 0 "$work/slot" "$family" "$expected"
       rc=$?
+      [ -d "$work" ] && [ ! -e "$RUN_TMP/.closing" ] || exit 130
       printf '%s\n' "$SUITE_DURATION_MS" >"$work/duration_ms"
       printf '%s\n' "$rc" >"$work/exit"
       exit 0
@@ -3393,3 +3317,4 @@ if [ -n "$MAX_WALL_MS" ]; then
 fi
 
 exit "$AGG_RC"
+}

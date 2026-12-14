@@ -167,7 +167,9 @@ case "${1:-}" in
     exit 0
     ;;
   capture-pane)
-    if ! fake_opencode_composer_drawn; then
+    if [ -n "${FM_FAKE_SPAWN_SCREEN:-}" ]; then
+      printf '%s\n' "$FM_FAKE_SPAWN_SCREEN"
+    elif ! fake_opencode_composer_drawn; then
       :
     elif [ -f "$(fake_opencode_plugin).fake-pending" ]; then
       printf '╭──────────────╮\n│ prefilled    │\n╰──────────────╯\n'

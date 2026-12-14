@@ -26,7 +26,10 @@ with tempfile.TemporaryDirectory() as temp:
             test = copy / 'tests/probe.test.sh'
             test.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$$" > suite.pid\nexec sleep 120\n')
             test.chmod(0o755)
-            env = dict(os.environ, TMPDIR=str(copy / 'tmp'), FM_TEST_LOCK_DIR=str(locks), FM_TEST_SKIP_HOST_LOCK='1', FM_LIVE='0')
+            # Only the outer suite takes host capacity. The two nested
+            # cancellation fixtures have no governor installation.
+            env = dict(os.environ, TMPDIR=str(copy / 'tmp'), FM_TEST_LOCK_DIR=str(locks),
+                       FM_TEST_SKIP_HOST_LOCK='1', FM_USAGE_PROFILE='off', FM_LIVE='0')
             with (copy / 'log').open('w') as log:
                 launcher = subprocess.Popen(
                     ['bash', '-c', '"$1" tests/probe.test.sh & echo $! > runner.pid; wait',

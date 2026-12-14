@@ -213,6 +213,21 @@ stop_fixture_worker() {
   rm -rf -- "$STATE_ROOT"
 }
 
+test_ready_heartbeat_belongs_to_the_serving_worker() {
+  local owner
+  stop_fixture_worker
+  ensure_worker
+  owner=$(cat "$LOCK/pid")
+  printf '%s\n' "$$" > "$STATE_ROOT/worker.ready"
+  fm_remote_job_probe "$ACCOUNT_HOME" || fail "fixture heartbeat was not fresh"
+  if fm_remote_job_worker_owned_alive "$FIXTURE_ROOT" "$ACCOUNT_HOME"; then
+    fail "a different process's fresh heartbeat confirmed this worker"
+  fi
+  printf '%s\n' "$owner" > "$STATE_ROOT/worker.ready"
+  fm_remote_job_worker_owned_alive "$FIXTURE_ROOT" "$ACCOUNT_HOME" || fail "matching heartbeat was refused"
+  pass "readiness requires the heartbeat of the live worker"
+}
+
 test_dead_owner_with_stale_ready_gets_one_replacement() {
   local old pid
   stop_fixture_worker
@@ -252,6 +267,7 @@ test_malformed_proc_stat_and_pid_are_rejected
 test_lstart_fallback_without_proc
 test_pre_update_legacy_lstart_still_verifies
 test_c_locale_cookie_verifies_under_localized_ps
+test_ready_heartbeat_belongs_to_the_serving_worker
 test_dead_owner_with_stale_ready_gets_one_replacement
 test_pre_update_worker_lock_verifies_then_code_identity_replaces
 test_repeated_ensure_never_piles_supervisors

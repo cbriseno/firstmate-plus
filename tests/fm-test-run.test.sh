@@ -96,7 +96,7 @@ init_changed_fixture_repo() {
   local repo=$1 script
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$ROOT/bin/fm_test_selection.py" "$repo/bin/"
   cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   chmod +x "$repo/bin/fm-test-run.sh"
   for script in \
@@ -292,6 +292,38 @@ SH
   pass "one focused base runs once and broader selections retain their parts"
 }
 
+test_running_launcher_keeps_its_reporter() {
+  local repo rc=0
+  repo=$(fm_test_tmproot fm-reporter-replacement)
+  init_changed_fixture_repo "$repo"
+  cat > "$repo/tests/fm-brief.test.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+printf 'started\n' >> "${FM_FIXTURE_LAUNCHER:?}.starts"
+printf '#!/usr/bin/env bash\nexit 79\n' > "$FM_FIXTURE_LAUNCHER"
+printf 'ok - updated the disposable runner in place\n'
+SH
+  FM_FIXTURE_LAUNCHER="$repo/bin/fm-test-run.sh" FM_TEST_REMOTE=0 FM_LIVE=0 \
+    bash "$repo/bin/fm-test-run.sh" --json "$repo/result.json" tests/fm-brief.test.sh \
+    > "$repo/result.log" 2>&1 || fail "running launcher failed after replacement: $(cat "$repo/result.log")"
+  [ "$(cat "$repo/bin/fm-test-run.sh.starts")" = started ] || fail 'the suite ran more than once'
+  assert_grep 'FM_TEST_SUMMARY total=1 failed=0 skipped_gate=0 ' "$repo/result.log" 'running launcher lost its summary'
+  python3 - "$repo/result.json" <<'PY' || fail 'replacement lost the script receipt'
+import json, sys
+with open(sys.argv[1]) as report:
+    row, = json.load(report)['scripts']
+assert (row['path'], row['exit'], row['gate_skip']) == ('tests/fm-brief.test.sh', 0, False)
+PY
+  bash "$repo/bin/fm-test-run.sh" || rc=$?
+  [ "$rc" = 79 ] || fail 'new invocation did not use the replacement launcher'
+  pass 'a running suite reports once even if its launcher changes before completion'
+}
+
+if [ "${FM_TEST_ONLY:-}" = test_running_launcher_keeps_its_reporter ]; then
+  test_running_launcher_keeps_its_reporter
+  exit $?
+fi
+
 test_runner_removes_readonly_worker_roots() {
   local repo out
   repo=$(fm_test_tmproot fm-readonly-worker)
@@ -359,6 +391,90 @@ SH
     fail "an interrupted run left its scratch behind"
   pass "an interrupted run stops its live suites before removing their TMPDIR"
 }
+
+test_cancel_registered_parallel_wait() {
+  local repo
+  repo=$(fm_test_tmproot fm-cancel-parallel)
+  init_changed_fixture_repo "$repo"
+  python3 -B - "$repo" <<'PY' || fail "registered parallel cancellation lost cleanup"
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(sys.argv[1]).resolve()
+runner = str(root / "bin/fm-test-run.sh")
+locks = root / "locks"
+locks.mkdir()
+tmp = root / "tmp"
+tmp.mkdir()
+env = dict(os.environ, FM_TEST_LOCK_DIR=str(locks), TMPDIR=str(tmp), FM_LIVE="0",
+           FM_TEST_REMOTE="0", FM_TEST_HOST_LOCKED="0", FM_USAGE_PROFILE="off")
+for name in ("FM_TEST_SKIP_HOST_LOCK", "FM_TEST_ONLY", "FM_TEST_SLOT_TOKEN", "FM_TEST_SUITE_PART"):
+    env.pop(name, None)
+# Reserve all private fixture slots except one. The same run must close a
+# live suite and another worker still awaiting admission.
+slots = int(subprocess.check_output([runner, "--host-test-slots"], env=env))
+held = []
+for slot in range(2, slots + 1):
+    handle = (locks / f"firstmate-test-{os.getuid()}-{slot}.lock").open("a")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    held.append(handle)
+scripts = ["tests/fm-brief.test.sh", "tests/fm-cd-pretool-check.test.sh"]
+for script in scripts:
+    (root / script).write_text("""#!/usr/bin/env bash
+trap 'test -d "$TMPDIR" && echo closed > closed; exit 143' TERM
+echo started > started
+for ((i=0; i<400; i++)); do sleep 0.1; done
+""")
+def cancel(queued_only):
+    proc = subprocess.Popen([runner, "--jobs", "2", *scripts], env=env, cwd=root,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        reg = locks / f"firstmate-testrun-{os.getuid()}-{proc.pid}"
+        for _ in range(300):
+            if reg.with_suffix(".activity").is_file():
+                scratch = Path(reg.with_suffix(".activity").read_text().splitlines()[0])
+                if ((scratch / "slot-wait-noticed").exists() and (scratch / "w2").is_dir()
+                        and (queued_only or (root / "started").exists())):
+                    break
+            assert proc.poll() is None
+            time.sleep(.05)
+        else:
+            raise AssertionError("concurrent workers did not reach their reservations")
+        time.sleep(.6)
+        subprocess.run([runner, "--cancel-run", str(root), str(proc.pid), str(scratch)],
+                       env=env, cwd=root, timeout=30, check=True)
+        out = proc.communicate(timeout=20)[0]
+        assert proc.returncode in (-15, 143), (proc.returncode, out)
+        assert (root / "started").exists() == (not queued_only), out
+        assert (root / "closed").exists() == (not queued_only), out
+        assert not scratch.exists() and not reg.with_suffix(".root").exists(), out
+        assert not reg.with_suffix(".activity").exists(), out
+        assert "No such file or directory" not in out and "longjmp" not in out, out
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=25)
+
+cancel(False)
+# Repeat with every worker queued. No running suite delays cleanup while
+# the waiters are releasing their reservations.
+for marker in ("started", "closed"):
+    (root / marker).unlink()
+with (locks / f"firstmate-test-{os.getuid()}-1.lock").open("a") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    cancel(True)
+PY
+  pass "cancelling a registered parallel wait closes the suite before retiring its scratch"
+}
+
+if [ "${FM_TEST_ONLY:-}" = test_cancel_registered_parallel_wait ]; then
+  test_cancel_registered_parallel_wait
+  exit 0
+fi
 
 test_cancel_stops_only_the_runs_of_its_own_copy() {
   local a b locks i r sa sb
@@ -749,6 +865,37 @@ test_changed_bin_reference_selects_per_script_not_per_family() {
   pass "a bin reference selects the referencing scripts, and consumers still select their curated families"
 }
 
+test_changed_batch_keeps_order_and_consumer_depth() {
+  local tmp repo listed expected script
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-batch.XXXXXX")
+  repo="$tmp/repo"
+  init_changed_fixture_repo "$repo"
+  for script in fm-notification-command fm-work-order fm-work fm-overseer-primary; do
+    : >"$repo/tests/$script.test.sh"
+  done
+  : >"$repo/bin/fm_notice_task.py"
+  : >"$repo/bin/leaf [1].sh"
+  printf 'leaf [1].sh\n' >"$repo/bin/first-hop.sh"
+  printf 'first-hop.sh\n' >"$repo/bin/second-hop.sh"
+  printf 'second-hop.sh\n' >"$repo/bin/fm-watch-third.sh"
+  printf 'leaf [1].sh\nsecond-hop.sh\n' >>"$repo/tests/fm-afk-return.test.sh"
+  printf 'second-hop.sh\n' >>"$repo/tests/fm-backend.test.sh"
+  printf 'leaf 1.sh\n' >>"$repo/tests/fm-brief.test.sh"
+  git -C "$repo" add .
+  git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -qm setup
+  printf '\n' >>"$repo/bin/fm_notice_task.py"
+  git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -qam first
+  printf '\n' >>"$repo/bin/fm_notice_task.py"
+  printf '\n' >>"$repo/bin/leaf [1].sh"
+  git -C "$repo" add -- 'bin/leaf [1].sh'
+  : >"$repo/bin/fm_work_poll.py"
+  listed=$("$repo/bin/fm-test-run.sh" --list --changed --base HEAD^) || fail 'mixed diff selection failed'
+  expected=$(printf 'tests/%s.test.sh\n' fm-notification-command fm-afk-return fm-backend fm-work-order fm-work fm-overseer-primary)
+  [ "$listed" = "$expected" ] || fail "wrong literal readers, depth, order or duplicate: $listed"
+  fm_test_remove_tree "$tmp"
+  pass 'mixed diffs retain literal readers and two consumer edges in first-seen order'
+}
+
 test_changed_codex_activity_selects_its_subjects() {
   local tmp repo script listed expected
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-codex-scope.XXXXXX")
@@ -828,7 +975,7 @@ PY
   timeout_script=tests/fm-calm-claude-mod.test.sh
   mkdir -p "$timeout_repo/bin" "$timeout_repo/tests"
   cp "$RUNNER" "$timeout_repo/bin/fm-test-run.sh"
-  cp "$ROOT/bin/fm_test_slots.py" "$timeout_repo/bin/"
+  cp "$ROOT/bin/fm_test_slots.py" "$ROOT/bin/fm_test_selection.py" "$timeout_repo/bin/"
   cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$timeout_repo/tests/"
   cat >"$timeout_repo/bin/fm-timeout-lib.sh" <<'SH'
 fm_run_timed() {
@@ -1236,12 +1383,20 @@ test_gate_skip_reason_is_recorded() {
   json="$tmp/timing.json"
   cat >"$skip_f" <<'SH'
 #!/usr/bin/env bash
+echo "firstmate governor: lab waiting (CPU budget in use)" >&2
 echo "skip: live: fmnosuchharness absent"
 exit 0
 SH
   chmod +x "$skip_f"
-  "$RUNNER" --json "$json" "$skip_f" >"$out" 2>"$tmp/err.txt" \
+  # The governor emits FM_TEST_BEGIN from inside the captured stream, and
+  # can emit a wait before that. Neither is a verdict from the test.
+  cat > "$tmp/sample.json" <<'JSON'
+{"hardware":{"cores":4,"memory":8589934592,"swap":0},"sample":{"outside":0,"runnable":0.5,"available":4294967296,"swapin":0,"psi_some":null,"psi_full":null,"pressure_level":1}}
+JSON
+  FM_USAGE_PROFILE=occasional FM_GOVERNOR_DIR="$tmp/governor" FM_GOVERNOR_FIXTURE="$tmp/sample.json" \
+    FM_TEST_REMOTE=0 "$RUNNER" --json "$json" "$skip_f" >"$out" 2>"$tmp/err.txt" \
     || fail "a capability skip must still exit 0 from the runner"
+  assert_grep 'FM_TEST_BEGIN ' "$out" 'the admission fixture never started'
   grep -q 'live: fmnosuchharness absent' "$tmp/err.txt" \
     || fail "the runner log must name what this host could not exercise: $(cat "$tmp/err.txt")"
   python3 -c '
@@ -1250,10 +1405,16 @@ doc = json.load(open(sys.argv[1]))
 record = doc["scripts"][0]
 assert record["gate_skip"] is True, record
 assert record["gate_skip_reason"] == "live: fmnosuchharness absent", record
+assert doc["summary"]["skipped_gate"] == 1, doc["summary"]
 ' "$json" || { fm_test_remove_tree "$tmp"; fail "the timing artifact must carry the skip reason"; }
   fm_test_remove_tree "$tmp"
   pass "a gate skip records why it skipped"
 }
+
+if [ "${FM_TEST_ONLY:-}" = test_gate_skip_reason_is_recorded ]; then
+  test_gate_skip_reason_is_recorded
+  exit $?
+fi
 
 test_a_run_that_ran_records_no_skip_reason() {
   local tmp ran_f json
@@ -1421,7 +1582,7 @@ test_list_scheduled_non_lane_selections_use_serial_weights() {
   repo="$tmp/repo"
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm_test_slots.py" "$ROOT/bin/fm_test_selection.py" "$repo/bin/"
   for script in "${scripts[@]}"; do
     printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/$script"
     chmod +x "$repo/$script"
@@ -1872,7 +2033,7 @@ test_changed_bound_gives_slow_watcher_suites_headroom() {
   script=tests/fm-watch-triage.test.sh
   mkdir -p "$repo/bin" "$repo/tests"
   cp "$RUNNER" "$repo/bin/fm-test-run.sh"
-  cp "$ROOT/bin/fm_test_slots.py" "$repo/bin/"
+  cp "$ROOT/bin/fm_test_slots.py" "$ROOT/bin/fm_test_selection.py" "$repo/bin/"
   cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   cat >"$repo/bin/fm-timeout-lib.sh" <<'SH'
 fm_run_timed() {
@@ -2747,7 +2908,10 @@ PY
   holder=$!
   for _ in $(seq 1 100); do [ -s "$tmp/held" ] && break; sleep 0.1; done
   [ -s "$tmp/held" ] || fail 'hold every local test slot'
-  (cd "$repo" && PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=1 \
+  # Even a quiet CPU cannot accept an overloaded host's work when every
+  # sender slot is in use. No sender reservation may delay the remote run.
+  : > "$tmp/overload"
+  (cd "$repo" && PYTHONPATH="$tmp/sender" PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$config" FM_TEST_REMOTE=1 \
       bin/fm-test-run.sh tests/fm-remote-leaves-child.test.sh) >"$tmp/out" 2>"$tmp/err" &
   waited=$!
   for _ in $(seq 1 600); do kill -0 "$waited" 2>/dev/null || break; sleep 0.1; done
@@ -2757,6 +2921,8 @@ PY
   fi
   kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || :
   wait "$waited" || fail "the remote run with every local slot taken failed: $(cat "$tmp/out" "$tmp/err")"
+  rm -f "$tmp/overload"
+  ! grep -q 'FM_TEST_REMOTE_REPEAT ' "$tmp/err" || fail 'a low-load sender inherited work without a slot'
   grep -q '^ok - left a child in .*/fm-test-remote/' "$tmp/out" || fail "the suite did not run on the host: $(cat "$tmp/out")"
   python3 - "$tmp/remote-locks" <<'PY' || fail "a suite's leftover child kept the host's slot"
 import fcntl, os, sys
@@ -2814,11 +2980,11 @@ PY
   [ ! -e "$suite_root" ] || fail 'the suite root outlived its attached run'
 
   # A real host starts from its own environment, so only what the run passes
-  # reaches the suite: its case selectors, not this machine's paths.
+  # reaches the suite: its selectors and live-test opt-out.
   cat >"$repo/tests/fm-remote-env.test.sh" <<'SH'
 #!/usr/bin/env bash
 [ -d "$FM_HOME/state" ] && [ "$FM_HOME" = "${TMPDIR%/tmp}/home" ] || exit 1
-echo "ok - only=${FM_TEST_ONLY:-unset} part=${FM_DEMO_TEST_PART:-unset} suite=${FM_TEST_SUITE_PART:-unset} case=${FM_PROJECT_CAPACITY_CASE:-unset} home=private"
+echo "ok - only=${FM_TEST_ONLY:-unset} part=${FM_DEMO_TEST_PART:-unset} suite=${FM_TEST_SUITE_PART:-unset} case=${FM_PROJECT_CAPACITY_CASE:-unset} home=private live=${FM_LIVE:-unset}"
 SH
   cat >"$fakebin/ssh" <<SH
 #!/usr/bin/env bash
@@ -2828,12 +2994,19 @@ SH
   chmod +x "$fakebin/ssh"
   PATH="$fakebin:$PATH" bash "$repo/bin/fm-test-remote.sh" prepare "$config/test-remote" "$repo" env-run \
     || fail 'remote copy for the selector check'
-  out=$(PATH="$fakebin:$PATH" FM_TEST_ONLY=test_one FM_DEMO_TEST_PART=2 FM_TEST_SUITE_PART=3 FM_PROJECT_CAPACITY_CASE=replay-matrix FM_HOME=/local/home \
+  out=$(PATH="$fakebin:$PATH" FM_LIVE=0 FM_TEST_ONLY=test_one FM_DEMO_TEST_PART=2 FM_TEST_SUITE_PART=3 FM_PROJECT_CAPACITY_CASE=replay-matrix FM_HOME=/local/home \
     bash "$repo/bin/fm-test-remote.sh" run "$config/test-remote" env-run tests/fm-remote-env.test.sh) \
     || fail "the selector run failed: $out"
-  [ "$out" = 'ok - only=test_one part=2 suite=3 case=replay-matrix home=private' ] \
+  [ "$out" = 'ok - only=test_one part=2 suite=3 case=replay-matrix home=private live=0' ] \
     || fail "a remote suite did not receive exactly its case selectors: $out"
-  pass "the attached suite preserved its selectors and cleaned up its private root"
+  out=$(PATH="$fakebin:$PATH" FM_LIVE=1 \
+    bash "$repo/bin/fm-test-remote.sh" run "$config/test-remote" env-run tests/fm-remote-env.test.sh) \
+    || fail "the live permission probe failed: $out"
+  case "$out" in
+    *' home=private live=unset') ;;
+    *) fail "the sender enabled live tests on another host: $out" ;;
+  esac
+  pass "the attached suite preserves selectors and the live opt-out without granting live access"
   fm_test_remove_tree "$tmp"
   pass "a remote test host runs suites first without a local slot, admits them by its own CPUs, keeps its verdicts, repeats only a run without one, and stops with its wrapper"
 }
@@ -3722,9 +3895,11 @@ test_suite_home_is_confined
 test_single_script_selection
 test_numbered_parts_follow_their_base_suite
 test_focused_base_runs_once
+test_running_launcher_keeps_its_reporter
 test_runner_removes_readonly_worker_roots
 test_interrupted_run_stops_live_suites_before_removing_their_tmpdir
 test_cancel_stops_only_the_runs_of_its_own_copy
+test_cancel_registered_parallel_wait
 test_changed_file_selection_is_conservative
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 2 ]; then
@@ -3737,6 +3912,7 @@ test_changed_dependency_selection_and_unmapped_failure
 fi
 if [ "${FM_TEST_SUITE_PART:-0}" = 3 ]; then
 test_changed_bin_reference_selects_per_script_not_per_family
+test_changed_batch_keeps_order_and_consumer_depth
 test_changed_codex_activity_selects_its_subjects
 test_changed_uses_bounded_automatic_concurrency
 test_windows_posix_mode_emulation_does_not_fail_parallel_runs
