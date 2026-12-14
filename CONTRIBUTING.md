@@ -89,6 +89,15 @@ Coordinate any workflow rollback with its required-check names so a retired chec
 - `README.md` stays a concise overview plus pointers: it never carries a wall of inline detail.
   Route detail to the most specific `docs/` file (architecture, configuration, or a backend guide) and link to it instead.
 
+### Portability of Firstmate changes
+
+Design shared code and operational instructions for Linux and macOS, including managed Macs with existing prerequisites, stock Bash 3.2 and BSD utilities.
+Prefer the Python 3.9+ standard library for new filesystem, process, date and timeout logic.
+Keep OS-specific facilities behind platform or capability checks and provide a portable equivalent or report unknown optional capacity explicitly.
+Exercise both paths with focused fixtures when changing a platform boundary, including an absent optional capability when applicable.
+Use the [Bash 3.2 critical-path gate](bin/fm-bash32-gate.sh) to exercise startup and worker flows with macOS-style tools on Linux or stock tools on macOS.
+See the [runtime prerequisites and platform limits](docs/platforms.md) for existing dependencies and optional integrations.
+
 ## Development
 
 Tracked changes to firstmate itself - `SUPERVISOR.md`, `AGENTS.md`, `worker/`, `README.md`, `CONTRIBUTING.md`, `.tasks.toml`, `.github/workflows/`, `bin/`, `.agents/skills/`, and `skills/` - ship through the `no-mistakes` pipeline on a feature branch and require an explicit merge approval.

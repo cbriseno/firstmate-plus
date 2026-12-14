@@ -5,6 +5,22 @@ The primary checks these notes at locked session startup and after `/updatefirst
 A manual `git pull` is covered by the next session start; run `FM_HOME=/absolute/home bash bin/fm-upgrade.sh check` to check immediately.
 The command's header and help own detection, per-home records and application.
 
+## December update for existing installations
+
+This update includes worker handoff and parked-work recovery, shorter Codex wake prompts, per-host admission for tests, and a smaller work view for routine dispatch.
+A worker can resume after a handoff without treating an old decision as a new answer.
+A remote suite uses capacity on its execution host, and a local fallback still waits for local capacity.
+The new launch settings and factory defaults are documented below.
+Review the [upgrade steps](#updating-an-existing-checkout) before restarting a primary from a November installation.
+
+Managed macOS verification is still in progress.
+The Bash 3.2 compatibility checks cover selected paths on Linux.
+After updating, check the installed tools and launch the primary in the same home.
+Start with one small supervised request and verify its output before leaving a larger queue unattended.
+Keep any unrelated pauses in place.
+Older test clients can still use the earlier admission protocol.
+Retain the existing lock files and let active jobs finish before upgrading another sender.
+
 ## Updating an existing checkout
 
 1. Save any pending work and end the primary session through its normal close procedure.
@@ -23,7 +39,10 @@ The command's header and help own detection, per-home records and application.
 
    If your operational home is separate from the checkout and `FM_HOME` is unset, use its absolute path for `FM_HOME`.
    On a managed Mac, run `bash bin/fm-doctor.sh --tools` for the tool inventory, including which tools are required and which features need an optional tool.
-4. Start the primary again using your usual launch command, in the same home, to load the updated instructions and hooks.
+4. Run `bash bin/fm-primary-effort.sh "${FM_HOME:-$PWD}" "$PWD"` to prepare the primary's project-local launch settings.
+   For Codex or Claude, start the primary again in the same home through `bash bin/fm-primary-launch.sh` with the harness name and its usual CLI arguments.
+   See [managed harness context](docs/configuration.md#managed-harness-context) for model selection and supported limits.
+   For a home with a legacy Codex binding, follow the [native Stop upgrade procedure](docs/configuration.md#codex-native-supervision) when reopening the primary.
 5. Review any upgrade actions offered at startup and the standing-grants notice below if it appears.
    If the native rule file action runs, restart the primary again as that entry directs.
 
@@ -36,14 +55,19 @@ If startup offers [the native rule file migration](#native-rule-files---2026-11-
 Homes that already applied it can proceed with their updated supervisor.
 The supervisor now tracks acknowledged wake notices individually and respects the general pause and each worker's declared wait when deciding whether to start or resume work.
 
-The [official overseer entry](#official-overseer---2026-11-24) offers optional setup or adoption to homes without `config/overseer`.
-If you accept, the primary confirms the harness and directory before it changes configuration, then verifies the overseer with its doctor and status commands.
+The overseer role was removed from Firstmate.
+The [overseer retirement entry](#overseer-retirement---2026-12-06) is offered only to homes that still have `config/overseer`.
+If you accept, the primary closes any overseer session and watch left by an earlier version, and the entry then deletes `config/overseer`.
+Nothing is closed or deleted without the operator's approval.
 Older homes also see any pending Deck history, alias, or standing-grant steps documented below.
 The primary previews or offers the applicable steps and records each successful migration in that home.
 
 ## Client instructions for the next package
 
 Before reporting an error, check the installed version and the received package changelog. Do not report an already reported error whose fix was pulled; if it persists after updating, include the version, a fresh reproduction, and a link to the prior report.
+
+Existing briefs and steering records can be used in their current phase.
+Before promoting a scout, record the implementation decision using `bin/fm-brief.sh --authorize` and pass its ID to `bin/fm-promote.sh`.
 
 On each machine, the client primary reviews with the user which extensions to integrate and activate: context handoff, Lavish (record installed and compared versions), and local tools such as Diffity. Record what is installed, active, or pending and verify a small use of each selected integration. Do not assume the package activates everything or that another machine’s preferences apply.
 
@@ -134,25 +158,21 @@ From then on, `SUPERVISOR.md` section 6 writes every new rule straight to its au
 
 Command: `bash bin/fm-home-instructions.sh .`
 
-## official-overseer - 2026-11-24
+## overseer-retirement - 2026-12-06
 
-Action: Offer the official overseer: adopt an existing hand-made one, or set up a new one.
+Action: Retire the overseer: close its session and watch, then delete config/overseer.
 
-The overseer is an optional agent session that watches the primary; the [README section](README.md#optional-overseer) describes it.
-A home that already has `config/overseer` runs or has chosen the official overseer and is not offered this entry.
-Accepting runs only a read-only status command; the steps below change nothing until the operator has answered their questions.
-The primary then does the following, working from the installation root with its `FM_HOME`:
+The overseer role and its scripts were removed from Firstmate, so an overseer session or watch started by an earlier version must not keep running.
+Only a home that still has `config/overseer` is offered this entry.
+After acceptance and before running apply, the primary does the following from the installation root with its `FM_HOME`:
 
-1. Ask whether the operator already runs an overseer session built by hand.
-2. Ask which harness to use, `claude` or `codex`, and for an absolute directory outside every Firstmate checkout.
-   For a hand-made overseer, that is its existing directory.
-3. If a hand-made overseer exists, run `bash bin/fm-overseer.sh adopt <directory>`, adding `--handoff <file>` for each old handoff file, then set `harness=` in the `config/overseer` it wrote.
-   Otherwise create `config/overseer` with `enabled=on`, `harness=<harness>` and `directory=<directory>`.
-4. Run `bash bin/fm-overseer.sh doctor`, then `start`, then `status`, and show the operator the result.
-5. After an adopted overseer shows a live session and an armed watch, repeat the adopt command with `--old-watch-pid <pid>` only if the operator names the old watcher, as the README describes.
-   On a Mac, none of this needs administrator rights.
+1. If `state/overseer/session` exists, read its one line, `<backend> <target>`, and close that session: run `tmux kill-pane -t <target>` for tmux, or close that pane in Herdr.
+2. List leftover overseer processes with `ps -axo pid=,command= | grep -E '[f]m-overseer(-watch)?\.sh|[f]m-overseer-arm\.py'`, confirm each one runs from this installation's checkout, and stop it with `kill <pid>`.
+3. Show the operator the result.
+   The overseer's own directory, `state/overseer/` and `state/overseer-start.log` are no longer read; the operator decides whether to keep or delete them.
 
-If the operator declines, nothing changes and the offer is not repeated; the same steps remain available from the README.
+The command then deletes `config/overseer`.
+If the operator declines, nothing changes and the offer is not repeated.
 
-Unless-exists: config/overseer
-Command: `bash bin/fm-overseer.sh status`
+If-exists: config/overseer
+Command: `bash -c 'rm -f -- "$FM_HOME/config/overseer"'`

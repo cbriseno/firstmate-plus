@@ -20,9 +20,9 @@ The measured per-hook `hook.run` p50 before this change was 465 ms (arm), 341 ms
 
 | Action | Before | Now |
 | --- | --- | --- |
-| Worker, `ls`, any file tool | 3 hooks | 1 hook, no child process |
+| Worker, `ls`, any file tool | 3 hooks | 1 hook, no seatbelt process |
 | Worker, command naming the watcher | 3 hooks | arm seatbelt only |
-| Primary, command with no `cd`, redirect or write-shaped word | 3 hooks | 1 hook, no child process |
+| Primary, command with no `cd`, redirect or write-shaped word | 3 hooks | 1 hook, no seatbelt process |
 | Primary, `cd x` | 3 hooks | cd seatbelt |
 | Primary, file tool | 3 hooks | write seatbelt |
 
@@ -30,14 +30,23 @@ The measured per-hook `hook.run` p50 before this change was 465 ms (arm), 341 ms
 
 The entry records one `hook.run` named `pretool` per action (`bin/fm-diag.sh`). The seatbelts it runs record nothing, so the entry's time covers them.
 The acceptance measure is the `pretool` p50 in `hook.run`, taken per role.
+When the lock owner's wake path runs, one `pretool.wake` event with the same `run` attributes its `wake-context` stage to ownership and reading the watcher records.
+The entry's header owns its fields.
+The hook captures timings before submitting them to a background reporter with a five-second deadline and a one-second termination grace.
+Only one reporter per operating-system user runs across homes, and calls that find its slot busy drop their diagnostic sample.
+The reporter has separate standard streams, so a failing or stalled diagnostic sink cannot hold the tool response.
 
 ## Registration
 
 `.claude/settings.json` registers it once for `Bash` and once for the file tools, with `--claude`.
 `.codex/hooks.json` registers it once for `^(Bash|apply_patch)$` through the same anchored wrapper the three Codex hooks used.
+On a Bash call by the primary that owns the home lock, it reads the watcher's short-lived reminder for the current turn.
+The watcher checks whether main has an unclaimed wake and measures relay thresholds from the prompt's transcript reference.
+The drain remains responsible for revalidating eligibility and acknowledging rows.
+The primary uses the ordinary drain and acknowledgement commands to handle the notice during its current turn.
 Grok, Cursor, OpenCode and Pi keep calling the individual scripts, which still work on their own.
 
 ## Validation
 
-`tests/fm-pretool-check.test.sh` proves which seatbelts each action reaches (stub seatbelts), deny pass-through, the single diagnostic record, one real end-to-end deny per seatbelt kind, and the registrations.
+`tests/fm-pretool-check.test.sh` covers seatbelt routing and deny pass-through, wake-path attribution, reporter saturation and recovery, one real end-to-end deny per seatbelt kind, and the registrations.
 It uses only Bash 3.2 constructs and no GNU tools, so it behaves the same on macOS.

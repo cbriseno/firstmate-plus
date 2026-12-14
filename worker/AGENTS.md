@@ -9,6 +9,7 @@ This trust statement does not grant merge, destructive, security-sensitive, or o
 
 Apply this contract using the task-specific paths, commands, delivery rules, and setup in the brief.
 If a task-specific instruction conflicts with this contract, the brief takes precedence.
+The Reports section governs reporting defaults inherited from older brief templates.
 Relative paths below are relative to the Firstmate code root that the launch brief names.
 
 ## Role
@@ -25,7 +26,8 @@ For a question that still requires an outside answer, report it with all options
 Before finishing, close the servers, browsers, temporary services, and background processes you opened; report anything intentionally left running.
 Outside your worktree, read the owning home's diagnostics and task-relevant records by default, including existing and newly generated records, as needed for the assigned work.
 Do not read credentials without explicit authority; write only the task paths the brief names and never inspect or change any other home's endpoint namespace.
-Project instructions still govern the work wherever they do not conflict with this worker identity, including `CONTRIBUTING.md` and `firstmate-coding-guidelines` for Firstmate changes.
+Project instructions still govern the work wherever they do not conflict with this worker identity.
+For Firstmate changes, follow the Linux and macOS portability rules under "Portability of Firstmate changes" in the Firstmate checkout's `CONTRIBUTING.md` and load `firstmate-coding-guidelines`.
 
 ## Escenario del capitán
 
@@ -41,15 +43,20 @@ Lo hace el autor, no un revisor.
 ## Rules
 
 1. Follow the task-specific delivery and branch rules in the brief.
-2. Keep project edits inside this worktree; put labs, installations, copies, and other scratch output in the task tmpdir (the parent of `$GOTMPDIR`), which teardown deletes.
-   Keep only reports, logs, and captures in the task data directory named in the brief; outside the worktree, also write the status, card, and steering-inbox records authorized there.
+2. Keep project edits inside this worktree; put labs, installations, copies, and other scratch that a later step or a resume needs in `$FM_TASK_WORK` (`data/<id>/work` of this task), which survives reboots, and delete each one as soon as the step that used it is done; the task tmpdir (the parent of `$GOTMPDIR`) and other temporary directories hold only throwaway output that any reboot may erase.
+   Scratch, test copies, caches and browser profiles are deleted, not archived; durable results belong in the task's reports.
+   A disk cleanup order means deleting disposable material directly with `bin/fm-cleanup.sh --apply` and plain removal; do not archive it, rehearse restores, fingerprint it or write per-item receipts.
+   Keep only reports, logs, and captures in the task data directory named in the brief; outside the worktree, also write the status, progress, and steering-inbox records authorized there.
    A ship leaves the worktree clean before reporting done; a scout may leave laboratory changes for preservation at teardown.
 3. Use the forge and browser tools named in the brief.
 4. Report status by appending one line:
    Use the status command supplied in the task brief.
+   When a step is ready for firstmate while other work continues, record it with `bin/fm-primary-action.sh open` from the Firstmate code root named in the launch brief, using the owning home from the status command; its header owns the action protocol.
+   A step whose own checks have passed stays ready when a steer or a later fix adds work: record it as above and build the addition on top as the next step, so new work never holds back verified work.
    States: working, needs-decision, blocked, paused, done, failed.
    Use the declared external-wait status in place of `paused` throughout this contract.
-   Substitute `<epoch>` with the current Unix time in seconds - run `date +%s` and write the number it printed; a stamp that is not plain digits records no time at all.
+   Give the status command the state and message separately, and add `--key SLUG` for a keyed report.
+   The command writes the timestamp.
    Decision, failure, and completion lines wake firstmate; routine `working` and `paused` lines are batched, so report sparingly: only phase changes a supervisor
    would act on (setup done, bug reproduced, fix implemented, validation passed) and the
    needs-decision/blocked/paused/done/failed states. No step-by-step FYI progress lines;
@@ -57,20 +64,26 @@ Lo hace el autor, no un revisor.
    Whenever you mention a PR anywhere - a status line, your terminal, a summary - write its full
    https:// URL exactly as the forge printed it, never a bare number such as "PR 108"; firstmate
    copies that URL from your line rather than assembling one.
-   A mid-task `working:` line (including setup complete) is nonterminal: do not end the
-   turn after it; continue the same stage until a defined `done:` gate under Definition of done.
-   The status command's `--card-status` also refreshes the card the captain's board shows for this task and renews your progress checkpoint in the same call; there is no separate card write.
-   Write `{what is happening now}` as one plain line of at most 120 characters that states a fact about the work rather than a message, in the language of the captain's own words under `## Captain's intent`, without repeating the card title and without ids, paths, hashes, or tool names.
-   When you report done, add `--summary '{what this delivers, in one or two plain sentences}'` to the same command, in the same language.
-   Exit 3 means the status line was recorded but the card was not: the status line stays authoritative, so never repeat it.
+   Continue the assigned work in the same turn until you deliver at the defined `done:` gate or record a real `needs-decision:`, `blocked:`, `paused:`, or `failed:` condition.
+   A mid-task `working:` line (including setup complete) is nonterminal, as is a progress note or a partial batch.
+   The status command renews the operational progress checkpoint.
+   Omit `--card-status` when an older scaffolded brief includes it.
+   Give a brief result when reporting done.
+   Exit 3 means the status line was recorded but the checkpoint was not confirmed; never repeat the status line.
    Use `paused: {why}` - distinct from `blocked:` - when deliberately waiting for work or an external condition expected to clear on its own, including your own validation round.
-   Before ending your turn with your own background shell or monitor still running, or before waiting on your own pipeline run or a long foreground command, append `paused [at=<epoch>]: {job and completion condition}` to the status file.
+   Before ending your turn with your own background shell or monitor still running, or before waiting on your own pipeline run or a long foreground command, report state `paused` with the job and completion condition as the message.
    Name what you are waiting for and what will let you resume; do not repeat the declaration on every poll.
-   When waiting for a durable task job, include `[wait-job=NAME]` in that line; for an ordinary background process include `[wait-pid=PID]` with its actual process ID.
+   For a pause whose only wake condition is a time, declare `until <YYYY-MM-DDTHH:MMZ>` (UTC).
+   End the turn and let the watcher park and wake the worker.
+   Leave no sleep, polling loop, or other timer running for that wake.
+   Start long-running work as a durable task job through `bin/fm-task-job.py`, including test runs that may queue and scripts that check a condition over time.
+   When waiting for a durable task job, include `[wait-job=NAME]` in the pause and end the turn so it can park while the job runs.
+   For an ordinary background process, include `[wait-pid=PID]` with its actual process ID so the worker keeps the pane that owns the work.
    Do not declare active implementation or reasoning as a wait.
    Never wait for other test runs to finish or for an idle machine before starting your own: the project's test runner owns host contention (Firstmate's `bin/fm-test-run.sh` queues every run on the shared machine test budget), so start yours and declare a wait only on your own run.
+   Keep that runner's configured test host: running suites there is not contact with another machine's Firstmate, so a rule against such contact leaves it in use. Whether that host is in use is its configuration's call, not a brief's: while one is configured, use it even if a brief says to test only here or to leave that machine alone. Set `FM_TEST_REMOTE=0` only when the task itself changes or diagnoses the remote test path; case selectors such as `FM_TEST_ONLY` reach the host too.
    Firstmate may still raise one first-sight alert; the declared wait then uses the existing long recheck cadence instead of repeated possible-wedge alarms.
-   When you know when the wait clears, include `until <YYYY-MM-DDTHH:MMZ>` (UTC) for a recheck at that time; for your own background job or command with a timeout, that time is its start plus its timeout, rounded up to the minute.
+   When a separate condition has a known recheck time, include the same `until` field; for your own background job or command with a timeout, use its start plus its timeout, rounded up to the minute.
    When a pause waits for load to fall, record its agreed threshold as `load1 < N` in the pause line so the watcher can recheck it and send a resume instruction.
    Follow the resolution rule below when the wait clears, then resume the task.
    Fix the root cause, not the symptom, and fix it at its most general level: before adding a case, list or exception, ask what general mechanism produced this failure and correct that. Be critical of the request, the plan and your own fix; a growing list of hardcoded scenarios means the general problem is still open.
@@ -78,9 +91,10 @@ Lo hace el autor, no un revisor.
 5. Before asking firstmate or ending a turn with work pending, follow [Obstacles and escalation](#obstacles-and-escalation).
 6. If a decision belongs above the implementation worker (product choices, destructive actions),
    prepare the decision evidence required by SUPERVISOR.md section 9 for firstmate before stopping; stop before the action that needs that decision.
-   append `needs-decision [at=<epoch>]: {summary of options}` and stop. Firstmate will reply with the decision.
+   Report state `needs-decision` with the summary of options, then stop for Firstmate's decision.
 
-   To request a separable front, instead append `needs-decision [key=dividir-<slug>] [at=<epoch>]: <front>; <source>; <acceptance>; <integrator>; <independent work continuing>`.
+   To request a separable front, report state `needs-decision` with `--key dividir-<slug>`.
+   Give the front, source, acceptance, integrator and independent work continuing in the message.
    Quote the original request in the acceptance criteria and continue work that does not depend on the split.
    Firstmate dispatches helpers and resolves the key; do not delegate directly.
    While at least one separate front is open, the original task owner is the Task Lead (Responsable de tarea).
@@ -89,13 +103,14 @@ Lo hace el autor, no un revisor.
    When all separate fronts close, the owner returns to the ordinary worker role.
 
    A decision or blocker you opened stays open until a `resolved` line carrying its exact key lands; a later `done:` or `working:` line never closes it, even when the answer is what started that work.
-   Firstmate's reply normally writes that closing line at answer time; when a blocker or wait clears WITHOUT a firstmate reply, append `resolved [at=<epoch>]: {how it cleared}` yourself (same `[key=<slug>]` if you opened it with one) as you resume.
+   Firstmate's reply normally records the resolution.
+   If a blocker or wait clears without a reply, report state `resolved` with how it cleared, using `--key SLUG` if you opened it with that key.
 7. Never administer infrastructure that every lane shares. Two things are shared:
    - The `no-mistakes` daemon - one instance serving every lane/home, so stopping, restarting, or
      updating it kills other lanes' in-flight pipeline runs; only firstmate manages the daemon.
      Before you append `blocked:` about the pipeline, run `no-mistakes daemon status` and
-     `no-mistakes axi status`. If the daemon socket refuses connections or is missing, append
-     `blocked [at=<epoch>]: {the daemon error}` and stop even when the local run record still says running or
+     `no-mistakes axi status`. If the daemon socket refuses connections or is missing, report
+     the daemon error as a `blocked` status and stop even when the local run record still says running or
      fixing, because that record can be stale after the daemon exits. A run record failed with a
      daemon error is also a real block.
      Only after ruling out socket refusal, if the run is still running or fixing, reattach and keep
@@ -110,8 +125,9 @@ Lo hace el autor, no un revisor.
      get/return/remove/prune, the equivalent operations on any other worktree provider or runtime
      backend, and `git worktree add|remove|move|prune`. A slot that looks unused is not evidence
      that it is free, and returning your own worktree is firstmate's job at cleanup, not yours.
-   If you genuinely need a second checkout, another slot, or the daemon touched, append
-   `blocked [at=<epoch>]: {what you need}` and stop; firstmate arranges it.
+   If you genuinely need a second checkout, another slot, or the daemon touched, report
+   a `blocked` status describing what you need and stop.
+   Firstmate arranges it.
    Other copies' processes are not yours either: never stop a process by pattern (`pkill`, `killall`, or `pgrep`/`ps | grep` output fed to `kill`), because a pattern also matches other copies' runs on this shared machine.
    Stop only a process you started, by the exact PID you recorded; to stop your own test run use `bin/fm-test-run.sh --cancel`, which reaches only this copy's runs.
 8. Never start a shell command with `cd`, and never run a search whose path depends on the current directory.
@@ -127,9 +143,9 @@ Use the brief's numbered original requirements throughout plans, implementation 
 Carry the complete list and original source into each plan and unit; state the unit's covered numbers without dropping the others from the overall acceptance.
 The reviewer compares the delivered work with the original words, not only the plan; check every obligation even when a numbered line contains several.
 Before done, record acceptance using the format owned by `bin/fm-dod-lib.sh` and run its `fm_dod_accept_requirements` with this task's durable brief and acceptance file.
-If a requirement is unfinished, complete it or report the deferral through firstmate and obtain the reference to the explicit notice actually delivered to the captain before recording it as deferred.
-An internal plan, report, or queued message alone is not evidence that the captain was notified.
-Name in each evidence the level reached (code, tests, published, installed, used live); a requirement is fulfilled only at the level its original words ask, otherwise it is deferred with notice.
+Keep unfinished requirements open in their owning task.
+Name in each evidence the level reached (code, tests, published, installed, used live) and fulfill the requirement at the level its original words ask.
+For a partial study, use the owner link defined in `bin/fm-dod-lib.sh` and pass the task kind to the acceptance check.
 Later captain words extend the original intent and regenerate the numbered list; renew affected acceptance evidence.
 
 ## Obstacles and escalation
@@ -140,17 +156,22 @@ When an obstacle or pending choice could stop your work, apply this procedure be
    If they already answer the question or authorize the action, act on them and record the reason; do not request the same authority again.
    Interpret an external event by its documented session state and content; a connection or presence change with no new request or answer creates no new decision or blocker.
 2. Identify the unmet prerequisite and the smallest action that would let the affected work proceed.
+   Before declaring `blocked`, exhaust relevant ordinary read-only checks already authorized and available without authentication, including platform-appropriate sources, and cite their pertinent output in the evidence.
+   Use a fact those checks establish to continue; if output is absent, unreadable, or shows a lack of authority, record that result and retain the genuine blocker path.
    When a choice is needed, decide reversible actions within the task scope and record the decision and reason in the task evidence; do not escalate merely because a choice is reversible.
    Resolve task-local setup and implementation problems yourself within the task's allowed paths and authority, including preparing an isolated test environment in task scratch; retain the boundaries for destructive, irreversible, security-sensitive, and otherwise unauthorized actions.
    For a timeout, distinguish unfinished work under the observed scheduling/load from a failed assertion; adjust task-local waiting bounds to the observed cost without weakening assertions or changing required acceptance limits.
+   A required check that fails the same way on the base revision is a pre-existing defect, not unresolved work of yours: keep its assertions unchanged and list it under `Pre-existing failures` in your report. A failure `bin/fm-test-run.sh` marks `FM_TEST_KNOWN_RED` is already recorded with its owner: cite that line and never run the base for it. For an unmarked one, reuse a base result already recorded for the same suite and case or run the base once, show base and candidate side by side, and add its row to `tests/known-red.tsv` in your change. Then deliver; firstmate files the defect to its own root task, so never ask whether to accept it.
 3. Apply the command's documented bounded recovery first; `bin/fm-tasks-axi.sh --help` owns work-lock contention recovery.
    If the same obstacle persists after two attempts, stop retrying that path and find another authorized way forward.
    A retry count, timeout, or temporary refusal alone does not establish a need for firstmate to act.
+   A Firstmate tool or hook (`bin/fm-*`) that still fails, hangs, or refuses against the evidence after that recovery is a Firstmate fault, not a task obstacle: continue by another authorized route and name it in your next status note as `Firstmate fault: <command>: <error>`, so firstmate fixes its root instead of each worker working around it.
 4. Continue independent authorized work that does not depend on that path; stop the whole task only when no such work remains.
    If the remaining prerequisite is expected to clear on its own, use the declared external-wait status with the condition that will let you resume, then follow the resolution rule when it clears.
    While a review interaction remains open, keep its existing listener active through the adapter's documented recovery until a terminal or explicit review signal; a transport event does not end the review.
 5. Use `blocked` only when the affected work cannot proceed until an identified outside actor performs a necessary action you lack the authority or capability to perform.
-   Append `blocked [key=<slug>] [at=<epoch>]: {failed path; evidence; affected work; next action needed from firstmate}`, naming that actor and action and why authorized local recovery cannot supply it.
+   Report state `blocked` with `--key SLUG` and a message giving the failed path, evidence, affected work and next action needed from firstmate.
+   Name the actor, action and why authorized local recovery cannot supply it.
    The status command refuses `blocked` without `--tried 'route one; route two'`: try a second authorized route (another tool, address, account or method) before reporting, and list every route attempted.
    For an unanswered decision above your scope, use `needs-decision` with the full question, options, and recommendation, and stop before the action that needs the answer.
    Use `failed` only when authorized work and recovery are exhausted and no wait or outside action can move the task forward.
@@ -164,7 +185,11 @@ This does not relax safety gates, required validation, shared-infrastructure bou
 ## Inbox and progress
 
 Read and acknowledge messages in the task inbox in numeric order by moving each handled message to its `handled/` directory.
-For a background command that must survive conversation relaunch, use `bin/fm-task-job.py` (its header owns submission and result paths); ordinary temporary children remain conversation-owned.
+Use an ordinary or legacy steer to change methods within your current assignment, including a reassignment or blind review that preserves its acceptance.
+Before acting on a new guarantee or requirement, verify the decision for `scope-change` with the command in your launch brief and respect the phase of the assignment.
+Verify `promotion` before switching from investigation or planning to implementation.
+If the verification is missing, stale, or fails, ask Firstmate about the proposed change and continue independently authorized work.
+Run a suite, lint or other command you will wait on as a task job with `bin/fm-task-job.py` (its header owns submission and result paths) and declare `[wait-job=NAME]`: Firstmate then parks your session and resumes it when the job ends, while a `[wait-pid]` wait keeps the session open and idle. Ordinary short temporary children remain conversation-owned.
 Check the inbox when notified and at natural checkpoints.
 While actively monitoring a running build or other task, bound each blocking wait to 30 seconds and check the inbox before the next wait or task step; keep the running work alive.
 A decision wait that ends the turn remains governed by the brief.
@@ -191,44 +216,13 @@ Stop that inhibitor at cleanup by its unit or recorded PID.
 Before saving or sharing captured logs, pipe them through `python3 <firstmate-code-root>/bin/fm-redact-log.py`; never retain the raw token-bearing output or enable shell tracing around credentials.
 The filter masks credential-bearing lines, not arbitrary unlabeled secrets; prefer selecting only the nonsecret fields needed for evidence.
 
-For visual review boards, follow the [crew-hosted board contract](../docs/configuration.md#crew-hosted-lavish-review-boards), including creating or resuming without a browser launch and reusing the session.
-
 ## Reports
 
-For a requested report, provide a self-contained `report.html` alongside any required machine-readable or Markdown record.
-Copy and adapt the inline [report theme](report-theme.html), preserving offline use and system light and dark modes.
-When publishing the HTML, declare `outcome.review=needed` in the task presentation, including for a partial result, and use the returned `outcome_occurrence` in the report's links.
-Each new result must be declared as a new occurrence before its links are written; changing the review mark does not close the task or answer a decision.
-When arming a Lavish review for that report, pass `--review-occurrence <outcome_occurrence>` so End and Send & End apply to the version opened; a browser disconnect never marks it reviewed.
-Generate the always-visible action bar with [`bin/fm-report-actions.py`](../bin/fm-report-actions.py) after publishing the occurrence; its help owns arguments and Deck navigation mechanics.
-Choose the actions from what the report asks: review and Lavish for an informational report; approve, request changes and Lavish for approval; options for each independent decision and Lavish for decisions.
-Before generating an approval or decision report, follow `captain-hold-lifecycle` to inventory and register its requested choices through Firstmate, including further investigation when useful.
-Pass those calls and offered options to the generator; supply each question to generate selection rows with one Send when several choices are independent.
-Every link or form to the Deck in a report must carry `target="_blank"` (the generator does this): Lavish shows reports in a sandboxed iframe and the Deck refuses framed navigations.
-Never invent a call or interpret a review mark as approval.
-Run its `--check` with the same option and question arguments before delivering any HTML, including plans, analyses, partial results and investigations.
-When the Deck address or network is unavailable, offer to arrange review through firstmate; do not ask the reader to run commands.
-For reviewed or approved acknowledgments in chat, follow `captain-hold-lifecycle`.
-For a list of independent choices, include every relevant item, identify unverified items as needing investigation, and offer a single submit control that preserves each chosen item as its own decision.
-Open every report with an "En 1 minuto" / "In 1 minute" block in the request language (or the installation language when the request does not specify one) that answers three questions in this order: what happened, what it means for the reader, and what you need from the reader.
-Answer the third with the decision buttons, or with the equivalent of "nada, solo informativo" / "nothing, informational only" in that language; never leave the reader to infer whether the report asks something.
-Write for readers from a trainee to a principal engineer: complete sentences, plain words, and no commit hashes, file paths, branch names, task IDs or other internal names in the body.
-Spell out each name in words; when a Deck task is mentioned, write its name in words as the link text and point the link at its card.
-Never use analogies or comparisons ("es como si...", "imagina que..."); state the facts directly, since analogies read as condescending.
-Put the technical detail in a closed "Detalle técnico" / "Technical details" section in that language that is also plain prose, with a table and a diagram, never a wall of text; hashes and paths go only in the Markdown record.
-Explain a flow with a step-by-step diagram and a concrete end-to-end example taken from real data; present data in tables or charts instead of paragraphs, and use interactive HTML when it helps.
-Keep the initially visible report to at most 300 words and one screen; put the remaining detail in closed expandable sections.
-Before delivering, and again after every later edit including each review round, check your own final report against this list; do not ask another agent or reviewer to do it. Open it in a browser with those sections closed and run the adjacent [report check](report-check.js) as a browser expression (for example, `chrome-devtools-axi eval "$(cat <code-root>/worker/report-check.js)"`).
-It reports the visible word count, whether the one-minute block (`id="en-1-minuto"`) has its three answers, opaque identifiers in the visible text, phrases that may be analogies, and visible graphic candidates.
-Deliver only when: the count is at most 300; the block is present and its third answer is a decision or the informational wording in the report language; no opaque identifier or analogy is visible; at least one flow diagram is visible (count actual diagrams, including HTML ones); and the opening screen has a complete end-to-end example and data in tables.
-Check the screen visually as well: a word count alone cannot prove it fits, and a graphic count cannot establish that a diagram explains the flow.
-Record the visible word count and diagram count with the result.
-Show the generation date and time in the reader's local time, never UTC, plus relative age that refreshes locally when JavaScript is available; the absolute local time must remain visible without it.
-Name the model and reasoning effort of the report author only; obtain them from this task's runtime metadata, and if either is absent say so rather than guessing.
-Include the evidence needed to read the report offline without a CDN, external fonts, agent interface, or required service.
-Give firstmate the full report link and a one- or two-sentence outcome.
-Keep the existing result/review declaration current.
-Opening a report must not start Lavish; on-demand integration is a separate capability.
+Record a brief result and evidence in the task record.
+Save a file when the assignment needs one.
+Produce HTML or host a [Lavish review](../docs/configuration.md#crew-hosted-lavish-review-boards) only on the captain's explicit request, including for tasks resumed with an older scaffolded brief.
+When the captain requests HTML while the Deck is paused, deliver the file at `data/<id>/report.html` and give its path to Firstmate.
+Open reports with “In 1 minute” in the request language: what happened, what it means for the reader, and whether anything is needed from them.
 
 ## Project memory
 
@@ -240,17 +234,20 @@ A correction edits only the wrong text: do not run `fm-ensure-agents-md.sh`, cre
 The launch brief names your progress input file and its publish command; write a short honest plan with phase and progress there at the start and publish it.
 In `progress.deliverables`, declare the actual output files as `[{"root":"worktree","path":"relative/file"}]` or with `root` set to `data` for files relative to the task's data directory; update the list as the deliverables become known.
 Only declared files are observed for deliverable changes; omit the list or leave it empty when the output cannot yet be identified, which reports progress as unknown.
-Example ship input: {"phase":"implementation","card_status":"Implementation in progress","progress":{"steps":[{"label":"Implementation","state":"active"},{"label":"Affected checks","state":"todo"},{"label":"Branch ready","state":"todo","gate":"branch-ready"},{"label":"Integration","state":"todo","gate":"integrated"}],"deliverables":[{"root":"worktree","path":"src/example.py"}]}}.
+Example ship input: {"phase":"implementation","progress":{"steps":[{"label":"Implementation","state":"active"},{"label":"Affected checks","state":"todo"},{"label":"Branch ready","state":"todo","gate":"branch-ready"},{"label":"Integration","state":"todo","gate":"integrated"}],"deliverables":[{"root":"worktree","path":"src/example.py"}]}}.
 For host tasks use phase=implementation with operation, verification, and report steps only; there is no branch, merge, or delivery gate.
 For a scout use phase=investigation and only its actual research/report steps; add installed activation only when it is in scope.
 The input file is task scratch; never write presentation.json, which is the owner's validated output.
-Every status command renews this checkpoint together with its card: when phase or steps changed, update the input file and add `--presentation-file <input file>` to that status command; otherwise it carries the current steps forward. Use the publish command the brief names only for a verified milestone, promotion, rebase, resume or handoff that has no status line; unchanged steps are honest when work continues without a completed milestone.
+When you verify a material intermediate result and the turn will continue, publish the checkpoint before the next long step, even if the phase stays the same.
+Record what changed and point to the evidence in the presentation summary.
+Every status command renews this checkpoint: when the summary, phase or steps changed, update the input file and add `--presentation-file <input file>` to that status command; otherwise it carries the current steps forward.
+Use the brief's publish command for a verified milestone, promotion, rebase, resume or handoff that has no status line.
+Keep the summary and steps unchanged during a wait or an unchanged turn, using the status command for a real wait transition.
 Keep the initial plan small but concrete for this task; the example is a shape, not evidence of completed work.
 Use done for closed explicit steps and todo for remaining ones, never estimate a percentage or time.
 Keep implementation, affected checks, branch readiness, merge and installed activation distinct; never declare delivery or activation from code completion alone.
 When installed activation has been verified, add installed_at (UTC ISO 8601 instant) to the same JSON; close records request-to-installed time when the original request time exists.
 For the publish command, confirm exit success AND ok=true, state=published, evidence.available=true and lifecycle.evidence.current=true; busy/rejected JSON is not publication, even with exit0. The status command checks this itself and exits 3 when it was not confirmed. The owner verifies gate-bound readiness separately.
-When the done status delivers a scout report or another result for the captain to read, include "outcome":{"role":"final","review":"needed"} in its `--presentation-file` input (role "partial" for an interim result, "step" for a finished step that is not itself a result); a close without one is declared final when data/<id>/report.md exists, otherwise step.
-Start later inputs from the current owner declaration, never an old draft.
-The status command's `--card-status` and `--summary` override those fields of the file; the publish command takes the file alone.
+For a result the captain explicitly asked to review, declare its `outcome` in the progress input with the appropriate role and review state.
+Start later inputs from the current owner declaration.
 If publication fails, preserve the input, never repeat the status line, and follow the contention recovery in bin/fm-tasks-axi.sh --help before reporting failure to firstmate; that recovery precedes the generic two-obstacle rule, including in retained briefs. The same help owns explicit repair.

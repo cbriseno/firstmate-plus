@@ -110,6 +110,14 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/configuration/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
+      "path": ".agents/skills/configuration/setting-owners.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/diagnostic-reasoning/SKILL.md",
       "audience": "agent-runtime"
     },
@@ -158,6 +166,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/model-chain-pilot/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/process-event-sources/SKILL.md",
       "audience": "agent-runtime"
     },
@@ -171,6 +183,10 @@
     },
     {
       "path": ".agents/skills/quota-array-dispatch/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
+      "path": ".agents/skills/relay/SKILL.md",
       "audience": "agent-runtime"
     },
     {
@@ -271,6 +287,10 @@
     },
     {
       "path": "docs/examples/crew-dispatch.json",
+      "audience": "operator-example"
+    },
+    {
+      "path": "docs/examples/crew-dispatch-pilot.json",
       "audience": "operator-example"
     },
     {
@@ -496,14 +516,6 @@
     {
       "path": "worker/AGENTS.md",
       "audience": "agent-runtime"
-    },
-    {
-      "path": "overseer/AGENTS.md",
-      "audience": "agent-runtime"
-    },
-    {
-      "path": "docs/overseer-adoption.md",
-      "audience": "maintainer-architecture"
     },
     {
       "path": "docs/platforms.md",

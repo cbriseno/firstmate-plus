@@ -73,6 +73,8 @@ The scaffold does not add this skill's load instruction; firstmate adds it to fi
 
 ## Compatibility and enforcement
 
+Apply the [Linux and macOS portability rules](../../../CONTRIBUTING.md#portability-of-firstmate-changes) to shared behavior and its verification.
+
 Before changing shared tracked behavior, review every affected supported primary harness and runtime backend rather than checking only the adapters active in the current fleet.
 Mark an axis not applicable only after inspecting its integration surface, and update the corresponding verification evidence when behavior changes.
 

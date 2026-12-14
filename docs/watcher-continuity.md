@@ -39,7 +39,8 @@ Outside a verified handoff, interruption retains the ordinary durable failure pa
 An empty recovery is absorbed only after `fm_supervision_main_clear` checks the existing outcome and inbox owners, so an empty queue cannot hide an undelivered result.
 Do not run the hook as a manual arm from a tool turn: a short-lived tool process cannot own its park; its header and help own the invocation contract.
 The hook fires on every Stop.
-On each Stop, an eligible primary with supervision need admits one home-scoped owner, which foregrounds `bin/fm-watch-arm.sh` inside the hook-owned process tree.
+On each Stop, an eligible primary with supervision need or a live continuity owner admits one home-scoped owner, which foregrounds `bin/fm-watch-arm.sh` inside the hook-owned process tree.
+While the session's continuity owner is live, that arm attaches to the watcher the owner starts rather than starting one in the hook's tree, which would end with the hook.
 If a session exits mid-cycle and leaves an orphaned Stop hook, the replacement session's first eligible Stop supersedes its claim, attaches to the running watcher through `bin/fm-watch-arm.sh`, and delivers the cycle's close.
 [`turnend-guard.md`](turnend-guard.md#auto-arm-generation-claim) owns the open-claim definition.
 The [auto-arm header](../bin/fm-claude-stop-autoarm.sh) owns eligibility for the exit-2 wake, including supervision-host hand-backs.
@@ -48,6 +49,10 @@ A turn that ends on an API error, such as a rate limit, overload, authentication
 Claude ignores that event's exit code and output and gives it no decision control, so no hook can re-arm or rewake from it, and Firstmate registers none for the primary.
 After such a turn the pane shows the API error and stays idle.
 The session's arm loop continues recording wakes, and the durable queue keeps them available for the next handling turn.
+
+Claude's background Bash completion can submit a new prompt after a wake command has finished.
+The [completion check](../bin/fm-claude-wake-completion.py) consumes verified quiet completions before the prompt handler records a turn.
+The wake queue and its acknowledgement receipts remain the owners of pending work and recovery.
 
 ### Claude session-lock ownership
 
@@ -129,7 +134,16 @@ The next Stop then re-arms as before.
 Every watcher delivery checks whether the queued event still requires action.
 Answered decisions and declared waits remain recorded without opening an individual model turn.
 An ordinary elapsed endpoint timer follows the stale-pane observation rule. A confirmed live endpoint whose enriched wedge reaches its threshold is escalated; endpoint loss, undelivered instructions and explicit native input also retain immediate delivery. Completed workers remain silent.
-Ordinary completion and decision events stay queued until the same fleet-wide hourly deadline as informational summaries, owned by `bin/fm-push-transition-lib.sh`.
+Ordinary completion events stay queued until the same fleet-wide hourly deadline as informational summaries, owned by `bin/fm-push-transition-lib.sh`.
+Open decisions and primary actions are eligible immediately, including while a worker is waiting on its own work.
+A captain-ordered task pause or an applicable fleet pause holds its primary actions until the pause clears.
+The watcher offers due rows before the ordinary supervision sweeps, and the receiver checks the row again before presenting it.
+
+The continuity watcher remembers the last eligible queued row it surfaced.
+When Claude or Codex has stopped and a native Stop owner cannot deliver the close, the watcher can ring the same primary terminal once for the pending batch.
+The target must still own the home and its composer must be empty or contain the exact pending wake text.
+The turn hooks record when that same session starts and stops.
+The ring opens a handling turn, which drains and acknowledges the existing queue.
 Successful primary delivery starts the next shared interval; open blockers, failures, direct human messages, native input and operational errors bypass it.
 `tests/fm-watch-triage.test.sh` exercises paused and active fleet-hours, durable deferred actions, real acknowledgement and urgent failures.
 Watcher downtime alone does not create an action when supervision has resumed and no actionable row remains.
@@ -156,7 +170,7 @@ When the host instead hands the accepted close back to main and leaves that succ
 - No PreToolUse hook denies fleet commands based on watcher status.
 - A genuine auto-arm failure describes the automatic mechanism as broken and never directs a routine manual background arm.
 - Terminal arm-output classification (`started`, `attached`, or `FAILED`) remains defense in depth for the manual recovery path.
-- Codex retains its bounded foreground checkpoint protocol.
+- The [Codex supervision protocol](supervision-protocols/codex.md) uses the session-bound watcher for idle delivery with bounded checkpoints as fallback.
 
 No adapter starts a replacement with a fire-and-forget shell `&` from a model command.
 The Claude hook's detached handling successor is launched by the hook itself, which waits for the successor's status line before it exits.
@@ -229,6 +243,19 @@ Every presented row is claimed to exactly one actor under the durable queue lock
 - A main drain validates that owner evidence under the queue lock and reclaims the grant when its process is gone or its identity no longer matches.
 - A main drain claims every currently unclaimed row and excludes an active branch grant from both presentation and acknowledgement.
 
+### Presenting one authorized row
+
+When host review allows only one row of a mixed queue, main can use the explicit row scope in [`bin/fm-wake-drain.sh`](../bin/fm-wake-drain.sh).
+During local operation, every drain, including session startup, presents the local rows as usual and leaves remote-reply notices queued until the marker is removed.
+The caller supplies its known sequence, kind and key, and binds the operation to the returned fingerprint of that row and queue.
+This is an exact selection of an operator-authorized identity, so host review still applies.
+The targeted presentation emits the stored row, including any captured status, and leaves global status and outcome sections for ordinary drains.
+It requires an unambiguous match outside any live branch grant and respects the selected row's ordinary pause and retirement checks.
+The bounded output must succeed before the drain claims the row and records the scope, fingerprint and generation for its acknowledgement.
+The scoped acknowledgement validates that receipt and the current row under the queue lock, then copies all other queue bytes unchanged.
+Remaining rows retain their pending recovery episode and ordinary presentation path.
+Only an ordinary drain supplies transfer-drain proof for a successor.
+
 ### Lock deadlines during presentation
 
 An ordinary presentation drain bounds both its initial queue-lock acquire and its later status-presentation-lock acquire at the deadline owned by the script header.
@@ -273,6 +300,13 @@ A new status signal stores its unclassified status lines when queued and present
 If no unclassified lines are available, it stores the available status history.
 A legacy signal without stored history uses the available current status history instead, which is not necessarily the event that triggered it.
 After handling it, the actor acknowledges that individual sequence with the generation printed at the end of the drain.
+Native receipts and the manual drain record the first complete presentation and the later acknowledgement as separate diagnostic events, joined by the anonymized home and row identity.
+Claude supplies the timestamp from the authenticated transcript event, Codex supplies the time it first verifies the complete input through its receiver, and the fallback supplies the time its command writes the output.
+The first presentation and observed eligibility stay in `.wake-presented` while the row is queued, so a replay or actor change does not restart the presentation clock.
+A newly queued due row starts its eligibility clock at enqueue, and an observed hold starts a new interval when a consumer observes that the row is due.
+Older rows without eligibility evidence keep their total age and an unknown eligibility time.
+The attention budget uses the first-presentation window and shows the eligible wait, total age, receipt source and overdue pending rows with a known eligibility time.
+Historical measurements taken from enqueue remain readable and are identified in the budget's detail.
 Only that actor's claimed row with the exact sequence is removed; a row arriving after presentation is not claimed by acknowledgement.
 A consumer can guess or extract a sequence, and a legacy signal whose status file is unavailable cannot recover its missing text.
 
@@ -357,6 +391,9 @@ The file is size-capped through `FM_WATCH_CYCLE_LOG_MAX_BYTES` and `FM_WATCH_CYC
 
 The default 300-second grace is unchanged.
 Only the watcher process touches `state/.last-watcher-beat`.
+The singleton refreshes the beacon as a poll completes work units.
+Ready-work admission, declared obligations, secondmate probes and scheduled checks run in per-home producers, so the singleton can deliver queued notices while those reads are in flight.
+The queue retains ownership of publication and recovery across watcher re-arms.
 No helper process can make a wedged watcher appear healthy.
 An arm whose own script path sits under a disposable no-mistakes validation checkout (`.no-mistakes/worktrees/`) refuses with the typed failure line before touching any state, because a watcher started there outlives the validation step and keeps writing the real home's state from a checkout about to be deleted.
 Once per poll the watcher checks that its home, its state directory, and its own code root still exist, and exits with a logged reason when one is gone, scoped to itself alone, so a torn-down temporary home or a discarded checkout never leaves an orphan watcher behind.
@@ -460,6 +497,6 @@ The other harnesses rely on these mechanisms:
 
 - Claude depends on the Stop `asyncRewake` rewake.
 - Cursor depends on its awaited stop-hook park.
-- Codex retains bounded foreground checkpoints.
+- Codex uses the [session-bound watcher protocol](supervision-protocols/codex.md).
 
 [`verification/supervision.md`](verification/supervision.md#watcher-continuity) records the current cross-harness live evidence, the dated Stop-owned Claude auto-arm results, and exact opt-in commands.

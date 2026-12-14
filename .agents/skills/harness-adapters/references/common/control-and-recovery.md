@@ -42,9 +42,9 @@ Its executable owner refuses known busy activity and reports unknown activity ex
 It saves the launch, session reference, work location, progress and wait before closing the agent and pane.
 A failed stop or close is incomplete parking; retry park after resolving the named failure.
 A message sent through the existing inbox resumes a parked task before delivery; a failed resume retains that response pending and must not be resent.
-An automatic resume applies the current dispatch profile when the task records its category; older tasks use the unambiguous current harness.
-If it selects a different harness, resume starts a fresh worker with the saved progress note and pending message.
-If dispatch profiles require a selection, resolve the applicable rule and quota choice yourself and pass the chosen profile; a harness change alone does not require a captain hold.
+Follow the [parked profile and fallback rules](../../../../../docs/agent-control.md#verbs) when resuming a task.
+If an older or invalid record requires a replacement profile, resolve the rule and quota choice and pass the chosen flags yourself.
+A harness change alone stays within Firstmate's dispatch authority.
 Never resend the pending message.
 The existing dated-pause watcher recheck also uses this route.
 [Agent lifecycle control](../../../../../docs/agent-control.md) describes the lifecycle boundary; the command header owns exact mechanics.

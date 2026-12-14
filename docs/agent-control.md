@@ -11,6 +11,28 @@ The split exists because the data plane's marking is exactly right for a message
 A routing-marked `/quit` arrives as ordinary chat - `[fm-from-firstmate] /quit` - which the agent reasons about instead of executing.
 The failure repeated across harnesses and homes, and the workaround (remember to use an unmarked send for agent-control commands, and improvise the right key or command per harness) lived only in agent prose, so it failed again every time a session did not happen to recall it.
 
+## Authorized task material
+
+Use [the scoped delivery form of `fm-send.sh`](../bin/fm-send.sh) to deliver Firstmate briefs, diffs, verdicts, reports and reproductions under a standing grant.
+It accepts an exact home-local ship or scout task ID whose recorded project shares Firstmate's Git lineage and whose launch metadata identifies a native Codex or Claude worker.
+The final check reads the home's current grant while the target metadata is locked, then records the literal text in the existing private inbox.
+The terminal receives the ordinary inbox notice.
+The recipient's acknowledgement establishes handling.
+Redirect a report or diff on standard input to keep the body out of the command line.
+
+Use the [existing standing-grant record](../UPGRADING.md#standing-grants) with action `send-internal-task-material-to-codex` or `send-internal-task-material-to-claude` and scope `firstmate`.
+An existing scoped `send-internal-review-verdict-to-codex` entry still covers Codex verdicts and their reproduction material.
+When that entry's documented decision also covers other material or a second harness, transcribe the authorized scope into the corresponding action entries using the original decision as the source.
+Removing all matching entries revokes the permission for future sends through this form.
+Material outside the recorded scope remains pending when the check refuses it.
+
+Firstmate controls project and destination validation, standing-grant lookup and delivery to the private task inbox.
+The sender and recipient runtimes separately control command execution, inbox access and external approval decisions.
+Codex exposes approval policy and reviewer configuration, and Claude Code exposes tool and directory permissions subject to managed settings.
+Neither documents an interface that imports a Firstmate standing grant as approval of a particular reviewed tool action.
+When a provider denies a send before the command runs, retain the denial and the undelivered material as the outstanding result.
+[Codex approvals](https://learn.chatgpt.com/docs/agent-approvals-security) · [Claude Code permissions](https://code.claude.com/docs/en/permissions)
+
 ## What the control plane owns
 
 `bin/fm-control-lib.sh` is the single executable owner of three capability tables, which have no side effects, so they can be read as a contract:
@@ -35,7 +57,7 @@ A recorded `harness=` is not always an exact adapter name: a task launched from 
 | `interrupt` | Deliver the harness's verified interrupt sequence while leaving the agent running. | Delivery succeeds while the endpoint still exists and the agent is still alive where the backend can classify that; cancellation is confirmed only from an adapter-owned acknowledgement and otherwise reports `cancel=unconfirmed`. |
 | `exit` | Stop the agent, preserving the endpoint, the worktree, and every uncommitted change. | The backend's recovery-grade classifier reports the agent gone. Already-stopped is idempotent success. An endpoint reading `missing` goes through the same [absence proof](#reclaiming-a-task-whose-endpoint-is-gone) the reclaim uses before anything is claimed about it, and ordinary missing records have a proof only on Herdr: proven gone reports `endpoint-gone` (the agent went with it, and the endpoint this verb normally preserves did not survive), a pane that turns out to be there and idle is the ordinary `already-stopped`, one whose agent is back takes the ordinary interrupt-then-exit path. An ordinary tmux `missing` refuses; the deliberately parked case follows the saved-socket boundary described below. |
 | `park` | Save a waiting worker and close its agent and endpoint. | The endpoint is absent and its work and saved continuation remain. |
-| `resume` | Reopen a parked worker. | The replacement is alive; a missing native session has an explicit fallback reason. |
+| `resume` | Reopen a parked worker, restoring it into a new pool allocation when its worktree was archived. | The replacement is alive; a missing native session has an explicit fallback reason, and pool exhaustion leaves a capacity wait. |
 | `relaunch` | Replace the running agent with a new one in the same worktree - and the same endpoint whenever that endpoint still exists - on the exact recorded adapter or an explicitly chosen harness, model, and effort. | The new agent is alive on the endpoint the task's record now names, and that record names the harness that is actually running. |
 
 An exit that delivers lifecycle input but cannot prove the agent stopped fails with `exit=unconfirmed`, reports the observed agent state and any interrupt cancellation claim, and never claims that nothing changed.
@@ -49,7 +71,9 @@ The clear is refused before anything is sent when the recorded backend cannot de
 
 `exit` reads the composer's state before typing the exit command and requires the exact `empty` verdict; a `pending` verdict refuses by naming the pending text, and any other verdict (`unknown`, `pending-unproven`, or an unreadable read) refuses as not proven empty, matching the fail-safe contract every other consumer that can overwrite composer input follows.
 `exit` never confirms a recognised dialog that a further Enter would answer, whether the dialog was open before the exit command was typed or the submitting Enter opened it.
-Claude's background-work exit picker is cancelled with its own Esc, which keeps the agent and its background tasks running, and `exit` reports `exit-deferred` with status 75; a relaunch rolls back the same way, and the automatic worker relay retries at the agent's next completed turn.
+Claude's background-work exit picker is cancelled with its own Esc, which keeps the agent and its background tasks running, and `exit` reports `exit-deferred` with status 75.
+A deferred relaunch restores the original instructions.
+The automatic worker relay retries after the agent's next completed turn or from verified idle after a cooldown when no turn-end notification arrives.
 Any other recognised dialog is refused as `blocked on a prompt` with no key sent.
 A stopped agent whose pane still shows the dialog text is not refused.
 Every failed stop, including one inside `relaunch` or `park`, also prints the endpoint's last visible rows, so a dialog no adapter recognises (an update notice, a trust prompt) is named by its own screen.
@@ -64,7 +88,13 @@ Parking closes only the task endpoint and preserves its work and records.
 The [control command header](../bin/fm-control.sh) owns the saved record and resume mechanics.
 Codex and Claude resume the parked launch's exact recorded chat when readable; an unavailable identity produces an explicit fresh-chat fallback with the saved progress note.
 A response remains in the existing steering inbox if startup fails.
-The watcher retains dated-pause rechecks while excluding intentionally absent parked endpoints from dead-worker alarms.
+Maintenance can archive the worktree of a parked or finished task after more than a day without use.
+The task keeps its branch, Git checkpoint, progress and inbox, and `resume` restores its commit, index and local edits before starting the replacement.
+Firstmate retains a copy when it cannot verify custody, when it finds ignored or nested local data, or while delivery still needs the copy.
+When the pool is full, dispatch first attempts to return the oldest eligible copy.
+If no copy can be safely returned, the task waits for capacity with the recorded reason and original request.
+The watcher can park an idle worker waiting on a declared dependency, blocker, decision or deadline, including one allowed to work during a general pause.
+Its wait and inbox remain available for a response while its endpoint is closed.
 A tmux resume requires the same live socket saved before parking; an ordinary missing tmux record still refuses recovery across an unknown socket.
 Relaunch remains the fresh-chat operation for ordinary recovery.
 
@@ -72,14 +102,20 @@ Relaunch remains the fresh-chat operation for ordinary recovery.
 The watcher keeps a delivered worker open, once explained, while it owns an open review board (`bin/fm-lavish-watch.sh owned`) or when that list cannot be read.
 `bin/fm-close-delivered.sh list` shows each worker's result, pane, board owner and a `safe` or `keep: <reason>` verdict together; `close <task-id>... | --all-safe` closes the safe ones with one progress line each, through teardown and then park, so unlanded work is kept and nothing is discarded.
 
-A parked worker's automatic resume checks the current dispatch policy.
-When the selected harness differs, it starts a fresh worker with the saved progress note and retains the pending message.
-When the dispatch policy does not determine a profile, Firstmate resolves the applicable rule and profile before resuming; it does not ask the captain merely because the harness changed.
+Automatic resume reuses the parked launch's recorded harness, model, and effort.
+An operator can choose the next profile while a worker is still busy or waiting.
+Run `bin/fm-control.sh <id> resume --record-for <spawn_gen> --harness <name> --model <model> --effort <level>` using the current launch generation.
+This writes a task-local choice without starting or stopping a session, taking a slot or lifting a hold.
+Ordinary resume applies the complete choice only to that generation.
+Explicit resume flags take precedence. A failed attempt keeps the choice and a successful resume clears it.
+For an older record with an incomplete profile, resume can use an unambiguous dispatch profile.
+Firstmate supplies explicit profile flags if that policy requires a choice or the saved profile is invalid.
+When the chosen harness differs from the parked launch's harness, resume starts a fresh chat with the saved progress note and retains the pending message.
 A direct `relaunch` remains a deliberate fresh-chat recovery operation.
 
 ## Transactional relaunch
 
-`relaunch` and parked-worker resume share the launch transaction, which runs as a transaction with a journal at `state/<id>.control-relaunch`, the prior record preserved beside it, and a ship or scout's prior instructions preserved when a progress note is appended.
+`relaunch` and parked-worker resume share a transaction journal at `state/<id>.control-relaunch` and preserve the prior record beside it.
 
 1. **Resolve the profile.**
    An explicit `--harness`, `--model`, or `--effort` wins.
@@ -94,7 +130,7 @@ A direct `relaunch` remains a deliberate fresh-chat recovery operation.
    For a `kind=secondmate` task, the home's identity marker must match and its child records must be readable, so a relaunch can never strand child work behind an unreadable home.
    A secondmate's own crewmates run in their own endpoints and outlive its relaunch; the relaunched secondmate reconciles them from its home's durable records at startup.
 3. **Record the note.**
-   A ship or scout relaunch requires `--note`, because the replacement inherits the local copy but none of the conversation; the note is appended to the instructions it reads.
+   A ship, scout, or host relaunch requires `--note`, because the replacement inherits the local copy but none of the conversation; the note is included in its launch instructions.
    A secondmate relaunch does not require one and never rewrites its standing charter.
 4. **Stop the old agent** through the `exit` verb, with its postcondition.
 5. **Launch the replacement** through its single owner, `bin/fm-spawn.sh --relaunch`, which reuses the recorded worktree instead of creating one, adopts a surviving endpoint when its presentation still matches, clears the previous harness's per-task wiring, and arms a fresh busy generation.
@@ -108,11 +144,13 @@ Switching harness is therefore one ordinary relaunch rather than a separate mech
 
 ### Automatic worker context handoff
 
-Worker Claude Stop and Codex completed-turn callbacks use the optional relay-lite checker; its configuration and measurement contract remain owned by that extension.
+Worker Claude Stop and Codex completed-turn callbacks have a bundled relay-lite checker, delivered with the checkout.
 The worker finishes its current operation and prepares a handoff note through its existing steering inbox.
 The owning watcher then performs this same relaunch outside the worker's process scope and emits a session-history check wake for the primary.
 Secondmates keep their primary relay integration.
-Missing checker or measurement leaves the worker running and emits a diagnostic; worker thresholds remain disabled until an operator enables them after a pilot.
+The checkout's `defaults/config/relay-lite.json` supplies thresholds when an installation has no `config/relay-lite.json`.
+An installation configuration replaces the default as a whole, including empty threshold maps and zero thresholds that disable relay.
+Missing checker or measurement leaves the worker running and emits a diagnostic.
 Checker discovery, safe-point files and callback mechanics belong to [fm-worker-relay.py](../bin/fm-worker-relay.py); active harness evidence belongs to [runtime verification](verification/runtime-backends.md).
 
 ### Reclaiming a task whose endpoint is gone
@@ -148,7 +186,8 @@ What a reclaim is not:
 
 - It is **not a teardown**. The worktree is reused exactly as the previous agent left it; nothing unlanded is ever discarded, and the ordinary `--note` requirement still applies.
 - It does **not** change the task's identity. The task id, its armed poll and registration, and its status log are untouched; only the endpoint binding in the record moves.
-  Its instructions are the one exception, and only in the way an ordinary relaunch already changes them: a ship or scout reclaim appends the required `--note` under a `## Progress note (<timestamp>)` heading in `data/<id>/brief.md`, so re-read that brief rather than assuming it is byte-identical - a reclaim that failed and was retried leaves one block per attempt.
+  A ship, scout, or host reclaim puts the required `--note` in the replacement launch instructions and preserves its history in `data/<id>/progress-notes.md` without rewriting the authority-bound brief.
+  Notes retained in older briefs stay recoverable there; the launch includes only the current handoff.
   A secondmate's standing charter is never rewritten.
 - It is **not** a peer seat's operation. `fm-control` resolves an exact task id against **this** home's `state/`, so only the home that owns the task can reclaim it.
 - It does **not** cover a secondmate. A secondmate whose endpoint is gone already has one recovery path - `bin/fm-spawn.sh <id> --secondmate`, driven by the session-start sweep or the watcher's liveness tick - so control-plane reclaim refuses and names it rather than becoming a second path to the same outcome.

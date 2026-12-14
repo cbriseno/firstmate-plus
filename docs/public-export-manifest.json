@@ -24,10 +24,20 @@
     "distribution/",
     "docs/",
     "locales/",
-    "overseer/",
     "skills/",
     "tests/",
-    "worker/"
+    "worker/",
+    "defaults/config/auto-land",
+    "defaults/config/cleanup-temp-patterns",
+    "defaults/config/codex-context-windows.json",
+    "defaults/config/codex-primary-action-repeat-seconds",
+    "defaults/config/crew-dispatch.json",
+    "defaults/config/crew-harness",
+    "defaults/config/lane-capacity-policy",
+    "defaults/config/planning-mode",
+    "defaults/config/primary-effort",
+    "defaults/config/relay-lite.json",
+    "defaults/config/status-archive"
   ],
   "exclude": [
     ".env",

@@ -1,0 +1,61 @@
+{
+  "providers": ["codex", "claude"],
+  "tiers": {
+    "codex": {
+      "strong": {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+      "medium": {"harness": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+      "cheap": {"harness": "codex", "model": "gpt-6-luna", "effort": "high"}
+    },
+    "claude": {
+      "strong": {"harness": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+      "medium": {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "medium"},
+      "cheap": {"harness": "claude", "model": "claude-haiku-5-5", "effort": "medium"}
+    }
+  },
+  "rules": [
+    {
+      "when": "Easy, bounded, well-defined task with a clear path: small targeted edits, simple lookups, mechanical changes, narrow single-file fixes.",
+      "category": "simple",
+      "use": {"tier": "cheap"},
+      "why": "The cheap tier closes mechanical work with existing tests."
+    },
+    {
+      "when": "Standard task with moderate risk: ordinary features, fixes, refactors, routine investigations and scouts across a few files.",
+      "category": "standard",
+      "use": {"tier": "medium"},
+      "why": "The medium tier for ordinary bounded change."
+    },
+    {
+      "when": "Hard, ambiguous, or high-impact task: cross-cutting design, risky changes to supervision, locks, delivery or authority, security-sensitive work, deep diagnosis.",
+      "category": "hard",
+      "use": {"tier": "strong"},
+      "why": "The strong tier for broad risky work."
+    }
+  ],
+  "default": {"tier": "medium"},
+  "pilot": {
+    "treatment": {
+      "rules": [
+        {
+          "when": "A unit of a reviewed plan with verified failing tests, a file list and a done criterion.",
+          "category": "scoped",
+          "use": {"tier": "cheap"},
+          "why": "The cheap tier implements and runs its own tests; one retry one effort higher, then the strong tier in a fresh session."
+        },
+        {
+          "when": "The unit changes locks, the delivery path, authority or approvals, the watcher state machine or a security boundary, or diagnoses a failure without a reproduction.",
+          "category": "hard",
+          "use": {"tier": "strong"},
+          "why": "Narrowed hard: only what genuinely needs the strong tier."
+        }
+      ]
+    },
+    "budgets": {
+      "claude": {"floor_percent": 25},
+      "codex": {
+        "credits": {"start": 27056, "cap": 13500, "until": "2026-12-15T14:09:07Z", "arms": ["treatment"]}
+      }
+    },
+    "review": {"tier_by_class": {"scoped": "medium"}, "default_tier": "strong"}
+  }
+}

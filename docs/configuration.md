@@ -2,6 +2,9 @@
 
 Configure where Firstmate keeps its files, which tools launch workers, and how supervision runs.
 Start with the directory layout, then use the setting reference for the behavior you want to change.
+Ask Firstmate to show its settings to see the effective distributed preferences and their origins, then change a local preference.
+You can also invoke `/configuration` in Claude Code or `$configuration` in Codex.
+The first session in each home offers the same skill.
 
 ## Find a setting
 
@@ -13,7 +16,19 @@ Start with the directory layout, then use the setting reference for the behavior
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), and [startup memory budget](#startup-memory-budget-configstartup-memory-budget) |
 | Supervision and presentation | [supervision host](#supervision-host-configsupervision-host), [Calm preference](#calm-preference-configcalm), and [captain language](#captain-language-configlanguage) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) |
+| Test execution on another machine | [Remote test host](#remote-test-host-configtest-remote) |
+| How much of this machine Firstmate may use | [Usage profile](#usage-profile-usage-profile) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
+
+## Managed factory defaults
+
+The versioned `defaults/config/` directory contains distributable settings in the same formats and with the same names as their local `config/` counterparts.
+Startup, update, and secondmate checkout synchronization create missing local files from the bundle.
+Firstmate records a SHA-256 fingerprint when it publishes a setting and uses that record to refresh it on later updates while the file remains unchanged.
+Existing local settings without that proof, including deliberate edits and unreadable files, are preserved.
+A `FACTORY_DEFAULTS` warning identifies the setting when its local value differs or cannot be read.
+Operators can change a setting in their local `config/`; removing the local file lets the next application install the current default again.
+For secondmates, the [shared configuration contract](../.agents/skills/secondmate-provisioning/SKILL.md#charter-and-seed) governs how factory-owned settings become inherited preferences.
 
 ## FM_HOME
 
@@ -113,7 +128,7 @@ Untracked files and directories whose names begin with `scratchpad` are also git
 
 - `bin/fm-session-start.sh`'s header is the single owner of session-start ordering, composed commands, digest contents, and the digest's startup mechanism.
 
-- `bin/fm-startup-network.sh`'s header owns the deferred startup stage that keeps every external-network call and the potentially slow inactive-outcome scan off that digest's blocking path, including its state files and the safety argument for running them later.
+- `bin/fm-startup-network.sh`'s header owns the deferred startup stage that keeps network calls, inactive-outcome reconciliation, and the optional Extensions doctor off the digest's blocking path.
 
 - `docs/sessionstart-nudge.md` owns the native session-open adapter tiers that run or nudge the digest command, and the source routing between them.
 
@@ -128,11 +143,33 @@ Changes to it ship like any other change to this repository, through a dispatche
 
 ## Captain language (config/language)
 
-The captain's language is a setting of each installation, never a rule in Firstmate's tracked instructions.
-Agents take it from the operator's global instruction file, which every Claude and Codex session loads natively (see `UPGRADING.md`, native-rule-files): one line there, such as "always answer in Mexican Spanish" or "always answer in English", governs the primary, workers and any other agent on that machine.
+Secondmates inherit the shared language preference from the primary.
+Firstmate's startup digest selects the chat language for the home.
+An explicit operator instruction takes precedence for the conversation.
+Otherwise Firstmate uses `FM_LANGUAGE`, then the local `config/language` preference, then the system locale.
+Locale resolution follows `LC_ALL`, `LC_MESSAGES`, and `LANG` in that order.
+On macOS, with no locale variables set, it reads the system's AppleLocale preference.
+An absent or unusable locale uses English.
+A blank language file follows the locale.
+Use the configuration skill to save a language tag such as `es-MX`.
 Firstmate's own fixed text, including progress messages and captain notifications, follows `config/language`: `es` or a regional tag such as `es-MX` selects Spanish, and an absent file or any other value keeps English.
 `FM_LANGUAGE` overrides the file for one process.
 The Deck has its own `CD_WEB_LANGUAGE` setting.
+
+## Firstmate Extensions runtime checks
+
+A lock-owning session start checks the optional Firstmate Extensions runtime with its installed doctor.
+A verified difference from the source checkout appears in the ordinary wake queue, where it can be acknowledged.
+The same difference is delivered once until the doctor verifies a change, a return to current, or an uninstall is observed.
+An unavailable source or inconclusive check leaves the last warning state in place.
+
+Put the absolute path of the trusted Extensions checkout in `config/extensions-source`.
+Firstmate then runs that checkout's `bin/fm-extension doctor`.
+When the runtime differs from that checkout, the startup check first runs the checkout's installer with the recorded home and harness, which upgrades the runtime in place.
+The warning remains for a runtime with changes the installer does not recognize.
+Each remote route sync also pushes the checkout's head to the checkout named by the remote home's own `config/extensions-source` and fast-forwards it there.
+A diverged remote checkout keeps its work and produces a warning.
+To recheck from the lock-owning session, run `bin/fm-startup-network.sh run --locked 1`.
 
 ## Calm preference (config/calm)
 
@@ -166,14 +203,22 @@ This preference is local to each Firstmate home and is not part of secondmate in
 
 ## Codex native supervision
 
-Codex retains the foreground checkpoint protocol by default.
-An experimental, explicit opt-in adapts its native asynchronous Stop hook to the public `codex queue` command, without a separate supervisor, backend or daemon.
-It is limited to a root primary thread on Linux and an operator-verified codex-cli 0.164.0 executable and endpoint.
-Installing these files does not enable it or prove that a frontend loads trusted hooks, preserves the callback after final, or sustains repeated idle reentry.
-The [verification entry](verification/runtime-backends.md#codex-native-stop-owner) separates portable coverage from the required coordinated live acceptance.
+From the Firstmate home, run `bash bin/fm-primary-launch.sh codex` to start a Codex primary with native watcher delivery.
+The launcher uses the ordinary Codex profile and a private Unix app-server for the duration of the interactive session.
+The project hook must be trusted in Codex.
+Session start binds the thread and server using the Firstmate session lock, the native hook payload and the kernel identity of the connected Unix peer.
+The launcher selects native supervision for Codex CLI 0.172.0 on Linux and macOS, and for 0.174.0 and 0.175.0 on Linux.
+An unavailable capability is reported as unknown.
+See the [Codex supervision protocol](supervision-protocols/codex.md) and the [verification entry](verification/runtime-backends.md#codex-native-stop-owner).
 
-The opt-in is `config/codex-native-supervision.json`, a regular, non-symlink file owned by this user with mode `0600` on the config directory's filesystem.
-Its schema is:
+On older Linux installations, the explicit 0.164.0 watcher binding can signal that an upgrade is needed while keeping the notices pending for verified delivery.
+Upgrade to Codex CLI 0.172.0 and start the primary through the launcher using the same Codex profile.
+To continue the previous thread, use `bash bin/fm-primary-launch.sh codex resume SESSION_ID`, with the session ID from `config/codex-native-supervision.json`.
+The launcher takes over through the new session's binding and preserves the existing configuration and wake queue.
+An ordinary launch without a native receiver can still use the manual drain when the retained legacy binding belongs to an earlier process.
+A Codex 0.174.0 background server can retain ownership of the thread after its TUI exits.
+If Codex opens the thread read-only, resume through the native launcher once the former server has released the thread.
+The legacy compatibility file is regular, non-symlink, user-owned and mode `0600` on the config directory's filesystem:
 
 | Field | Required value |
 | --- | --- |
@@ -188,8 +233,8 @@ Its schema is:
 | `remote` | Verified public queue endpoint, either `unix://` or an absolute `unix:///...` socket URI. |
 | `codex_home` | Absolute existing Codex home for that verified CLI/endpoint context. |
 
-The file attests an already identified target; it never discovers a thread from a name, working directory, focus, or another session.
-The hook's raw `Stop` payload must match the attested root session.
+Each binding identifies the exact root session.
+The hook's raw `Stop` payload must match it.
 [Codex 0.164.0 snapshots the app-server process environment for hooks](https://github.com/openai/codex/blob/6aaac694803004a63c6f393d153c96d22521a6b9/codex-rs/hooks/src/registry.rs#L83); it does not inject the per-thread tool environment there.
 The read-only capability and handling probes run from tools and require their own `CODEX_THREAD_ID` to match the attested thread.
 Descendant `SubagentStop` callbacks and bindings whose thread and session differ are rejected.
@@ -204,8 +249,11 @@ When this Codex primary's private opt-in selects the root and supervision is req
 The already registered shared Stop entrypoint delegates this requirement before its legacy loop allowance, so enforcement does not depend solely on loading the new shim definition.
 A foreground checkpoint alone cannot satisfy that native requirement; keep the turn open with foreground supervision and progress updates while repairing the bound owner.
 This does not prove that the frontend loaded either hook definition legitimately; that live acceptance remains separate.
-Queue acceptance never acknowledges a durable wake: the handling turn must drain, act and acknowledge each notice using its sequence and the generation in the drain instructions.
-Removing the opt-in revokes the callback on its next poll; a restart, executable change or binding change requires fresh verification before opt-in can be restored.
+The hook records the exact manifest and complete input before dispatch.
+It retires a row only after the connected receiver supplies the same typed input for the claimed client ID and turn.
+When a notice exceeds the transport budget for one entry, the hook presents it in contiguous UTF-8 parts and retains the row until it verifies the entire notice in the same bound thread.
+A worker decision remains open until the worker gets its answer by key.
+On a restart, the launch and hook establish a new binding before delivering further rows.
 
 ### Direct inbox delivery to a Codex primary
 
@@ -266,7 +314,8 @@ A home may instead select another tasks-axi adapter such as Beads through its ow
 A project group may declare explicit `visibility` (`public`, `private`, or `unknown`); absent metadata retains the registry fallback without inferring repository privacy.
 The metadata-only normalization mode changes only that field and preserves the remaining structure and task data.
 It reuses the backlog owner for task fields and the primary inbox for safe-point and removal requests, without adding a scheduler or worker controller.
-Before dispatch, the primary consults `work snapshot` and its ordered `sigue`; spawn enforces inherited pauses and dependencies across all harnesses and backends.
+For routine dispatch, the primary reads eligible order with `work continuations`, adding `--details` for capacity, selected cards, or a yield decision.
+The primary checks the selected task with `work dispatch-check` and the returned dispatch revision, and spawn enforces pauses and dependencies across all harnesses and backends.
 A resume removes only the selected pause, preserving individual holds and other frozen scopes.
 A separate task pause preserves an existing unanswered decision or external wait, and clearing it restores that condition without lifting the scope freeze.
 Pause confirmation uses a worker's exact safe-point acknowledgement or fresh positive endpoint-death evidence; unknown liveness remains pending and never licenses pausing a live worker.
@@ -458,7 +507,7 @@ The local `config/herdr-project-groups` file opts a home in to display-only Herd
 For normal herdr operations, `HERDR_SESSION` selects the named session, but destructive test cleanup must not rely on `HERDR_SESSION` alone.
 Use the explicit guarded cleanup path described in [`docs/herdr-backend.md`](herdr-backend.md) instead of `herdr server stop`.
 
-`config/backend` is inherited into secondmate homes under the primary-authoritative contract owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md).
+`config/backend` belongs to the home that resolves the backend.
 
 ## Away-mode supervisor backend (FM_SUPERVISOR_BACKEND / FM_SUPERVISOR_TARGET)
 
@@ -522,6 +571,8 @@ See [`fleet-ledger.md`](fleet-ledger.md) for the record contract and limits.
 The watcher compares the system's own records with fixed behavior limits every five minutes and turns an exceeded limit into one actionable check for firstmate.
 The optional, gitignored `config/budgets.json` overrides a limit or silences one measure's alarm for this installation; `bin/fm-budgets.py`'s header owns the measures, defaults, file shape, outputs, and skip switches.
 `FM_BUDGETS=0` disables the check.
+
+Run `python3 bin/fm-budgets.py autonomy` for a read-only view of the current autonomy invariants, including the recorded causes and ages of Firstmate-owned waits.
 
 ## Firstmate role (config/firstmate-role)
 
@@ -602,13 +653,22 @@ The file is a home-local site choice and is not inherited by secondmate homes; `
 
 ## Lane capacity (config/lane-capacity)
 
-The optional local, gitignored `config/lane-capacity` file says how many ship and scout lanes this home should run at once, and when it should stop taking more.
-`bin/fm-capacity.sh` reads it to report how many lanes are open for queued work, alongside running lanes, 1-minute load against logical cores, free memory, and free disk.
-With the file absent nothing changes: the report prints counts and host figures only, never invents a target, never advises holding dispatch, and nothing is published; a malformed value is reported as invalid rather than guessed.
+Firstmate admits ship and scout lanes as the host's load, memory, and disk allow.
+Under a [usage profile](#usage-profile-usage-profile), which every installation has unless it is `off`, the resource governor decides load and memory and the hand-set load and memory limits below are reported as superseded.
+With the profile `off`, the factory policy holds new launches when one-minute load reaches eight times the online logical CPU count, with a threshold of 32 on a four-core machine.
+The number of additional lanes then comes from the memory that can fit them.
+An unavailable measurement leaves its check unevaluated and an unknown lane count can still permit admission.
 Persistent secondmates hold no lane.
-The file is a per-machine choice and is not inherited by secondmate homes, so each home owns its own numbers.
 
-The first non-comment line is the cap, one non-negative integer, so a file holding only that integer keeps its earlier meaning.
+The bundled `defaults/config/lane-capacity-policy` contains the positive per-core multipliers `max-load1-per-core` and `max-load5-per-core`, one key and value per line.
+An optional local `config/lane-capacity-policy` replaces the bundle as a whole, with blank lines and `#` comments allowed.
+Each key may appear once, and an empty file omits the per-core CPU checks.
+The five-minute threshold applies to tasks explicitly marked `Dispatch CPU: heavy`.
+Only a missing local file selects the factory file, and an unreadable or malformed policy is reported.
+
+To set a deliberate lane cap and custom safeguards, use the separate local, gitignored `config/lane-capacity` file.
+This file is a per-machine choice and is not inherited by secondmate homes.
+The first non-comment line is the cap, one non-negative integer.
 Optional lines follow, one key and its value per line, with `#` starting a comment:
 
 ```text
@@ -628,10 +688,9 @@ max-load5-per-core 4   # defer CPU-intensive work at 5-minute load of four times
 Every other key may appear at most once.
 `max-load5-per-core` is an optional positive multiplier of logical cores and uses the host five-minute load, even when a pressure file is active; when either measurement is unavailable, it does not constrain admission.
 Declare local CPU-intensive work with a `Dispatch CPU: heavy` line in the task brief to apply that threshold on both dispatch and retry.
-The general lane estimate and tasks without this declaration still use the common limits, including any configured `max-load1`.
-Either configured load limit replaces the generic one-minute load-at-core-count probe.
-Lane admission also defers while all host test slots are occupied and a test run is waiting for a turn.
-After starting a worker, admission gives load and test demand time to become visible before starting another; see `bin/fm-capacity.sh --help` for the observation windows.
+Either legacy load key in `config/lane-capacity` replaces the per-core policy with the load rules declared in that file.
+Lane capacity reports the host test queue for diagnostics.
+When a lane cap is configured, admission gives system load time to become visible after a worker starts.
 An unknown key, a repeated single key, or a malformed value makes the whole file invalid: the report exits 1 naming the line, and the published facts carry the cap as invalid, because the captain's limits are never guessed.
 
 A pressure file is any producer of the `lookout.beat` 1.x shape, read by its own file age on this machine; a missing, stale, or unreadable one is skipped with its reason and the host's own probes stand in, so a broken beat never blocks anything.
@@ -640,17 +699,130 @@ A pressure file is any producer of the `lookout.beat` 1.x shape, read by its own
 Memory admits as many lanes as fit between the available memory and the kept reserve, each sized by `lane-footprint-gb` or, without it, by the measured resident memory of this home's live lanes; a task refused for any limit shows that cause on its card until it launches.
 On macOS the available figure is `hw.memsize` times `kern.memorystatus_level` percent; how closely that level tracks memory a lane can really use has not been measured on a Mac, so read it there and set `min-avail-gb` from what you see.
 
-A general pause is independent of this file: `bin/fm-pause-general.sh on [reason]` writes `state/.pause-general`, and while it exists every fresh launch is deferred (with or without `config/lane-capacity`, and without touching its cap), the watcher parks each idle worker without asking for a date or load threshold, and declared-wait expiry notices stay quiet.
-`bin/fm-pause-general.sh off` removes it; the watcher then resumes each worker the pause parked, one per tick while capacity admits it, before launching queued work.
-A worker still inside a turn when the pause starts finishes that turn and parks when it ends.
-The script's header owns the contract.
+Run `bin/fm-pause-general.sh on` in the primary to pause its workers and the workers of registered local and remote homes in parallel.
+The pause holds only work unrelated to the change of direction: another primary is never paused, and exemptions reach every registered home and travel with each piece delegated there.
+The command holds fresh launches, retries, and relaunches, saves each covered worker’s last recorded progress, and stops their processes in parallel.
+The worktree and saved checkpoint remain available for resume.
+Use the command's `--help` to add authorized exceptions in place, remove named exceptions, or retry an incomplete pause.
+Exempt workers retain ordinary capacity checks and stay available during a declared wait.
+Automatic idle parking resumes when the general pause lifts.
+`bin/fm-pause-general.sh off` lifts the pause and the watcher resumes the workers it parked as capacity allows.
 
-While the file exists, the watcher runs `bin/fm-capacity.sh --publish` detached at most every 30 seconds, writing this home's lane facts to `state/lane-capacity.json`: its lanes, its cap and limits, its machine's pressure and boots, its watcher's freshness, and its own admission verdict.
+The [durable wake queue](watcher-continuity.md#durable-queue-and-turn-end-backstop) groups informational observations and offers due supervision notices.
+
+The watcher runs `bin/fm-capacity.sh --publish` detached at most every `FM_LANE_CAPACITY_PUBLISH_INTERVAL` seconds (default 300), writing the home's lane facts to `state/lane-capacity.json`.
+The report carries a null cap when the home is uncapped and the admission verdict separately from the estimated number of free lanes.
 Publishing is best-effort and never changes what the watcher does; spawns do not use the cached document.
 Fresh ship and scout admission uses a live `--admit` check in `bin/fm-spawn.sh`; its header owns the deferral, queue, batch, and exclusion contract.
+New native Codex ship and scout launches additionally wait when quota-axi measures their account-wide weekly balance at `FM_QUOTA_WEEKLY_FLOOR` percent (default 6) or less, even without a lane-capacity file.
+Use ahead of pace never holds a launch on its own.
+The queued invocation retains its selected model and reasoning effort and is rechecked after five minutes.
+Admission uses the usual limits when the weekly balance is missing, stale, or unmeasurable.
+At that floor the home stays quiet until the quota resets: the watcher parks running Codex workers, interrupting a turn still open after ten minutes at most, and wakes no primary; its single notice goes only through the optional notification command.
+Other wake rows wait in the queue. When the captain orders work before the reset, the primary runs `bin/fm-quota-floor.sh order` in each home the order covers; dispatch, resume and wakes then proceed until the next low episode. `clear` withdraws the order and `status` reports the state.
+With `--keep-credits N` the order spends the account's additional Codex credits only down to N: the watcher records the credit balance quota-axi reports, and below N, or without a reading under an hour old, the home is quiet again.
+The watcher also samples the same account in the background at most every five minutes, without refreshing credentials.
+At or below the floor, it parks active Codex workers after a verified idle turn, keeping their worktrees and saved progress.
+Claude workers and the primary continue operating.
+Missing, stale, or unmeasurable balances do not initiate parking.
+Once a fresh balance exceeds the floor, the watcher resumes quota-parked workers in backlog order as capacity permits.
+Steering sent while a worker is quota-parked stays in its inbox for resume.
+The watcher records one notice when parking starts and one when resumption starts, each naming the balance and affected workers.
+If the installation has a notification command, the watcher also uses it to deliver those notices directly to the operator.
 Automatic dispatch has its own general pause, separate from the cap: `bin/fm-autodispatch.sh --pause [--for 2h] [--reason TEXT]` stops every automatic launch, deferred replay, and ready-work report of this home until `--resume` (or the `--for` time) lifts it, because lowering the cap does not stop work already queued.
 A queued row with no brief is never launched by itself, so once it has stood unbriefed beside a free lane for `FM_UNBRIEFED_GRACE_SECS` the watcher adds it to the one ready-work notice, naming `bin/fm-brief.sh` and the hold that keeps a non-dispatch row quiet.
 The script's header owns the report line, the published document's fields, the verdict, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks.
+
+## Usage profile (usage-profile)
+
+One resource governor per machine admits, lowers and pauses Firstmate's heavy work: test runs, lint, labs, task jobs, agent sessions, resumes, relaunches and relays draw from one pool.
+Its budget is a formula over the hardware and live measurements, not a hand-set threshold.
+The hardware gives the logical cores (and a container's CPU quota), the efficiency cores on Apple silicon, memory and swap.
+The live sample gives busy CPU, runnable tasks, available memory, swap-in rate and memory pressure, through `/proc` and PSI on Linux and stock system calls on macOS.
+The CPU that Firstmate's own work does not explain is the owner's use; it is held at its recent peak so a program opened for a moment is not instantly given back to work.
+
+One word states how much of the machine the owner keeps for themselves:
+
+| Profile | For | CPU kept idle for the owner | Memory kept available | Contention lines (runnable tasks per core: high, critical) | Priority of governed work |
+| --- | --- | --- | --- | --- | --- |
+| `dedicated` | a machine nobody uses directly | none | 5% of RAM, at least 0.5 GiB | 2, 4 | nice 10, I/O best-effort lowest |
+| `agents-first` | mixed use that prefers the agents and keeps a browser, simulators, meetings and endpoint security usable | 25% of the cores, at least one | 25% of RAM, at least 2 GiB | 1, 1.5 | nice 15, I/O best-effort lowest; macOS utility QoS |
+| `occasional` | an owner who interacts and opens a program now and then | 10% of the cores, at least half of one | 15% of RAM, at least 1 GiB | 1.25, 2 | nice 19, I/O idle; macOS background QoS, so Apple silicon efficiency cores only |
+| `off` | the way back | the governor is disabled and the hand-set [lane capacity](#lane-capacity-configlane-capacity) limits decide | | | |
+
+An installation without the setting runs as `agents-first`.
+`FM_USAGE_PROFILE` overrides the home's `config/usage-profile`, which overrides `${XDG_CONFIG_HOME:-~/.config}/firstmate/usage-profile` for every home and worktree of this user.
+The file holds the one word, with `#` comments allowed, and an unknown word is refused rather than guessed.
+
+The CPU budget is the cores less the kept headroom and the owner's measured use, bounded by the efficiency cores when work runs at background QoS.
+The memory room is the available memory less the kept share and the memory that running units are still expected to grow into.
+Each kind of work learns its typical CPU and peak memory from its finished runs.
+A heavy unit starts when its expected cost fits and contention is not high, in arrival order with published runs first and fairness between owners.
+One heavy unit may always start when no other heavy work runs, even when other programs keep every core busy, because it runs at the lowest priority; only critically short memory stops it, so work never starves.
+A unit whose processes have used next to no CPU, without waiting for more, for three minutes, such as a long-lived watcher job, counts as idle: it commits no CPU and is not heavy work running, so it never holds tests and lint back for its whole life; its memory still counts.
+An agent session mostly waits on its model, so its launch or resume is admitted whenever its expected memory fits the room and memory is not critically short, whatever else runs or waits; each admitted session's expected memory counts against the room for the next.
+A relay or relaunch of a live agent adds no work, so it is deferred only under critical contention with no memory room.
+A deferred launch, resume or relaunch keeps its queued or parked record and is retried.
+Under high contention running units drop to the lowest CPU and I/O priority.
+Under critical contention for six seconds the newest working test, lint or job unit is stopped, never the last working one, never an idle one, never an agent session or lab, and never a process outside the governed units.
+After fifteen calm seconds the oldest stopped unit continues, and a unit whose holder died is continued and dropped.
+A stopped suite's wall-clock timeouts keep counting while it is stopped.
+
+`bin/fm-governor.py status` shows the hardware, the profile's policy, the live sample, the contention level, the learned costs and every unit.
+`profile` shows the effective profile and its source.
+The next test forecast (`next_test.scope` is `local` in JSON) applies to suites that execute on this machine, including local retries.
+For an authorized remote run, submit through the normal test runner even if the local forecast says to wait.
+The receiving host admits the remote suite and the local governor still admits any fallback here.
+The library header in `bin/fm_governor.py` owns the formula and the pool's runtime files.
+
+## Remote test host (config/test-remote)
+
+When this machine's own load slows the behavior tests, `bin/fm-test-run.sh` can
+lend them to a second machine. `config/test-remote` names it, or for every
+checkout of this user, including workers' worktrees,
+`${XDG_CONFIG_HOME:-~/.config}/firstmate/test-remote`. The first line is
+the SSH destination (`tester@host`), and each later line is one extra `ssh`
+argument with no spaces inside it, such as `-i` followed by a key path. The host
+needs `bash`, `git`, `tar`, `python3`, `jq`, and each suite's own tools.
+
+For each run, the runner copies the files Git sees in its checkout once, into
+`~/fm-test-remote/<run-id>` on the host, and removes the copy when the run ends.
+The copy has the checkout's history, its current branch, its `main` or `master`
+branches local and on `origin`, and its remotes, since suites read older
+commits, bases and remotes. The host keeps one object store,
+`~/fm-test-remote/.history.git`, so each run sends only the commits it lacks,
+and uncommitted changes become one commit on top. Remote addresses arrive
+without credentials. A checkout whose history cannot be sent is copied as a
+one-commit repository.
+Every suite outside the live-harness and real-Herdr families runs there first without taking a sender-side slot.
+On the host, remote suites share the SSH account's test slots with local runners using that same OS account; runners under other host accounts have separate slots.
+An overloaded host can return a suite for local admission when the sending machine has spare capacity. When both are busy, the test stays in the receiving queue.
+On an existing test host each updated holder also reserves its place in the older remote pool. Older senders can finish without interruption.
+Only updated runners observe both pools. Update all senders and local runners and allow their older runs to finish before relying on the combined limit.
+A pass or a failure with a verdict (`not ok`) there is the suite's result: tests must hold on any machine, so a failure on the host is fixed, not retried here.
+A gate skip (`skip:`), usually a tool the host still lacks, an exit without a verdict, or an unreachable host repeats the suite locally.
+A suite stopped here is stopped there too.
+
+`bin/fm-lint.sh` uses the same host. It lints a copy of the checkout there,
+and that verdict is the result: a pass, or findings from the pinned
+ShellCheck. An unreachable host, a missing or different ShellCheck there, or a
+run without a verdict lints here. `FM_LINT_REMOTE=0` or `FM_TEST_REMOTE=0`
+keeps a lint local. So do CI, the informational and telemetry modes, and paths
+outside the checkout.
+
+`FM_TEST_REMOTE=0` keeps one run local. The suites themselves, and any runner
+they start, always run locally. A suite on the host receives only its case
+selectors from this machine's environment: `FM_TEST_ONLY`, `FM_TEST_SUITE_PART`
+and variables named `FM_<SUITE>_TEST_<NAME>`, such as
+`FM_CAPTAIN_HOLD_TEST_PART`. Without the file, nothing changes.
+
+## Disk cleanup (config/cleanup-temp-patterns)
+
+The watcher reclaims disk on its own: while free space on the home's filesystem is low it runs `bin/fm-cleanup.sh --apply` detached at most hourly, and weekly otherwise.
+The sweep deletes disposable material outright, without archives or restore trials, and wakes the primary only when a finished sweep still leaves the disk low.
+The optional local, gitignored `config/cleanup-temp-patterns` file adds one temporary-directory glob per line, with `#` comments, to the built-in `fm-*` and `firstmate-*` patterns, for scratch that workers' tools leave behind, such as browser test profiles.
+`FM_CLEANUP_AUTO=0` returns the watcher to a reminder-only probe.
+The script's header owns what qualifies, the staleness window, and what always stays.
 
 ## PR-ready line after green (config/ready-after-green)
 
@@ -666,7 +838,8 @@ The flag is a home-local preference and is not inherited by secondmate homes; [`
 ## Task status archive (config/status-archive)
 
 The optional local, gitignored `config/status-archive` presence flag opts this home into retaining task status history during teardown.
-Create it with `touch "$FM_HOME/config/status-archive"`; remove it to disable future archival and pruning.
+An empty file enables archival.
+Save `off` on the first line to disable future archival and pruning while keeping the local override across updates.
 It is off by default: without the flag, teardown deletes status logs as before and leaves existing archives untouched.
 The flag applies to teardown run by this home, including forced retirement of its secondmate children; it is not inherited by other homes.
 Each opted-in archival prunes owned logs older than 30 completed days by mtime; housekeeping failures warn and never abort teardown.
@@ -905,7 +1078,24 @@ An existing linked-worktree home that predates this rule advances through its ma
 A local standalone-clone home cannot receive a primary-local commit through that no-fetch sync, so it receives the rule through `/updatefirstmate`'s origin refresh instead.
 For a checkout with a private integration branch, run `bin/fm-local-sync.sh <repo> [--restart <command...>]` to fetch `main`, rebase that branch, and optionally restart; `bin/fm-local-branch-lib.sh` owns its declaration shared with teardown and `bin/fm-merge-local.sh`, which lands a local-only task from such a checkout by fast-forwarding `main` without a checkout and then rebasing the integration branch onto it (exit 3, branch unchanged, when that rebase conflicts). After a worker resolves such a conflict on a branch rebased onto `main`, `bin/fm-local-adopt.sh <repo> <branch>` moves the integration branch to it after backing up the old head.
 
-A project that runs a service from its checkout can declare it in `config/restart/<project directory name>`, a file with a `restart=<command>` line and an optional `verify=<command>` line. After `bin/fm-merge-local.sh` has landed local-only work and the checkout holds it (the fast-forward, or the integration rebase; never after an aborted rebase), it runs the restart, then the verify (retried `FM_RESTART_VERIFY_TRIES` times, default 5, `FM_RESTART_VERIFY_WAIT` seconds apart, default 1), both with bash in the checkout. A failure only warns; the merge result is unchanged, and a project with no file is untouched.
+A project that runs a service from its checkout can declare it in `config/restart/<project directory name>`, a file with a `restart=<command>` line and an optional `verify=<command>` line.
+After the fast-forward or integration rebase puts the landed work in the checkout, `bin/fm-merge-local.sh` runs the restart and then the verifier with bash in that checkout.
+The verifier runs up to `FM_RESTART_VERIFY_TRIES` times (default 5), with `FM_RESTART_VERIFY_WAIT` seconds between attempts (default 1).
+A declared service needs a successful verifier for its installation receipt.
+A missing command or failed check leaves the service verification pending and the merge successful.
+Teardown keeps that task available for retry while its delivery has pending verification.
+Restore or correct the declaration and rerun the local merge with `--expect-head` and the SHA in the teardown message to verify the recorded delivery.
+A project with no service declaration uses the confirmed checkout for its local installation receipt.
+
+### Local operation during maintenance
+
+Create an empty `config/local-operation` file in the installed primary home to defer its outbound fleet operations during local integration and a session relay.
+The successor reads the installed home configuration, so the setting survives the handoff without a launch environment override.
+Remove the file to resume ordinary fleet routing and retry pending work.
+The marker is home-local and does not edit route registrations or queue records.
+While it exists, wake drains hold remote-reply notices in the queue and present every other notice as usual.
+`bin/fm-local-operation-lib.sh` names the gated operations.
+Before relying on the marker after installing support, let already-started outbound calls finish.
 
 ## Harness support
 
@@ -928,14 +1118,34 @@ The verified adapter evidence - each harness's busy-state source, interrupt and 
 
 The executable interrupt and exit mechanics live in [`bin/fm-control-lib.sh`](../bin/fm-control-lib.sh), and [`docs/agent-control.md`](agent-control.md) owns their lifecycle-control architecture.
 Launch mechanics, including the verified command templates, live in [`bin/fm-spawn.sh`](../bin/fm-spawn.sh).
-A Claude worker's launch brief is published as an operational record in the receiving home's state and delivered as a printable doorbell; if publication fails, the spawn reports the failure and launches nothing rather than sending a marker that Claude Code would strip.
-Other harnesses retain the typed operational-marker launch path.
+A Claude worker receives a printable doorbell naming a typed reference to that launch's immutable brief.
+The reader resolves the reference within the worker's home and task, and a relaunch gives the replacement its own reference.
+Ordinary Codex briefs still travel inline, with the doorbell available for briefs that exceed the launch argument limit.
+The spawn reports a publication failure before sending the launch command.
 
 Enabled primary-session turn-end guard integrations are tracked as repo-level hook files and documented in [`docs/turnend-guard.md`](turnend-guard.md).
 
 Primary-session watcher wake protocols are rendered at session start by [`bin/fm-supervision-instructions.sh`](../bin/fm-supervision-instructions.sh) from [`docs/supervision-protocols/`](supervision-protocols/).
 
-Claude's Stop `asyncRewake` hook owns tokenless re-arm cycles, and Codex uses bounded foreground checkpoints.
+Claude's Stop `asyncRewake` hook owns tokenless re-arm cycles.
+The [Codex supervision protocol](supervision-protocols/codex.md) owns idle delivery and its bounded foreground fallback.
+
+### Managed harness context
+
+Start a Codex or Claude primary through `bash bin/fm-primary-launch.sh <codex|claude>`, followed by any native options, including resume options.
+Firstmate applies the same launch policy to workers and secondmate primaries.
+Secondmate launches resolve the context window from their own configuration after synchronization.
+The launch controls apply to the new process, leaving harness profile files untouched.
+
+For Codex, use `--model <name>` or `-c model=<name>` to look up the requested model's window in `codex-context-windows.json`.
+The operational home's override takes precedence over the checkout's managed defaults.
+Without a mapped model, Codex selects its window.
+Explicit Codex configuration overrides on the primary command line take precedence.
+Codex enforces its catalog maximum and can still compact at the hard context limit.
+
+Claude's selected model and provider determine its context window.
+For a model with an optional extended-context variant, pass its supported `[1m]` model name with `--model` or select it in the worker dispatch profile.
+Firstmate disables Claude's automatic and idle compaction for the launched session.
 
 ### Choose the worker harness
 
@@ -1159,7 +1369,7 @@ They are not inherited by secondmate homes; [crew-hosted Lavish review boards](#
 ## Lavish server address (config/lavish-axi-host)
 
 The optional local, gitignored `config/lavish-axi-host` contains one non-empty address without whitespace for the per-machine Lavish server.
-`fm-spawn.sh` exports that address into every new worker and relaunch for opening boards, and the file is inherited into secondmate homes through the primary-authoritative configuration contract.
+`fm-spawn.sh` exports the home's configured address into every new worker and relaunch for opening boards.
 
 Once a board exists, the process-event adapter derives the polling address from that board's own saved Lavish session instead; its header owns the lookup contract.
 When the file is absent, worker launches do not add a board address and retain the existing ambient-environment behavior.
@@ -1354,10 +1564,12 @@ This section is the single owner of the canonical schema and its per-field seman
 | Rule `reason_required` | Optional boolean; when true the brief must include a nonempty dispatch rationale. |
 
 When categories are enabled, the resolved profile must match the declared category rule, including any effort specified by that profile.
+Automatic dispatch (`bin/fm-autodispatch.sh`) launches a category whose `use` is an ordered array when every profile names its harness and model: it takes the first profile that quota-axi does not report exhausted, the first profile when quota is unknown, and waits on capacity when every profile is exhausted.
+A rule with `approval` stays with the primary, and `reason_required` makes it wait for a `Dispatch rationale:` line.
 When `diagnosis_scope` is configured alongside categorized rules, each fresh worker brief records the assessed scope, and diagnostic scopes must match the mapped category; use `not-diagnostic` for other work.
 Matrices without the mapping keep their existing behavior and emit a warning at launch; add the mapping using the installation's own category names to enable validation.
 Pass the category and required rationale when scaffolding; `fm-brief.sh --help` owns the flags.
-`fm-spawn.sh` refuses missing or mismatched categories; its help owns the one-invocation bypass.
+`fm-spawn.sh` refuses missing or mismatched categories; its help owns the bypass and how a deferred dispatch follows a changed matrix.
 
 **Fields applied only by typed resolution**
 
@@ -1419,6 +1631,24 @@ See [`docs/examples/crew-dispatch.json`](examples/crew-dispatch.json) for a star
 **Inheritance**
 
 Secondmate homes inherit this file from the primary, so a secondmate's own crewmates apply the same dispatch profile behavior.
+
+### Model-chain pilot (providers, tiers, pilot)
+
+Three optional top-level keys in `config/crew-dispatch.json` turn on provider tiers and the model-chain A/B pilot; a file without them dispatches exactly as before and needs no migration.
+
+- `tiers` maps each provider to a `strong`, `medium` and `cheap` profile; a rule `use` or `default` entry `{"tier": "<tier>"}` expands to that tier's profile for every enabled provider, so one class definition serves a Codex-only, Claude-only or mixed fleet under any primary.
+  With two enabled providers the expansion is a profile array resolved like any other (`quota-array-dispatch`).
+- `providers` lists the enabled worker providers in preference order and defaults to the order of `tiers`; adding a provider such as Gemini means adding its tier table and listing it.
+- `pilot.treatment.rules` are the treatment arm's rules: each replaces the control rule with the same `category` or adds a new one such as `scoped`, while the control arm is the ordinary `rules` and `default`.
+- `pilot.budgets.<provider>` holds `floor_percent`, the weekly share kept for the captain, and an optional `credits` block (`start`, `cap`, `until`, `arms`) that pays only the listed arms once the weekly allowance is spent.
+  A Codex launch below the weekly floor still needs the captain's floor order (`fm-quota-floor.sh order`); the `credits` block only narrows which arms those credits pay and how many.
+- `pilot.review` sets the reviewer tier per class (`tier_by_class`, default `scoped` → `medium`) and `default_tier` (default `strong`).
+
+[`docs/examples/crew-dispatch-pilot.json`](examples/crew-dispatch-pilot.json) is a complete example.
+`fm-brief.sh --arm auto` assigns the unit to an arm and records `Dispatch arm:` in the brief; every dispatch reader (`fm-spawn.sh`, `fm-brief.sh`, `fm-autodispatch.sh`, `fm-dispatch-resolve.sh`, worker resume) and bootstrap validation then read that arm's effective matrix.
+`fm-spawn.sh` refuses a scoped unit whose brief lacks its failing tests, files and done criterion, passes each fresh pilot launch through the per-provider pace governor (deferring with exit 75 like the Codex weekly check), and records every launch.
+The per-unit ledger is `data/pilot/units.jsonl` and the governor's meter readings are `data/pilot/meter.jsonl`; `bin/fm-pilot.py report` shows each unit's arm, provider, model, effort, usage, review rounds, escalations and rework with the pre-registered decision rules.
+`bin/fm-pilot.py`'s header owns the commands, the escalation chain, the reviewer rule and the governor's verdicts; the `model-chain-pilot` skill owns when firstmate runs them.
 
 ## Typed dispatch resolution (.env FM_DISPATCH_PROVIDER, FM_DISPATCH_MODEL)
 
@@ -1651,7 +1881,8 @@ It uses the same live secondmate discovery and propagation helper as bootstrap; 
 
 - The [`secondmate-provisioning` skill](../.agents/skills/secondmate-provisioning/SKILL.md#charter-and-seed) owns the local and remote re-read behavior shared with locked bootstrap inheritance, including unchanged retries and interrupted transfers.
 - That live discovery starts from `state/*.meta` records with `kind=secondmate`; `data/secondmates.md` only backfills `home=` for older or incomplete meta records.
-- Skipped items, such as a destination checkout that does not yet gitignore the item, are visible warnings but not hard failures.
+- An operator-owned setting stays in place. A divergence warning names the setting once until either side changes effectively or the homes converge. Removing the local override lets the secondmate inherit again.
+- Skipped items, such as a destination checkout that does not yet gitignore the item, are visible warnings.
 
 ## Forge selection (data/projects.md forge= token)
 
@@ -1677,6 +1908,19 @@ Write the token after the mode, because an older Firstmate reads a keyed token p
 With the link in place, a ship dispatch in the linked project also queues the installation follow-up `<task-id>-install`, blocked until that task lands, and the task's teardown names that follow-up as the next dispatch, so the captain's request is reported finished only once it works in the installation.
 `bin/fm-install-followup.sh` owns that follow-up, its pre-filled brief, and its refusals.
 A home whose backlog is edited by hand is handed the follow-up's add command instead.
+
+### Operator installation handoff
+
+When a local-only ship needs an authorized operator to apply a ready revision in the project's installation checkout, declare `Operator install action: <action-id>` in the ship brief.
+Use the separate action card for the operator and make it a blocker of the existing installation continuation, which is also the card's origin.
+The ready worker can park or close with its branch preserved once the handoff has bound its exact revision to that card and made the continuation's primary responsible for checking the operator's designation and receipt or escalating their absence.
+The owning primary records the authorized operator's identity, a reference to their designation and a reference to their acknowledgement of the specific revision.
+The ordinary local merge records a rejection for its bound installation action, including the exit code and the attempted head when available.
+The primary can also record the receipt from a reviewed host execution against the same operator and revision.
+The first rejection and the observed checkout state persist through retry, and the primary acknowledges the notice through the ordinary inbox.
+After the action has been performed, the primary supplies the completion evidence through the existing action owner, which also checks that the checkout is clean at the bound commit before releasing the continuation through the backlog dependency.
+The same handoff can be retried after an interruption.
+`bin/fm-install-followup.sh` owns the ready transition and `bin/fm-captain-hold.sh --help` names the operator evidence commands.
 
 ## External review tool (config/external-review.md, config/external-review-url, config/external-review-backup)
 
@@ -2259,7 +2503,7 @@ End the session with `lavish-axi end <artifact.html>` when its work is finished.
 
 **Discover unattended boards**
 
-At startup and each watcher cycle, `bin/fm-lavish-watch.sh` discovers saved boards under this home's `.lavish/` and `data/`, in recorded direct-task worktrees, and in this home's existing Lavish registrations, even when an agent never armed a source.
+At startup and on the watcher's coverage scan (its cadence is under **Reconcile sources** below), `bin/fm-lavish-watch.sh` discovers saved boards under this home's `.lavish/` and `data/`, in recorded direct-task worktrees, and in this home's existing Lavish registrations, even when an agent never armed a source.
 It retains discovered ownership privately after task metadata is removed, so a board already observed in a worktree remains supervised after teardown.
 Boards outside those ownership boundaries are not adopted; artifacts outside the home must have task metadata or a home-owned registration before that evidence disappears.
 An owned open board also counts as supervision need through the shared primary guard predicate, including in an otherwise empty fleet.
@@ -2372,17 +2616,25 @@ This section is the single owner of the runner's operating contract.
 - By default, results are published as ordinary `check` wakes carrying the source id and committed result sequence through the existing durable wake queue, so the runner adds no second notification control plane.
 - The self-announcing adapter exception and its fail-safe ordering are defined below.
 - The watcher delivers a queued result on its ordinary cycle by reporting it as an actionable `check` wake, so a default or fallback publication reaches firstmate through the same rewake path every other wake uses and never waits for a manual drain.
-- A queued `check` delivery is reported at most once per captured source and sequence while any records for that key remain queued.
-- A durable handled acknowledgement stops future source re-announcement, while a record already queued remains under the durable queue's authority until the ordinary drain's sequence-bound post-handling acknowledgement consumes it.
+- Reconciliation and the watcher use the existing queue row for a captured source and sequence.
+  If the row is consumed while handling is still pending, the same generation can be queued again for recovery.
+- A durable handled acknowledgement stops source re-announcement and watcher delivery of that generation.
+  The ordinary drain consumes presented rows by sequence after handling.
+  The drain view and pending-queue checks skip remote-reply rows with a handled receipt.
+  The main drain retires those rows after any local-operation hold.
 - By default, a runner releases its claim after one poll; an adapter that opts into `relisten` keeps that runner and claim across empty waits and captured results, adopting a replacement registration only when the registered command is unchanged and the claim still belongs to it.
   A failed relisten check releases the claim; the runner never refreshes its own home lease.
   The `bin/fm-procevent.sh` header owns the exact seam, and [remote secondmates](remote-secondmates.md#how-remote-lines-are-mirrored) owns the reply listener's behavior.
+- A built-in adapter's `unavailable <exit-status>` answer of exit 0 marks a failed read as transport-unavailable, which spaces that source's next launches by the backoff settings below; any other answer keeps the launch floor.
 
 **Reconcile sources**
 
 Discovery is never a timer.
 Each registered source has its own child process blocking on that source.
-On every cycle, the watcher's `reconcile`:
+The watcher's coverage scan runs Lavish discovery and then `reconcile`.
+It runs when a registration in `state/procevent/`, the home's `.lavish/` folder or the Lavish session store is newer than the last scan, and otherwise once `FM_EVENTS_INTERVAL` seconds have passed (default 60).
+A gone owner or a lost listener is therefore repaired within that interval rather than on the next cycle.
+On each scan, the watcher's `reconcile`:
 
 - Republishes every captured result without a durable handled acknowledgement, regardless of earlier publication.
 - Restarts a source whose owner is gone.
@@ -2599,10 +2851,13 @@ The group signal reaches the blocking child and everything under it exactly as r
 | Setting | Default | Range | Purpose |
 | --- | --- | --- | --- |
 | `FM_PROCEVENT_OWNER_LEASE_SECONDS` | 600 | 1..86400 | How long a runner continues without activity in its owning home. |
-| `FM_PROCEVENT_OWNER_CHECK_SECONDS` | 15 | 1..3600 | Guard detection interval; it reads the lease and recorded state-root identity twice per interval, half an interval apart, so both debounce reads fit inside one interval. |
+| `FM_PROCEVENT_OWNER_CHECK_SECONDS` | 120 | 1..3600 | Guard detection interval; it reads the lease and recorded state-root identity twice per interval, half an interval apart, so both debounce reads fit inside one interval. |
 | `FM_PROCEVENT_LAUNCH_FLOOR_SECONDS` | 1 | 1..3600 | Minimum time between consecutive launches of one registration generation's stored command; bounds immediately returning sources during the lease window. |
+| `FM_PROCEVENT_UNAVAILABLE_BACKOFF_SECONDS` | 30 | 1..3600 | Launch spacing after a source's first consecutive read its adapter reports as transport-unavailable; doubles with each further one. |
+| `FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_SECONDS` | 300 | 1..3600 | Largest launch spacing that transport-unavailable reads can reach. |
 
 The generation's first launch is immediate, later launches share its monotonic pacing timestamp, a timestamp from before a reboot is treated as expired, and replacing the registration starts a fresh pacing generation.
+The unavailable count belongs to the source rather than its runner, so it survives runner exits and watcher cycles; any other read outcome clears it, and the waiting runner keeps the claim so reconcile launches nothing meanwhile.
 
 **Confirm detached launches**
 
@@ -2616,9 +2871,9 @@ The generation's first launch is immediate, later launches share its monotonic p
 **Keep confirmation below the watcher interval**
 
 Keep this window well below `FM_POLL`.
-`bin/fm-watch.sh` runs `reconcile` once per supervision cycle, so a source that cannot start makes every cycle wait up to the confirm window before the rest of that cycle runs.
+`bin/fm-watch.sh` runs `reconcile` on each coverage scan, so a source that cannot start makes that scan wait up to the confirm window.
 
-Raising the confirm window lengthens every supervision cycle and delays wake delivery by up to that much.
+Raising the confirm window lengthens each coverage scan by up to that much.
 
 **Report launch failures**
 
@@ -2628,7 +2883,7 @@ For that reason, `reconcile` also publishes a durable `check` wake once per fail
 Later cycles stay silent for that episode until a launch confirms.
 A later fresh failure gets a fresh key, because the watcher never re-surfaces a key it has already surfaced.
 
-- The announcement changes nothing about the launch: `reconcile` keeps relaunching the source every cycle exactly as before, and nothing is retried differently, throttled, or recovered from that signal.
+- The announcement changes nothing about the launch: `reconcile` keeps relaunching the source on every coverage scan exactly as before, and nothing is retried differently, throttled, or recovered from that signal.
 - The wake reports only the observed failure: the launch did not prove that it took the claim within the window.
 - If the failure persists, inspect the source command and adapter binary named in the registration.
   The wake names both, along with the attached `bin/fm-procevent.sh start <source-id>` command that reproduces the refusal on stderr.
@@ -2654,6 +2909,8 @@ The runner proves exactly one durability boundary: output that reached the runne
 - `bin/fm-procevent.sh handled <source-id> <sequence>` is the only thing that stops re-announcement: a generation-keyed, private, path-safe, durable, and idempotent acknowledgement that atomically checks and deduplicates by the exact source and sequence, so a paired effect gated on its first-time-vs-repeat report is never authorized twice.
 - Default and fallback `check` publication is still best-effort, so the same source and sequence can repeat even before any restart; handlers deduplicate that identity rather than assuming a wake is unique.
 - The runner proves nothing about the source side, and the handled acknowledgement proves nothing about a paired external effect performed before it: a crash between that effect and the acknowledgement call can still repeat the effect on replay, so this is never a generic exactly-once guarantee.
+- Firstmate retires a handled Lavish capture's body after the source and its claim are gone and the exact capture has a review or reply receipt or a complete copy of its feedback in the inbox.
+  The acknowledgement and sequence remain available for retries, along with pending captures and bodies whose application or archive cannot be established.
 - The published `lavish-axi poll` clears feedback destructively before returning it, so a result lost between that clearing and the runner reading process output is unrecoverable.
 - Never describe this path as at-least-once, no-loss, or lossless.
 
@@ -2691,6 +2948,36 @@ The two read files use different parsing rules:
 
 `FM_VOICE_RELAY` and `FM_VOICE_PYTHON` belong to the laptop rather than to a home, so they have no config file: `bin/fm-voice-client.py` requires the relay path as a flag or that variable and carries no default path.
 
+## Automatic local landing (config/auto-land)
+
+With `config/auto-land` holding `on` (or `FM_AUTO_LAND=1` for a watcher process), the watcher lands a ready local-only result whose task was dispatched with `yolo=on`, without a primary turn.
+It runs `bin/fm-merge-local.sh --expect-head <ready head> <task>` in the background, with a final review check before moving the default branch.
+`state/.auto-land-<task>` records the head and the outcome, with the merge output beside it in `.log`.
+While the task has an open primary action, such as an independent review the primary is awaiting, the result stays with the primary until that action is resolved.
+A refusal reaches the primary as a new ready-work notice that names its cause; a new head is tried again.
+Register independent local reviews with `bin/fm-local-review.sh` before the review starts.
+Without the file, or with any other value, the primary lands ready results itself.
+
+## Unresolved obligation reminders (config/obligation-seconds)
+
+The watcher reminds the supervisor about unresolved obligations after 300 seconds (5 minutes) by default, and each reminder supersedes the unread one for the same obligation.
+Ordinary reminders wait while the task is paused or parked, and an eligible open obligation can remind again after release.
+A blocker the worker addressed to the primary keeps reminding while the worker waits on a condition of its own; only a fleet or captain pause holds it.
+Set `config/obligation-seconds` to a positive whole number of seconds to change the interval for an installation; `FM_OBLIGATION_SECONDS` overrides the file for a watcher process.
+For an attended Codex primary the default first reminder for a declared job wait is ten minutes while all its jobs are verified running.
+The watcher keeps checking for completion and loss of verification. A completed job releases its wait immediately. An unverified wait retains its original five-minute deadline.
+An explicit reminder interval takes precedence. Decisions, failures and capacity alerts keep their own timing.
+Reminders of an unchanged obligation back off: each later reminder waits as long as the obligation had been open at the previous one, up to `config/obligation-max-seconds` (default 3600; `FM_OBLIGATION_MAX_SECONDS` overrides it). A changed condition restarts the cycle.
+For a Codex primary, `config/codex-primary-action-repeat-seconds` sets a minimum interval between successive overdue reminders for the same open primary action. Use a positive integer of up to nine digits. A new action wakes immediately. Its first overdue reminder, relay checks, and blocker signals keep their usual timing.
+An empty, zero, or invalid value uses the default, and the reminder can arrive later than the interval because the watcher checks periodically.
+A worker can record an independent step for the primary with `bin/fm-primary-action.sh`, whose help describes the batch and evidence protocol.
+Primary actions remain eligible during unstructured worker waits and waits for the primary's own action.
+For primary actions, more than 10 overdue or any overdue for more than two hours raises a code-red Firstmate fault.
+An open worker wait without an explicit date uses the obligation interval for a review by the primary while the worker's original condition still governs resumption.
+Active worker declarations have a separate review interval of 3600 seconds, adjustable through `FM_WORK_DEADLINE_SECONDS`.
+An explicit task or fleet pause suppresses these task notices until supervision resumes.
+An expired review requests a next action or a dated recheck and preserves the task, its declaration and its work.
+
 ## Environment variables
 
 Runtime tuning via environment variables (defaults shown):
@@ -2711,7 +2998,7 @@ FM_TASK_INBOX=          # internal: absolute path of the task's steering inbox (
 HERDR_SESSION=default  # herdr-only: named session for normal backend ops; not enough for destructive cleanup (docs/herdr-backend.md)
 FM_BACKEND_HERDR_SUBMIT_POLLS=6  # herdr-only: agent-state samples spread across each Enter attempt's budget when confirming a submit (docs/herdr-backend.md "Current transport behavior")
 FM_BACKEND_HERDR_SUBMIT_MIN_SLEEP=0.6  # herdr-only: minimum per-Enter confirmation budget before polling agent-state after an idle baseline
-FM_SESSION_START_STATUS_TAIL=5   # state/*.status lines printed per task in the session-start digest; each line is capped by bin/fm-line-cap-lib.sh
+FM_SESSION_START_STATUS_TAIL=    # state/*.status lines per task; default 1 with the fleet lock, 5 in read-only mode (bin/fm-session-start.sh)
 FM_SESSION_START_QUEUED_LIMIT=20   # plain queued backlog rows in the session-start digest; in-flight, held, and blocked rows are never bounded and done rows are never listed
 FM_SESSION_START_ENDPOINT_TIMEOUT=10   # seconds bounding each per-task endpoint liveness read in the session-start digest (bin/fm-session-start.sh); nonpositive or invalid values fall back to 10; a read that hits the bound or dies becomes that task's own `endpoint: error` line and the digest continues
 FM_SESSION_START_HOOK_BUDGET=150   # seconds the session-open run wrapper (bin/fm-sessionstart-run.sh) gives the whole session start before it delivers what the digest printed plus a rerun notice; must stay below every registered SessionStart hook timeout (180s); nonpositive or invalid values fall back to 150
@@ -2727,8 +3014,8 @@ FM_TASKS_AXI_CHECK_REASON=   # internal one-hop handoff of the reason behind tha
 FM_GUARD_READ_ONLY=0    # internal/read-only guard mode: keep alarms but suppress drain, supervision repair, and checkout repair commands
 FM_GUARD_CONTINUE_LINE='This is a supervision warning only; the guarded operation WILL still run.'   # banner continuation line; fm-send.sh overrides it to name the requested message specifically
 FM_POLL=15              # seconds between watcher poll cycles
-FM_HOME_SUMMARY_INTERVAL=300   # seconds before a live watcher refreshes this home's state/home-summary.json even without a status signal; invalid or zero values use 300
-FM_HOME_SUMMARY_TIMEOUT=60     # seconds bounding the complete best-effort home-summary refresh, including lock acquisition, validation, atomic publication, and worker-side failure logging; invalid or zero values use 60
+FM_HOME_SUMMARY_INTERVAL=300   # seconds between scheduled publications in a secondmate home; invalid or zero values use 300. The owning watcher also publishes an absent ledger and coalesces changes. A standalone home publishes only on manual request.
+FM_HOME_SUMMARY_TIMEOUT=60     # seconds bounding the complete best-effort home-summary refresh, including lock acquisition, validation, atomic publication, and worker-side failure logging; invalid or zero values use 60. The watcher's detached refresh defaults to 600. The watcher leaves at least 60 seconds between attempts (or FM_HOME_SUMMARY_INTERVAL if shorter) and gives the last builder's lock duration back as idle time
 FM_HOME_SUMMARY_ERROR_LOG_MAX_BYTES=65536   # approximate size cap for state/.home-summary-refresh.log before it is trimmed to the newest 200 lines; invalid or zero values use 65536
 FM_HOME_SUMMARY_FAILURE_REPORT=2   # recorded publication failures since the ledger's own last publication before session start reports a HOME_SUMMARY line; invalid or zero values use 2
 FM_SNAPSHOT_CREW_STATE_TIMEOUT=10   # seconds bounding each local per-task current-state read inside bin/fm-fleet-snapshot.sh; remote endpoint liveness is not probed on the snapshot path
@@ -2742,9 +3029,14 @@ FM_HEARTBEAT_MAX=7200   # heartbeat backoff cap
 FM_INFO_SUMMARY_SECS=3600 # shared ordinary-action/information interval; minimum 900
 FM_INACTIVE_RECONCILE_SECS=900  # 60..1800-second watcher cadence and inactivity threshold; locked session start also requests an immediate scan in the deferred worker
 FM_INACTIVE_RECONCILE_BUDGET_SECS=10  # 1..30-second scan deadline; wedged-scan kill backstop follows one second later
+FM_EVENTS_INTERVAL=60   # longest seconds between the watcher's process-event and Lavish coverage scans while no registration, home .lavish/ entry or Lavish session store changed; a change starts the next scan sooner; invalid or zero values use 60
+FM_LANE_CAPACITY_PUBLISH_INTERVAL=300  # seconds between the watcher's state/lane-capacity.json publications; 0 publishes every cycle; invalid values use 300
 FM_CHECK_INTERVAL=300   # seconds between slow checks (authenticated merge polls, custom checks, or Relay dispatch)
 FM_UNBRIEFED_GRACE_SECS=120  # seconds a queued row may stand with no brief beside a free lane before the ready-work notice names it; zero or invalid values use 120 and 0 notices at once
-FM_OBLIGATION_SECONDS=900 # deadline for unresolved obligations; config/obligation-seconds also sets this per installation
+FM_OBLIGATION_SECONDS=300 # deadline for unresolved obligations; config/obligation-seconds also sets this per installation
+FM_HOLD_REVIEW_SECS=3600   # how long an external backlog hold with no date and no linked primary action (work wait.primary) lasts from when the watcher first sees it; the watcher then dates it today so the task is dispatched to check its reason, and rewriting the reason does not restart the clock; a reason naming the captain goes to the primary instead
+FM_HOLD_RELEASE_BATCH=12   # most undated external holds the watcher releases in one pass
+FM_HOLD_REVIEW_POLL_SECS=300   # spacing between the watcher's relistings of held backlog rows for that review (bin/fm-primary-wake-lib.sh fm_primary_hold_review_tick)
 FM_TASK_INBOX_GRACE_SECS=90   # seconds an unhandled steering-inbox message may sit before the watcher attempts doorbell delivery on an idle pane; also the minimum spacing between attempts
 FM_TASK_INBOX_RING_MAX=3      # watcher delivery attempts without an acknowledgement before the task surfaces as a stale wake for recovery
 FM_TASK_INBOX_BUSY_MAX=2      # consecutive busy-deferred due polls before a stuck-busy stale wake; 1..999999999, at most 9 decimal digits, otherwise 2; policy: bin/fm-task-inbox-lib.sh
@@ -2759,8 +3051,10 @@ FM_TOOL_UPDATE_NOW=     # test override for the watched-tool sweep clock; the sw
 FM_PROCEVENT_MAX_OUTPUT_BYTES=1048576   # bound on one captured process-to-event result
 FM_PROCEVENT_CLAIM_ROOT=                # machine-wide source claim root; default $XDG_STATE_HOME/firstmate/procevent-claims
 FM_PROCEVENT_OWNER_LEASE_SECONDS=600    # how long a source runner keeps going with no activity in its owning home; 1..86400
-FM_PROCEVENT_OWNER_CHECK_SECONDS=15     # a runner guard's detection interval, read twice per interval; 1..3600
+FM_PROCEVENT_OWNER_CHECK_SECONDS=120    # a runner guard's detection interval, read twice per interval; 1..3600
 FM_PROCEVENT_LAUNCH_FLOOR_SECONDS=1     # minimum interval between launches of one registration generation's source command; 1..3600
+FM_PROCEVENT_UNAVAILABLE_BACKOFF_SECONDS=30       # launch spacing after a transport-unavailable read, doubled per further one; 1..3600
+FM_PROCEVENT_UNAVAILABLE_BACKOFF_CAP_SECONDS=300  # largest launch spacing for transport-unavailable reads; 1..3600
 FM_PROCEVENT_LAUNCH_CONFIRM_SECONDS=3   # how long reconcile waits for the runners it started to prove they are running; 1..600, keep well below FM_POLL
 FM_WHEN_OUTPUT_TAIL_BYTES=8192          # bound on the command-output tail inside one condition->action outcome document
 FM_CODEX_WATCH_CHECKPOINT=180   # seconds per foreground watcher checkpoint in Codex primary supervision
@@ -2798,7 +3092,8 @@ FM_CLAUDE_AUTOARM_EPOCH_FRESH=15   # seconds a recorded auto-arm outcome remains
 FM_CLAUDE_TURNEND_BLOCK_BUDGET=3   # consecutive --claude guard re-blocks before the verified one-time attended fail-open; safely below Claude Code's 8-block override
 FM_ARM_CONFIRM_TIMEOUT=10   # seconds fm-watch-arm waits to confirm a fresh watcher before reporting FAILED; default 30 on Git Bash/MSYS; unset, the default is multiplied by host load (up to 4x)
 FM_PROCEVENT_RECONCILE_SECONDS=60   # seconds (1-3600) bounding one process-event reconcile; unset, 60 is multiplied by host load (up to 4x), and the watcher wakes firstmate only after 3 consecutive timed-out cycles
-FM_ARM_ATTACH_POLL=0.5  # seconds between checks while fm-watch-arm follows an attached watcher cycle (bin/fm-watch-arm.sh header)
+FM_ARM_ATTACH_POLL=0.5  # seconds between liveness reads while fm-watch-arm follows an attached watcher cycle (bin/fm-watch-arm.sh header)
+FM_ARM_ATTACH_FULL_CHECK=15  # seconds between full health checks of that attached watcher: lock owner, identity and beacon
 FM_WATCH_CYCLE_LOG_MAX_BYTES=262144   # size cap for the arm-owned watcher lifecycle ledger
 FM_WATCH_CYCLE_LOG_KEEP_LINES=1000   # newest complete lifecycle rows considered when the ledger is capped
 FM_WATCHER_STALE_GRACE=300   # defaults to FM_GUARD_GRACE if set, else the poll-derived grace (docs/turnend-guard.md "Guard grace and the poll cadence"); seconds before a fresh arm refuses a live holder's stale beacon (attached arms: FM_WATCHER_STALL_BOUND)
@@ -2813,6 +3108,7 @@ FM_BUSY_TURN_MAX_SECS=3600         # maximum age without a completed turn or exp
 FM_PAUSE_RESURFACE_SECS=14400      # four hours between bounded rechecks of a declared external wait or verified captain-held transfer, repeated new-hash stale alarms for an ordinary crew task with an open backlog captain call, and repeated first-sight alarms from an otherwise-unclassifiable pane whose recovery-grade endpoint probe proves its agent alive and whose own status log or task worktree was written within FM_STALE_ESCALATE_SECS (without that progress evidence every new hash still surfaces immediately); a structured until time can make an external-wait recheck occur sooner but cannot extend this bound; this includes a live idle pane after its first inconclusive stale wake, a provably-working pane whose own unelapsed declared wait, backlog captain hold, or, where config/wedge-defer-worker-wait or config/wedge-defer-parked-gate arms it, its worker's own still-open `blocked:` or `needs-decision:` line or unanswered supervisor-owed validation gate, or, where config/wedge-defer-validating arms it, attributed validation run that is running or fixing, defers its FM_STALE_ESCALATE_SECS escalation, and a live busy pane past FM_BUSY_TURN_MAX_SECS, while the away-mode daemon uses the same setting and ages its window against the crew's own latest status line rather than pane busy state; set it in config/watch.env for durable non-Relay tuning of watchers started through bin/fm-watch-arm.sh, while the Codex checkpoint route with no config/supervision-host and the away-mode daemon start the watcher directly and use the default; a captain-held transfer or backlog captain hold is never rechecked while the away-posture record exists, while an armed validation gate awaiting the supervisor's decision keeps this recheck in either posture
 FM_SECONDMATE_WAKE_STALL_SECS=180  # minimum interval with no change of the oldest actionable foreign wake-queue row (it advances as the mate drains, and a queue reprovisioned under the same task id starts a fresh interval at whatever sequence it restarts) before an endpoint-recorded local secondmate produces one durable parent wake-loop-stall notification for that no-progress episode; a mate that is provably inside an active turn (an exact busy verdict) does not escalate until that same no-progress interval reaches FM_BUSY_TURN_MAX_SECS above; a mate whose busy class is exactly idle, whose agent is alive, and whose composer is not pending is rung once so its own home can drain, and the parent notification is withheld until that same row stays frozen for another stall interval; unknown or ring-unsafe panes keep the parent alarm; declared external-wait pause rows are excluded, and zero or invalid values use 180
 FM_SECONDMATE_LIVENESS_SECS=60   # seconds between watcher probes of each registered secondmate's recorded endpoint through bin/fm-secondmate-liveness-lib.sh, which relaunches only a positively `dead` or `missing` endpoint through the ordinary guarded fm-spawn.sh --secondmate path and emits exactly one check wake per relaunch; zero or invalid values use 60
+FM_SECONDMATE_UNREACHABLE_SECS=600   # after a probe finds a remote secondmate host unreachable, seconds before the watcher probes that host again (0 keeps the ordinary cadence)
 FM_SECONDMATE_LIVENESS_TIMEOUT=120   # seconds allowed separately for a watcher-driven relaunch's per-home lock wait and its spawn execution; a lock-wait timeout skips recovery without touching the endpoint or recording an attempt; zero or invalid values use 120
 FM_SECONDMATE_LIVENESS_MAX_ATTEMPTS=3   # automatic relaunch attempts allowed per mate inside the window before the watcher parks auto-relaunch behind state/.secondmate-relaunch-bound-<id> and escalates once; a later live probe clears the marker and restores the full attempt budget (the ledger keeps its history behind a `rearmed` row); zero or invalid values use 3
 FM_SECONDMATE_LIVENESS_WINDOW_SECS=3600   # window the relaunch bound counts state/.secondmate-relaunch-<id> attempt lines over; the file is also the durable per-mate relaunch record; zero or invalid values use 3600
@@ -2825,7 +3121,7 @@ FM_ROLLBACK_SENTINEL_TTL_SECS=3600   # seconds a cap-state write failure that co
 FM_WORKTREE_WRITE_PRUNE='.git node_modules .venv venv __pycache__ .mypy_cache .pytest_cache .ruff_cache .tox target dist build .next .cache vendor'   # directory names the wedge detector's task-worktree write probe skips; the default keeps .git out so a supervisor's own read-only git command can never look like crew progress; set it to the empty string to prune nothing, which widens the probe to the whole depth-bounded tree rather than disabling it
 FM_WORKTREE_WRITE_MAXDEPTH=6       # depth that same probe walks below the recorded worktree; it runs only at the moment a wedge escalation would otherwise fire, never on every poll; no probe knob applies to a secondmate, whose recorded worktree is a provisioned home the probe skips entirely
 FM_WORKTREE_WRITE_TIMEOUT=10       # wall-clock seconds that one walk may take, so a worktree on a hung mount cannot stall the watcher poll that started it; hitting the bound reads as no write evidence, which leaves the escalation schedule exactly as it was; a value that is not a positive integer falls back to the default
-FM_WATCH_TRIAGE_LOG_MAX_BYTES=262144   # size cap for the watcher's absorbed-wake debug log
+FM_WATCH_TRIAGE_LOG_MAX_BYTES=262144   # size cap for the watcher's absorbed-wake debug log; a trim keeps the newest half of it
 FM_FLEET_SYNC_BOOTSTRAP_TIMEOUT=     # optional seconds allowed for bootstrap's best-effort clone refresh; unset/blank defaults to max(20, 5 + 3 * origin-backed-project-count)
 FM_FLEET_PRUNE=1        # set to 0 to skip pruning local branches whose upstream is gone
 FM_STALE_WORKTREE_LOCK_AGE_SECS=30       # min mtime age before fm-teardown.sh treats a leftover worktree git index.lock as provably stale

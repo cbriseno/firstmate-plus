@@ -63,15 +63,19 @@ A re-emit (`--reemit`) reprints the digest for a process that already has the he
 | --- | --- | --- |
 | `startup`, `new` | Full digest | This is a true session start that has not taken the helm. |
 | `clear`, `compact` | `--reemit` after a proven complete startup, otherwise full digest | This process normally has the helm and lost only its context, but an earlier hook may have been truncated after acquiring the lock. |
-| `resume`, `reload`, `fork` | Delegate to the nudge wrapper | Prior context is restored, so re-running is redundant when the lock is still ours and an instruction is enough when a new process resumed an old session. |
+| `resume`, `reload`, `fork` | Delegate to the nudge wrapper, or run the full digest for a native Codex launch without proof of completed startup | Restored context can retain the prior digest, but a new native Stop owner needs its own session lock and thread binding. |
 | unreadable or unrecognized | Full digest | Taking the helm redundantly is cheap and idempotent; not taking it is the bug this tier exists to fix. |
+
+A relay successor is the exception to the startup row.
+While the outgoing primary still owns the lock, its open prints one line instead of a digest, because its first command waits for that lock and then runs the full startup itself.
+The run wrapper recognizes it by `FM_RELAY_LITE`, which context-relay-lite exports into the successor's pane.
 
 ### Change from the previous nudge matcher
 
 This routing deliberately inverts the previous nudge matcher, which fired on `startup|resume|clear` and excluded `compact`.
 
 - Compaction is covered where a tracked adapter delivers that source, because a compacted session has lost exactly the digest it needs.
-- Resume is excluded from the run because it restores that digest instead of losing it.
+- Resume normally restores the previous digest and keeps the nudge route.
 
 ### Lock and completion interlock
 

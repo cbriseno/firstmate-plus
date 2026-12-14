@@ -23,22 +23,21 @@ Every unresolved question that belongs to the captain and is discovered while pr
 For a Lavish board-backed handoff, the hosting worker passes its reply through the crew-hosted contract before appending status; `SUPERVISOR.md` section 9 owns delegation and the adapter owns version-specific acceptance ordering.
 Prefer holding the work item the question gates over minting a new row; create a new task only when no work item exists to hold.
 The originating investigation or review is never its own inventory entry, so hold a separate task for the call and pass `--origin <origin-id>` so `complete` can check it.
-Prepare the decision under `SUPERVISOR.md` section 9 before holding it; retain the analysis and plan in the linked result rather than expanding the card.
+Prepare the decision under `SUPERVISOR.md` section 9 before holding it.
 Question it before holding under `SUPERVISOR.md` section 9, including its requirement-reduction exception; pass `--challenge` with the reason the captain must decide, which `hold` records on the task.
 Quota and cost are reported in the result, never a reason to hold; `--category money` needs `--charge` naming the real payment or purchase.
-Keep the reason a short plain summary, pass the exact action class with `--action`, the project with `--repo` when scoped, and the required `--category` from `SUPERVISOR.md` section 9 and its `--challenge`, and put the card the captain answers in the structured hold fields: `--context`, `--question`, one `--option` per choice, `--recommended`, and `--link` to the report.
-Write the context as the consequence in human language, and include the recommended outcome and why when the report supports one; keep dates, source keys, and diagnostics in the linked report.
-Pass `--origin` for the work that produced the decision, then block each work item the answer gates with `bin/fm-tasks-axi.sh block <work> --by <decision> --because "<what the work needs from the answer>"` so the Deck can show recorded relationships without inferring them.
+Pass the reason, action class, project when scoped, required category and challenge, then record the question, one `--option` per choice, and the recommendation.
+Use the question and choices from chat and link supporting evidence when useful.
+Pass `--origin` for the work that produced the decision, then block each work item the answer gates with `bin/fm-tasks-axi.sh block <work> --by <decision> --because "<what the work needs from the answer>"`.
 `hold` refuses a call without `--question` and at least two `--option` choices, so think the choices through before holding rather than retrying around the refusal.
 Pass `--no-options "<why>"` instead only when the question genuinely has no choices to click, including an answer in words or a legacy wait.
 Use the owner's explicit action facet for a separate persistent instruction to act in chat; [`fm-captain-hold.sh`](../../../bin/fm-captain-hold.sh) owns its fields and authoritative completion contract.
-Never write options into the reason or the question text: a board shows that prose only as text, so the captain gets no real choices.
-Hold one task per independent captain decision, each with its own question and options, so every open captain question has a held task and its own one-click card.
+Hold one task per independent captain decision, each with its own question and options.
 When several decisions gate one work item, create one captain-held decision task per question and mark the work item blocked by each of them with `bin/fm-tasks-axi.sh block <work> --by <decision> --because "<what the work needs from the answer>"` instead of holding the work item for one decision, so it stays undispatchable until every decision is answered.
-Represent each held task with exactly one board card; never fan one task id into duplicate same-key cards.
 Register or re-hold through `bin/fm-captain-hold.sh hold`, which is idempotent per task id.
-Pass the card fields again on every re-hold: a re-hold after a release starts a new hold, so `hold` refuses it without them; only a repeat of a still-active hold whose card already has choices may omit them.
+Pass the question and choices again when re-holding after a release.
 After inventorying the whole report and review surface, run `bin/fm-captain-hold.sh complete` with every captain-held task id, or with `--none` only when the reviewed surface leaves nothing waiting on the captain.
+For a partial study, verify the open owner link under the acceptance contract in [`fm-dod-lib.sh`](../../../bin/fm-dod-lib.sh).
 A completed investigation and an ended visual review use this same owner and completion command; a visual tool, including Lavish, never owns a parallel completion policy.
 Run the command in the originating work's authoritative `FM_HOME`; secondmate-owned work registers in that secondmate home's backlog, and a question already held anywhere is never re-registered as a second row.
 Do not close a captain-held task merely because the originating investigation completed, its report was archived, its visual review ended, or its task was torn down.
@@ -56,7 +55,7 @@ A settled question can still have a pending inbox application receipt; handle or
 A merge approval uses that existing release path because approval permits the merge to proceed; cleanup closes the work only after it lands and records what shipped.
 Closing a held row at merge approval instead records completion before landing, so the backlog claims completion before the work actually ships.
 When the answer changes what a task must build, follow `SUPERVISOR.md` section 7's mid-task ask rule to preserve the captain's words in the brief and steer the worker.
-When the captain says "later", that is an answer too: re-hold with `bin/fm-captain-hold.sh hold <id> --reason "<reason>" --action "<action class>" --category <category> --challenge "<the captain deferred it>" --until <date>` plus the card fields (`--question`, the `--option` choices, `--recommended`) so the item leaves the live Captain's Call and resurfaces on its date, instead of leaving a live-looking card or fabricating a closure.
+When the captain says "later", re-hold with `--until <date>` and the question, choices, and recommendation so the item resurfaces on its date.
 "A keyed answer resolves its matching captain-held task" is one capability with one owner, `bin/fm-captain-hold.sh answers`, and every channel that carries a captain answer feeds it the same task id and answer; a channel never maps keys to tasks, records a decision, or resolves anything itself.
 Chat already feeds it through `bin/fm-send.sh --resolve-key`, and a captured-answer source feeds it once bound with `bin/fm-captain-hold.sh bind <source-id>`; bind before arming the source, and key each structured question by the held task's id.
 An unbound source and a key that names no captain-held task both simply feed nothing: the answer is still captured and firstmate is still woken, and closing falls back to the direct command above.
@@ -86,21 +85,14 @@ The absence of a routed work item is not a divergence and the guard never requir
 ## The call supervision opens itself
 
 `bin/fm-inactive-reconcile.sh` holds one kind of call without you: work still in flight whose worker is gone and that waits on nothing due, carded with the choices `close`, `keep`, and `reopen` (its header owns the rule), then announced once by a `captain call opened for idle in-flight work` check wake.
-That wake is never a wait to re-absorb: relay the call, and when the captain is not using English, re-hold the task with the same three option ids and the card rewritten as below.
+Relay the call in the captain's language and use the recorded option ids when applying the answer.
 Record a chat answer with `answer --release`, because applying it is what moves the task: `close` is ordinary cleanup under `ship-landing`, with `--residual` for anything still kept alive or left to check; `keep` leaves the work in flight, not asked about again until it appends a new event or is relaunched; `reopen` relaunches its worker under `stuck-crewmate-recovery`.
-
-## Writing the card
-
-Write every captain-facing field short, plain, and casual, in the language the captain is using (English or Spanish), so an intern and a principal engineer both get it in seconds.
-Use one line of context, then the question, then a few short options with the recommended one marked through `--recommended`.
-Option labels name the outcome in everyday words, and an option detail, when needed, is one short line.
-Leave out internal terms such as task ids, hold, intake, reconcile, pipeline steps, or byte limits; the details belong in the linked report, not on the card.
 
 ## Operating sequence
 
 1. Read the complete investigation result and complete the visual review before declaring either complete.
 2. Prepare decisions under the policy above, question each one, decide and note every call a rule, authorization, reversibility, or contradiction settles, inventory only the genuine unresolved choices left for the captain, and find the task each one gates.
-3. Hold that task - or create one captain-held task per open decision the review raised - with a short reason plus the structured card fields written as described in "Writing the card".
+3. Hold the work item that needs the answer, or create one captain-held task per independent decision raised by the result.
 4. Run `complete` with the full captain-held inventory for that review pass.
 5. Relay the choices to the captain as decisions from Bearings' Captain's Call section under `SUPERVISOR.md` section 9; do not use the word hold in captain chat.
 6. Resolve calls through their owner: `answer` (or a channel feeding `answers`), board-requested `reconcile close` or `reconcile note`, verified moot retirement, action completion, or `--until` for a captain deferral.

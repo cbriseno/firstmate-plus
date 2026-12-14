@@ -16,6 +16,7 @@ Firstmate does not support placing an individual worker remotely or failing a re
 | Create the route and the remote home | [Provision a route](#provision-a-route) |
 | Launch, recover, message, and read a remote second mate | [Normal operation](#normal-operation) |
 | Move queued work to the remote home | [Backlog handoff](#backlog-handoff) |
+| Copy reviewed source files to an existing remote task | [Task source files](#task-source-files) |
 | Push configuration, relaunch, update, or retire | [Sync, update, and retirement](#sync-update-and-retirement) |
 | Run the tests or a real-host smoke test | [Verification](#verification) |
 
@@ -498,15 +499,20 @@ When deduplication finds that the worker already moved the matching record into 
 
 ### Swallowed doorbells
 
-The remote host runs no doorbell re-ring ladder of its own.
+The stable remote inbox retains an owed doorbell when a send or a primary relay is interrupted before the new destination can confirm submission.
+The next supervision probe with a verified destination rings for pending instructions, including when the same pane becomes reachable again.
+After an upgrade, it also announces any unread instructions from before the inbox tracked its doorbell obligation.
+One confirmed ring announces the whole inbox, and handled instructions remain acknowledged across retries.
 A swallowed doorbell for an ordinary reply-bearing request surfaces through the parent's pending-reply recovery and escalation.
 Its recovery request rings the doorbell again when it is enqueued.
-A fire-and-forget record, such as a reconcile ask, gets its single retry ring only on the local plane, and only when `config/wait-no-turns` is present: the remote steer leg owes no re-ring, so a swallowed remote doorbell for one waits for the next ring into that inbox, and a remote-side retry is known follow-up scope.
+After a confirmed submission, a fire-and-forget record, such as a reconcile ask, gets its single retry ring only on the local plane, and only when `config/wait-no-turns` is present.
 
 ### Remote reads
 
 `fm-peek.sh` and `fm-crew-state.sh` route remote-secondmate reads to the endpoint's host instead of consulting local worktree or backend state.
 An unreachable or unreadable remote read is unknown, not evidence that the endpoint is dead.
+The host resolves a live primary lock to its owning pane before reporting the secondmate's state.
+The parent's supervision probe refreshes its endpoint cache from the host-confirmed route.
 
 ### Replies and the parent channel
 
@@ -529,6 +535,7 @@ The listener holds its claim across an empty wait and across a delta it re-arms,
 The [`fm-remote-delta-read.sh` header](../bin/fm-remote-delta-read.sh) owns snapshot sampling and its line-visibility and wait-window latency contract.
 It stops when that registration is retired, the registered command changes, or the home's owner lease lapses.
 `bin/fm-procevent.sh` owns the generic relisten rule, and `bin/fm-procevent-remote-reply.sh` owns this adapter's answer.
+While the remote host is unreachable (SSH exit 255), the adapter reports its transport unavailable, so the runner spaces relaunches with a growing, capped delay instead of trying every supervision cycle; a reader refusal keeps the ordinary cadence, and the first successful read restores it.
 
 Only a structured `report=data/....md` pointer offers a document.
 A bare path inside prose is a mention.
@@ -625,7 +632,7 @@ For a remote route, the handoff takes these steps:
 2. The outbox is then copied to the remote handoff scratch directory.
 3. `fm-backlog-receive.sh` atomically ingests every destination-absent key (a key the remote backlog does not already hold) under the remote backlog's own lock.
 
-The [`bin/fm-backlog-handoff.sh`](../bin/fm-backlog-handoff.sh) header owns remote outbox release after receipt and stable wake-correlation retry behavior.
+The [`bin/fm-backlog-handoff.sh`](../bin/fm-backlog-handoff.sh) header owns source declarations, startup context verification, outbox release, and stable wake-correlation retry behavior.
 Bootstrap retries pending outboxes and wakes, and emits `SECONDMATE_HANDOFF:` only when an outbox remains.
 There is no two-phase journal and no additional tasks-axi release requirement.
 
@@ -681,10 +688,14 @@ It never stops the shared session or removes a sibling secondmate's workspace or
 SSH exit 255 preserves both the route and local records because completion is unknown.
 `--force` remains the explicit discard path and requires the same captain authority as local secondmate discard.
 
-No generic remote delete or write surface exists:
+## Task source files
 
-- Remote writes are confined to inherited allowlist files and backlog handoff scratch files.
-- Remote home removal is reachable only through guarded secondmate retirement.
+Use [`fm-remote-file.sh send-task-sources`](../bin/fm-remote-file.sh) with a reviewed manifest when a task already registered on a remote secondmate needs additional source files.
+Run that command with `--help` for the manifest, supported artifacts, size limits and retry behavior.
+The receipt identifies the task's source directory for use in its instructions.
+
+Remote write surfaces are inherited allowlist files, backlog handoff scratch files, and reviewed source batches for existing tasks.
+Remote home removal is reachable only through guarded secondmate retirement.
 
 ## Verification
 

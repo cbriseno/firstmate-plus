@@ -22,9 +22,9 @@ Every captain-facing outcome that leaves durable evidence in the mate home is pu
 
 | Outcome | Durable evidence in the mate home | Published by |
 |---|---|---|
-| Ship child PR ready | the child's `done:` PR ready line, whose accepted spellings the publisher below owns; `pr=` in the child's record once registered | `bin/fm-inactive-reconcile.sh` on the next poll with the child's line; `bin/fm-pr-check.sh` at registration with the canonical URL, or after the green report when [`config/ready-after-green`](configuration.md#pr-ready-line-after-green-configready-after-green) is set |
-| Scout child findings | the child's `done:` line plus `data/<child>/report.md` | `bin/fm-inactive-reconcile.sh` on the next poll, with the report pointer |
-| Child failed | the child's `failed:` line | `bin/fm-inactive-reconcile.sh` on the next poll |
+| Ship child PR ready | the child's `done:` PR ready line, whose accepted spellings the publisher below owns; `pr=` in the child's record once registered | The terminal ledger publisher below, or `bin/fm-pr-check.sh` at registration with the canonical URL or after the green report when [`config/ready-after-green`](configuration.md#pr-ready-line-after-green-configready-after-green) is set |
+| Scout child findings | the child's `done:` line plus `data/<child>/report.md` | The terminal ledger publisher below, with the report pointer |
+| Child failed | the child's `failed:` line | The terminal ledger publisher below |
 | Child decision escalated to the captain | the task held for the captain in the mate backlog | `bin/fm-captain-hold.sh hold`, and its answer by `answer` |
 | PR merged | the merge poll or the mate's own merge | `bin/fm-merge-outcome-lib.sh` |
 | Child leaving the home | its final ledger line | `bin/fm-teardown.sh`, which refuses to remove the child while that line is undelivered |
@@ -32,10 +32,16 @@ Every captain-facing outcome that leaves durable evidence in the mate home is pu
 | Answer to a marked request | a correlated line guarded by the pending-reply record | `bin/fm-secondmate-report.sh`, which resolves the parent channel from the mate home; the pending-reply guard repairs a line stranded in the local mate's same-basename status file before recovery or escalation |
 | An outcome that exists only in the mate's reasoning | none | the charter and the `SUPERVISOR.md` carve-outs only |
 
+The status command calls the terminal ledger publisher in `bin/fm-inactive-reconcile.sh` when recording a result, with the watcher poll as its backstop.
 The ledger delivery reads files, plus a local git reachability check on a ship `done:` with no delivery record yet (`bin/fm-dod-lib.sh`): it calls no harness, no forge, and no current-state reader, so it is identical for every harness and runtime backend.
-Each delivery is keyed with the first eight hexadecimal characters of its receipt fingerprint and uses the shared append contract above, and the ledger path reuses the inactive scan's per-fingerprint receipts, so a replayed poll or restart cannot deliver an event twice while a genuinely new terminal event is delivered again.
+Each delivery is keyed with the first eight hexadecimal characters of its receipt fingerprint. On a retry, the ledger publisher checks for the same terminal header in the parent channel and completes the pending projection even when the available report links have changed. A receipt with no matching header still owes an append. The ledger path reuses the inactive scan's per-fingerprint receipts.
 A duplicate line is harmless and a missed one is not, so the mate may still append its own judgement about a delivered outcome, and the parent reads the script's line as the fact and the mate's line as commentary.
 For marked replies, the report helper accepts no caller-selected destination and uses the channel resolver for both local and remote homes; its script header owns the exact invocation contract.
+Use a correlated `note` for a progress update such as a revised estimate. On the remote reply channel, an explicit `[to=task]` routes the note to that task's inbox. A confirmed parked worker receives the note when it resumes. A note for the parent or a delivery failure still surfaces. `done` declares a completed result.
+
+Delegated child outcomes remain visible to the accountable primary even when the parent worker is waiting on unrelated work.
+Use the outcome and disposition commands in [`fm-primary-action.sh`](../bin/fm-primary-action.sh) to read that evidence or send it with the next instruction for the same action.
+The declared task-dependency path remains responsible for delivering a result the worker explicitly waits for.
 The pending-reply guard may restate only the correlated line from a local mate's `state/<mate-id>.status` onto the parent channel, which repairs the common parent-home versus mate-home mixup without accepting arbitrary mate-home sightings as acknowledgement.
 Other correlated mate-home status lines remain wrong-home evidence, while a remote home's routed `state/parent-replies.status` is already the parent channel and is not classified as wrong-home.
 The mate home's own status scans treat that remote channel the same way: `status_scan_parent_channel_exclude` in `bin/fm-classify-lib.sh` resolves the outbound path through the same `bin/fm-parent-channel-lib.sh` binding, and the watcher's signal scan and heartbeat backstop, the away-mode daemon's catch-all scan, and the fleet-wide folds skip exactly that resolved path, never a file name.

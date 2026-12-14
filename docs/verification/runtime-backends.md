@@ -1,5 +1,19 @@
 # Runtime backend verification
 
+## Primary shell waits
+
+The primary's launch settings are owned by [fm-primary-effort.sh](../../bin/fm-primary-effort.sh).
+Verified 2026-11-26 on Linux with Claude Code 2.1.332 and codex-cli 0.169.0 in disposable homes.
+`FM_PRIMARY_EFFORT_LIVE=1 bash bin/fm-test-run.sh tests/fm-primary-effort-live.test.sh` asks Claude to run a 12-second command with a 90-second timeout, then verifies Claude's reported 5-second background handoff and the original command's completed output.
+The portable counterpart is `bash bin/fm-test-run.sh tests/fm-primary-effort.test.sh`.
+With the current Codex model catalog's code tools, a message submitted during a shell call requesting a 30-second wait ended the tool wait and reached the model while the command continued.
+This interruption was observed in the interactive terminal with the code cell and its shell call both requesting 30 seconds.
+Stand-alone terminal polls still take their cap from the same project's launch settings.
+
+On 2026-12-07, Claude Code 2.1.339 on Linux emitted a native Bash completion for an output-free wake acknowledgement in a disposable home.
+The tracked prompt handler consumed that completion with one durable `wake.ack` and zero further model turns.
+Refresh this path with `FM_PRIMARY_EFFORT_LIVE=1 bash bin/fm-test-run.sh tests/fm-primary-effort-live.test.sh`.
+
 ## Large Treehouse acquisitions
 
 The acquisition wait and isolation contract belongs to the header of `bin/fm-spawn.sh`.
@@ -102,6 +116,11 @@ The common spawn wrapper and watcher paths were inspected for tmux and Herdr, an
 A separate native Codex replay delivered the old generation request to a new worker, which acknowledged it and published `READY` without another relay.
 Herdr, Claude and macOS were not executed for this job-survival change.
 
+On 2026-12-09, Claude Code 2.1.341 in a disposable tmux 3.3a session on Linux displayed the native background shell details and the focused task footer.
+Escape left the details and Up returned focus from the task footer to the composer.
+The exit controller deferred through the native exit picker while the shell was running, and the background shell completed.
+`FM_CLAUDE_WAKE_RECEIPT_LIVE=1 FM_CLAUDE_WAKE_RECEIPT_CASE=task-view bash bin/fm-test-run.sh tests/fm-claude-stop-autoarm-live-e2e.test.sh` refreshes the native viewer and job-survival check against a loopback model.
+
 The ownership and platform contract lives in the header of `bin/fm-worker-processes.py`.
 On 2026-11-10, Linux with Python 3.11.2 ran `FM_LIVE=0 bash bin/fm-test-run.sh tests/fm-work-activity.test.sh` with real disposable worker processes.
 It reported `ok - real worker kill and wrapper stop publish death; count, row, recovery, relaunch and incarnation isolation`.
@@ -127,6 +146,40 @@ Historical machine-specific probe transcripts are not distributed.
 Use the current affected regression tests to refresh this compatibility topic.
 
 ## Outgoing primary lock release
+
+For a direct primary relay, run `bin/fm-lock.sh transfer START_FILE SUCCESSOR_PID`
+from the outgoing session after its fleet work has settled. Use the existing
+relay start file and the live harness PID of its successor. The successor must
+already be running the approved `fm-lock.sh wait-release` command in its own
+pane. The outgoing primary retires from fleet operation at the switch. Its
+in-flight relay can check the successor before closing the old
+pane. Verify the new owner's startup, watcher, and handling and acknowledgement
+of pending wakes before closing. Repeating the exact transfer is safe while
+that successor still owns the lock.
+For an app-server selected by Firstmate's qualified Codex launcher, the same `transfer` command verifies the outgoing native Stop binding and archives the lock through the native release protocol.
+It binds the waiting successor's lock anchor and preserves the release receipt beside the attempt.
+For a separately registered shared Codex app-server, the
+authenticated outgoing thread uses `release --authority TEXT
+--receipt DIR` with `--relay-start START_FILE --successor-pid SUCCESSOR_PID`.
+The outgoing thread can also add these options when repeating an already
+completed release with the same authority and receipt. A launch with no
+recorded Codex thread must prove the outgoing runtime through the live pane's
+recorded process ancestry.
+
+`bin/fm-lock.sh transfer-ack START_FILE SUCCESSOR_PID` prints `acknowledged`
+after that successor has acknowledged all wakes presented by its first
+eligible drain, or `empty` when that drain had no eligible wake. Both results
+exit 0. A pending or unverified attempt exits 1. With a final `--drained`
+argument, a pending attempt prints `drained` and exits 0 once that first drain
+has run. That is enough to close the outgoing pane, because the retired session
+cannot drain and the unacknowledged wakes stay queued. The proof uses the native
+queue and the retirement record for that same attempt. Wakes held by pause
+are outside the presented set and stay queued.
+For a release initiated by `transfer`, the command verifies the attempt's receipt automatically.
+For a manually registered shared release, include
+`--release-receipt DIR/outgoing-retired.json` to verify that exact receipt and
+its bound attempt. The successor can recheck the proof if the outgoing
+relay's observation window expired.
 
 Historical machine-specific probe transcripts are not distributed.
 Use the current affected regression tests to refresh this compatibility topic.
@@ -193,6 +246,17 @@ The first native Skill activation carries a hidden AGENTS.md value before any co
 This changes only Claude ship/scout launch arguments, shared by the supported runtime backends; other harnesses, secondmates and primaries keep their own native loaders.
 macOS live execution remains unverified; the helper uses portable Bash and symlinks.
 
+## Claude native wake receipts
+
+On 2026-12-07, Claude Code 2.1.337 on Linux received a nine-notice batch, including an 18,011-byte UTF-8 notice, through the recorded Stop notification.
+The receiving Stop retired the confirmed rows after the notices entered the turn and preserved a concurrent append.
+The installed client passed both the direct arm and the real supervision host's park-boundary close in disposable homes.
+A separate transport probe found that the client clipped the middle of a 240,000-byte hook output, so the adapter frames bounded parts and waits for every part before retiring its row.
+The multipart guard delivered the original 240,194-byte body in five parts while a second decision changed the pending row's status context.
+The final Stop retired the first row and preserved the second decision's notice.
+Refresh with `FM_CLAUDE_WAKE_RECEIPT_LIVE=1 bash bin/fm-test-run.sh tests/fm-claude-stop-autoarm-live-e2e.test.sh` on a build with the shared wake delivery library.
+The guard uses the installed TUI, a private tmux server, and a loopback provider.
+
 ## Claude workspace trust
 
 Verified 2026-11-11 on Linux with Claude Code 2.1.322: a linked Firstmate task worktree reached its interactive prompt and edited a disposable file while the canonical project's external-import decision remained `Approved=false, WarningShown=true`.
@@ -238,7 +302,7 @@ On 2026-11-20, Codex 0.169.0 on Linux rendered a folder path across multiple row
 On 2026-11-25, `FM_LAUNCH_PROMPT_SIGNALS_LIVE=1 FM_TEST_CODEX_WRAPPED_ONLY=1 bash bin/fm-test-run.sh tests/fm-launch-prompt-signals-live-e2e.test.sh` on Linux printed `ok - codex codex-cli 0.169.0: real wrapped folder dialog accepted in private replay`.
 The portable `tests/fm-startup-dialogs.test.sh` also checks both cursor choices with byte-oriented matching and an actionable refusal notice.
 Herdr's Down key and both dialogs remain unverified for this change.
-Run `FM_HERDR_STARTUP_DIALOGS_LIVE=1 bash bin/fm-test-run.sh tests/fm-herdr-startup-dialogs-live-e2e.test.sh` where the lab helper's default-session tripwire is satisfied.
+Run `FM_HERDR_STARTUP_DIALOGS_LIVE=1 bash bin/fm-test-run.sh tests/fm-herdr-startup-dialogs-live-e2e.test.sh` where the lab helper's fleet-session tripwire is satisfied.
 
 ## Codex worker editing and native repository skills
 
@@ -311,7 +375,7 @@ Use the current affected regression tests to refresh this compatibility topic.
 
 On 2026-11-16, Linux and Herdr 0.9.5 passed the isolated real-backend replacement regression: a destroyed endpoint regained a dedicated space, a correctly projected endpoint retained its exact address, and an already-flat task regained a dedicated space.
 The fixture uses an inert harness; it proves endpoint placement without submitting a vendor prompt.
-`FM_TEST_HERDR_PROJECTION_RELAUNCH=1 bash bin/fm-test-run.sh tests/fm-control-herdr-projection-e2e.test.sh` refreshes this proof through the guarded named-session lab and verifies the unchanged default-session tripwire at cleanup.
+`FM_TEST_HERDR_PROJECTION_RELAUNCH=1 bash bin/fm-test-run.sh tests/fm-control-herdr-projection-e2e.test.sh` refreshes this proof through the guarded named-session lab and verifies the unchanged fleet-session tripwire at cleanup.
 
 Historical machine-specific probe transcripts are not distributed.
 Use the current affected regression tests to refresh this compatibility topic.
@@ -339,8 +403,15 @@ Use the current affected regression tests to refresh this compatibility topic.
 
 ### Claude background-task exit picker
 
-Historical machine-specific probe transcripts are not distributed.
-Use the current affected regression tests to refresh this compatibility topic.
+On 2026-12-09, Linux with tmux 3.3a and Claude Code 2.1.341 rendered the exit picker's confirmation keys in lowercase.
+With a native Bash job running, the control plane cancelled the picker and reported `exit-deferred`.
+The job wrote its output before the watcher archived the predecessor and verified a distinct successor session.
+Both sessions used a local model fixture for this probe.
+Refresh the live guard in an isolated Herdr session with `FM_WORKER_RELAY_LIVE=1 FM_WORKER_RELAY_BACKGROUND=1 FM_WORKER_RELAY_LIVE_PROFILES=haiku FM_RELAY_CHECK="$PWD/bin/fm_relay_check.py" bash bin/fm-test-run.sh tests/fm-worker-relay-live-e2e.test.sh`.
+
+On 2026-12-13, Claude Code 2.1.346 and tmux 3.3a on Linux deferred a worker relay while a native Bash job remained active.
+The `fm-control.sh relaunch --relay-generation` call reported `exit-deferred` in 8.860 seconds including relay preflight, recorded `deferred:stopping`, and left the job running until the probe released it and verified its output.
+Refresh this tmux probe with `FM_CLAUDE_WAKE_RECEIPT_LIVE=1 FM_CLAUDE_WAKE_RECEIPT_CASE=task-view FM_LIVE=0 bash bin/fm-test-run.sh tests/fm-claude-stop-autoarm-live-e2e.test.sh`.
 
 ### Prune and respawn
 
@@ -447,8 +518,28 @@ Use the current affected regression tests to refresh this compatibility topic.
 
 ## Codex native Stop owner
 
-Historical machine-specific probe transcripts are not distributed.
-Use the current affected regression tests to refresh this compatibility topic.
+On 2026-12-07, Codex CLI 0.172.0 on Linux bound a primary opened with `bin/fm-codex-primary.sh` through the real SessionStart hook.
+The local provider observed a 28,129-byte input with the same SHA-256 that the authenticated Stop observer confirmed for the receiving turn.
+The hook retired the three verified rows, including a row created before upgrade, and preserved the later rows.
+The active-thread RPC check observed an accepted input queued behind a live turn and then confirmed its complete body in the receiving turn.
+The Linux update check ran `bin/fm-codex-primary.sh --no-alt-screen resume SESSION_ID` with a thread created by Codex CLI 0.164.0 in the same profile.
+Codex CLI 0.172.0 bound that thread to its new process and delivered the 140,104-byte notice in ranges `0:130802` and `130802:140104`.
+The loopback provider reconstructed the original bytes and the queue retained the row until the Stop verified the final range.
+No real macOS client took part in that run.
+
+On 2026-12-08, Codex CLI 0.174.0 on Linux resumed a thread created with `codex --no-daemon` through `bin/fm-codex-primary.sh --no-alt-screen resume SESSION_ID`.
+The SessionStart hook bound the same thread to the private server.
+The loopback provider received an exact 401-byte native input and the queue retained the test notice while its receiving turn remained open.
+The next Stop confirmed the input and retired the notice once.
+In a separate control, the default background server retained the thread after its TUI quit and the private server opened it read-only.
+
+On 2026-12-09, Codex CLI 0.175.0 on Linux resumed a thread created with `codex --no-daemon --disable hooks` through `bash bin/fm-primary-launch.sh codex --no-alt-screen resume SESSION_ID`.
+With the distributed hooks enabled on resume, SessionStart bound the same thread, and the loopback provider received one 609-byte native input.
+The test row stayed present during the receiving turn, and the real Stop retired that sequence after the turn completed.
+
+The portable regression checks the Linux peer and mirrors Darwin's PID, UID, executable, and process birth probes, including denied access and PID reuse.
+`FM_LIVE=0 bash bin/fm-test-run.sh tests/fm-codex-stop-autoarm.test.sh` checks the portable adapter and protocol.
+`FM_CODEX_NATIVE_OWNER_LIVE=1 bash bin/fm-test-run.sh tests/fm-codex-native-owner-live.test.sh` checks the current owner from a bound interactive primary.
 
 ## Codex direct inbox delivery
 
@@ -472,6 +563,17 @@ On 2026-11-20, a Codex CLI 0.169.0 worker in an isolated tmux home published its
 With the same isolated launch upgraded during a live turn, the native completion callback bound the old launch to the live process, and the watcher again freed all three resources.
 `FM_CODEX_ACTIVITY_LIVE=1 FM_CODEX_ACTIVITY_NOTIFY_ONLY=1 bash bin/fm-heavy-run.sh bash bin/fm-test-run.sh tests/fm-codex-activity-live-e2e.test.sh` checks that a foreground tool keeps the turn busy and that normal completion settles it and reaches the notification hook.
 On 0.169.0 the tmux fixture left the second prompt in the composer, so the rest of the live matrix was unmeasured.
+
+The classifier also accepts a numbered Codex release after every qualified one, because Codex updates itself and an exact pin left every later worker unverified until someone re-qualified it.
+Such a release is classified from its own rollout only while that rollout uses the event types the qualified releases write and its turns pair. A renamed, added or dropped turn event leaves the verdict unknown.
+On 2026-12-07, 2,390 real rollouts from Codex CLI 0.166.0, 0.169.0 and 0.172.0 used only `task_started`, `task_complete`, `turn_aborted`, `item_completed`, `token_count`, `thread_settings_applied` and `thread_goal_updated`.
+Eight real 0.174.0 rollouts used a subset of those types, and all 188 of their turns paired. Two workers launched under 0.174.0 then read `idle codex-rollout`, matching Herdr's own completion state.
+
+On 2026-12-10, a Linux worker running Codex CLI 0.175.0 used a private app server and an HTTP 400 response from a loopback provider without credentials.
+The verified provider error reached the primary's wake queue while the activity verdict remained `unknown codex-runtime`.
+Parking then recorded the completed checkpoint, removed the worker endpoint, and verified that its process scope was empty.
+`FM_CODEX_PROVIDER_FAILURE_LIVE=1 bash bin/fm-heavy-run.sh bash tests/fm-codex-activity-live-e2e.test.sh` refreshes the private tmux guard.
+The verdict in tmux and in an isolated Herdr 0.9.5 session was `ok - codex-cli 0.175.0: native terminal provider error (other) reached the primary queue and parked`.
 
 ## Shared publication boundary
 
@@ -522,4 +624,8 @@ On 2026-11-21, Linux with Herdr 0.9.5, Codex CLI 0.169.0 and Claude Code 2.1.330
 Both workers released their process scopes and lanes, and their pending inbox messages were acknowledged after continuation; Codex resumed its transcript and the Claude case continued through a Codex takeover.
 The guard also kept each worker running while an additional scoped process was alive, then parked it after that process ended.
 `FM_LIVE=0 bash bin/fm-test-run.sh tests/fm-worker-park-safe.test.sh` checks that a live child delays parking and an unverified scope is not treated as safe.
-On macOS the process-scope check returns unknown and automatic parking waits; it has not been measured on a Mac.
+On macOS the process-scope check uses native process arguments and parentage. A missing ownership proof defers parking. Execution on macOS remains unverified.
+
+On 2026-12-04, Linux with Herdr 0.9.5 and Codex CLI 0.172.0 verified that the task's private server reported its main and auxiliary threads active, then idle. Automatic parking closed the endpoint and released its capacity. In a separate run with an isolated profile and a local model fixture, ordinary delivery resumed the same saved thread with its original workspace and approval settings and deposited the pending order. The fixture did not acknowledge that order. With Claude Code 2.1.332, a separate native run exercised the prompt-submission and stop hooks. Interactive Claude parking and resumption on that version still require verification.
+
+To exercise a single native harness with dedicated test profiles, set `FM_WORKER_PARKING_HARNESS` to `codex` or `claude` for the live command above. `FM_WORKER_PARKING_PROFILES` selects a directory containing the dedicated `codex` and `claude` profiles. The pilot otherwise creates empty temporary profiles.

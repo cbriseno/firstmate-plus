@@ -18,6 +18,7 @@ The [toolchain configuration](configuration.md#toolchain) owns the additional ag
 Choose a supported primary harness and runtime; [tmux](tmux-backend.md) is the reference route.
 The [upstream tmux installation guide](https://github.com/tmux/tmux/wiki/Installing) covers Linux distributions and macOS package managers.
 On macOS, stock Bash 3.2 is supported by the existing compatibility lane; install Python and the selected backend separately.
+The publication walkthrough also runs the critical path (startup dialogs, worker spawn, watcher and hooks) under Bash 3.2.57 with macOS-style tools through `bin/fm-bash32-gate.sh`; on Linux, run `bash bin/fm-bash32-gate.sh build` once to cache that Bash.
 Use the backend's own guide for platform constraints.
 
 On Windows, install WSL2 and a Linux distribution using [Microsoft's WSL installation instructions](https://learn.microsoft.com/en-us/windows/wsl/install).
@@ -45,10 +46,11 @@ Its tracked project hooks run the session-start digest and own supervision, so t
 
 - **Claude Code:** run `claude` and answer its workspace trust prompt with "Yes, I trust this folder" once per clone.
   The digest runs before the first turn, and a Stop hook wakes the idle session when a worker reports, so the captain does not have to nudge it.
-- **Codex:** run `codex`, trust the folder, then choose "Trust all and continue" when Codex reports that the project's hooks need review; with untrusted hooks no Firstmate hook runs.
+- **Codex:** follow the [native launcher instructions](configuration.md#codex-native-supervision) for Stop-owned watcher delivery, or run `codex` for foreground supervision.
+  Trust the folder, then choose "Trust all and continue" when Codex reports that the project's hooks need review.
   The digest runs when the first prompt opens the session.
-  Codex supervision is foreground: while work is under way the primary keeps its turn open and runs bounded watcher checkpoints, so worker results, decisions and landing asks arrive without a nudge.
-  After a Codex turn ends, later worker events wait in the durable queue until the next message; the experimental [native Codex supervision](configuration.md#codex-native-supervision) opt-in is the only post-turn wake path and needs its own live acceptance.
+  In foreground mode, the primary keeps its turn open and runs bounded watcher checkpoints while work is under way.
+  Once a foreground turn ends, later worker events wait in the durable queue until the next message.
 
 The primary runs shell commands that drive the terminal backend, create Git worktrees outside the clone, and fetch from remotes, so choose its permission or approval posture with that in mind.
 Workers launch with the unattended postures described in the [configuration guide](configuration.md#claude-permission-mode-configclaude-permission-mode).
@@ -66,9 +68,8 @@ The Deck web kanban can consume the existing snapshot and guarded action interfa
 Localhost is sufficient for public web operation; private remote access and network exposure belong to the operator's separate configuration.
 Firstmate does not provision a web server or network exposure through the doctor or exporter.
 
-Native Codex supervision is an optional Linux-only capability with exact process and executable identity checks.
-The doctor does not enable it, attest a binding, install hooks or relax those checks on another platform.
-Follow the [native Codex configuration contract](configuration.md#codex-native-supervision) and its current verification evidence before opting in.
+Native Codex supervision checks the process and executable identity on Linux and macOS.
+Follow the [native Codex configuration contract](configuration.md#codex-native-supervision) and its current verification evidence for your platform before relying on it.
 
 ## Verification limits
 

@@ -1,23 +1,27 @@
-Mode: Codex foreground checkpoint.
+Mode: Codex session-bound watcher.
 
-When this session owns supervision and away mode is not active:
-1. Drain first with `bin/fm-wake-drain.sh`.
-   After handling all emitted wakes and reconciling open decisions and unread status lines, acknowledge each notice using its sequence and the `WAKE_ACK_REQUIRED` instructions; until then the work remains durable for idempotent re-handling after interruption.
+Start each Firstmate exec cell with `// @exec: {"yield_time_ms": 30000}` or longer.
+Match the command wait to the run.
+A one-second outer wait costs extra model calls.
+
+When this session owns supervision and away mode is inactive:
+1. Run `bin/fm-wake-drain.sh` on every turn, including messages, wakes and relay startup.
+   Handle the full batch and acknowledge each sequence per `WAKE_ACK_REQUIRED`.
 2. Source `__FM_X_MODE_ENV__` first when Relay is active.
-3. First cycle: run one foreground watcher checkpoint with `bin/fm-watch-checkpoint.sh --seconds "${FM_CODEX_WATCH_CHECKPOINT:-180}"`.
-   Set `yield_time_ms` to about 50000 when starting or resuming a checkpoint, and do not poll it or any other running supervision command in shorter steps, because each poll is a model request carrying the whole context.
-4. Ordinary wake: if the command prints `signal:`, `stale:`, `check:`, or `heartbeat`, drain queued wakes, handle that wake, then start the next checkpoint.
-5. If the command prints `checkpoint:` or exits 124 with no wake, process any queued user message now visible to Codex, then start the next checkpoint; a quiet close needs no drain, because a new durable row or status line wakes a checkpoint by itself.
-6. Never use shell `&` or Codex background tasks for firstmate watcher supervision.
-7. Do not run `bin/fm-watch-arm.sh` as Codex's normal supervision command.
-   If it is ever shelled anyway, a backgrounded, piped, or bundled anti-pattern is denied automatically by the PreToolUse seatbelt (`bin/fm-arm-pretool-check.sh`) registered in `.codex/hooks.json`.
-8. Failure or missing cycle only: drain queued wakes, inspect the failure, then start a fresh foreground checkpoint.
+3. Run `bin/fm-watch-arm.sh --idle-ready` before ending the turn.
+   When ready, let the session go idle.
+   On wakes and relays, keep routine checks in the acknowledgement.
+   Report only new deliveries, blockers or decisions for the captain, once.
+   Answer direct messages normally.
+   The existing session-bound watcher can submit a wake to the idle terminal, while ordinary messages use the Codex composer.
+4. If readiness or delivery fails, or the supervision host owns the watcher, keep the turn open with `bin/fm-watch-checkpoint.sh --seconds "${FM_CODEX_WATCH_CHECKPOINT:-180}"`.
+   Only for this interactive checkpoint, poll a yielded terminal with `write_stdin` and `yield_time_ms: 5000`, including any outer wait.
+   At each return, handle queued user messages before polling again.
+   On an actionable wake, drain, handle and acknowledge, then check idle readiness again when the supervision host is off.
+   After a quiet checkpoint or a failed cycle, start a fresh one if idle delivery is still unavailable.
 
-Codex cannot reason while a foreground tool call is running.
-The bounded checkpoint returns control regularly so user messages and queued wakes can be handled without relying on background-task wake semantics.
-Keep the turn active and repeat the checkpoint/drain/handle/ack cycle while supervision is required; use progress messages for updates.
-A checkpoint started before a final reply is not persistent supervision, and its quiet timeout is normal.
-There is no verified post-final native wake adapter for this protocol.
-Durable answer wakes survive until handled, but cannot start a new Codex turn by themselves.
-The existing host's posture coverage and bounded park are documented in [Supervision host](../supervision-host.md#codex-checkpoint-bound).
-If the session must end without a verified successor, report that supervision will stop and name the unresolved work and next action; never claim unattended continuation.
+The idle wake leaves every notice durable until acknowledgement and defers delivery while the composer holds a draft.
+If delivery was attempted but could not be confirmed, the next ordinary turn or relay recovers any still-pending notices through the drain.
+Do not background a watcher from the conversational shell or start a second owner.
+For an authorized local landing, check the actual checkout and reviewed delivery first, then use the merge gate's `--expect-head` form. If host access is required, present the project, task, reviewed commit, applicable captain instruction and expected effects to the harness. Record a refusal once with the condition for resuming. Resume on evidence that condition changed, and continue independent work.
+If the session must end without a verified successor, report the supervision gap and the next action.

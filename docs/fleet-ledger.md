@@ -38,7 +38,7 @@ Readers must ignore members and events they do not recognize, so later versions 
 | `task.cleaned_up`  | none                                           | The task's worker and local copy were removed. |
 | `call.opened` | `home`, `value` | A structured captain hold is saved or updated. |
 | `call.resolved` | `home`, `value` | The captain-hold owner settles the call and announces its resolution. |
-| `task.presentation` | `home`, `value` | The presentation owner publishes its declaration under the presentation lock. |
+| `task.presentation` | `home`, `value` | The presentation owner publishes its saved declaration. |
 | `task.changed` | `home`, `value.task` | A canonical backlog row changes; null means removed. |
 | `task.completion` | `home`, `value.receipt` | A completion receipt is written or invalidated. |
 | `task.usage` | `home`, `value` | The usage owner replaces its cached task totals. |
@@ -58,18 +58,25 @@ Each entity publication contains the entire supplied value, including unchanged 
 Readers can use an entity value without applying earlier values for that entity; this alone does not reconstruct the complete board.
 `call.opened` and `call.resolved` values carry the canonical task row and `call` record, its existing lifecycle `identity` (`hold_set#prior-resolution-count`), `occurrence`, and the canonical `answer` when available, including its separate application state.
 Direct status appends and task dispatches carry an optional `observation` containing local inventory, pause/validation, activity and spawn-deferral facts from the canonical fleet snapshot.
+That observation can be up to `FM_FLEET_OBSERVATION_REUSE_SECS` seconds old (default 300), plus one refresh. Once it is older, the append still records it while a single refresh runs in the background. Only a home's first observation is taken in the foreground, and a zero window takes every observation in the foreground.
+The last status event in a mirrored reply batch carries its task's `wait_until` in UTC, or null when there is no dated pause. The importer records this fact from the mirrored status prefix without sampling the fleet.
 Entity events publish their supplied resulting value without sampling the fleet while the producer holds the shared work lock.
 Validation samples expire according to their own timestamp and TTL.
 Presentation values carry the presentation owner's read result: declaration, outcome occurrence, checkpoint, lifecycle and evidence.
 Replays replace the value for that identity; they do not increment counters.
-Entity commands return failure if publication fails, preserving the already saved canonical change for explicit replay through its owner.
+Direct entity writes return failure if publication fails, preserving the already saved canonical change for explicit replay through its owner.
 Spawn-deferral telemetry is best-effort, like dispatch telemetry; its canonical marker remains recoverable by work bootstrap and never changes admission.
 The primary Stop guard reports capture failure and continues its existing supervision check, so a broken ledger cannot disable supervision.
 A crash between the canonical write and append can still omit an event; this is not a transactional journal or a complete board bootstrap.
 Backlog mutations use the canonical Markdown parser under the existing work lock, publishing changed rows without a runtime/history snapshot.
 Direct edits outside these owners still require explicit publication or canonical recovery.
 After editing capacity or the registry, run `bash bin/fm-fleet-ledger.sh configuration` with the owning `FM_HOME`.
-For a failed task append, replay the current value with `python3 bin/fm_delivery.py ledger-task --task ID`; for a saved inbox reply, use `ledger-application --task NOTE_ID`.
+The work owner records publication order for backlog changes, presentation updates, completion events, and captain-call events.
+These commands return their canonical result once the event is queued.
+A detached drainer appends the journal in commit order, in bounded slices, and retries lock contention without delaying the work owner.
+A failed append preserves its pending events for the next work publication.
+To restart the drain and queue the current task value, run `python3 bin/fm_delivery.py ledger-task --task ID`.
+For a saved inbox reply, use `ledger-application --task NOTE_ID`.
 These repair commands publish existing facts and never repeat a human answer.
 
 `task.dispatched` members: `kind` is `ship`, `scout`, or `secondmate`; `project` is the project directory name, or `null` for a remote second mate; `harness` names the agent tool; `model` is the requested model, or `null` for the tool's default.
@@ -113,6 +120,8 @@ Example:
 - Writes are plain appends with no forced flush to disk, so a machine crash can lose the newest records.
 - The first write after an hour since the last compaction (or with no `state/.fleet-ledger.compacted` mark) compacts the file under the writer's lock and replaces it by rename.
   It keeps the latest record for each home, task and event, and for a task cleaned up it keeps only its latest `task.dispatched` and what was recorded from its latest `task.cleaned_up` on; it drops unreadable lines.
+  It removes the historical fleet `observation` from a retained dispatch when the latest cleanup for that task and home is a complete version 1 record written after the dispatch.
+  For this match, a legacy record with no `home` belongs to the ledger's owner.
   Bootstrap reads only those records, so a fresh base is the same before and after; history older than that is not kept.
   A reader that sees a new file identity, or a file shorter than its offset, continues from a fresh canonical base (`work bootstrap`), never from an earlier cursor or projection.
 - The ledger copies status text verbatim from the home's `state/` directory and adds no scrubbing, so give its readers exactly the trust you give `state/`.
@@ -141,7 +150,9 @@ Other adapters' turn activity comes from their existing busy writer.
 A final capture never identifies a free-form question semantically, opens a call, resolves an answer, closes a task or releases a lane.
 Structured question interception and error/interrupt coverage beyond the existing verified adapters are unavailable, not inferred from documentation.
 A chat answer still goes through `fm-captain-hold.sh answer` with the current expected identity; arrival of chat text does not settle a call.
-Worker process liveness uses the common process wrapper rather than a harness hook; its scope and limits are owned by `bin/fm-worker-processes.py`.
+The common worker wrapper stages both liveness transitions locally, and the watcher's ledger capture publishes them under the ledger lock.
+Capture retries staged transitions after a restart and uses their event ids to acknowledge a replay without appending it twice.
+A delayed transition from an older generation remains in the stream until compaction without changing the current worker state.
 It includes relaunches, changes occupied-agent counts without completing the task, and survives a killed harness while the wrapper remains alive.
 Killing the wrapper itself with SIGKILL or losing the host can still omit the exit event; secondmate launches do not use this wrapper.
 macOS Codex activity remains unknown outside its normal-completion notify signal.

@@ -5,6 +5,10 @@ It is for operators working out why a turn end was blocked or followed up, and f
 
 This is the authoritative current contract for the "no turn ends blind" primary backstop referenced from SUPERVISOR.md section 8.
 The predicate lives in `bin/fm-turnend-guard.sh`.
+The primary watcher records a generation-bound observation of each recorded local Herdr worker pane, including confirmed absences after parking.
+On a normal primary Stop, the shared guard checks those observations and revalidates eligible primary-owned backlog work before the configured harness handles supervision.
+The canonical work order reports primary duties in `primary_tasks` separately from worker capacity.
+
 Primary scope lives in `bin/fm-primary-scope-lib.sh`, shared with the native session-start adapters in [`sessionstart-nudge.md`](sessionstart-nudge.md).
 Harness hook files adapt each enabled primary harness integration's turn-end mechanism to that shared predicate.
 Codex's experimental [native Stop owner](configuration.md#codex-native-supervision) is also enforced by this existing entrypoint before its default loop allowance; configuration owns that opt-in exception.
@@ -169,7 +173,7 @@ It keys the once-per-episode dedup on that condition rather than the beacon mtim
 During a presented wake's unacknowledged handling phase, the pull guard emits a bounded handling notice instead of that banner when the lock is unheld and both the beacon and handling marker remain within grace.
 It names the pending handling, acknowledgement, and supervision-resume obligations without changing the strict health verdict or the turn-end guard.
 A fresh beacon alone, downtime marker, aged handling marker, or unhealthy held lock still alarms.
-The [Codex supervision protocol](supervision-protocols/codex.md) owns its active-turn continuation and post-final limit; a live bounded checkpoint is not evidence of a native callback.
+The [Codex supervision protocol](supervision-protocols/codex.md) owns idle terminal delivery and its foreground fallback.
 
 ### Away and quiet mode daemon ownership
 
