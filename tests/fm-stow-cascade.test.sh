@@ -361,6 +361,19 @@ test_no_cascade_without_secondmates_or_from_a_secondmate_home() {
   pass "the cascade stays silent with no secondmates and never runs from a secondmate home"
 }
 
+test_local_operation_defers_the_cascade() {
+  local primary out
+  primary=$(new_primary isolated)
+  remote_record isolated-mate never-connect.invalid /unreachable/code /unreachable/home > "$primary/data/secondmates.md"
+  touch "$primary/config/local-operation"
+  out=$(run_cascade "$primary") || fail 'local stow failed'
+  assert_contains "$out" 'secondmates=0' 'local stow entered another home'
+  assert_contains "$out" 'cascade deferred' 'local stow omitted its scope'
+  [ -s "$primary/data/secondmates.md" ] || fail 'local stow lost the registry'
+  pass 'local stow defers the registered cascade'
+}
+
+test_local_operation_defers_the_cascade
 test_budget_is_enforced_per_home_and_never_summed
 test_every_registered_home_is_enumerated_exactly_once
 test_transport_routes_by_placement_and_liveness

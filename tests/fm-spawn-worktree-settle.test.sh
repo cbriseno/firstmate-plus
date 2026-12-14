@@ -72,7 +72,7 @@ case "${1:-}" in
   send-keys)
     if [ "${FM_FAKE_TREEHOUSE_FAIL:-0}" = 1 ]; then
       marker=$(printf '%s\n' "$*" | sed -n "s/.*'\(FM_TREEHOUSE_RESULT_[0-9]*:\)'.*/\1/p")
-      [ -z "$marker" ] || printf 'all 1 worktrees are in use or dirty\n%s23\n' "$marker" > "$countfile.result"
+      [ -z "$marker" ] || printf '%s\n%s23\n' "${FM_FAKE_TREEHOUSE_ERROR:-all 1 worktrees are in use or dirty}" "$marker" > "$countfile.result"
     fi
     exit 0 ;;
   capture-pane)
@@ -316,25 +316,34 @@ test_unborn_head_project_is_refused_at_once() {
 }
 
 test_acquisition_failure_is_reported_immediately() {
+  local expected=$1 diagnostic=$2
   local rec id out status reads lock
-  id=settle-treehouse-failure
-  rec=$(make_settle_case failure "$id" 100000)
+  id="settle-treehouse-failure-$expected"
+  rec=$(make_settle_case "failure-$expected" "$id" 100000)
   read_settle_record "$rec"
   STALE_DIR=$PROJ_DIR
   WT_DIR=$PROJ_DIR
   lock=$(FM_HOME="$HOME_DIR" bash -c '. "$1"; fm_treehouse_project_lock_path "$2"' _ "$ROOT/bin/fm-wake-lib.sh" "$PROJ_DIR")
   fm_test_fake_sleep_noop "$FAKEBIN_DIR"
-  out=$(FM_FAKE_TREEHOUSE_FAIL=1 FM_FAKE_LOCK="$lock" run_settle_spawn "$id")
+  out=$(FM_FAKE_TREEHOUSE_FAIL=1 FM_FAKE_TREEHOUSE_ERROR="$diagnostic" FM_FAKE_LOCK="$lock" run_settle_spawn "$id")
   status=$?
-  [ "$status" -ne 0 ] || fail 'failed acquisition was accepted'
+  expect_code "$expected" "$status" "unexpected acquisition outcome: $out"
   assert_contains "$out" 'finished with status 23' 'the real acquisition status was lost'
-  assert_contains "$out" 'all 1 worktrees are in use or dirty' 'the real acquisition output was lost'
+  assert_contains "$out" "$diagnostic" 'the real acquisition output was lost'
+  if [ "$expected" = 75 ]; then
+    assert_present "$HOME_DIR/state/$id.spawn-deferred" 'the full pool lost the saved launch'
+    grep -Eq '^capacity[[:space:]]+capacity[[:space:]]+treehouse-slot-available[[:space:]].*Treehouse pool.*full.*no eligible archive' \
+      "$HOME_DIR/state/$id.dispatch-wait" || fail 'the full pool did not record a capacity wait with the cause'
+  else
+    assert_absent "$HOME_DIR/state/$id.spawn-deferred" 'an unrelated acquisition failure was queued'
+    assert_absent "$HOME_DIR/state/$id.dispatch-wait" 'an unrelated acquisition failure became a capacity wait'
+  fi
   reads=0
   [ ! -f "$COUNTFILE" ] || reads=$(cat "$COUNTFILE")
   [ "$reads" -lt 10 ] || fail "failure waited for $reads path polls"
   [ ! -e "$COUNTFILE.lock-held" ] || fail 'project lock was held while waiting for Treehouse'
   [ ! -e "$HOME_DIR/state/$id.meta" ] || fail 'failed acquisition published metadata'
-  pass 'a completed acquisition failure is reported without the 60-poll wait'
+  pass "a completed acquisition exits $expected without the 60-poll wait"
 }
 
 test_single_stale_first_read_is_not_accepted
@@ -343,6 +352,7 @@ test_transient_primary_checkout_is_not_accepted
 test_large_acquisition_outlives_the_initial_window
 test_primary_checkout_that_never_settles_fails_at_the_deadline
 test_unborn_head_project_is_refused_at_once
-test_acquisition_failure_is_reported_immediately
+test_acquisition_failure_is_reported_immediately 1 'project could not be inspected'
+test_acquisition_failure_is_reported_immediately 75 'all 1 worktrees are in use or dirty'
 
 echo "# all fm-spawn-worktree-settle tests passed"

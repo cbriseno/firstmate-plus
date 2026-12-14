@@ -108,12 +108,22 @@ test_spawn_refusals_before_launch() {
   pass "forge=external spawn: yolo, a missing adapter, an absent or aliasing backup, an overlapping prefix, and a forge mismatch all refuse before launch"
 }
 
-test_spawn_keeps_the_normal_push_guard() {
-  local id out status hooks
+test_uninspectable_upload_refuses_before_launch() {
+  local id out status
   id=ext-launch-r1
   make_case launch "$id"
   : > "$HOME_DIR/config/keep-ai-trailers"
   out=$(run_spawn "$id" --mode direct-PR --yolo off); status=$?
+  refused_before_launch "$id" "a free-form snapshot uploader" "unsupported-external-upload" "$out" "$status"
+  pass "forge=external spawn: uninspectable snapshot uploads refuse before launch, including keep-ai-trailers"
+}
+
+test_spawn_keeps_the_normal_push_guard() {
+  local id out status hooks
+  id=ext-core-guard-r1
+  make_case core-guard "$id"
+  : > "$HOME_DIR/config/keep-ai-trailers"
+  out=$(FM_SPAWN_EXTENSION='' run_spawn "$id" --mode direct-PR --yolo off); status=$?
   expect_code 0 "$status" "configured external-review launch should succeed: $out"
   hooks="$HOME_DIR/state/$id.git-hooks"
   assert_present "$HOME_DIR/state/$id.meta" "launch did not publish its task record"
@@ -167,6 +177,7 @@ test_identity_fallback_and_stale_copy() {
 
 test_identity_fallback_and_stale_copy
 test_spawn_refusals_before_launch
+test_uninspectable_upload_refuses_before_launch
 test_spawn_keeps_the_normal_push_guard
 test_local_only_startup_with_disposable_terminal
 

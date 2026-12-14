@@ -323,7 +323,7 @@ rebuild_outcome_indexes() {
        ((.statusEndpoint // "") | tostring), (.statusIdent // "")]
     | @tsv
   ' "$STORE") || return 1
-  while IFS=$(printf '\t') read -r task seq epoch endpoint ident; do
+  while IFS=$'\t' read -r task seq epoch endpoint ident; do
     [ -n "$task" ] || continue
     if [ -z "$endpoint" ] || [ -z "$ident" ]; then
       f="$STATE/$task.status"
@@ -598,7 +598,11 @@ case "$CMD" in
     ;;
   present)
     [ "$#" -eq 0 ] || usage
-    fm_lock_acquire_wait "$LOCK"
+    if [ "${FM_BRANCH_OUTCOME_TRY_LOCK:-0}" = 1 ]; then
+      fm_lock_try_acquire "$LOCK" || exit 75
+    else
+      fm_lock_acquire_wait "$LOCK" || exit 1
+    fi
     if ! LAST_SEQ=$(last_seq); then
       fm_lock_release "$LOCK"
       echo "error: refusing presentation because the outcome store is malformed or non-sequential" >&2

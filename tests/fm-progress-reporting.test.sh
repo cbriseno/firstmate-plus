@@ -256,6 +256,16 @@ with tempfile.TemporaryDirectory(prefix='fm-progress-reporting-') as tmp:
     run('presentation', 'proof', '--card-status', 'Declaración anterior preservada')
     publish(['done'] * 4 + ['todo', 'todo', 'active'], gates={4:'branch-ready', 5:'integrated'})
     check(task()['progress']['done'] == 5, 'legacy declaration upgrades by explicit checkpoint without repair')
+    review_record = home / 'state/local-reviews/proof.json'
+    review_record.parent.mkdir()
+    meta.write_text(meta.read_text() + 'spawn_gen=proof-1\n')
+    review = dict(schema='fm-local-review.v2', delivery='proof', generation='proof-1', head=head)
+    for verdict in (None, 'changes'):
+        review_record.write_text(json.dumps(dict(review, verdict=verdict)))
+        t = task()
+        check(t['progress']['done'] == 4 and 'branch-ready' not in t['verified_gates'],
+              'a once-ready head stops being offered when its review is pending or returned')
+    review_record.unlink()
     p = execute(['bash', str(root / 'bin/fm-merge-local.sh'), 'proof'],
                        env=env, capture_output=True, text=True, timeout=25)
     check(p.returncode == 0, ('guarded local landing', p.stdout, p.stderr))
@@ -302,8 +312,17 @@ with tempfile.TemporaryDirectory(prefix='fm-progress-reporting-') as tmp:
                      .replace('{FIRSTMATE_SPEC}', 'Bounded local report')
                      .replace('{CAPTAIN_REQUIREMENTS}', '1. Fixture requirement.'))
     publish(['active'] + ['todo'] * 6, phase='investigation')
+    brief_cli = ['bash', str(root / 'bin/fm-brief.sh')]
+    scope = 'Implement the progress lifecycle established by the scout.'
+    source = subprocess.run(brief_cli + ['--record-source', 'proof', 'captain', 'chat/progress'],
+                            env=env, input=scope, text=True, capture_output=True,
+                            timeout=60, check=True).stdout.strip()
+    authority = subprocess.run(brief_cli + ['--authorize', 'proof', 'promotion', source],
+                               env=env, input=scope, text=True, capture_output=True,
+                               timeout=60, check=True).stdout.strip()
     p = execute(['bash', str(root / 'bin/fm-promote.sh'), 'proof', '--mode', 'local-only',
-                        '--yolo', 'on', '--card-title', 'Implementar ciclo de progreso'],
+                        '--yolo', 'on', '--authority', authority,
+                        '--card-title', 'Implementar ciclo de progreso'],
                        env=env, text=True, capture_output=True, timeout=20)
     check(p.returncode == 0, ('actual promotion', p.stdout, p.stderr))
     check(task()['title'] == 'Implementar ciclo de progreso' and task()['phase'] == 'implementation'

@@ -56,12 +56,11 @@ N=0
 while IFS= read -r rel; do
   [ -n "$rel" ] || continue
   N=$((N + 1))
-  printf '%s\n' "$rel" > "$TMP/item.$N.rel"
   if [ "${FM_CONFIG_INHERIT_LIVE:-0}" = 1 ]; then
     case "$rel" in
       config/*)
         if fm_config_inherit_item_session_scoped "${rel#config/}"; then
-          printf 'skip\n' > "$TMP/item.$N.plan"
+          printf '%s\t%s\n' skip "$rel" >> "$TMP/plan"
           continue
         fi
         ;;
@@ -72,13 +71,36 @@ while IFS= read -r rel; do
       source="$TMP/firstmate-role.resolved"
       fm_role_inherit_payload "$FM_HOME" "$CONFIG" "$source" || die "cannot resolve the primary role"
       ;;
-    config/*) source="$CONFIG/${rel#config/}" ;;
+    config/*)
+      if fm_config_inherit_managed "${rel#config/}"; then
+        source=$(fm_config_inherit_effective_source "$CONFIG" "${rel#config/}") ||
+          die "cannot inspect primary setting $rel"
+      else
+        source="$CONFIG/${rel#config/}"
+      fi
+      ;;
     data/*) source="$DATA/${rel#data/}" ;;
   esac
-  source_present=$(fm_config_source_present "$source") || exit 1
+  source_present=0
+  if [ -n "$source" ]; then
+    source_present=$(fm_config_source_present "$source" 2>/dev/null) ||
+      die "cannot inspect inherited source $rel"
+    case "$rel" in
+      config/*)
+        if [ "$source_present" = 0 ] && fm_config_inherit_managed "${rel#config/}"; then
+          die "inherited source disappeared during sync: $rel"
+        fi
+        ;;
+    esac
+  fi
+  prefix=''
+  if [ "${rel#config/}" != "$rel" ] && fm_config_inherit_managed "${rel#config/}"; then
+    # An old receiver rejects this verb before an unguarded write is possible.
+    prefix=managed-
+  fi
   if [ "$source_present" = 1 ]; then
-    [ -f "$source" ] && [ ! -L "$source" ] || die "inherited source is unsafe: $source"
-    [ "$(file_link_count "$source")" = 1 ] || die "inherited source is hardlinked: $source"
+    [ -f "$source" ] && [ ! -L "$source" ] || die "inherited source is unsafe: $rel"
+    [ "$(file_link_count "$source")" = 1 ] || die "inherited source is hardlinked: $rel"
     if [ "$rel" = data/captain-shared.md ]; then
       if ! missing=$(shared_captain_header_valid "$source"); then
         reason="shared captain preferences have no valid primary-authoritative header"
@@ -87,13 +109,13 @@ while IFS= read -r rel; do
       fi
     fi
     snapshot="$TMP/item.$N.snapshot"
-    cp -p -- "$source" "$snapshot" || die "cannot snapshot inherited source: $source"
-    [ -f "$snapshot" ] && [ ! -L "$snapshot" ] || die "inherited source snapshot is unsafe: $source"
+    cp -p -- "$source" "$snapshot" 2>/dev/null || die "cannot snapshot inherited source: $rel"
+    [ -f "$snapshot" ] && [ ! -L "$snapshot" ] || die "inherited source snapshot is unsafe: $rel"
     bytes=$(LC_ALL=C wc -c < "$snapshot" | tr -d ' ')
-    hash=$(sha256_file "$snapshot") || die "cannot hash inherited source: $source"
-    printf 'put %s %s\n' "$bytes" "$hash" > "$TMP/item.$N.plan"
+    hash=$(sha256_file "$snapshot") || die "cannot hash inherited source: $rel"
+    printf '%s\t%s\t%s\t%s\n' "${prefix}put" "$rel" "$bytes" "$hash" >> "$TMP/plan"
   else
-    printf 'absent\n' > "$TMP/item.$N.plan"
+    printf '%s\t%s\t0\t%s\n' "${prefix}absent" "$rel" "$EMPTY_HASH" >> "$TMP/plan"
   fi
 done <<EOF
 $ITEMS
@@ -108,74 +130,4 @@ JOBS=${FM_REMOTE_INHERIT_PUSH_JOBS:-4}
 case "$JOBS" in ''|*[!0-9]*|0) JOBS=1 ;; esac
 [ "$JOBS" -le 16 ] || JOBS=16
 
-send_item() {  # <n>
-  local n=$1 rel plan bytes hash rc=0
-  rel=$(cat "$TMP/item.$n.rel")
-  read -r plan bytes hash < "$TMP/item.$n.plan"
-  if [ "$plan" = put ]; then
-    "$SCRIPT_DIR/fm-on.sh" --stdin "$ID" fm-remote-inherit.sh put "$rel" "$bytes" "$hash" "$GENERATION" \
-      < "$TMP/item.$n.snapshot" > "$TMP/item.$n.out" 2> "$TMP/item.$n.err" || rc=$?
-  else
-    "$SCRIPT_DIR/fm-on.sh" "$ID" fm-remote-inherit.sh absent "$rel" 0 "$EMPTY_HASH" "$GENERATION" \
-      < /dev/null > "$TMP/item.$n.out" 2> "$TMP/item.$n.err" || rc=$?
-  fi
-  printf '%s\n' "$rc" > "$TMP/item.$n.rc.tmp" && mv -f "$TMP/item.$n.rc.tmp" "$TMP/item.$n.rc"
-}
-
-item_failed() {  # <n>: 0 when the item finished with a non-zero status
-  local rc=
-  [ -f "$TMP/item.$1.rc" ] || return 1
-  read -r rc < "$TMP/item.$1.rc" || true
-  [ "$rc" != 0 ]
-}
-
-running=0
-next=1
-launched=0
-stop=0
-while [ "$next" -le "$N" ] || [ "$running" -gt 0 ]; do
-  running=0
-  i=1
-  while [ "$i" -le "$launched" ]; do
-    if [ -f "$TMP/item.$i.started" ] && [ ! -f "$TMP/item.$i.rc" ]; then
-      running=$((running + 1))
-    elif item_failed "$i"; then
-      stop=1
-    fi
-    i=$((i + 1))
-  done
-  if [ "$stop" -eq 0 ] && [ "$next" -le "$N" ] && [ "$running" -lt "$JOBS" ]; then
-    launched=$next
-    if [ "$(cut -d' ' -f1 "$TMP/item.$next.plan")" = skip ]; then
-      printf '0\n' > "$TMP/item.$next.rc"
-    else
-      : > "$TMP/item.$next.started"
-      send_item "$next" &
-    fi
-    next=$((next + 1))
-    continue
-  fi
-  [ "$running" -gt 0 ] || break
-  sleep 0.05
-done
-wait
-
-# Replay in allowlist order, so the output reads exactly as one sequential push
-# would: each sent item's own stdout and stderr, and a session-scoped item's
-# unchanged line.
-status=0
-i=1
-while [ "$i" -le "$launched" ]; do
-  if [ "$(cut -d' ' -f1 "$TMP/item.$i.plan")" = skip ]; then
-    printf 'unchanged: %s\n' "$(cat "$TMP/item.$i.rel")"
-  else
-    cat "$TMP/item.$i.out"
-    cat "$TMP/item.$i.err" >&2
-    if item_failed "$i"; then
-      item_rc=$(cat "$TMP/item.$i.rc")
-      if [ "$status" -eq 0 ] || [ "$item_rc" -eq 255 ]; then status=$item_rc; fi
-    fi
-  fi
-  i=$((i + 1))
-done
-exit "$status"
+python3 "$SCRIPT_DIR/fm-remote-inherit-push.py" "$TMP" "$SCRIPT_DIR/fm-on.sh" "$ID" "$GENERATION" "$JOBS"

@@ -25,7 +25,7 @@
 # Sourced by bin/fm-pr-merge.sh, bin/fm-merge-local.sh, bin/fm-watch.sh, and tests.
 # No side effects on source beyond its sourced libraries.
 
-_FM_MERGE_OUTCOME_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_FM_MERGE_OUTCOME_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$_FM_MERGE_OUTCOME_LIB_DIR/fm-pr-lib.sh"
 # shellcheck source=bin/fm-parent-channel-lib.sh

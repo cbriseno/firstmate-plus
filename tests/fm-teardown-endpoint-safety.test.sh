@@ -263,7 +263,7 @@ test_metadata_lock_serializes_destructive_cleanup() {
 }
 
 test_supported_backend_endpoint_records_validate() {
-  local dir id backend target
+  local dir id backend target meta row original
   dir=$(make_case valid-backends)
   # shellcheck source=/dev/null
   . "$ROOT/bin/fm-backend.sh"
@@ -285,6 +285,17 @@ test_supported_backend_endpoint_records_validate() {
     "window=lab:w1:p2" "endpoint_task_id=$id" "worktree=$dir/worktree" "project=$dir/project" \
     "backend=herdr" "herdr_session=lab" "herdr_workspace_id=w1" "herdr_tab_id=w1:t2" "herdr_pane_id=w1:p2"
   fm_backend_validate_task_endpoint "$dir/home/state/$id.meta" "$id" || fail "valid Herdr endpoint refused"
+  meta="$dir/home/state/$id.meta"
+  original=$(< "$meta")
+  while IFS= read -r row; do
+    printf '%s\n%s\n%s' "$original" "$row" "$row" > "$meta"
+    if fm_backend_validate_task_endpoint "$meta" "$id" 2>/dev/null; then
+      fail "accepted a repeated ${row%%=*} field"
+    fi
+    [ -z "$FM_BACKEND_VALIDATED_BACKEND$FM_BACKEND_VALIDATED_TARGET" ] || fail "a refusal left an old target"
+  done <<< "$original"
+  printf '%s' "$original" > "$meta"
+  fm_backend_validate_task_endpoint "$meta" "$id" || fail "the last unterminated field was lost"
 
   id=retired-backend-task
   for backend in rex zellij orca cmux; do
@@ -810,7 +821,7 @@ test_remote_seeded_home_still_refuses_a_slot_its_child_holds() {
 }
 
 test_remote_layout_homes_serialize_on_one_project_lock() {
-  local dir id=remote-serialize child_home child_project lock holder rc waited=0
+  local dir id=remote-serialize child_home child_project lock holder rc watcher_rc waited=0
   dir=$(make_case remote-lock-exclusion)
   mark_case_as_treehouse_pool "$dir"
   write_remote_parent_record "$dir/home"
@@ -842,8 +853,13 @@ test_remote_layout_homes_serialize_on_one_project_lock() {
   [ -e "$dir/lock-held" ] || fail "the local child never took the shared project lock"
 
   set +e
-  run_case "$dir" "$id" > "$dir/stdout" 2> "$dir/stderr"
+  FM_TEARDOWN_TREEHOUSE_LOCK_WAIT_SECS=1 run_case "$dir" "$id" > "$dir/stdout" 2> "$dir/stderr"
   rc=$?
+  # The watcher's own close lost only to the busy lock, so it asks for a retry.
+  FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$ROOT" FM_RUNTIME_LOG="$dir/runtime.log" \
+    PATH="$dir/fakebin:$PATH" FM_TEARDOWN_TREEHOUSE_LOCK_WAIT_SECS=1 \
+    "$TEARDOWN" "$id" --watcher-close 2 fixture-identity 1 > "$dir/watcher.stdout" 2> "$dir/watcher.stderr"
+  watcher_rc=$?
   set -e
   kill "$holder" 2>/dev/null || true
   wait "$holder" 2>/dev/null || true
@@ -856,8 +872,32 @@ test_remote_layout_homes_serialize_on_one_project_lock() {
     || fail "contended remote-layout teardown reached the runtime: $(cat "$dir/runtime.log")"
   assert_contains "$(cat "$dir/stderr")" "another Treehouse slot allocation or return is in progress" \
     "the refusal should name the shared project lock, not some unrelated check"
+  [ "$watcher_rc" -eq 75 ] \
+    || fail "a watcher close that lost only to the busy project lock did not ask for a retry: rc=$watcher_rc $(cat "$dir/watcher.stderr")"
+  assert_present "$dir/home/state/$id.meta" "the watcher's contended close removed the task record"
 
-  pass "Treehouse project locking still serializes two homes across the remote-seeded boundary"
+  # A close waits for a short allocation instead of refusing it outright.
+  rm -f "$dir/lock-held"
+  FM_HOME="$child_home" bash -c \
+    '. "$1"; fm_lock_try_acquire "$2" || exit 1; : > "$3"; sleep 3; fm_lock_release "$2"' _ \
+    "$ROOT/bin/fm-wake-lib.sh" "$lock" "$dir/lock-held" &
+  holder=$!
+  waited=0
+  while [ ! -e "$dir/lock-held" ] && [ "$waited" -lt 100 ]; do
+    kill -0 "$holder" 2>/dev/null || break
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  [ -e "$dir/lock-held" ] || fail "the local child never took the shared project lock again"
+  set +e
+  FM_TEARDOWN_TREEHOUSE_LOCK_WAIT_SECS=60 run_case "$dir" "$id" > "$dir/stdout" 2> "$dir/stderr"
+  rc=$?
+  set -e
+  wait "$holder" 2>/dev/null || true
+  [ "$rc" -eq 0 ] || fail "a close did not wait for a short allocation: rc=$rc $(cat "$dir/stderr")"
+  assert_absent "$dir/home/state/$id.meta" "the waiting close did not finish the task"
+
+  pass "Treehouse project locking still serializes two homes across the remote-seeded boundary, and a close waits for a short allocation"
 }
 
 # The slot-reuse sequence with only ONE discoverable record: the finished task's
@@ -1401,6 +1441,239 @@ test_same_id_claim_in_another_home_is_not_ours() {
   pass "same task id in another home is not proof of ownership"
 }
 
+run_cancelled_case() {
+  local dir=$1
+  shift
+  FM_HOME="$dir/home" FM_STATE_OVERRIDE="$dir/home/state" FM_DATA_OVERRIDE="$dir/home/data" \
+    FM_CONFIG_OVERRIDE="$dir/home/config" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_CANCELLED_FIXTURE="$dir" PATH="$dir/fakebin:$PATH" \
+    "$TEARDOWN" scout-old --retire-cancelled "$@"
+}
+
+seed_cancelled_case() {
+  local dir=$1 shape=$2 gen=s1700000000.1.2 home state data worktree project endpoint
+  home="$dir/home"
+  state="$home/state"
+  data="$home/data"
+  mkdir -p "$data/scout-old" "$state/scout-old.inbox/handled"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  printf '# Backlog\n\n## In Flight\n\n## Queued\n\n## Done\n' > "$data/backlog.md"
+  (
+    export FM_HOME="$home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data"
+    export FM_CONFIG_OVERRIDE="$home/config"
+    "$ROOT/bin/fm-tasks-axi.sh" add scout-old 'Historical scout' --kind scout >/dev/null &&
+      "$ROOT/bin/fm-tasks-axi.sh" cancel scout-old --reason 'Withdrawn historical scope' >/dev/null &&
+      "$ROOT/bin/fm-tasks-axi.sh" prune --keep 0 >/dev/null
+  ) || fail 'could not create and archive a native cancellation'
+  assert_grep '- [x] scout-old ' "$data/done-archive.md" 'native cancellation must be archived'
+
+  if [ "$shape" = pool ]; then
+    mark_case_as_treehouse_pool "$dir"
+    worktree="$dir/pool/1/project"
+    project="$dir/project"
+    claim_pool_slot "$dir" new-owner
+    jq -n --arg path "$worktree" \
+      '[{path:$path,status:"leased",lease_id:"keep-lease",lease_holder:"firstmate:new-owner"}]' > "$dir/lease.json"
+    cat > "$dir/fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+printf 'treehouse %s\n' "$*" >> "${FM_CANCELLED_FIXTURE:?}/runtime.log"
+[ "$*" = 'status --json' ] || exit 90
+cat "$FM_CANCELLED_FIXTURE/lease.json"
+SH
+    mkdir -p "$state/new-owner.inbox"
+    printf 'new owner inbox\n' > "$state/new-owner.inbox/001.msg"
+    printf 'worktree=%s\nkind=ship\n' "$worktree" > "$state/new-owner.meta"
+    endpoint='isolated:fm-scout-old'
+    cat > "$dir/fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+printf 'tmux %s\n' "$*" >> "${FM_CANCELLED_FIXTURE:?}/runtime.log"
+case "$1" in
+  display-message) printf '/fixture/tmux.sock\n' ;;
+  list-windows)
+    [ ! -f "$FM_CANCELLED_FIXTURE/endpoint-unknown" ] || exit 1
+    printf 'fm-new-owner\n'
+    ;;
+  *) exit 90 ;;
+esac
+SH
+  else
+    worktree="$data/scout-old/work"
+    mkdir -p "$worktree"
+    printf 'retained audit scratch\n' > "$worktree/sentinel"
+    printf 'Historical audit report\n' > "$data/scout-old/report.md"
+    cat > "$data/scout-old/brief.md" <<'EOF'
+# Task
+
+## Captain's intent
+
+Complete the historical audit.
+
+## Captain's requirements
+
+1. Historical requirements
+EOF
+    project=''
+    endpoint='fixture:w1:p2'
+    cat > "$dir/fakebin/herdr" <<'SH'
+#!/usr/bin/env bash
+printf 'herdr %s\n' "$*" >> "${FM_CANCELLED_FIXTURE:?}/runtime.log"
+[ "$*" = 'pane get w1:p2 --session fixture' ] || exit 90
+if [ -f "$FM_CANCELLED_FIXTURE/endpoint-live" ]; then
+  printf '{"result":{"pane":{"pane_id":"w1:p2"}}}\n'
+else
+  printf '{"error":{"code":"pane_not_found"}}\n'
+  exit 1
+fi
+SH
+    chmod +x "$dir/fakebin/herdr"
+  fi
+  fm_write_meta "$state/scout-old.meta" "kind=scout" "window=$endpoint" \
+    "endpoint_task_id=scout-old" "worktree=$worktree" "project=$project" \
+    "spawn_gen=$gen" "process_scope=$(CDPATH='' cd -- "$state" && pwd -P)/scout-old:$gen"
+  if [ "$shape" = audit ]; then
+    printf '%s\n' 'installation_audit=1' 'backend=herdr' 'herdr_session=fixture' \
+      'herdr_workspace_id=w1' 'herdr_tab_id=w1:t2' 'herdr_pane_id=w1:p2' >> "$state/scout-old.meta"
+    printf 'v1\ntask=scout-old\nphase=complete\n' > "$state/scout-old.control-relaunch"
+  fi
+  cp "$state/scout-old.meta" "$state/scout-old.parked"
+  printf '%s\n' 'park_phase=stopping' 'park_phase=parked' 'park_tmux_socket=/fixture/tmux.sock' \
+    >> "$state/scout-old.parked"
+  printf 'paused: awaiting dependency\n' > "$state/scout-old.status"
+  printf 'pending dependency notice\n' > "$state/scout-old.inbox/002.msg"
+  printf 'acknowledged note\n' > "$state/scout-old.inbox/handled/001.msg"
+  cp "$state/scout-old.status" "$dir/status-original"
+  cp "$data/done-archive.md" "$dir/archive-original"
+}
+
+assert_cancelled_refusal() {
+  local dir=$1 expected=$2 rc=0 state="$1/home/state"
+  run_cancelled_case "$dir" > "$dir/stdout" 2> "$dir/stderr" || rc=$?
+  expect_code 1 "$rc" "retirement should refuse $expected"
+  assert_grep "$expected" "$dir/stderr" "retirement refusal should explain $expected"
+  assert_present "$state/scout-old.meta" 'refusal removed the task record'
+  assert_present "$state/scout-old.inbox/002.msg" 'refusal lost a pending notice'
+  cmp -s "$dir/status-original" "$state/scout-old.status" || fail 'refusal changed status'
+}
+
+test_cancelled_pool_retirement_retries_after_interruption() {
+  local dir archive state rc=0 rm_bin
+  dir=$(make_case cancelled-pool)
+  seed_cancelled_case "$dir" pool
+  state="$dir/home/state"
+  archive="$dir/home/data/scout-old/cancelled-retirement/s1700000000.1.2"
+  git -C "$dir/project" show-ref > "$dir/refs-original"
+  cp "$dir/lease.json" "$dir/lease-original"
+  cp "$dir/pool/1/.fm-slot-owner" "$dir/claim-original"
+  cp "$state/new-owner.meta" "$dir/owner-original"
+  cp "$state/new-owner.inbox/001.msg" "$dir/owner-message"
+
+  rm_bin=$(command -v rm)
+  cat > "$dir/fakebin/rm" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ -n "${FM_CANCELLED_INTERRUPT:-}" ] && [ "$arg" = "$FM_CANCELLED_INTERRUPT" ]; then
+    # Interrupt the exact teardown invoking. Its atomic archive already exists.
+    kill -TERM "$PPID"
+    exit 1
+  fi
+done
+exec "${FM_CANCELLED_REAL_RM:?}" "$@"
+SH
+  chmod +x "$dir/fakebin/rm"
+  FM_CANCELLED_REAL_RM="$rm_bin" FM_CANCELLED_INTERRUPT="$state/scout-old.status" \
+    run_cancelled_case "$dir" > "$dir/interrupted.out" 2> "$dir/interrupted.err" || rc=$?
+  expect_code 143 "$rc" "retirement did not reach the interruption: $(cat "$dir/interrupted.err")"
+  assert_present "$archive/status.log" 'interruption did not leave published status'
+  assert_present "$state/scout-old.meta" 'interruption retired metadata before archive commit'
+  assert_absent "$archive/receipt.json" 'interrupted retirement printed a completed receipt'
+  rm -f "$dir/fakebin/rm"
+
+  run_cancelled_case "$dir" > "$dir/stdout" 2> "$dir/stderr" || fail "$(cat "$dir/stderr")"
+  run_cancelled_case "$dir" > "$dir/repeat.out" 2> "$dir/repeat.err" || fail "$(cat "$dir/repeat.err")"
+  assert_grep 'already complete' "$dir/repeat.out" 'repeat did not recover the exact receipt'
+  assert_absent "$state/scout-old.meta" 'retired scout still has metadata'
+  assert_absent "$state/scout-old.parked" 'retired scout still has a live parking journal'
+  assert_absent "$state/scout-old.inbox" 'retired scout still has a live inbox'
+  assert_absent "$state/scout-old.status" 'retired scout still has live status'
+  assert_grep 'park_phase=parked' "$archive/parked" 'parking journal was not retained'
+  cmp -s "$dir/status-original" "$archive/status.log" || fail 'status was lost or duplicated'
+  assert_grep 'pending dependency notice' "$state/steering-history/scout-old.inbox/002.msg" 'pending notice lost'
+  assert_grep 'acknowledged note' "$state/steering-history/scout-old.inbox/handled/001.msg" 'acknowledged note lost'
+  cmp -s "$dir/archive-original" "$dir/home/data/done-archive.md" || fail 'backlog archive changed'
+  cmp -s "$dir/lease-original" "$dir/lease.json" || fail 'lease changed'
+  cmp -s "$dir/claim-original" "$dir/pool/1/.fm-slot-owner" || fail 'owner claim changed'
+  cmp -s "$dir/owner-original" "$state/new-owner.meta" || fail 'owner metadata changed'
+  cmp -s "$dir/owner-message" "$state/new-owner.inbox/001.msg" || fail 'owner inbox changed'
+  assert_present "$dir/worktree/sentinel" 'other owner copy changed'
+  git -C "$dir/project" show-ref > "$dir/refs-after"
+  cmp -s "$dir/refs-original" "$dir/refs-after" || fail 'other owner refs changed'
+  ! grep -Eq '^treehouse (return|lease)|^tmux kill' "$dir/runtime.log" ||
+    fail 'retirement issued a mutation'
+  pass 'archived branchless scout retires only its records, including after interruption and repeat'
+}
+
+test_cancelled_retirement_refusals_and_audit_report() {
+  local dir state data rc=0
+  dir=$(make_case cancelled-refusals)
+  seed_cancelled_case "$dir" pool
+  state="$dir/home/state"
+  data="$dir/home/data"
+  mv "$data/scout-old/presentation.json" "$dir/presentation"
+  assert_cancelled_refusal "$dir" 'no verified native cancellation'
+  mv "$dir/presentation" "$data/scout-old/presentation.json"
+
+  cp "$data/backlog.md" "$dir/live-original"
+  printf '\n## Queued\n- [ ] scout-old - Reopened (kind: scout)\n' >> "$data/backlog.md"
+  assert_cancelled_refusal "$dir" 'current backlog row is not a closed scout'
+  cp "$dir/live-original" "$data/backlog.md"
+  cat "$dir/archive-original" >> "$data/done-archive.md"
+  assert_cancelled_refusal "$dir" 'archived backlog row is unreadable or ambiguous'
+  cp "$dir/archive-original" "$data/done-archive.md"
+
+  mv "$dir/pool/1/.fm-slot-owner" "$dir/claim"
+  assert_cancelled_refusal "$dir" 'unambiguous different owner claim'
+  mv "$dir/claim" "$dir/pool/1/.fm-slot-owner"
+  cp "$dir/lease.json" "$dir/lease-original"
+  jq '.[0].lease_holder = "firstmate:somebody-else"' "$dir/lease-original" > "$dir/lease.json"
+  assert_cancelled_refusal "$dir" 'pool lease does not match'
+  cp "$dir/lease-original" "$dir/lease.json"
+  touch "$dir/endpoint-unknown"
+  assert_cancelled_refusal "$dir" 'cannot prove the recorded endpoint'
+  rm "$dir/endpoint-unknown"
+  printf 'branch=fm/keep\n' >> "$state/scout-old.meta"
+  assert_cancelled_refusal "$dir" 'requires a branchless scout'
+  run_cancelled_case "$dir" --force > "$dir/stdout" 2> "$dir/stderr" || rc=$?
+  expect_code 2 "$rc" 'cancelled retirement must not allow force'
+
+  dir=$(make_case cancelled-audit)
+  seed_cancelled_case "$dir" audit
+  state="$dir/home/state"
+  data="$dir/home/data"
+  touch "$dir/endpoint-live"
+  assert_cancelled_refusal "$dir" 'cannot prove the recorded endpoint'
+  rm "$dir/endpoint-live"
+  rc=0
+  FM_HOME="$dir/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" \
+    FM_CONFIG_OVERRIDE="$dir/home/config" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_CANCELLED_FIXTURE="$dir" PATH="$dir/fakebin:$PATH" \
+    "$TEARDOWN" scout-old > "$dir/ordinary.out" 2> "$dir/ordinary.err" || rc=$?
+  expect_code 1 "$rc" 'ordinary teardown should still enforce historical acceptance'
+  assert_grep 'numbered requirements must preserve every original intent line' "$dir/ordinary.err" \
+    'ordinary teardown skipped the requirements gate'
+  run_cancelled_case "$dir" > "$dir/stdout" 2> "$dir/stderr" || fail "$(cat "$dir/stderr")"
+  assert_grep 'Historical audit report' "$data/scout-old/report.md" 'historical report was lost'
+  assert_present "$data/scout-old/work/sentinel" 'installation audit scratch was lost'
+  assert_absent "$data/scout-old/acceptance.json" 'retirement invented requirements acceptance'
+  assert_absent "$state/scout-old.meta" 'audit still has live metadata'
+  assert_absent "$state/scout-old.control-relaunch" 'audit still has a live relaunch journal'
+  assert_grep 'pending dependency notice' "$state/steering-history/scout-old.inbox/002.msg" 'audit inbox was lost'
+  ! grep -Eq '^herdr (server|pane close)' "$dir/runtime.log" ||
+    fail 'retirement changed the runtime'
+  pass 'cancelled retirement fails closed and retains an audit report without accepting requirements'
+}
+
+test_cancelled_pool_retirement_retries_after_interruption
+test_cancelled_retirement_refusals_and_audit_report
 test_same_id_claim_in_another_home_is_not_ours
 test_live_lavish_board_refuses_teardown_before_mutation
 test_invalid_endpoint_records_refuse_before_mutation

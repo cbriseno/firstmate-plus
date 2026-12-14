@@ -3,7 +3,8 @@
 #
 # Pooled project clones do not keep their local default branch current, so this
 # helper compares remote-backed projects against origin/<default> after fetching
-# the default branch, and local-only projects against the local default branch.
+# the default branch, and local-only deliveries against the project's local
+# default branch even when an origin is configured.
 # A task whose meta records base_branch= (bin/fm-spawn.sh) compares against
 # origin/<base_branch> instead of the default branch.
 # When state/<id>.meta records pr= as a GitHub pull-request URL, a Forgejo
@@ -23,8 +24,13 @@
 # valid git branch name is refused instead of taking that fallback, the same
 # refusal fm-merge-local.sh applies, so a corrupt meta record can never turn a
 # review into a diff of the wrong content.
-# Usage: fm-review-diff.sh <task-id> [--stat]
+# Usage: fm-review-diff.sh <task-id> [--stat | --consumer <literal>]
 #   --stat prints only the stat summary; default prints stat summary plus full diff.
+#   --consumer searches tracked text in the same reviewed commit, including
+#   unchanged files, and lists matching paths without printing their contents.
+#   Pass a single-line path, flag, variable, or other non-secret reference.
+#   A match names a candidate for review, including when the interface still
+#   works. Inspect dynamic and out-of-repo consumers separately.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,7 +40,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 "$FM_ROOT/bin/fm-guard.sh" || true
 
 usage() {
-  echo "usage: fm-review-diff.sh <task-id> [--stat]" >&2
+  echo "usage: fm-review-diff.sh <task-id> [--stat | --consumer <literal>]" >&2
+  echo "  --consumer lists tracked files in the reviewed commit containing a non-secret literal." >&2
 }
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
@@ -45,12 +52,19 @@ fi
 ID=${1:-}
 [ -n "$ID" ] || { usage; exit 1; }
 STAT_ONLY=false
+CONSUMER=''
 case "${2:-}" in
-  '') ;;
-  --stat) STAT_ONLY=true ;;
+  '') [ "$#" -eq 1 ] || { usage; exit 1; } ;;
+  --stat) [ "$#" -eq 2 ] || { usage; exit 1; }; STAT_ONLY=true ;;
+  --consumer)
+    [ "$#" -eq 3 ] || { usage; exit 1; }
+    case "$3" in
+      ''|*$'\n'*) echo 'error: --consumer requires a nonempty single-line literal' >&2; exit 1 ;;
+    esac
+    CONSUMER=$3
+    ;;
   *) usage; exit 1 ;;
 esac
-[ $# -le 2 ] || { usage; exit 1; }
 
 META="$STATE/$ID.meta"
 [ -f "$META" ] || { echo "error: no meta for task $ID at $META" >&2; exit 1; }
@@ -148,8 +162,9 @@ resolve_pr_head() {
 
 PR_URL=$(grep '^pr=' "$META" | tail -1 | cut -d= -f2- || true)
 PR_HEAD_RECORDED=$(grep '^pr_head=' "$META" | tail -1 | cut -d= -f2- || true)
-COMPARE_REF=$BRANCH
-if [ -n "$PR_URL" ]; then
+MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
+COMPARE_REF="refs/heads/$BRANCH"
+if [ "$MODE" != local-only ] && [ -n "$PR_URL" ]; then
   if PR_HEAD=$(resolve_pr_head "$PR_URL" "$PR_HEAD_RECORDED"); then
     COMPARE_REF=$PR_HEAD
   else
@@ -157,26 +172,46 @@ if [ -n "$PR_URL" ]; then
   fi
 fi
 
-if git -C "$PROJ" remote get-url origin >/dev/null 2>&1; then
+if [ "$MODE" = local-only ]; then
+  BASE="$DEFAULT"
+  BASE_REF="refs/heads/$DEFAULT"
+  BASE_REPO=$PROJ
+elif git -C "$PROJ" remote get-url origin >/dev/null 2>&1; then
   # Update the remote-tracking ref itself; a bare single-branch fetch can leave
   # origin/<default> stale on some Git versions and only refresh FETCH_HEAD.
   git -C "$WT" fetch origin "+refs/heads/$DEFAULT:refs/remotes/origin/$DEFAULT" --quiet
   BASE="origin/$DEFAULT"
+  BASE_REF="refs/remotes/$BASE"
+  BASE_REPO=$WT
 else
   BASE="$DEFAULT"
+  BASE_REF="refs/heads/$DEFAULT"
+  BASE_REPO=$WT
 fi
 
-git -C "$WT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || { echo "error: base $BASE does not exist in $WT" >&2; exit 1; }
-git -C "$WT" rev-parse --verify --quiet "$COMPARE_REF^{commit}" >/dev/null || { echo "error: compare ref $COMPARE_REF does not resolve in $WT" >&2; exit 1; }
+BASE_COMMIT=$(git -C "$BASE_REPO" rev-parse --verify --quiet "$BASE_REF^{commit}") || { echo "error: base $BASE does not exist in $BASE_REPO" >&2; exit 1; }
+COMPARE_COMMIT=$(git -C "$WT" rev-parse --verify --quiet "$COMPARE_REF^{commit}") || { echo "error: compare ref $COMPARE_REF does not resolve in $WT" >&2; exit 1; }
+
+if [ -n "$CONSUMER" ]; then
+  printf 'consumer references at %s\n' "$COMPARE_COMMIT"
+  grep_status=0
+  git -C "$WT" grep --no-color -IlF -e "$CONSUMER" "$COMPARE_COMMIT" -- || grep_status=$?
+  case "$grep_status" in
+    0) ;;
+    1) echo 'no tracked references' ;;
+    *) exit "$grep_status" ;;
+  esac
+  exit 0
+fi
 
 echo "diff base: $BASE"
-if git -C "$WT" diff --quiet "$BASE...$COMPARE_REF" --; then
+if git -C "$WT" diff --quiet "$BASE_COMMIT...$COMPARE_COMMIT" --; then
   echo "no changes vs $BASE"
   exit 0
 fi
 
-git -C "$WT" diff --stat "$BASE...$COMPARE_REF" --
+git -C "$WT" diff --stat "$BASE_COMMIT...$COMPARE_COMMIT" --
 if ! "$STAT_ONLY"; then
   echo
-  git -C "$WT" diff "$BASE...$COMPARE_REF" --
+  git -C "$WT" diff "$BASE_COMMIT...$COMPARE_COMMIT" --
 fi

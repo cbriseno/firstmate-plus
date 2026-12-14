@@ -5,7 +5,7 @@
 # the whole watcher to obtain handle_push_transition. Its source list is limited
 # to the four production boundaries the transition handler actually calls.
 
-FM_PUSH_TRANSITION_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FM_PUSH_TRANSITION_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$FM_PUSH_TRANSITION_LIB_DIR/fm-wake-lib.sh"
@@ -78,12 +78,17 @@ watch_delivery_publish() {
 
 # Append one bounded best-effort line for an absorbed supervision event.
 triage_log() {
-  local sz
+  local sz max=$TRIAGE_LOG_MAX_BYTES
+  case "$max" in ''|*[!0-9]*) max=262144 ;; esac
   printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" >> "$TRIAGE_LOG" 2>/dev/null || return 0
   sz=$(wc -c < "$TRIAGE_LOG" 2>/dev/null | tr -d '[:space:]')
   case "$sz" in ''|*[!0-9]*) return 0 ;; esac
-  if [ "$sz" -ge "$TRIAGE_LOG_MAX_BYTES" ]; then
-    tail -n 2000 "$TRIAGE_LOG" > "$TRIAGE_LOG.tmp" 2>/dev/null && mv -f "$TRIAGE_LOG.tmp" "$TRIAGE_LOG" 2>/dev/null
+  if [ "$sz" -ge "$max" ]; then
+    # Keep the newest half of the budget, without its first partial line, so
+    # the next trim waits for that much new text. A line-count trim could stay
+    # over the byte cap and rewrite the whole log on every append.
+    tail -c "$((max / 2))" "$TRIAGE_LOG" 2>/dev/null | sed 1d > "$TRIAGE_LOG.tmp" 2>/dev/null &&
+      mv -f "$TRIAGE_LOG.tmp" "$TRIAGE_LOG" 2>/dev/null
     rm -f "$TRIAGE_LOG.tmp" 2>/dev/null || true
   fi
 }
@@ -128,7 +133,12 @@ watch_event_append() {  # <kind> <key> <payload>
     watch_info_record "$1" "$3"
     return 0
   fi
-  fm_wake_append "$@"
+  "${wake_append:-fm_wake_append}" "$@"
+}
+
+watch_event_append_try() {  # <kind> <key> <payload>
+  local wake_append=fm_wake_append_try
+  watch_event_append "$@"
 }
 
 # Categories that only repeat background upkeep (heartbeat, watcher re-arm,
@@ -139,18 +149,25 @@ watch_info_only_upkeep() {
 }
 
 watch_info_summary_tick() {
-  local now summary reason
+  local now summary reason rc=0
   [ -s "$STATE/.watch-info" ] || return 0
   watch_attention_batch_due || return 0
   if watch_info_only_upkeep; then
     : > "$STATE/.watch-info"
     return 0
   fi
+  if declare -F codex_primary_owner >/dev/null && codex_primary_owner; then
+    : > "$STATE/.watch-info"
+    date +%s > "$STATE/.last-info-summary"
+    return 0
+  fi
   now=$(date +%s)
   summary=$(awk -F '\t' '{ n[$2]++ } END { for (k in n) print k "=" n[k] }' \
     "$STATE/.watch-info" | LC_ALL=C sort | tr '\n' ' ')
   reason="check: informational summary: $summary; details=$TRIAGE_LOG"
-  fm_wake_append check informational-summary "$reason" || exit 1
+  fm_wake_append_try check informational-summary "$reason" || rc=$?
+  [ "$rc" -ne 75 ] || return 0
+  [ "$rc" -eq 0 ] || exit 1
   printf '%s\n' "$now" > "$STATE/.last-info-summary"
   : > "$STATE/.watch-info"
   wake "$reason"
@@ -158,12 +175,20 @@ watch_info_summary_tick() {
 
 # Exit after reporting one actionable wake. Tests override this callback.
 wake() {
-  local output_status=0 surfaced='' f endpoint ident deferred=0
+  if [ -n "${WATCHER_STAGE_NAME:-}" ]; then
+    watcher_stage_offer "$@"
+    return "$?"
+  fi
+  local output_status=0 surfaced='' f endpoint ident deferred=0 pick=''
   # Every producer goes through the same delivery decision, including the
   # away-mode handoff and recovery paths. Queued history is not current work.
   if declare -F main_has_eligible_queued_row >/dev/null; then
-    if [ "${FM_WATCH_RECOVERY_DECISIONS:-0}" != 1 ] && ! main_has_eligible_queued_row \
-      && ! { [ "$1" = "check: rearm-resurface" ] && declare -F recovery_needs_main >/dev/null && recovery_needs_main; }; then
+    [ ! -r "$STATE/.primary-turn" ] || pick=latest
+    if main_has_eligible_queued_row "$pick"; then
+      if [ "$pick" = latest ]; then fm_primary_wake_detected "$FM_PRIMARY_WAKE_ROW" || true; fi
+    elif { declare -F fm_quota_floor_quiets_primary >/dev/null && fm_quota_floor_quiets_primary "$STATE"; } || {
+      [ "${FM_WATCH_RECOVERY_DECISIONS:-0}" != 1 ] &&
+        ! { [ "$1" = "check: rearm-resurface" ] && declare -F recovery_needs_main >/dev/null && recovery_needs_main; }; }; then
       watch_info_record deferred "$1"
       deferred=1
     fi
@@ -210,10 +235,6 @@ EOF
   exit 0
 }
 
-_hb_surfaced_path() {
-  status_heartbeat_seen_marker_path "$STATE" "$1"
-}
-
 # The byte offset in <task>'s status log that the heartbeat backstop has already
 # classified, or 0 when it has no usable position. A position rather than an
 # event line lets the backstop catch an event the per-wake path missed,
@@ -223,26 +244,30 @@ _hb_surfaced_path() {
 # line) reads 0, so the log is re-classified and the backstop errs toward
 # surfacing rather than swallowing.
 hb_surfaced_offset() {  # <task>
-  status_presentation_marker_offset "$(_hb_surfaced_path "$1")" "$STATE/$1.status"
+  local marker
+  status_heartbeat_seen_marker_path_to marker "$STATE" "$1"
+  status_presentation_marker_offset "$marker" "$STATE/$1.status"
 }
 
 # Record a status log as successfully classified through the captured endpoint.
 mark_surfaced() {  # <status-file> <captured-end-offset> <captured-identity>
-  local f=$1 task
+  local f=$1 task marker
   case "$f" in *.status) ;; *) return 0 ;; esac
-  task=$(basename "$f"); task="${task%.status}"
-  status_presentation_marker_commit "$(_hb_surfaced_path "$task")" "$f" "$2" "$3"
+  fm_basename_to task "$f"
+  status_heartbeat_seen_marker_path_to marker "$STATE" "${task%.status}"
+  status_presentation_marker_commit "$marker" "$f" "$2" "$3"
 }
 
 mark_surface_reported() {  # <status-file> <reported-signature>
-  local f=$1 task
-  task=$(basename "$f"); task="${task%.status}"
-  status_presentation_marker_report "$(_hb_surfaced_path "$task")" "$2"
+  local f=$1 task marker
+  fm_basename_to task "$f"
+  status_heartbeat_seen_marker_path_to marker "$STATE" "${task%.status}"
+  status_presentation_marker_report "$marker" "$2"
 }
 
 # Act on a fresh actionable transition from a push-capable backend.
 handle_push_transition() {  # <backend> <session> <record>
-  local backend=$1 session=$2 record=$3 pane_id to detail window task reason
+  local backend=$1 session=$2 record=$3 pane_id to detail window task reason rc=0
   pane_id=$(fm_transition_pane_id "$record")
   to=$(fm_transition_to_status "$record")
   detail=$(fm_transition_detail "$record")
@@ -259,7 +284,9 @@ handle_push_transition() {  # <backend> <session> <record>
     return
   fi
   reason="stale: $window ($backend: agent $to${detail:+ ($detail)} - waiting on human, escalated immediately, not via wedge timer)"
-  fm_wake_append check "native-transition:$window" "$reason" || exit 1
+  fm_wake_append_try check "native-transition:$window" "$reason" || rc=$?
+  [ "$rc" -ne 75 ] || return 0
+  [ "$rc" -eq 0 ] || exit 1
   fm_backend_commit_transition "$backend" "$STATE" "$session" "$record" || exit 1
   wake "$reason"
 }

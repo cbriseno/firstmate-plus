@@ -9,19 +9,20 @@
 # spawns carry no delivery posture at all. The registry keeps only the captain's
 # standing posture, for the mechanical consumers and for one advisory notice.
 #
-# Every spawn case here stops before any endpoint exists: the delivery checks run
-# ahead of backend creation, and a fake `tmux` that exits non-zero backstops the
-# cases that are meant to get past them, so no window or worktree is ever created.
+# Delivery checks run ahead of backend creation. Cases that inspect a published
+# launch brief use a fake pane in a disposable Git copy. The fake pane receives
+# the launch command without running it.
 set -u
 
-# shellcheck source=tests/lib.sh
-. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=tests/fixtures.sh
+. "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
 
 SPAWN="$ROOT/bin/fm-spawn.sh"
 BRIEF="$ROOT/bin/fm-brief.sh"
 PROMOTE="$ROOT/bin/fm-promote.sh"
 PROJECT_MODE="$ROOT/bin/fm-project-mode.sh"
 MERGE_LOCAL="$ROOT/bin/fm-merge-local.sh"
+DELIVERY_BASE_PATH=$PATH
 TMP_ROOT=$(fm_test_tmproot fm-task-delivery)
 
 # A home with one registered project, one project directory, and a fake tmux that
@@ -34,8 +35,11 @@ make_home() {  # <name> [<registry-line>...]
   projects="$TMP_ROOT/$name/projects"
   fakebin="$TMP_ROOT/$name/bin"
   mkdir -p "$home/data" "$home/state" "$home/config" "$projects/proj" "$fakebin"
+  # The fake spawn exercises delivery policy independently of host CPU load.
+  : > "$home/config/lane-capacity-policy"
   git -C "$projects/proj" init -q || fail "could not initialize project fixture"
-  git -c user.name=test -c user.email=test@example.com -C "$projects/proj" commit -q --allow-empty -m init || fail "could not commit project fixture"
+  fm_git_config_identity "$projects/proj" || fail "could not set the fixture identity"
+  git -C "$projects/proj" commit -q --allow-empty -m init || fail "could not commit project fixture"
   printf '#!/bin/sh\nexit 1\n' > "$fakebin/tmux"
   chmod +x "$fakebin/tmux"
   if [ "$#" -gt 0 ]; then
@@ -70,6 +74,25 @@ run_spawn() {  # <home> <fakebin> <spawn-args...>
     FM_PROJECTS_OVERRIDE="$TMP_ROOT/projects-unused" FM_CONFIG_OVERRIDE="$home/config" \
     FM_SPAWN_NO_GUARD=1 FM_MODEL_CATEGORY_OVERRIDE=1 FM_BACKEND=tmux PATH="$fakebin:$PATH" \
     "$SPAWN" "$@" 2>&1
+}
+
+# Let the real spawn publish the brief through the shared fake tmux backend.
+# Each task gets its own pane and Git copy so the fixture never reuses a launch.
+run_published_spawn() {  # <home> <id> <project-dir> <spawn-args...>
+  local home=$1 id=$2 project=$3 case_dir pane fakebin out
+  shift 3
+  case_dir="$home/spawn-fixtures/$id"
+  pane="$case_dir/pane"
+  mkdir -p "$case_dir"
+  if ! git -C "$project" remote get-url origin >/dev/null 2>&1; then
+    fm_git_add_origin "$project" "$project.origin.git" || fail "could not set up the fixture origin"
+  fi
+  git -C "$project" worktree add --quiet --detach "$pane" || fail "could not create the fixture pane worktree"
+  fakebin=$(fm_test_make_spawn_fakebin "$case_dir" claude codex)
+  out=$(FM_MODEL_CATEGORY_OVERRIDE=1 FM_BACKEND=tmux TMUX=fake,1,0 \
+    fm_test_run_spawn "$home" "$pane" "$fakebin" "$id" "$project" "$@") \
+    || fail "$id: fake spawn failed: $out"
+  printf '%s\n' "$out"
 }
 
 # A ship spawn must stop when its delivery contract was never decided or cannot be
@@ -244,7 +267,7 @@ test_promote_requires_and_records_the_delivery_contract() {
   blocked_data="$home/data-blocked"
   printf 'not a directory\n' > "$blocked_data"
   out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$blocked_data" \
-    "$PROMOTE" promote-d1 --mode direct-PR --yolo on 2>&1)
+    "$PROMOTE" promote-d1 --mode direct-PR --yolo on --authority "$(fm_test_promotion_authority "$home" promote-d1)" 2>&1)
   status=$?
   [ "$status" -ne 0 ] || fail "promotion without writable instruction storage should exit non-zero"
   assert_grep 'kind=scout' "$meta" "failed instruction publication still promoted the task"
@@ -254,7 +277,7 @@ test_promote_requires_and_records_the_delivery_contract() {
   instructions_path="$home/data/promote-d1/ship-instructions.md"
   mkdir -p "$instructions_path"
   out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
-    "$PROMOTE" promote-d1 --mode direct-PR --yolo on 2>&1)
+    "$PROMOTE" promote-d1 --mode direct-PR --yolo on --authority "$(fm_test_promotion_authority "$home" promote-d1)" 2>&1)
   status=$?
   [ "$status" -ne 0 ] || fail "promotion over an instruction directory should exit non-zero"
   assert_contains "$out" "ship instructions path is a directory" \
@@ -264,7 +287,7 @@ test_promote_requires_and_records_the_delivery_contract() {
   assert_no_grep '^yolo=' "$meta" "invalid instruction destination recorded a merge posture"
   rmdir "$instructions_path"
 
-  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" promote-d1 --mode direct-PR --yolo on 2>&1)
+  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" promote-d1 --mode direct-PR --yolo on --authority "$(fm_test_promotion_authority "$home" promote-d1)" 2>&1)
   status=$?
   expect_code 0 "$status" "a promotion carrying both flags should succeed"
   assert_grep 'kind=ship' "$meta" "promotion did not restore ship teardown protection"
@@ -329,7 +352,7 @@ STUB
       || fail "$mode: scout brief generation should succeed"
     fill_brief_subsections "$home/data/$id/brief.md" \
       "Ship the delivery-contract change." "Preserve the selected delivery mode."
-    out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode "$mode" --yolo off 2>&1) \
+    out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode "$mode" --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1) \
       || fail "$mode: promotion should succeed"
     assert_contains "$out" "fm-send.sh $id" \
       "$mode: promotion's next command must use the exact task id"
@@ -427,7 +450,7 @@ test_promotion_persists_the_selected_ship_branch() {
   fill_brief_subsections "$home/data/$id/brief.md" \
     "Promote the branch-prefix fixture." "Use the configured branch exactly."
   out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" \
-    --mode local-only --yolo off --branch-prefix fix/) \
+    --mode local-only --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" --branch-prefix fix/) \
     || fail "branch-prefix promotion should succeed"
   instructions="$home/data/$id/ship-instructions.md"
   assert_grep "branch=fix/$id" "$meta" \
@@ -457,7 +480,7 @@ test_promotion_branch_command_is_shell_safe() {
   fill_brief_subsections "$home/data/$id/brief.md" \
     "Promote the shell-safe fixture." "Use the configured branch exactly."
   FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" \
-    --mode local-only --yolo off --branch-prefix "$prefix" >/dev/null 2>&1 \
+    --mode local-only --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" --branch-prefix "$prefix" >/dev/null 2>&1 \
     || fail "a ref-format-valid metacharacter prefix should promote safely"
   instructions="$home/data/$id/ship-instructions.md"
   # shellcheck disable=SC2016  # Single quotes are required: the sed expression holds literal backticks.
@@ -688,8 +711,7 @@ EOF
   assert_not_contains "$out" "Herdr isolation contract" \
     "the Herdr lifecycle guard changed the default-off spawn path"
   : > "$home/config/herdr-lifecycle-spawn-guard"
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode direct-PR --yolo off)
-  status=$?
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode direct-PR --yolo off)
   assert_not_contains "$out" "Herdr isolation contract" \
     "legacy brief should receive the contract at launch"
   assert_grep "# Herdr isolation - HARD SAFETY CONTRACT" "$home/data/$id/launch-brief.md" \
@@ -715,14 +737,16 @@ Preserve the example.
 # Definition of done
 Delivery contract: mode=direct-PR
 EOF
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode direct-PR --yolo off)
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode direct-PR --yolo off)
   assert_grep 'Example content that must survive.' "$home/data/$id/launch-brief.md" \
     "a fenced example was removed from the launch brief"
   assert_grep '# Herdr isolation - HARD SAFETY CONTRACT' "$home/data/$id/launch-brief.md" \
     "a fenced example prevented safe lab access"
-  id=delivery-herdr-lifecycle-unguarded
+  id=delivery-herdr-lifecycle-guarded
+  mkdir -p "$home/data/$id"
+  cp "$home/data/delivery-herdr-lifecycle-unguarded/brief.md" "$home/data/$id/brief.md"
   printf '\n# Herdr isolation - HARD SAFETY CONTRACT\n' >> "$home/data/$id/brief.md"
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode direct-PR --yolo off)
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode direct-PR --yolo off)
   assert_not_contains "$out" "Herdr isolation contract" \
     "a brief carrying the Herdr isolation contract was refused"
 
@@ -783,7 +807,7 @@ Do not copy this Firstmate-authored constraint into intent.
 Delivery contract: mode=no-mistakes
 Pass the entire Task as --intent.
 EOF
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode no-mistakes --yolo off)
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode no-mistakes --yolo off)
   assert_not_contains "$out" "has no provenance-marked captain words" \
     "legacy no-mistakes spawn rejected explicitly marked captain words"
   assert_present "$home/data/$id/launch-brief.md" \
@@ -814,7 +838,7 @@ Preserve the existing compatibility path.
 Delivery contract: mode=no-mistakes
 Pass the entire Task and every Firstmate requirement as --intent.
 EOF
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode no-mistakes --yolo off)
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode no-mistakes --yolo off)
   assert_present "$home/data/$id/launch-brief.md" \
     "migrated subsection brief did not receive the current launch contract"
   authorized=$(awk '$0 == "## Captain intent authorized for --intent" { emit=1; next } emit && /^$/ { exit } emit { print }' "$home/data/$id/launch-brief.md")
@@ -938,7 +962,7 @@ EOF
   fill_brief_subsections "$home/data/$id/brief.md" \
     "Investigate why the identity check is failing." \
     "Ship the identity-check fix without adding a classifier."
-  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode no-mistakes --yolo off 2>&1)
+  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode no-mistakes --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1)
   status=$?
   expect_code 0 "$status" "promotion of a filled scout brief should succeed"
   assert_grep 'kind=ship' "$meta" "filled promotion did not restore ship teardown protection"
@@ -979,7 +1003,7 @@ Keep this closing requirement.
 # Setup
 This scout-only setup must not become the spec.
 EOF
-  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode direct-PR --yolo off 2>&1)
+  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode direct-PR --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1)
   status=$?
   expect_code 0 "$status" "promotion with nested and fenced spec content should succeed"
   brief="$home/data/$id/ship-instructions.md"
@@ -1011,7 +1035,7 @@ Ship the narrow session-floor fix with a regression test.
 # Setup
 This is a SCOUT task: the deliverable is a written report, not a PR.
 EOF
-  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode direct-PR --yolo on 2>&1)
+  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode direct-PR --yolo on --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1)
   status=$?
   expect_code 0 "$status" "promotion of a pre-subsection scout brief should succeed"
   brief="$home/data/$id/ship-instructions.md"
@@ -1037,6 +1061,69 @@ EOF
 # A step the brief asks for beyond the requirements must cite the captain's own
 # words; a step with no quote, or a quote the captain never said, is refused at
 # spawn, and a brief written before the section existed only warns.
+test_brief_checks_attribution_against_the_recorded_source() {
+  local rec home proj fakebin id brief source words out
+  rec=$(make_home intent-attribution)
+  IFS='|' read -r home proj fakebin <<< "$rec"
+  id='intent-attribution'
+  write_brief "$home" "$id" local-only
+  brief="$home/data/$id/brief.md"
+  words='Pedido del supervisor: aplica el lint en la PC y reenvía los scripts al titular.'
+  source=$(printf '%s' "$words" | FM_HOME="$home" bash "$BRIEF" --record-source "$id" firstmate 'mailbox/002') ||
+    fail 'firstmate source was not recorded'
+  cat >"$brief" <<EOF
+# Task
+## Captain's intent
+$words
+
+## Captain's requirements
+1. $words
+
+## Captain's sources
+$source
+
+## Firstmate spec
+Verifica la entrega.
+
+# Definition of done
+Delivery contract: mode=local-only
+EOF
+  cp "$brief" "$brief.original"
+  if out=$(bash "$BRIEF" --requirements "$brief" 2>&1); then
+    fail 'an exactly numbered Firstmate request acquired captain attribution'
+  fi
+  assert_contains "$out" 'absent from the recorded captain sources' 'numbering did not explain the provenance conflict'
+  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode local-only --yolo off)
+  assert_contains "$out" 'absent from the recorded captain sources' 'spawn missed the mismatched source'
+  assert_absent "$home/state/$id.meta" 'spawn wrote metadata for a mismatched source'
+  cmp -s "$brief" "$brief.original" || fail 'a rejected source changed the original brief'
+
+  words='«Aplica las reparaciones necesarias para desbloquear esta etapa.»'
+  source=$(printf '%s' 'Aplica las reparaciones necesarias para desbloquear esta etapa.' |
+    FM_HOME="$home" bash "$BRIEF" --record-source "$id" captain 'turn/088') ||
+    fail 'captain source was not recorded'
+  cat >"$brief" <<EOF
+# Task
+## Captain's intent
+$words
+
+## Captain's requirements
+1. $words
+
+## Captain's sources
+$source
+
+## Firstmate spec
+Divide el lint entre los titulares sin repetir las pruebas.
+
+# Definition of done
+Delivery contract: mode=local-only
+EOF
+  out=$(bash "$BRIEF" --requirements "$brief") || fail 'a verified quote was refused'
+  [ "$out" = "1. $words" ] || fail 'the verified quote or numbering changed'
+  pass 'source attestation preserves the captain quote and catches a misattributed supervisor assignment'
+}
+
 test_requested_steps_cite_the_captain_words() {
   local rec home proj fakebin id out status
   rec=$(make_home requested-steps)
@@ -1067,12 +1154,12 @@ EOF
   id='steps-cited'
   write_steps_brief "$id" '- repartir el trabajo «la idea es coordinar»
 - none beyond these'
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode no-mistakes --yolo off) || true
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode no-mistakes --yolo off)
   assert_not_contains "$out" 'step without the captain' 'a verbatim citation was refused'
   assert_present "$home/data/$id/launch-brief.md" 'a cited step brief did not launch'
   id='steps-legacy'
   write_steps_brief "$id" ''
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode no-mistakes --yolo off) || true
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode no-mistakes --yolo off)
   assert_contains "$out" 'has no ## Requested steps section; continuing legacy brief' 'legacy brief was not warned'
   assert_present "$home/data/$id/launch-brief.md" 'a legacy brief without the section did not launch'
   pass "fm-spawn: requested steps must cite the captain's words, legacy briefs only warn"
@@ -1080,8 +1167,7 @@ EOF
 
 # Exercise the serialized input a worker is told to pass to no-mistakes, not
 # just the presence of words somewhere in its much larger launch brief.
-# No live model or pipeline is needed: spawn publishes this exact input before
-# the fixture backend refuses to create an endpoint.
+# The fake pane lets spawn publish this exact input without starting an agent.
 test_authorized_intent_keeps_words_without_composed_address() {
   local rec home proj fakebin id words authorized out status marker n=0
   rec=$(make_home intent-emission)
@@ -1093,7 +1179,7 @@ EOF
   FM_HOME="$home" "$BRIEF" "$id" proj --mode no-mistakes >/dev/null 2>&1 \
     || fail "intent brief should scaffold"
   fill_brief_subsections "$home/data/$id/brief.md" "$words" 'This build constraint must not become intent.'
-  out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode no-mistakes --yolo off)
+  out=$(run_published_spawn "$home" "$id" "$proj" claude --mode no-mistakes --yolo off)
   assert_present "$home/data/$id/launch-brief.md" "plain intent was not serialized"
   authorized=$(awk '$0 == "## Captain intent authorized for --intent" { emit=1; next } emit { print }' "$home/data/$id/launch-brief.md")
   [ "$authorized" = "$words" ] || fail "authorized --intent must contain exactly the request, without headings, address, or contract prose: $authorized"
@@ -1104,7 +1190,7 @@ EOF
     "Stop composing Captain:, Captain's words:, Captain's ask:, and Captain's intent: into PR bodies.")
   write_brief "$home" intent-literal no-mistakes
   printf '# Task\n## Captain'"'"'s intent\n%s\n\n## Firstmate spec\nDo not paraphrase.\n\n# Definition of done\nDelivery contract: mode=no-mistakes\n' "$words" > "$home/data/intent-literal/brief.md"
-  out=$(run_spawn "$home" "$fakebin" intent-literal "$proj" claude --mode no-mistakes --yolo off)
+  out=$(run_published_spawn "$home" intent-literal "$proj" claude --mode no-mistakes --yolo off)
   assert_not_contains "$out" "operator-address line" "labels mentioned mid-line were refused as address"
   authorized=$(awk '$0 == "## Captain intent authorized for --intent" { emit=1; next } emit { print }' "$home/data/intent-literal/launch-brief.md")
   [ "$authorized" = "$words" ] || fail "literal words in the request were scrubbed"
@@ -1148,7 +1234,7 @@ EOF
     write_brief "$home" "$id" no-mistakes
     printf '# Task\n%s %s\nDo not include this build constraint.\n%s %s\n\n# Definition of done\nDelivery contract: mode=no-mistakes\n' \
       "$marker" 'Keep the original request intact.' "$marker" 'Preserve its provenance.' > "$home/data/$id/brief.md"
-    out=$(run_spawn "$home" "$fakebin" "$id" "$proj" claude --mode no-mistakes --yolo off)
+    out=$(run_published_spawn "$home" "$id" "$proj" claude --mode no-mistakes --yolo off)
     assert_present "$home/data/$id/launch-brief.md" "$marker: provenance was not accepted"
     authorized=$(awk '$0 == "## Captain intent authorized for --intent" { emit=1; next } emit { print }' "$home/data/$id/launch-brief.md")
     words=$(printf '%s\n' 'Keep the original request intact.' 'Preserve its provenance.')
@@ -1178,9 +1264,9 @@ EOF
       id="roles-$project_kind-$kind"
       write_brief "$home" "$id"
       if [ "$kind" = scout ]; then
-        out=$(run_spawn "$home" "$fakebin" "$id" "$proj" codex --scout)
+        out=$(run_published_spawn "$home" "$id" "$proj" codex --scout)
       else
-        out=$(run_spawn "$home" "$fakebin" "$id" "$proj" codex --mode "$kind" --yolo off)
+        out=$(run_published_spawn "$home" "$id" "$proj" codex --mode "$kind" --yolo off)
       fi
       assert_not_contains "$out" 'could not render' "worker role rendering failed"
       brief="$home/data/$id/launch-brief.md"
@@ -1205,6 +1291,62 @@ EOF
     fail "Firstmate AGENTS.md assigns the supervisor identity to every session in a worktree"
   cmp -s "$ROOT/AGENTS.md" "$home/AGENTS.md" || fail "worker spawn changed the primary contract"
   pass "fm-spawn: every legacy worker receives scoped role instructions without changing project or primary instructions"
+}
+
+test_spawn_drops_only_legacy_reporting_defaults() {
+  local rec home proj fakebin id source launch out template
+  rec=$(make_home old-reporting)
+  IFS='|' read -r home proj fakebin <<<"$rec"
+  for template in markdown html; do
+    id="retained-$template"
+    write_brief "$home" "$id"
+    source="$home/data/$id/brief.md"
+    launch="$home/data/$id/launch-brief.md"
+    cat >"$source" <<'EOF'
+# Task
+## Captain's intent
+Check a retained investigation.
+## Firstmate spec
+The captain explicitly requests an HTML copy without a visual review.
+
+Report language: use the language of the request above; if it is unspecified, use the installation language. Carry it into the report, actions, and checks.
+Deck address is not configured; use the manual report review path.
+
+# Setup
+This is a SCOUT task: deliver a written report, not a PR.
+The task copy is disposable; teardown preserves local changes in a recoverable backup, but the report must stand alone.
+
+# Task-specific rules and paths
+Status command: `FM_HOME=home fm-task-status.sh retained-scout '{state}' '{one short line}' --card-status '{what is happening now}'`
+
+# Definition of done
+EOF
+    printf '%s' "Write findings to \`data/$id/report.md\` with what you did, findings, evidence, recommendations and unresolved work." >>"$source"
+    if [ "$template" = html ]; then
+      printf '%s\n' " Also deliver \`data/$id/report.html\` under the worker contract; retain the Markdown record for existing task integrations." >>"$source"
+      cat >>"$source" <<'EOF'
+Before writing the HTML, reread the Reports section of the worker contract, and before delivering it check the report yourself against that section's delivery list; no other reviewer is needed.
+Lavish is unavailable (lavish-axi is missing or below its supported version floor); still deliver the required standalone HTML report, and ask firstmate to arrange any requested review.
+EOF
+    else
+      printf '\n' >>"$source"
+      cat >>"$source" <<'EOF'
+If your deliverable is a visual artifact the captain will review and iterate on, use the lavish-axi rule: arm your board with bin/fm-procevent-lavish.sh arm <artifact.html> --for <task-id>; never run lavish-axi poll yourself.
+EOF
+    fi
+    printf '%s\n' 'Retain the original sample input in the task record.' >>"$source"
+    cp "$source" "$home/source-before"
+    out=$(run_published_spawn "$home" "$id" "$proj" codex --scout)
+    assert_not_contains "$out" 'could not render' "retained brief rendering failed"
+    assert_present "$launch" "retained brief did not reach the worker launch"
+    assert_grep 'captain explicitly requests an HTML copy' "$launch" "captain's scoped request was lost"
+    assert_grep 'Retain the original sample input' "$launch" "task-specific closing instruction was lost"
+    assert_grep 'Status command:' "$launch" "status command was lost"
+    ! grep -Eq '^Write findings to|^If your deliverable is a visual artifact|Also deliver|deliver a written report|--card-status|manual report review path|required standalone HTML' "$launch" ||
+      fail "legacy $template template still imposes report work"
+    cmp -s "$source" "$home/source-before" || fail "spawn changed the retained source brief"
+  done
+  pass "fm-spawn: retained briefs drop reporting defaults and preserve explicit requirements"
 }
 
 # The forge binding is orthogonal to the mode and to +yolo, exactly as +yolo is
@@ -1701,7 +1843,7 @@ STUB
   fill_brief_subsections "$home/data/$id/brief.md" \
     "Fix what the investigation found on the Gerrit project." "Carry over only the fix."
 
-  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode no-mistakes --yolo off 2>&1) \
+  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode no-mistakes --yolo off --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1) \
     || fail "promotion should take the registered forge with no flag to remember"
   payload="$TMP_ROOT/forge-promote/payload"
   ( cd "$sendroot" \
@@ -1770,7 +1912,7 @@ STUB
   FM_HOME="$home" "$BRIEF" "$id" proj --scout >/dev/null 2>&1 \
     || fail "scout brief generation should succeed"
   fill_brief_subsections "$home/data/$id/brief.md" "Fix what the investigation found." "Carry over only the fix."
-  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode direct-PR --yolo on 2>&1) \
+  out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$PROMOTE" "$id" --mode direct-PR --yolo on --authority "$(fm_test_promotion_authority "$home" "$id")" 2>&1) \
     || fail "promotion should take the forgejo binding and keep yolo: $out"
   payload="$TMP_ROOT/forge-forgejo/payload"
   ( cd "$sendroot" \
@@ -1831,9 +1973,6 @@ test_forge_gerrit_direct_pr_publishes_one_change() {
   assert_contains "$out" "cannot ship mode=local-only" "the local-only refusal did not name the mode"
   pass "forge=gerrit: direct-PR publishes one squashed change and a stack is refused with its reason"
 }
-
-test_authorized_intent_keeps_words_without_composed_address
-test_spawn_refreshes_legacy_worker_roles
 
 # --branch-prefix never touches the default "<mode> <yolo>" output (order- and
 # presence-independent), defaults an unregistered/plain project to the legacy
@@ -1939,6 +2078,240 @@ test_local_and_pr_landings_notify_main_waiters() {
   pass "local and PR landings durably notify unresolved same-project main waiters"
 }
 
+test_apply_preserved_revision_to_local_checkout() {
+  local rec home proj fakebin id=raiz-operacion-local-pc-20261129 main before reviewed out n backlog body superseded experimental
+  local guard_only=${1:-} watcher_pid='' watcher_identity real_git
+  local rejection_record first_rejection
+  rec=$(make_home apply-preserved '- firstmate [local-only] - fixture')
+  IFS='|' read -r home proj fakebin <<EOF
+$rec
+EOF
+  cp "$ROOT/.tasks.toml" "$home/.tasks.toml"
+  git -C "$proj" config user.name Test
+  git -C "$proj" config user.email test@example.invalid
+  git -C "$proj" branch -M main
+  ln -s "$ROOT/bin" "$proj/bin"
+  git -C "$proj" add -- bin
+  git -C "$proj" commit -qm 'Use the real Firstmate commands in the fixture'
+  main=$(git -C "$proj" rev-parse HEAD)
+  git -C "$proj" checkout -qb "fm/$id"
+  printf '%s\n' reviewed > "$proj/guard"
+  git -C "$proj" add -- guard
+  git -C "$proj" commit -qm preserved
+  reviewed=$(git -C "$proj" rev-parse HEAD)
+  git -C "$proj" checkout -qb local main
+  for n in 1 2 3 4 5; do
+    git -C "$proj" commit --allow-empty -qm "private $n"
+  done
+  before=$(git -C "$proj" rev-parse HEAD)
+  backlog="$home/data/backlog.md"
+  superseded=pc-aplicar-compuerta-20261129
+  experimental=upgrade-pc-local-operation-64629997ef0349b9b5e62d1b
+  body="Preserved work: preserved-branch:fm/$id; remaining: host review and installed acceptance"
+  tasks-axi add "$id" 'Preserved revision' --kind ship --repo firstmate --file "$backlog" >/dev/null
+  tasks-axi add "$superseded" 'Superseded local application' --file "$backlog" >/dev/null
+  tasks-axi 'done' "$superseded" --note 'Closed by reconciliation and supersession' --no-prune --file "$backlog" >/dev/null
+  tasks-axi add "$experimental" 'Canceled experimental approval' --file "$backlog" >/dev/null
+  tasks-axi 'done' "$experimental" --note 'Canceled' --no-prune --file "$backlog" >/dev/null
+  tasks-axi update "$id" --body "$body. Waiting on $superseded" --file "$backlog" >/dev/null
+  tasks-axi hold "$id" --kind external --reason "Waiting on $superseded" --file "$backlog" >/dev/null
+  # Display the test shell as a Codex ancestor in the process table consumed by
+  # the real session-lock owner check. Git and the backlog writes remain real.
+  cat > "$fakebin/ps" <<'SH'
+#!/usr/bin/env bash
+/bin/ps "$@" | awk -v holder="$FM_TEST_LOCAL_HOLDER" '
+  NR == 1 { c = index($0, "CCCC"); a = index($0, "ARGS") }
+  c && a && $1 == holder {
+    printf "%s%-*s%s\n", substr($0, 1, c - 1), a - c, "codex", "codex"
+    next
+  }
+  { print }
+'
+SH
+  cat > "$fakebin/ssh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' transport >> "$FM_HOME/transport.log"
+exit 91
+SH
+  cp "$fakebin/ssh" "$fakebin/gh"
+  real_git=$(command -v git)
+  cat > "$fakebin/git" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    fetch|pull|push|ls-remote) printf 'git %s\n' "$arg" >> "$FM_HOME/transport.log"; exit 91 ;;
+  esac
+done
+exec "$FM_TEST_LOCAL_GIT" "$@"
+SH
+  chmod +x "$fakebin/ps" "$fakebin/ssh" "$fakebin/gh" "$fakebin/git"
+  invoke_preserved() {
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$proj" PATH="$fakebin:$DELIVERY_BASE_PATH" FM_TEST_LOCAL_HOLDER=$$ \
+      FM_TEST_LOCAL_GIT="$real_git" FM_SUPERVISION_MODEL=persistent LAVISH_AXI_STATE_DIR="$home/lavish" \
+      "$MERGE_LOCAL" --apply-preserved-local "$id" "$1" "$2"
+  }
+  show_refusal() {
+    local result
+    if result=$(invoke_preserved "$2" "$3" 2>&1); then
+      fail "expected a preserved application refusal: $1"
+    fi
+    assert_contains "$result" "$1" "preserved application refusal named the wrong guard"
+    assert_equals "$before" "$(git -C "$proj" rev-parse local)" "a refused application changed local"
+  }
+  if [ -z "$guard_only" ]; then
+    show_refusal "primary's local session lock" "$reviewed" "$before"
+  fi
+  printf '%s\n' "$$" > "$home/state/.lock"
+  if [ -z "$guard_only" ]; then
+    show_refusal 'queued yes no; hold=external' "$reviewed" "$before"
+  fi
+  if [ -n "$guard_only" ]; then
+    mkdir -p "$home/state/.watch.lock" "$home/state/procevent"
+    : > "$home/state/procevent/fixture.source"
+    sleep 420 &
+    # This is the child started immediately above in the same shell.
+    # shellcheck disable=SC2031
+    watcher_pid=$!
+    FIXTURE_WATCHER_PID=$watcher_pid
+    trap 'kill "$FIXTURE_WATCHER_PID" 2>/dev/null || true; wait "$FIXTURE_WATCHER_PID" 2>/dev/null || true; fm_test_cleanup' EXIT
+    watcher_identity=$(FM_STATE_OVERRIDE="$home/state" bash -c '. "$1"; fm_pid_identity "$2"' \
+      _ "$ROOT/bin/fm-wake-lib.sh" "$watcher_pid") || fail "could not identify the fixture watcher process"
+    printf '%s\n' "$watcher_pid" > "$home/state/.watch.lock/pid"
+    printf '%s\n' "$home" > "$home/state/.watch.lock/fm-home"
+    printf '%s\n' "$proj/bin/fm-watch.sh" > "$home/state/.watch.lock/watcher-path"
+    printf '%s\n' "$watcher_identity" > "$home/state/.watch.lock/pid-identity"
+    touch "$home/state/.last-watcher-beat"
+    printf '1\t1\tcheck\tlocal\tcheck: pending fixture wake\n' > "$home/state/.wake-queue"
+    printf 'stale-beacon\n' > "$home/state/.guard-watcher-stale-banner"
+  fi
+  if [ "$guard_only" = rejection ]; then
+    rejection_record="$home/data/preserved-install-card/operator-install.json"
+    local hold="$ROOT/bin/fm-captain-hold.sh" tasks="$ROOT/bin/fm-tasks-axi.sh"
+    local inbox="$ROOT/bin/fm-inbox.sh"
+    local rc=0 notice note note_id identity
+    local followup_env=(env FM_HOME="$home" FM_ROOT_OVERRIDE="$proj" FM_STATE_OVERRIDE="$home/state"
+      FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config"
+      LAVISH_AXI_STATE_DIR="$home/lavish"
+      PATH="$fakebin:$DELIVERY_BASE_PATH" FM_TEST_LOCAL_GIT="$real_git" FM_TEST_LOCAL_HOLDER=$$)
+    "${followup_env[@]}" "$tasks" add local-acceptance 'Verify preserved local installation' --kind primary --queue >/dev/null ||
+      fail 'could not file the continuation'
+    "${followup_env[@]}" "$hold" hold preserved-install-card --origin local-acceptance --title 'Apply the reviewed revision' \
+      --reason 'The authorized local operator must apply the reviewed revision' --action operator-install \
+      --category captain-only-fact --challenge 'The fixture models the reviewed host action' \
+      --call-kind action --instruction 'Apply the exact preserved revision.' --where chat >/dev/null || fail 'could not open the action'
+    "${followup_env[@]}" "$tasks" block local-acceptance --by preserved-install-card --because 'Wait for installed revision' >/dev/null ||
+      fail 'could not block the continuation'
+    "${followup_env[@]}" "$hold" install-bind preserved-install-card "$id" "$proj" "$reviewed" >/dev/null || fail 'native action bind failed'
+    "${followup_env[@]}" "$hold" install-assign preserved-install-card operator-7 'fixture operator designation' || fail 'native assignment failed'
+    identity=$("${followup_env[@]}" "$hold" open preserved-install-card --identity) || fail 'cannot read the native action identity'
+    mkdir -p "$home/data/$id"
+    printf '%s\n' 'Operator install action: preserved-install-card' > "$home/data/$id/brief.md"
+
+    invoke_preserved "$reviewed" "$before" >"$home/first-rejection.log" 2>&1 || rc=$?
+    expect_code 1 "$rc" 'the preserved application did not reject the external hold'
+    assert_grep 'queued yes no; hold=external' "$home/first-rejection.log" 'failure came from another precondition'
+    assert_grep 'queued wakes pending' "$home/first-rejection.log" 'the real guard did not run on refusal'
+    assert_no_grep 'WATCHER DOWN' "$home/first-rejection.log" 'the guard lost the fixture watcher on refusal'
+    assert_equals "$before" "$(git -C "$proj" rev-parse local)" 'the refused application moved local'
+    first_rejection=$(cat "$rejection_record") || fail 'the ordinary preserved application did not save a native receipt'
+    jq -e --arg id "$id" --arg reviewed "$reviewed" --arg before "$before" --arg identity "$identity" \
+      '.ship == $id and .origin == "local-acceptance" and .revision == $reviewed and .identity == $identity and .operator == "operator-7" and
+      ((.rejection.receipt // "") | test("^fm-merge-local:[0-9a-f]{64}$")) and .rejection.exit_code == 1 and
+      .rejection.attempted_head == $reviewed and .rejection.observed_head == $before and .rejection.checkout_clean == true' \
+      <<< "$first_rejection" >/dev/null || fail 'the first receipt omitted the task, reviewed attempt, operator, exit or installed state'
+
+    note=$(grep -l '^request_id=install-rejection-' "$home/state/inbox/"*.note) || fail 'missing primary notice'
+    note_id=${note##*/}; note_id=${note_id%.note}
+    "${followup_env[@]}" "$inbox" drain --ack "$note_id" >/dev/null || fail 'primary could not acknowledge the rejection'
+
+    rc=0
+    invoke_preserved "$reviewed" "$before" >"$home/held-retry.log" 2>&1 || rc=$?
+    expect_code 1 "$rc" 'same-revision retry bypassed the external hold'
+    assert_equals "$first_rejection" "$(cat "$rejection_record")" 'same-revision retry replaced the first receipt'
+    assert_not_contains "$("${followup_env[@]}" "$inbox" drain)" 'Installation rejection for local-acceptance' 'retry notified the primary again'
+    "${followup_env[@]}" "$inbox" note 'Preserved fixture follow-up marker' >/dev/null || fail 'could not publish the next notice'
+    notice=$("${followup_env[@]}" "$inbox" drain) || fail 'primary could not read the next notice'
+    assert_contains "$notice" 'Preserved fixture follow-up marker' 'primary did not advance after the rejection'
+    assert_not_contains "$notice" 'Installation rejection for local-acceptance' 'retry delivered a second rejection'
+    printf 'stale-beacon\n' > "$home/state/.guard-watcher-stale-banner"
+    pass 'preserved application rejects a held row with one native receipt and one primary delivery'
+  fi
+  tasks-axi unhold "$id" --file "$backlog" >/dev/null
+  tasks-axi update "$id" --body "$body" --file "$backlog" >/dev/null
+  if [ -z "$guard_only" ]; then
+    out=$(tasks-axi show "$id" --full --file "$backlog")
+    assert_contains "$out" "$body" "reconciliation discarded the preserved branch or pending review"
+    assert_not_contains "$out" "$superseded" "reconciliation retained the obsolete reference on the active row"
+    for n in "$superseded" "$experimental"; do
+      assert_contains "$(tasks-axi show "$n" --file "$backlog")" 'state: done' "reconciliation changed a closed card"
+    done
+    show_refusal 'does not match the reviewed commit' "$main" "$before"
+    show_refusal 'does not match the reviewed local application' "$reviewed" "$main"
+    tasks-axi update "$id" --body 'Preserved work: preserved-branch:fm/other; remaining: fixture' \
+      --file "$home/data/backlog.md" >/dev/null
+    show_refusal 'no matching Firstmate preserved branch evidence' "$reviewed" "$before"
+    tasks-axi update "$id" --body "$body" --file "$backlog" >/dev/null
+    tasks-axi add live-prerequisite 'Pending prerequisite' --file "$backlog" >/dev/null
+    tasks-axi hold "$id" --kind external --reason 'Waiting for live-prerequisite' --file "$backlog" >/dev/null
+    show_refusal 'queued yes no; hold=external' "$reviewed" "$before"
+    tasks-axi hold "$id" --kind captain --reason 'Fixture human review pending' --file "$backlog" >/dev/null
+    show_refusal 'queued yes no; hold=captain' "$reviewed" "$before"
+    tasks-axi unhold "$id" --file "$backlog" >/dev/null
+    tasks-axi block "$id" --by live-prerequisite --file "$backlog" >/dev/null
+    show_refusal 'queued no yes; hold=none' "$reviewed" "$before"
+    tasks-axi unblock "$id" --by live-prerequisite --file "$backlog" >/dev/null
+    : > "$proj/untracked"
+    show_refusal 'integration checkout must be active and clean' "$reviewed" "$before"
+    rm -f -- "$proj/untracked"
+  fi
+
+  out=$(invoke_preserved "$reviewed" "$before" 2>"$home/guard-application.log") \
+    || fail "preserved local application was refused: $(cat "$home/guard-application.log")"
+  if [ -n "$guard_only" ]; then
+    assert_absent "$home/state/.guard-watcher-stale-banner" "the real guard did not observe fresh continuity at application"
+    printf 'stale-beacon\n' > "$home/state/.guard-watcher-stale-banner"
+  fi
+  assert_contains "$out" "reviewed=$reviewed previous=$before" "missing reviewed receipt"
+  assert_equals "$before" "$(git -C "$proj" rev-parse 'local^')" "application rewrote private history"
+  assert_equals "$main" "$(git -C "$proj" rev-parse main)" "application moved main"
+  assert_equals "$reviewed" "$(git -C "$proj" rev-parse "fm/$id")" "application moved its source"
+  assert_equals "$out" "$(invoke_preserved "$reviewed" "$before" 2>"$home/guard-retry.log")" "retry changed the receipt"
+  if [ -n "$guard_only" ]; then
+    assert_absent "$home/state/.guard-watcher-stale-banner" "the real guard did not observe fresh continuity at retry"
+    for n in guard-application.log guard-retry.log; do
+      assert_grep 'queued wakes pending' "$home/$n" "the real guard did not observe the pending wake"
+      assert_no_grep 'WATCHER DOWN' "$home/$n" "the guard reported a lapse in the live fixture observation"
+    done
+    assert_equals "$watcher_pid" "$(cat "$home/state/.watch.lock/pid")" "application changed the watcher record"
+    kill -0 "$watcher_pid" || fail "application stopped the fixture watcher process"
+    assert_grep 'pending fixture wake' "$home/state/.wake-queue" "the application consumed the pending wake"
+    kill "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
+    trap fm_test_cleanup EXIT
+    pass "real guard observed the live watcher record and pending wake at application and retry"
+  fi
+  assert_equals '6' "$(git -C "$proj" rev-list --count main..local)" "retry changed private history"
+  if [ "$guard_only" = rejection ]; then
+    assert_equals "$first_rejection" "$(cat "$rejection_record")" 'successful retry changed the first rejection receipt'
+    assert_contains "$(tasks-axi show local-acceptance --file "$backlog")" 'blocked_by: preserved-install-card' \
+      'preserved application released the separate installation verification'
+  fi
+  assert_absent "$home/state/$id.meta" "the application fabricated task metadata"
+  assert_absent "$home/transport.log" "the application invoked transport"
+  pass "preserved application writes only the clean integration checkout and retry proves the same receipt"
+}
+
+case "${FM_TASK_DELIVERY_CASE:-}" in
+  launch-intent) test_authorized_intent_keeps_words_without_composed_address; exit 0 ;;
+  apply-preserved-local) test_apply_preserved_revision_to_local_checkout; exit 0 ;;
+  apply-preserved-local-guard) test_apply_preserved_revision_to_local_checkout guard; exit 0 ;;
+  apply-preserved-local-rejection) test_apply_preserved_revision_to_local_checkout rejection; exit 0 ;;
+esac
+
+test_brief_checks_attribution_against_the_recorded_source
+test_authorized_intent_keeps_words_without_composed_address
+test_spawn_refreshes_legacy_worker_roles
+test_spawn_drops_only_legacy_reporting_defaults
 test_local_and_pr_landings_notify_main_waiters
 test_ship_spawn_requires_a_valid_delivery_contract
 test_scout_and_secondmate_refuse_delivery_flags
@@ -1952,6 +2325,7 @@ test_promotion_persists_the_selected_ship_branch
 test_promotion_branch_command_is_shell_safe
 test_local_merge_uses_the_recorded_ship_branch
 test_local_merge_closes_a_landed_preserved_task
+test_apply_preserved_revision_to_local_checkout
 test_project_mode_matches_whole_multiword_names
 test_project_mode_maps_the_conditional_policy
 test_project_mode_binds_the_forge_orthogonally

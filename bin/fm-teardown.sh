@@ -78,10 +78,10 @@
 # A clean merge into an integration destination that leaves its tree unchanged
 # also proves delivery, including replayed merges that git cherry omits.
 # Scout tasks (kind=scout in meta) carve out of that check: their worktree is
-# declared scratch and the report at data/<task-id>/report.md is the work
-# product. Changed scouts are backed up under data/<id>/worktree-backup.*
+# declared scratch and the status or saved report records the result.
+# Changed scouts are backed up under data/<id>/worktree-backup.*
 # before cleanup; restore with `bash <backup>/restore.sh <new-copy>`. A failed
-# backup refuses cleanup, even with --force. Teardown proceeds only once the report exists and the shared
+# backup refuses cleanup, even with --force. Teardown proceeds once the result exists and the shared
 # unresolved-decision completion gate verifies its captain-held inventory and
 # its recommended follow-ups have been inventoried.
 # A scratch copy (kind=scout) and a --force run discard untracked content.
@@ -203,11 +203,22 @@
 # Usage: fm-teardown.sh <task-id> [--landed | --preserve | --force] [--legacy-record]
 #                       [--residual "<what is left>" [--keep-running]]
 #        fm-teardown.sh <task-id> --repair-missing-record
+#        fm-teardown.sh <task-id> --retire-cancelled
+#   --retire-cancelled retires a cancelled scout's records only. It requires a
+#   native cancellation, a closed backlog row and a proven absent endpoint.
+#   A recorded pool copy must have a different, verified owner. An installation
+#   audit's own task-data scratch stays in place. It retains a receipt and journal
+#   in data/<id>/cancelled-retirement/<spawn-gen>/ and uses steering-history for
+#   the inbox. Repeat the same command after an interruption. Use this mode alone.
 #   --repair-missing-record closes only an orphan backlog row whose metadata
 #   is absent, without cleaning endpoints or files. Captain-held rows refuse.
 #   --landed is the watcher's close for a ship declared done whose current
 #   commit is in the local base. It saves pending files under
 #   data/<id>/worktree-backup.* before the ordinary delivered close.
+#   --watcher-close PID IDENTITY GENERATION pins an automatic close to the
+#   watcher and task incarnation that selected it. A stale or busy admission,
+#   or a project or presentation lock that stays busy, returns 75 and leaves
+#   the task for another pass.
 #   --residual closes delivered work whose only remaining reason to stay open
 #   is something kept alive to protect it or a real-world check that may never
 #   happen. It runs every ordinary gate unchanged and, before the first
@@ -231,11 +242,15 @@
 #   --preserve closes a worker without requiring landing or discard approval:
 #   commit all pending files (respecting .gitignore), verify the task branch at
 #   that commit in the shared project, then close the endpoint and return its
-#   copy without deleting the branch. Keep its original backlog row visible and
+#   copy without deleting the branch. Record the local branch and verified tip
+#   for fm-spawn.sh. Keep its original backlog row visible and
 #   held until work resumes; optional --residual says what remains on that row.
 #   For host tasks, retain the validated scratch directory instead of a branch.
 #   This saves work, it does not declare delivery or installation. It cannot
 #   combine with --force or --repair-missing-record.
+#   --preserve-if parked|reconcile <generation> <project> restricts --preserve
+#   to a quiescent incarnation selected by fm-worktree-archive.sh. Reconcile
+#   requires an absent/closed backlog row or a clean local branch-ready ship.
 #   --force skips ordinary-task dirty and landed-work checks, skips scout report
 #   checks, retains task branches, and discards secondmate child work for kind=secondmate. Only use it
 #   when the captain has explicitly said to discard the work.
@@ -423,6 +438,7 @@ for _teardown_source in \
   \
   fm-nm-run-lib.sh \
   fm-wake-lib.sh \
+  fm-worktree-archive-lib.sh \
   fm-path-lib.sh \
   fm-lease-lib.sh
 do
@@ -433,6 +449,8 @@ unset _teardown_source
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
 # shellcheck source=bin/fm-backlog-transition-lib.sh
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+# shellcheck source=bin/fm-preserved-branch-lib.sh
+. "$SCRIPT_DIR/fm-preserved-branch-lib.sh"
 # shellcheck source=bin/fm-backend.sh
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-control-lib.sh
@@ -455,6 +473,8 @@ unset _teardown_source
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
 # shellcheck source=bin/fm-nm-run-lib.sh
 . "$SCRIPT_DIR/fm-nm-run-lib.sh"
+# shellcheck source=/dev/null
+. "$SCRIPT_DIR/fm-task-inbox-lib.sh"
 # Archive paths live only in teardown; presentation/wake readers stay unaware.
 teardown_archive_directory() {  # <directory>
   if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
@@ -486,8 +506,11 @@ teardown_prune_status_archives() {  # <task-directory>
 }
 
 teardown_retire_status() {  # <state> <task-id> [<archive-relative-directory>]
-  local state=$1 task=$2 relative=${3:-$2} dir part archive n=0 entry
-  if [ ! -e "$CONFIG/status-archive" ]; then
+  local state=$1 task=$2 relative=${3:-$2} dir part archive n=0 entry archive_setting=
+  if [ -f "$CONFIG/status-archive" ]; then
+    IFS= read -r archive_setting < "$CONFIG/status-archive" || :
+  fi
+  if [ ! -e "$CONFIG/status-archive" ] || [ "$archive_setting" = off ]; then
     status_retire_presentation_task "$state" "$task"
     return $?
   fi
@@ -534,24 +557,58 @@ if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then
 fi
 ID=$1
 TEARDOWN_LOST_SLOT_EXIT=4
+WATCHER_CLOSE_PID='' WATCHER_CLOSE_IDENTITY='' WATCHER_CLOSE_GEN=''
+# A watcher close that lost only to a busy lock changed nothing. Exit 75 so
+# the watcher retries on its next pass; any other refusal stands as before.
+# On 10 Dec such losses stood for an hour and kept finished panes open.
+teardown_busy_exit() {  # [rc]; 75 marks a lock that was only busy
+  [ "${1:-75}" = 75 ] && [ -n "$WATCHER_CLOSE_PID" ] && exit 75
+  exit 1
+}
 FORCE=
 LANDED=0
 PRESERVE=0
 PRESERVED_BRANCH=
 PRESERVED_HEAD=
+PRESERVE_IF=''
+PRESERVE_GEN=''
+PRESERVE_PROJECT=''
+PRESERVE_LEASE=''
+PRESERVE_ROW_CLOSED=0 PRESERVE_SLOT_RELEASED=0
+PRESERVE_READY_HEAD=
 LEGACY_RECORD_GIVEN=0
 RESIDUAL=
 RESIDUAL_GIVEN=0
 KEEP_RUNNING=0
 REPAIR_MISSING_RECORD=0
+RETIRE_CANCELLED=0
 shift
+if [ "${1:-}" = --retire-cancelled ]; then
+  [ "$#" -eq 1 ] || { echo 'error: --retire-cancelled must be used alone' >&2; exit 2; }
+  RETIRE_CANCELLED=1
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --force) FORCE=--force ;;
     --landed) LANDED=1 ;;
+    --watcher-close)
+      [ "$#" -ge 4 ] && [ -z "$WATCHER_CLOSE_PID" ] || {
+        echo 'error: --watcher-close expects PID, process identity and task generation' >&2; exit 2;
+      }
+      case "$2" in ''|*[!0-9]*|0|1) exit 2 ;; esac
+      WATCHER_CLOSE_PID=$2 WATCHER_CLOSE_IDENTITY=$3 WATCHER_CLOSE_GEN=$4
+      shift 3 ;;
     --preserve) PRESERVE=1 ;;
+    --preserve-if)
+      [ "$#" -ge 4 ] && [ -z "$PRESERVE_IF" ] || exit 2
+      case "$2" in parked|reconcile) ;; *) exit 2 ;; esac
+      PRESERVE_IF=$2 PRESERVE_GEN=$3 PRESERVE_PROJECT=$4
+      shift 3 ;;
     --legacy-record) LEGACY_RECORD_GIVEN=1 ;;
     --repair-missing-record) REPAIR_MISSING_RECORD=1 ;;
+    --retire-cancelled)
+      [ "$RETIRE_CANCELLED" = 1 ] || { echo 'error: --retire-cancelled must be used alone' >&2; exit 2; }
+      ;;
     --residual)
       [ "$#" -ge 2 ] || { echo "error: --residual needs the one-line text of what is left" >&2; exit 2; }
       RESIDUAL=$2
@@ -566,6 +623,11 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$WATCHER_CLOSE_PID" ] && { [ -n "$FORCE" ] || [ "$PRESERVE" = 1 ] ||
+    [ "$RESIDUAL_GIVEN" = 1 ] || [ "$REPAIR_MISSING_RECORD" = 1 ] || [ "$LEGACY_RECORD_GIVEN" = 1 ]; }; then
+  echo 'error: --watcher-close requires an ordinary delivered close' >&2
+  exit 2
+fi
 if [ "$LANDED" = 1 ] && { [ -n "$FORCE" ] || [ "$PRESERVE" = 1 ] ||
     [ "$RESIDUAL_GIVEN" = 1 ] || [ "$REPAIR_MISSING_RECORD" = 1 ]; }; then
   echo "error: --landed requires an ordinary delivered close" >&2
@@ -573,6 +635,10 @@ if [ "$LANDED" = 1 ] && { [ -n "$FORCE" ] || [ "$PRESERVE" = 1 ] ||
 fi
 if [ "$PRESERVE" = 1 ] && { [ -n "$FORCE" ] || [ "$REPAIR_MISSING_RECORD" = 1 ]; }; then
   echo "error: --preserve cannot combine with --force or --repair-missing-record" >&2
+  exit 2
+fi
+if [ -n "$PRESERVE_IF" ] && { [ "$PRESERVE" != 1 ] || [ "$KEEP_RUNNING" != 0 ]; }; then
+  echo 'error: --preserve-if requires a preserving close' >&2
   exit 2
 fi
 if [ "$RESIDUAL_GIVEN" = 1 ]; then
@@ -601,6 +667,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 }
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-worktree-archive-lib.sh
+. "$SCRIPT_DIR/fm-worktree-archive-lib.sh"
 # Supervision lease guard: post-landing cleanup is overlap territory between
 # the two Pi supervision actors; refuse while the OTHER actor holds this
 # task's live lease (contract: bin/fm-lease-lib.sh; no-op in homes without
@@ -633,10 +701,14 @@ if [ -f "$META" ] && [ ! -L "$META" ]; then
       echo "REFUSED: cannot resolve the shared Treehouse project lock for ${TEARDOWN_LOCK_PROJECT:-<missing>}; nothing was changed" >&2
       exit 1
     }
-    fm_lock_try_acquire "$TREEHOUSE_PROJECT_LOCK" || {
+    # Launches hold this lock for a minute or two at a time; a close that only
+    # tried once kept losing to them and left finished panes open for hours.
+    if [ -n "$PRESERVE_IF" ]; then
+      fm_lock_try_acquire "$TREEHOUSE_PROJECT_LOCK" || exit 75
+    elif ! fm_lock_acquire_wait_bounded "$TREEHOUSE_PROJECT_LOCK" "${FM_TEARDOWN_TREEHOUSE_LOCK_WAIT_SECS:-120}"; then
       echo "REFUSED: another Treehouse slot allocation or return is in progress for $TEARDOWN_LOCK_PROJECT; nothing was changed" >&2
-      exit 1
-    }
+      teardown_busy_exit
+    fi
     TREEHOUSE_PROJECT_LOCK_HELD=1
   fi
 fi
@@ -700,6 +772,7 @@ teardown_diag_and_release() {
 trap teardown_diag_and_release EXIT
 fm_diag_stage_next validate
 fm_lock_try_acquire "$CONTROL_LOCK" || {
+  [ -z "$WATCHER_CLOSE_PID" ] || exit 75
   echo "error: another lifecycle action is already running for task $ID; nothing was changed" >&2
   exit 1
 }
@@ -708,6 +781,20 @@ CONTROL_LOCK_HELD=1
 # down a worktree (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
 FM_LOCK_LOG_PREFIX=teardown
+
+if [ "$RETIRE_CANCELLED" = 1 ]; then
+  # Same lock order as ordinary teardown. The work lock is tried without
+  # waiting: captain-hold transactions can hold it while waiting for meta.
+  fm_backlog_record_parent_authorized "$META" "task record" "$STATE" || exit 1
+  META_LOCK=$(fm_meta_lock_path "$META") || exit 1
+  fm_lock_acquire_wait "$META_LOCK" || exit 1
+  META_LOCK_HELD=1
+  teardown_require_source "$SCRIPT_DIR/fm-cancelled-retirement-lib.sh"
+  # shellcheck source=bin/fm-cancelled-retirement-lib.sh
+  . "$SCRIPT_DIR/fm-cancelled-retirement-lib.sh"
+  fm_retire_cancelled
+  exit $?
+fi
 
 if [ "$REPAIR_MISSING_RECORD" = 1 ]; then
   [ -z "$FORCE" ] && [ "$LEGACY_RECORD_GIVEN" = 0 ] && [ "$RESIDUAL_GIVEN" = 0 ] || {
@@ -735,6 +822,7 @@ if [ "$REPAIR_MISSING_RECORD" = 1 ]; then
 fi
 
 fm_backlog_record_present "$META" "task record" "$STATE" || {
+  [ -z "$WATCHER_CLOSE_PID" ] || exit 75
   echo "error: teardown refused: $FM_BACKLOG_TRANSITION_ERROR" >&2
   exit 1
 }
@@ -742,9 +830,18 @@ META_LOCK=$(fm_meta_lock_path "$META") || exit 1
 fm_lock_acquire_wait "$META_LOCK"
 META_LOCK_HELD=1
 fm_backlog_record_present "$META" "task record" "$STATE" || {
+  [ -z "$WATCHER_CLOSE_PID" ] || exit 75
   echo "error: teardown refused after locking: $FM_BACKLOG_TRANSITION_ERROR" >&2
   exit 1
 }
+if [ "$(fm_meta_get "$META" archive_source_released)" = 0 ] ||
+   [ -n "$(fm_meta_get "$META" archive_restore_intent)" ]; then
+  echo "deferred: a worktree archive operation for $ID still owns a return or restore; keep its task record" >&2
+  exit 75
+fi
+if [ -n "$WATCHER_CLOSE_PID" ]; then
+  fm_control_watch_owns_retirement "$ID" "$WATCHER_CLOSE_PID" "$WATCHER_CLOSE_IDENTITY" "$WATCHER_CLOSE_GEN" || exit 75
+fi
 TEARDOWN_META_KIND=$(fm_meta_get "$META" kind)
 [ -n "$TEARDOWN_META_KIND" ] || TEARDOWN_META_KIND=ship
 # Retiring a persistent secondmate is main's alone in both postures; the kind
@@ -871,6 +968,16 @@ if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
       exit 1
       ;;
   esac
+  if [ "$TEARDOWN_BACKLOG_TRANSITION" = close ] && [ "$PRESERVE" != 1 ] && [ -f "$DATA/$ID/brief.md" ]; then
+    TEARDOWN_BACKLOG_ROW_STATE=
+    if fm_backlog_row_probe "$DATA" "$ID"; then
+      TEARDOWN_BACKLOG_ROW_STATE=${FM_BACKLOG_ROW_STATE%% *}
+    fi
+    if ! fm_backlog_check_close_requirements "$DATA" "$ID" "$TEARDOWN_BACKLOG_ROW_STATE" "$TEARDOWN_META_KIND"; then
+      printf 'REFUSED: %s\n' "$FM_BACKLOG_TRANSITION_ERROR" >&2
+      exit 1
+    fi
+  fi
 fi
 
 REMOTE_HANDOFF_DIR_PRESENT=0
@@ -1333,7 +1440,7 @@ else
   remote_teardown_rc=$?
 fi
 if [ "$remote_teardown_rc" -eq 0 ] || [ "$remote_teardown_rc" -eq "$TEARDOWN_LOST_SLOT_EXIT" ]; then
-  "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
+  "$SCRIPT_DIR/fm-home-summary-refresh.sh" --request || true
   exit "$remote_teardown_rc"
 fi
 [ "$remote_teardown_rc" -eq 3 ] || exit "$remote_teardown_rc"
@@ -1346,11 +1453,16 @@ fi
 # validator rather than probing or closing an ambient current window.
 WT=$(fm_meta_get "$META" worktree)
 PROJ=$(fm_meta_get "$META" project)
+TEARDOWN_ARCHIVE_REF=$(fm_meta_get "$META" archive_ref)
+if [ -z "$WT" ] && [ -n "$TEARDOWN_ARCHIVE_REF" ] && [ "$PRESERVE" = 1 ]; then
+  echo "error: $ID is already preserved at $TEARDOWN_ARCHIVE_REF; resume it before changing its retained work" >&2
+  exit 1
+fi
 if [ "$TEARDOWN_WINDOWLESS" = 1 ]; then
   BACKEND=tmux
   T=
 else
-  fm_backend_validate_task_endpoint "$META" "$ID" || exit 1
+  fm_backend_validate_task_endpoint "$META" "$ID" parked-archive || exit 1
   BACKEND=$FM_BACKEND_VALIDATED_BACKEND
   T=$FM_BACKEND_VALIDATED_TARGET
 fi
@@ -1595,6 +1707,19 @@ default_branch() {
   return 1
 }
 
+if [ "$KIND" = ship ] && [ "$MODE" = local-only ] && [ -d "$STATE/.post-install-continuations" ]; then
+  # The merge owner stages verification before advancing the base. Keep the
+  # task metadata for the exact retry while holding the same task control lock.
+  # shellcheck source=/dev/null # Canonical lint root.
+  . "$SCRIPT_DIR/fm-post-install-lib.sh"
+  service_base=$BASE_BRANCH
+  [ -n "$service_base" ] || service_base=$(default_branch) || service_base=
+  if service_head=$(fm_post_install_landed_service_head "$ID" "$PROJ" "refs/heads/$service_base"); then
+    echo "REFUSED: $ID has pending service verification at $service_head. Retry with bin/fm-merge-local.sh --expect-head $service_head $ID." >&2
+    exit 1
+  fi
+fi
+
 meta_value() {
   local meta=$1 key=$2
   fm_meta_get "$meta" "$key"
@@ -1815,6 +1940,8 @@ EOF
 # falls back to the content check.
 pr_is_merged() {
   local branch=$1 target view state remainder head resolved_url current landed=0
+  local FM_PR_PROVIDER='' FM_PR_HOST='' FM_PR_PATH='' FM_PR_NUMBER='' FM_PR_URL=''
+  local FM_PR_RECORD_MERGED='' FM_PR_RECORD_HEAD=''
   if [ -n "$PR_URL" ]; then
     target=$PR_URL
   else
@@ -1889,8 +2016,8 @@ work_is_landed() {
   content_in_default
 }
 
-# The completion links this teardown already holds locally. A scout's
-# deliverable is its report, a local-only ship lands on local main, and every
+# The completion links this teardown already holds locally. A scout may
+# have a saved report, a local-only ship lands on local main, and every
 # other ship carries the PR recorded on its own record.
 BACKLOG_DONE_ARGS=()
 backlog_done_args() {
@@ -1899,14 +2026,24 @@ backlog_done_args() {
   if [ "$PRESERVE" = 1 ]; then
     local note="preserved-branch:$PRESERVED_BRANCH"
     [ "$KIND" != host ] || note="preserved-path:$DATA/$ID/work"
+    [ -z "$PRESERVE_READY_HEAD" ] || note="$note; remaining: Integrate the accepted branch"
     [ "$RESIDUAL_GIVEN" != 1 ] || note="$note; remaining: $RESIDUAL"
     BACKLOG_DONE_ARGS=(--note "$note")
     return 0
   fi
   case "$KIND" in
     scout)
-      data_relative=$(fm_backlog_data_relative "$DATA") || return 1
-      BACKLOG_DONE_ARGS=(--report "$data_relative/$ID/report.md")
+      if [ -n "$SCOUT_REPORT" ]; then
+        data_relative=$(fm_backlog_data_relative "$DATA") || return 1
+        if [ "$SCOUT_REPORT" = report.md ]; then
+          BACKLOG_DONE_ARGS=(--report "$data_relative/$ID/$SCOUT_REPORT")
+        else
+          # The backlog adapter reserves --report for report.md.
+          BACKLOG_DONE_ARGS=(--note "Result: $data_relative/$ID/$SCOUT_REPORT")
+        fi
+      elif [ -n "$SCOUT_RESULT" ]; then
+        BACKLOG_DONE_ARGS=(--note "Result: $SCOUT_RESULT")
+      fi
       ;;
     *)
       if [ "$MODE" = local-only ]; then
@@ -1925,7 +2062,7 @@ RESIDUAL_HOLD_REASON="left over from delivered work - check it, then close it"
 teardown_residual_body() {
   local deliverable
   case "$KIND" in
-    scout) deliverable="its report data/$ID/report.md" ;;
+    scout) deliverable="its recorded result" ;;
     *)
       if [ "$MODE" = local-only ]; then
         deliverable="local main"
@@ -2001,7 +2138,9 @@ backlog_refresh_reminder() {
     else
       printf 'Preserved branch: %s in %s. Work remains unlanded.\n' "$PRESERVED_BRANCH" "$PROJ"
     fi
-    if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ] && [ "$TEARDOWN_CAPTAIN_OPEN_STATUS" = 0 ]; then
+    if [ "$PRESERVE_ROW_CLOSED" = 1 ]; then
+      printf 'Backlog: retired the residual record for %s.\n' "$ID"
+    elif [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ] && [ "$TEARDOWN_CAPTAIN_OPEN_STATUS" = 0 ]; then
       printf 'Backlog: %s remains open under its captain hold.\n' "$ID"
     elif [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
       printf 'Backlog: %s stays Queued and held until work resumes.\n' "$ID"
@@ -2176,10 +2315,12 @@ cleanup_stale_lock_for_safety_check() {
 teardown_treehouse_return() {
   local dir=$1 cd_dir=$2 label=$3 post_cleanup_check=${4:-}
   local out lock attempt=0 max_retries lock_desc
+  local -a lease_args=()
+  [ -z "$PRESERVE_LEASE" ] || lease_args=(--if-lease-id "$PRESERVE_LEASE")
 
   # Capture stdout+stderr so non-lock failures stay visible and lock failures can
   # be matched by signature even when the lock file is already gone mid-check.
-  if out=$( ( cd "$cd_dir" && treehouse return --force "$dir" ) 2>&1 ); then
+  if out=$( ( cd "$cd_dir" && treehouse return --force ${lease_args[@]+"${lease_args[@]}"} "$dir" ) 2>&1 ); then
     [ -n "$out" ] && printf '%s\n' "$out"
     return 0
   fi
@@ -2204,7 +2345,7 @@ teardown_treehouse_return() {
     echo "teardown: $label return failed with transient git lock ($lock_desc); waiting ${TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS}s and retrying ($attempt/${max_retries})" >&2
     sleep "$TREEHOUSE_RETURN_LOCK_RETRY_WAIT_SECS"
 
-    if out=$( ( cd "$cd_dir" && treehouse return --force "$dir" ) 2>&1 ); then
+    if out=$( ( cd "$cd_dir" && treehouse return --force ${lease_args[@]+"${lease_args[@]}"} "$dir" ) 2>&1 ); then
       [ -n "$out" ] && printf '%s\n' "$out"
       echo "teardown: $label return succeeded on retry; lock cleared on its own" >&2
       return 0
@@ -2231,7 +2372,7 @@ teardown_treehouse_return() {
           return 1
         fi
       fi
-      if out=$( ( cd "$cd_dir" && treehouse return --force "$dir" ) 2>&1 ); then
+      if out=$( ( cd "$cd_dir" && treehouse return --force ${lease_args[@]+"${lease_args[@]}"} "$dir" ) 2>&1 ); then
         [ -n "$out" ] && printf '%s\n' "$out"
         echo "teardown: $label return succeeded after stale-lock cleanup" >&2
         return 0
@@ -2367,7 +2508,7 @@ teardown_note_dirty_return() {
 verify_preserved_worktree() {
   local head shared_head dirty
   head=$(git -C "$WT" rev-parse HEAD) || return 1
-  shared_head=$(git -C "$PROJ" rev-parse --verify "refs/heads/$PRESERVED_BRANCH") || return 1
+  shared_head=$(fm_preserved_branch_tip "$PROJ" "$PRESERVED_BRANCH") || return 1
   dirty=$(git -C "$WT" status --porcelain --untracked-files=all) || return 1
   if [ "$head" != "$PRESERVED_HEAD" ] || [ "$shared_head" != "$head" ] || [ -n "$dirty" ]; then
     echo "REFUSED: preserved branch $PRESERVED_BRANCH does not contain the complete current worktree; nothing may be discarded." >&2
@@ -2376,16 +2517,135 @@ verify_preserved_worktree() {
 }
 
 preserve_task_worktree() {
-  PRESERVED_BRANCH=$(git -C "$WT" symbolic-ref --quiet --short HEAD) || {
+  local branch_ref gen=${TEARDOWN_META_SPAWN_GEN:-$(fm_meta_get "$META" spawn_gen)}
+  branch_ref=$(git -C "$WT" symbolic-ref --quiet HEAD) || {
+    # An earlier conservative close may have detached this exact copy before
+    # its return failed. Reuse its save only for the same worker incarnation.
+    if [ -n "$gen" ] && fm_preserved_branch_read "$DATA/$ID/preserved-branch.json" "$PROJ" &&
+       [ "$SAVED_SPAWN_GEN" = "$gen" ]; then
+      PRESERVED_BRANCH=$SAVED_BRANCH
+      PRESERVED_HEAD=$SAVED_HEAD
+      verify_preserved_worktree
+      return $?
+    fi
     echo "REFUSED: --preserve needs an attached task branch at $WT." >&2
     return 1
   }
+  case "$branch_ref" in
+    refs/heads/*) PRESERVED_BRANCH=${branch_ref#refs/heads/} ;;
+    *) echo "REFUSED: --preserve needs a local branch, got $branch_ref at $WT." >&2; return 1 ;;
+  esac
   git -C "$WT" add -A || return 1
   if ! git -C "$WT" diff --cached --quiet; then
     git -C "$WT" commit -m "Save pending work before worker close" || return 1
   fi
   PRESERVED_HEAD=$(git -C "$WT" rev-parse HEAD) || return 1
   verify_preserved_worktree
+}
+
+# Revalidate the candidate under teardown's project, control and metadata
+# locks. The scheduler's ordering snapshot alone cannot authorize a return.
+validate_automatic_preserving_close() {
+  local parked="$STATE/$ID.parked" status="$STATE/$ID.status" row='' attached endpoint job line branch head dirty inventory slot hidden
+  case "$KIND" in ship|scout) ;; *) return 1 ;; esac
+  [ "$PROJ" -ef "$PRESERVE_PROJECT" ] &&
+    [ -z "$(fm_meta_get "$META" remote_host)" ] &&
+    [ "$(fm_meta_get "$META" spawn_gen)" = "$PRESERVE_GEN" ] || return 1
+  [ ! -L "$parked" ] && [ ! -L "$status" ] || return 1
+  if [ -e "$parked" ]; then
+    fm_task_parking_confirmed "$parked" &&
+      [ "$(fm_meta_get "$parked" spawn_gen)" = "$PRESERVE_GEN" ] &&
+      [ "$(fm_meta_get "$parked" worktree)" = "$WT" ] &&
+      [ "$(fm_meta_get "$parked" window)" = "$T" ] || return 1
+  elif [ "$PRESERVE_IF" = parked ]; then
+    return 1
+  fi
+  if [ -n "$T" ]; then
+    endpoint=$(fm_backend_agent_state "$BACKEND" "$T")
+    case "$endpoint" in missing|dead) ;; *) return 1 ;; esac
+  fi
+  for job in "$STATE/$ID.jobs"/*.json; do
+    [ -e "$job" ] || [ -L "$job" ] || continue
+    [ ! -L "$job" ] && jq -e '.state == "done" or .state == "failed"' "$job" >/dev/null || return 1
+  done
+
+  if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
+    if FM_TASKS_AXI_TIMEOUT=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10} fm_backlog_row_probe "$DATA" "$ID"; then
+      row=${FM_BACKLOG_ROW_STATE%% *}
+      [ "$row" != 'done' ] || PRESERVE_ROW_CLOSED=1
+    elif [ "$FM_BACKLOG_ROW_RESULT" = not_found ]; then
+      PRESERVE_ROW_CLOSED=1
+    else
+      return 1
+    fi
+  else
+    [ "$PRESERVE_IF" = parked ] || return 1
+  fi
+  branch=$(fm_meta_get "$META" branch)
+  [ -n "$branch" ] || return 1
+  head=$(fm_preserved_branch_tip "$PROJ" "$branch") || return 1
+  if ! teardown_owns_worktree || [ ! -d "$WT" ]; then
+    [ "$PRESERVE_IF:$PRESERVE_ROW_CLOSED" = reconcile:1 ] || return 1
+    PRESERVE_SLOT_RELEASED=1
+    return 0
+  fi
+  fm_treehouse_pool_slot "$PROJ" "$WT" || return 1
+  if [ -n "$(fm_meta_get "$META" process_scope)" ]; then
+    python3 "$SCRIPT_DIR/fm-worker-processes.py" archive-gone "$META" || return 1
+  fi
+  # Require a quiet provider receipt and bind the return to the exact lease.
+  inventory=$(fm_archive_pool "$PROJ") || return 1
+  slot=$(fm_archive_slot "$inventory" "$WT") || return 1
+  fm_archive_slot_quiet "$slot" || return 1
+  attached=$(git -C "$WT" symbolic-ref --quiet HEAD) || attached=
+  if [ "$attached" != "refs/heads/$branch" ]; then
+    # An interrupted close can leave either a detached lease or a slot that
+    # has already been returned. Only its durable save authorizes the retry.
+    fm_preserved_branch_read "$DATA/$ID/preserved-branch.json" "$PROJ" &&
+      [ "$SAVED_SPAWN_GEN:$SAVED_BRANCH:$SAVED_HEAD" = "$PRESERVE_GEN:$branch:$head" ] || return 1
+    if jq -e '.status == "available" and (.lease_id // "") == ""' >/dev/null <<< "$slot"; then
+      [ "$PRESERVE_IF" = reconcile ] || return 1
+      PRESERVE_SLOT_RELEASED=1
+    else
+      [ -z "$attached" ] || return 1
+    fi
+  fi
+  line=$(status_last_phase_line "$status")
+  if [ "$PRESERVE_ROW_CLOSED" = 0 ] &&
+     { [ "$PRESERVE_IF" = reconcile ] || [ "$(status_line_verb "$line")" = 'done' ]; }; then
+    [ "$KIND:$MODE:$row" = ship:local-only:in_flight ] &&
+      [ -z "$(status_own_open_decisions "$status")" ] || return 1
+    [ "$(status_line_verb "$line")" = 'done' ] &&
+      [ "$(status_line_note "$line")" = "ready in branch $branch" ] || return 1
+    # The ordinary completion path owns integrated work.
+    if fm_local_head_in_base "$PROJ" "${BASE_BRANCH:-$(default_branch)}" "$head"; then return 1; fi
+    if [ "$PRESERVE_SLOT_RELEASED" = 0 ]; then
+      [ "$(git -C "$WT" rev-parse HEAD 2>/dev/null)" = "$head" ] || return 1
+      dirty=$(GIT_OPTIONAL_LOCKS=0 git -C "$WT" status --porcelain --untracked-files=all) || return 1
+      [ -z "$dirty" ] || return 1
+      "$SCRIPT_DIR/fm-tasks-axi.sh" presentation "$ID" --reconcile >/dev/null || return 1
+    fi
+    jq -e --arg head "$head" '.progress_record.gates["branch-ready"] |
+      .source == "delivery.accepted-ready-head" and .head == $head' \
+      "$DATA/$ID/presentation.json" >/dev/null || return 1
+    PRESERVE_READY_HEAD=$head
+  fi
+
+  [ "$PRESERVE_SLOT_RELEASED" = 0 ] || return 0
+  # Preserve through the archive path when a commit would collapse distinct
+  # staged and unstaged versions. Nested repositories need separate custody.
+  dirty=$(GIT_OPTIONAL_LOCKS=0 git -C "$WT" status --porcelain --untracked-files=all --ignore-submodules=none) || return 1
+  if LC_ALL=C grep -Eq '^[MADRCUT][MADRCUT] |^\?\? .*/"?$' <<< "$dirty"; then return 1; fi
+  hidden=$(git -C "$WT" ls-files --others --ignored --exclude-standard --directory) || return 1
+  [ -z "$hidden" ] || return 1
+  fm_archive_no_other_record "$WT" "$META" || return 1
+  if jq -e '.status != "available" and has("lease_id") and (.lease_id == null or .lease_id == "")' >/dev/null <<< "$slot"; then
+    # Pre-lease copies have only the exclusive record verified above.
+    slot=$(jq -er '.name | strings' <<< "$slot") || return 1
+    slot=$(CDPATH='' cd -- "$PROJ" && treehouse lease "$slot" --json --lease-holder "firstmate:$ID") || return 1
+  fi
+  PRESERVE_LEASE=$(jq -er --arg path "$WT" --arg holder "firstmate:$ID" '
+    select(.path == $path and .lease_holder == $holder) | .lease_id | strings | select(length > 0)' <<< "$slot")
 }
 
 validate_worktree_teardown_safety() {
@@ -2690,7 +2950,8 @@ require_owned_task_worktree_slot() {
 }
 
 teardown_owns_worktree() {
-  [ "$TEARDOWN_SLOT_REASSIGNED" != 1 ]
+  [ "$PRESERVE_SLOT_RELEASED" = 0 ] && [ "$TEARDOWN_SLOT_REASSIGNED" != 1 ] &&
+    { [ -n "$WT" ] || [ -z "${TEARDOWN_ARCHIVE_REF:-}" ]; }
 }
 
 firstmate_home_has_treehouse_slot() {
@@ -3359,7 +3620,7 @@ $session	$lock_path"
     attempt=$((attempt + 1))
   done
   echo "error: herdr session presentation lock is contended for $task_id; nothing was changed - rerun teardown once the contention clears" >&2
-  return 1
+  return 75
 }
 
 preflight_firstmate_home_herdr_children() {  # <home>
@@ -3557,6 +3818,10 @@ if [ "$KIND" = host ] || [ "$INSTALLATION" = 1 ]; then
 fi
 require_exclusive_task_worktree_slot || exit 1
 require_owned_task_worktree_slot || exit 1
+if [ -n "$PRESERVE_IF" ] && ! validate_automatic_preserving_close; then
+  echo "deferred: $ID could not be verified for an automatic preserving close" >&2
+  exit 75
+fi
 
 validate_pr_poll_cleanup "$STATE" "$ID" || exit 1
 
@@ -3576,7 +3841,7 @@ if [ "$KIND" = secondmate ]; then
     validate_firstmate_home_children_removal "$HOME_PATH" || exit 1
     preflight_descendant_treehouse_slots || exit 1
     if [ "$BACKEND" = herdr ]; then
-      teardown_herdr_preflight_target "$T" "$ID" || exit 1
+      teardown_herdr_preflight_target "$T" "$ID" || teardown_busy_exit "$?"
     fi
     preflight_firstmate_home_herdr_children "$HOME_PATH" || exit 1
   fi
@@ -3603,33 +3868,33 @@ if [ "$KIND" = secondmate ] && [ "$FORCE" = "--force" ]; then
   cleanup_firstmate_home_children "$HOME_PATH" || exit $?
 fi
 
-if [ "$KIND" = scout ] && [ "$FORCE" != "--force" ] && [ "$PRESERVE" != 1 ]; then
-  REPORT="$DATA/$ID/report.md"
-  if [ ! -f "$REPORT" ]; then
-    echo "REFUSED: scout task $ID has no report at $REPORT." >&2
-    echo "The report is the work product. Have the crewmate write it, or use --force after explicit discard approval." >&2
-    exit 1
+SCOUT_REPORT='' SCOUT_RESULT=''
+# Forced cleanup skips completion gates, but must retain an existing result.
+if [ "$KIND" = scout ] && [ "$FORCE" = "--force" ] && [ "$PRESERVE" != 1 ]; then
+  if [ -f "$DATA/$ID/report.md" ]; then
+    SCOUT_REPORT=report.md
+  elif [ -s "$DATA/$ID/report.html" ]; then
+    SCOUT_REPORT=report.html
   fi
 fi
-
-if [ "$KIND" != secondmate ] && [ "$FORCE" != "--force" ] && [ "$PRESERVE" != 1 ] \
-  && { [ "$KIND" = scout ] || [ -f "$DATA/$ID/report.md" ] || [ -f "$DATA/$ID/report.html" ]; }; then
-  if [ ! -s "$DATA/$ID/report.html" ]; then
-    echo "REFUSED: task $ID has no nonempty HTML report at $DATA/$ID/report.html." >&2
-    echo "Have the crewmate deliver the HTML report (or use --preserve to close without declaring delivery)." >&2
-    exit 1
-  fi
-  if ! FM_HOME="$FM_HOME" python3 "$SCRIPT_DIR/fm-report-actions.py" \
-      "$DATA/$ID/report.html" --task "$ID" --check; then
-    echo "REFUSED: report is missing visible review actions; generate them with bin/fm-report-actions.py (or --preserve to close without declaring delivery)." >&2
-    exit 1
-  fi
-fi
-
 if [ "$KIND" = scout ] && [ "$FORCE" != "--force" ] && [ "$PRESERVE" != 1 ]; then
+  if [ -f "$DATA/$ID/report.md" ]; then
+    SCOUT_REPORT=report.md
+  elif [ -s "$DATA/$ID/report.html" ]; then
+    SCOUT_REPORT=report.html
+  else
+    final_status=$(status_last_phase_line "$STATE/$ID.status")
+    if [ "$(status_line_verb "$final_status")" = 'done' ]; then
+      SCOUT_RESULT=$(status_line_note "$final_status")
+    fi
+    if [ -z "$SCOUT_RESULT" ]; then
+      echo "REFUSED: scout task $ID has no recorded result. Record a done status with the findings or save the report." >&2
+      exit 1
+    fi
+  fi
   if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
       FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-captain-hold.sh" verify-followups "$ID" >/dev/null; then
-    echo "REFUSED: scout task $ID has not recorded its recommended follow-ups." >&2
+    echo "REFUSED: could not verify the recommended follow-ups of scout task $ID." >&2
     echo "Inventory recommendations and record their tasks or decisions with fm-captain-hold.sh followups." >&2
     exit 1
   fi
@@ -3679,13 +3944,32 @@ if [ -n "$X_REQUEST" ]; then
   echo "warning: task $ID still carries an unreconciled Relay request link ($X_REQUEST) on its task record." >&2
 fi
 
+if [ "$KIND" = ship ] && [ "$FORCE" != --force ] && [ "$CLEANUP_RECOVERY" != orca ]; then
+  FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-install-followup.sh" operator-handoff "$ID" "$META" || exit 1
+fi
+
+# A preserving close can change HEAD while saving pending edits, then return the
+# copy before the final report. Let the normal receipt capture the ready head
+# first, so any later save still requires a fresh delivery.
+if [ "$PRESERVE" = 1 ] && [ "$KIND" = ship ] && [ "$MODE" = local-only ]; then
+  # shellcheck source=bin/fm-secondmate-parent-lib.sh
+  . "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
+  if fm_secondmate_parent_returns_project "$FM_HOME" "$PROJ" &&
+     ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
+       "$SCRIPT_DIR/fm-inactive-reconcile.sh" report "$ID"; then
+    echo "error: $ID's final outcome has not reached the parent channel; preserving its copy for retry" >&2
+    exit 1
+  fi
+fi
+
 if [ "$PRESERVE" = 1 ] && [ "$KIND" != host ]; then
   if teardown_owns_worktree; then
     preserve_task_worktree || exit 1
   else
     PRESERVED_BRANCH=$(meta_value "$META" branch)
     if [ -z "$PRESERVED_BRANCH" ] \
-       || ! git -C "$PROJ" show-ref --verify --quiet "refs/heads/$PRESERVED_BRANCH"; then
+       || ! PRESERVED_HEAD=$(fm_preserved_branch_tip "$PROJ" "$PRESERVED_BRANCH"); then
       echo "REFUSED: --preserve cannot verify task $ID's recorded branch in $PROJ after its worktree was reassigned; task records remain intact." >&2
       exit 1
     fi
@@ -3723,7 +4007,7 @@ TEARDOWN_HERDR_SESSION=
 TEARDOWN_HERDR_PANE=
 # --keep-running closes no pane, so it neither needs nor takes that lock.
 if [ "$BACKEND" = herdr ] && [ "$KEEP_RUNNING" != 1 ]; then
-  teardown_herdr_preflight_target "$T" "$ID" || exit 1
+  teardown_herdr_preflight_target "$T" "$ID" || teardown_busy_exit "$?"
   fm_backend_herdr_parse_target "$T" || exit 1
   TEARDOWN_HERDR_SESSION=$FM_BACKEND_HERDR_SESSION
   TEARDOWN_HERDR_PANE=$FM_BACKEND_HERDR_PANE
@@ -3753,7 +4037,7 @@ BACKLOG_TRANSITION=$TEARDOWN_BACKLOG_TRANSITION
 BACKLOG_TRANSITION_FLAGS=()
 [ "$BACKLOG_TRANSITION" = close ] || BACKLOG_TRANSITION_FLAGS=(--retain)
 BACKLOG_SKIP_REASON=
-if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
+if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ] && [ "$PRESERVE_ROW_CLOSED" = 0 ]; then
   backlog_done_args || {
     echo "error: the pending backlog $BACKLOG_TRANSITION for $ID is not replayable; refusing destructive teardown" >&2
     exit 1
@@ -3853,10 +4137,34 @@ fi
 
 fm_diag_stage_next worktree
 
-# Preserve saved and forced-close branches; ordinary landed cleanup drops its branch.
-if [ "$PRESERVE" = 1 ] && [ "$KIND" != host ] && teardown_owns_worktree; then
-  verify_preserved_worktree || exit 1
+# Publish the saved tip before returning the copy, under the task's meta lock.
+if [ "$PRESERVE" = 1 ] && [ "$KIND" != host ]; then
+  if teardown_owns_worktree; then
+    verify_preserved_worktree || exit 1
+  fi
+  if ! fm_preserved_branch_record "$DATA/$ID" "$PROJ" "$PRESERVED_BRANCH" "$PRESERVED_HEAD" \
+    "${TEARDOWN_META_SPAWN_GEN:-$(fm_meta_get "$META" spawn_gen)}"; then
+    echo "REFUSED: could not record saved branch $PRESERVED_BRANCH at $PRESERVED_HEAD for $ID; retaining the task record and copy." >&2
+    exit 1
+  fi
 fi
+SCRATCH_CHECKPOINT=0
+if [ "$KIND" != secondmate ] &&
+   { [ -e "$DATA/$ID/reproduction.md" ] || [ -e "$DATA/$ID/scratch-recovery.json" ]; }; then
+  # Capture before worktree return. Closed eligibility is sealed below under
+  # the same lock after retirement of the live metadata and parked record.
+  scratch_phase=retain
+  if [ -n "$TASK_TMP" ] && [ "$KEEP_RUNNING" != 1 ] && [ "$FORCE" != --force ] && teardown_owns_worktree; then
+    scratch_phase=closed
+  fi
+  if FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" \
+      python3 "$SCRIPT_DIR/fm_task_scratch.py" "$scratch_phase" "$ID"; then
+    [ "$scratch_phase" != closed ] || SCRATCH_CHECKPOINT=1
+  else
+    echo "warning: $ID scratch is retained without verified recovery" >&2
+  fi
+fi
+# Preserve saved and forced-close branches; ordinary landed cleanup drops its branch.
 if [ "$KEEP_RUNNING" = 1 ]; then
   # Header: --keep-running. Only firstmate's own turn-end wiring leaves the copy.
   if teardown_owns_worktree && [ -d "$WT" ]; then
@@ -4014,6 +4322,11 @@ if [ "$BACKEND" = herdr ] && [ "$KEEP_RUNNING" != 1 ]; then
     exit 1
   fi
 fi
+# The pane is confirmed gone and nothing below presents or closes a pane for
+# an ordinary task, so free the session-wide presentation lock now. On 10 Dec
+# the record stage kept it up to seven minutes and stalled every launch, relay
+# and close in the session. A secondmate still closes its child panes.
+[ "$KIND" = secondmate ] || teardown_release_herdr_locks
 if [ "$KIND" != secondmate ]; then
   if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
       "$SCRIPT_DIR/fm-inactive-reconcile.sh" report "$ID"; then
@@ -4046,16 +4359,8 @@ fi
 remove_grok_turnend_auth "$STATE" "$ID" || exit 1
 remove_kimi_turnend_auth "$STATE" "$ID" || exit 1
 fm_backend_clear_transition "$BACKEND" "$STATE" "$T" || true
-# Remove the per-task temp root (/tmp/fm-<id>/, incl. its gotmp/) recorded by spawn.
-# Read before the state-file rm below; empty (pre-fix tasks without tasktmp=) is a no-op.
-# --keep-running leaves it, and the launch namespace below, to the running agent.
-if [ -n "$TASK_TMP" ] && [ "$KEEP_RUNNING" != 1 ]; then
-  # find defaults to physical traversal; make only real files/directories writable.
-  if [ -d "$TASK_TMP" ] && [ ! -L "$TASK_TMP" ]; then
-    find "$TASK_TMP" \( -type d -o -type f \) -exec chmod u+w {} +
-  fi
-  rm -rf "$TASK_TMP"
-fi
+# Tasktmp can contain unique work. fm-cleanup.sh handles verified producer
+# copies after retirement and leaves the rest of the namespace untouched.
 # Retire only this Firstmate home's launch namespace. Its never-reused per-spawn
 # files leave the equal task-id namespace of every other home untouched.
 teardown_launch_home_token() {
@@ -4098,6 +4403,10 @@ if [ "$BACKLOG_CLOSED" = 1 ]; then
     exit 1
   fi
 fi
+if [ "$PRESERVE" != 1 ] && ! fm_task_inbox_retire "$STATE" "$ID"; then
+  echo "error: could not retain steering history for $ID; task record preserved for retry" >&2
+  exit 1
+fi
 teardown_retire_status "$STATE" "$ID" || exit 1
 fm_wake_queue_prune_task "$STATE" "$ID" "$T" 2>/dev/null || true
 rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
@@ -4109,7 +4418,7 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
   "$STATE/$ID.control-relaunch" "$STATE/$ID.control-relaunch.meta-prior" \
   "$STATE/$ID.control-relaunch.brief-prior" "$STATE/$ID.control-relaunch.note" \
   "$STATE/$ID.relay-ready" "$STATE/$ID.relay-result" \
-  "$STATE/$ID.parked" "$STATE/$ID.resume-reason" \
+  "$STATE/$ID.parked" "$STATE/$ID.resume-reason" "$STATE/$ID.next-resume" \
   "$STATE/$ID.reconcile-nudged" "$STATE/$ID.gemini-settings.json" \
   "$STATE/$ID.claude-settings.json" "$STATE/$ID.devin-config.json" \
   "$STATE/$ID.${BUSY_GEN:-}.claude-context.json" \
@@ -4117,18 +4426,15 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
   "$STATE/.$ID.branch-outcome-index" \
   "$STATE/.worker-relaunch-incarnation-$ID" "$STATE/.secondmate-relaunch-@worker-$ID" \
   "$STATE/.secondmate-relaunch-$ID" "$STATE/.secondmate-relaunch-bound-$ID"
-# The steering inbox (bin/fm-task-inbox-lib.sh) is runtime state for the
-# retired endpoint; teardown only runs after landing is confirmed, so any
-# leftover unhandled steer here is moot rather than unlanded work.
 # state/<id>.git-hooks is the spawn-owned commit-msg strip directory, left
 # read-only by its installer, and state/<id>.push-guard is a forge=external
 # task's read-only push guard record (bin/fm-git-push-guard.sh).
 chmod u+w "$STATE/$ID.git-hooks" 2>/dev/null || true
 # A task's polytoken config dir and sessions roots are directory trees (the
 # mirrored worker config and the versioned session tree the launch wrote
-# beside its sessions root), so they are removed recursively with the inbox
-# and the git-hooks dir rather than the flat file list above.
-rm -rf "$STATE/$ID.inbox" "$STATE/$ID.git-hooks" "$STATE/$ID.push-guard" \
+# beside its sessions root), so they are removed recursively alongside the
+# git-hooks dir rather than the flat file list above.
+rm -rf "$STATE/$ID.git-hooks" "$STATE/$ID.push-guard" \
   "$STATE/$ID.polytoken-config" \
   "$STATE/$ID.polytoken-sessions" "$STATE/$ID.polytoken-sessions-v1"
 # A presentation journal the close path left behind is orphaned once the
@@ -4160,31 +4466,10 @@ if [ "$BACKLOG_CLOSED" = 1 ] && ! fm_backlog_close_marker_remove "$BACKLOG_CLOSE
   echo "error: $FM_BACKLOG_TRANSITION_ERROR" >&2
   exit 1
 fi
-# A preserved task returns to the queue with its branch as the deliverable.
-# Re-dispatching that same task must check out the saved branch, not try to
-# create a duplicate ref from the generated brief's original setup command.
-if [ "$PRESERVE" = 1 ] && [ "$KIND" = ship ]; then
-  preserved_brief="$DATA/$ID/brief.md"
-  if [ -f "$preserved_brief" ]; then
-    if ! python3 - "$preserved_brief" "$PRESERVED_BRANCH" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-branch = sys.argv[2]
-text = path.read_text()
-old = f"git checkout -b {branch} --"
-new = f"git checkout {branch} --"
-if old not in text:
-    raise SystemExit(1)
-path.write_text(text.replace(old, new, 1))
-PY
-    then
-      echo "warning: $ID was preserved, but its brief could not be changed to resume $PRESERVED_BRANCH" >&2
-    fi
-  else
-    echo "warning: $ID was preserved without a brief at $preserved_brief; a replacement worker will need the saved branch named in its instructions" >&2
-  fi
+if [ "$SCRATCH_CHECKPOINT" = 1 ]; then
+  FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" \
+    python3 "$SCRIPT_DIR/fm_task_scratch.py" seal-closed "$ID" \
+    || echo "warning: $ID scratch is retained without confirmed retirement" >&2
 fi
 fm_lock_release "$META_LOCK"
 META_LOCK_HELD=0
@@ -4200,12 +4485,16 @@ fi
 # A secondmate retirement may remove the home containing an overridden control
 # state directory. Do not let the side-band refresh recreate that retired home.
 if [ -d "$STATE" ]; then
-  "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
+  "$SCRIPT_DIR/fm-home-summary-refresh.sh" --request || true
 fi
 if [ "$TEARDOWN_POOL_SLOT_LOST" = 1 ]; then
   echo "teardown $ID finished its cleanup and removed its task record, but a returned pool slot did not come back clean (see the warning above); clear those paths so the pool can reuse the slot" >&2
 elif [ "$TEARDOWN_LEGACY_ACCEPTED" = 1 ]; then
   echo "teardown $ID complete (window ${T:-none}, worktree $WT, legacy record accepted without spawn_gen: endpoint $TEARDOWN_LEGACY_ENDPOINT, incarnation $TEARDOWN_META_SPAWN_GEN)"
+elif [ -z "$WT" ] && [ -n "$TEARDOWN_ARCHIVE_REF" ]; then
+  echo "teardown $ID complete (retained worktree archive $TEARDOWN_ARCHIVE_REF)"
+elif [ "$PRESERVE_SLOT_RELEASED" = 1 ]; then
+  echo "teardown $ID complete (worktree already released)"
 elif teardown_owns_worktree; then
   echo "teardown $ID complete (window ${T:-none}, worktree $WT)"
 else

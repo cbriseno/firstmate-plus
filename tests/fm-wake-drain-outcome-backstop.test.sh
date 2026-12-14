@@ -194,6 +194,32 @@ test_drain_does_not_scan_append_only_outcome_history() {
   pass "drain cost and suppression are independent of append-only outcome history"
 }
 
+test_silent_latest_events_advance_their_receipt() {
+  local dir state out task size
+  dir=$(make_case silent-receipt)
+  state="$dir/state"
+  out="$dir/drain.out"
+
+  printf 'done: already delivered completion\n' > "$state/covered.status"
+  set_mtime "$(( $(date +%s) - 20 ))" "$state/covered.status"
+  append_outcome "$state" covered 'covered completion reached main'
+  printf 'working: rebased onto merged #76\n' > "$state/routine.status"
+  printf 'needs-decision [key=pick-a-path]: choose the path\n' > "$state/keyed.status"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out" 2>&1 || fail "first drain failed: $(cat "$out")"
+  for task in covered routine keyed; do
+    size=$(wc -c < "$state/$task.status" | tr -d ' ')
+    awk -F '\t' -v t="$task" -v s="$size" '$1 == t && $4 == s { found=1 } END { exit !found }' \
+      "$state/.status-presentation-cursor" \
+      || fail "the silent latest event of $task left its receipt behind, so every drain re-reads it: $(cat "$state/.status-presentation-cursor")"
+  done
+
+  printf 'done: a later keyless completion\n' >> "$state/routine.status"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out" 2>&1 || fail "second drain failed: $(cat "$out")"
+  grep -F 'routine done: a later keyless completion' "$out" >/dev/null \
+    || fail "an advanced silent receipt hid a later captain event: $(cat "$out")"
+  pass "a silent latest event advances its receipt and a later captain event still surfaces"
+}
+
 test_successful_backstop_is_idempotent_without_consuming_delayed_annotation() {
   local dir state first_out second_out signal_out
   dir=$(make_case idempotent-receipt)
@@ -494,6 +520,7 @@ test_older_or_other_task_outcome_cannot_hide_a_new_captain_event
 test_branch_annotation_cannot_consume_the_main_resurfacing_backstop
 test_same_second_outcome_uses_status_causal_position
 test_drain_does_not_scan_append_only_outcome_history
+test_silent_latest_events_advance_their_receipt
 test_successful_backstop_is_idempotent_without_consuming_delayed_annotation
 test_output_failure_does_not_commit_the_backstop_receipt
 test_receipt_commit_failure_repeats_the_already_presented_backstop

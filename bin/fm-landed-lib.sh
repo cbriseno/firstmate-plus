@@ -15,7 +15,8 @@
 # Merge approval removes those annotations through the release contract before
 # cleanup records the merged PR or local-only landing, so either artifact on a
 # Done captain-hold row is not a delivery. A scout's recorded report is its
-# delivery regardless of release state or other links in its title.
+# delivery regardless of release state or other links in its title. A closed
+# scout can also carry a brief result in its task record.
 #
 # The distinction that decides the section is delivery: Recently Landed is
 # merged PRs, completed scouts, and finished local-only merges. A closed row
@@ -43,6 +44,10 @@ FM_LANDED_JQ_DEFS='
   def scout_report:
     .kind == "scout"
     and (.report_path // null) != null;
+  def scout_result:
+    if .kind == "scout" and .completion.verb == "done" and .hold_kind != "captain" and .closure == null then
+      .result // null
+    else null end;
   def landed_artifact:
     if scout_report or (.kind == null and .completion.verb == "reported") then (.report_path // null)
     elif .completion.verb == "merged" then (.pr_url // null)
@@ -69,7 +74,7 @@ FM_LANDED_JQ_DEFS='
       and (.local_note // null) != null);
   def landed_record:
     .state == "done" and .structured
-    and (landed_delivery
+    and (landed_delivery or scout_result != null
       or (.kind != "scout"
         and .kind != "captain"
         and .hold_kind != "captain"

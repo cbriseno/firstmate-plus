@@ -2,10 +2,14 @@
 """Home-scoped delivery reads and inbox intake. Shell entrypoints own usage."""
 import argparse
 from fm_progress import tr
+from fm_work_poll import inputs as continuation_inputs
+from fm_work_lock import WorkBusy, WorkLock
+from fm_work_ledger import enabled as ledger_enabled, fleet_event
 import datetime as dt
 import fcntl
 import hashlib
 import json
+import codecs
 import os
 from pathlib import Path
 import re
@@ -19,7 +23,7 @@ import uuid
 
 from fm_progress import (PHASES, GATES, reconcile as reconcile_progress, checkpoint, validate_record,
                          contract, sources as progress_sources, observed_run, code_head,
-                         probe as run_progress_probe, read_timeout)
+                         probe as run_progress_probe, read_timeout, reporting_status)
 
 BIN = Path(__file__).resolve().parent
 INDEX_LIMIT = 16 * 1024 * 1024
@@ -54,8 +58,11 @@ if (input.task !== undefined) {
 
 
 def home_path():
-    value = os.environ.get('FM_HOME', '')
-    if not value or not os.path.isabs(value) or '..' in value.split('/'):
+    # Like the shell entry points, an unset FM_HOME names this checkout's own
+    # home. On 9 Dec a primary repeated a declaration and a captain answer lost
+    # its ledger event because FM_HOME was not in the environment.
+    value = os.environ.get('FM_HOME', '') or str(Path(__file__).resolve().parent.parent)
+    if not os.path.isabs(value) or '..' in value.split('/'):
         raise ValueError('FM_HOME must name an explicit absolute local home')
     root = Path(value).resolve(strict=True)
     if not root.is_dir():
@@ -78,6 +85,23 @@ def parts_in_home(home, path):
 def read_text(home, path, limit=INDEX_LIMIT):
     """Bounded descriptor-relative regular-file read without symlink traversal."""
     parts = parts_in_home(home, path)
+    observed = continuation_inputs.get()
+    if observed is None:
+        return _read_text_parts(home, parts, limit)
+    return observed.read(Path(home).joinpath(*parts), limit, lambda: _read_text_parts(home, parts, limit))
+
+
+def read_text_head(home, path, limit):
+    """Read a bounded prefix, preserving descriptor safety and input tracking."""
+    parts = parts_in_home(home, path)
+    observed = continuation_inputs.get()
+    read = lambda: _read_text_parts(home, parts, limit, prefix=True)
+    if observed is None:
+        return read()
+    return observed.read(Path(home).joinpath(*parts), ('prefix', limit), read)
+
+
+def _read_text_parts(home, parts, limit, prefix=False):
     fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in parts[:-1]:
@@ -87,10 +111,12 @@ def read_text(home, path, limit=INDEX_LIMIT):
         leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
             info = os.fstat(leaf)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            if not stat.S_ISREG(info.st_mode) or (not prefix and info.st_size > limit):
                 raise ValueError('source is not a regular file within its read bound')
             with os.fdopen(leaf, 'rb', closefd=False) as stream:
                 data = stream.read(limit + 1)
+            if prefix:
+                return codecs.getincrementaldecoder('utf-8')().decode(data[:limit], final=len(data) <= limit), len(data) > limit
             if len(data) > limit:
                 raise ValueError('source exceeds read bound')
             return data.decode('utf-8')
@@ -184,7 +210,7 @@ def accept_request(data, args):
         child_id, child_title, kind, owner = (criterion[k] for k in ('id', 'title', 'kind', 'owner'))
         body = ('Owner: ' + owner.strip() + '\n\n' + criterion.get('body', '').strip()).rstrip()
         command = ['tasks-axi', 'add', child_id, child_title, '--kind', kind, '--body', body,
-                   '--request-from', task_id, '--json']
+                   '--delegated-from', task_id, '--json']
         if repo:
             command += ['--repo', repo]
         result = add_task(data, command, expected=dict(id=child_id, title=child_title, kind=kind, repo=repo, body=body))
@@ -194,12 +220,128 @@ def accept_request(data, args):
     return 0
 
 
+DELEGATION_ID = r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}'
+
+
+def delegation_parents(data, ref):
+    remote = re.fullmatch(f'{DELEGATION_ID}:({DELEGATION_ID})', ref)
+    if remote:
+        result = subprocess.run(['bash', str(BIN / 'fm-tasks-axi.sh'), 'delegation-lineage', ref],
+                                env=dict(os.environ, FM_DATA_OVERRIDE=str(data)),
+                                capture_output=True, text=True, timeout=60)
+        chain = result.stdout.removesuffix('\n')
+        if result.returncode or chain.split('/')[0] != remote[1]:
+            detail = result.stderr.strip()
+            raise ValueError(f'cannot verify delegation ancestry from {ref}' + (f': {detail}' if detail else ''))
+    else:
+        chain = ref
+    parents = chain.split('/')
+    if not all(re.fullmatch(DELEGATION_ID, part) for part in parents):
+        raise ValueError('--delegated-from requires one parent task reference with valid ancestry')
+    if len(set(parents)) != len(parents):
+        raise ValueError('cyclic task delegation')
+    return parents
+
+
+def delegation_plan(data, task_id, parents, *, carried=False):
+    # fm-on carries existing edges even when only the child lives here.
+    if task_id in parents:
+        raise ValueError('cyclic task delegation')
+    folder = data / '.delegations'
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        raise ValueError('unsafe delegation directory')
+    lineage = [task_id, *parents] if task_id is not None else parents
+    edges = dict(zip(lineage, lineage[1:]))
+    resolved = []
+    missing = []
+    seen = set()
+    current = lineage[0]
+    while current not in seen:
+        seen.add(current)
+        resolved.append(current)
+        try:
+            parent = read_text(data, '.delegations/' + current, 129).removesuffix('\n')
+        except FileNotFoundError:
+            parent = edges.get(current)
+            if parent is None:
+                break
+            missing.append((current, parent))
+        if carried and current == parents[-1]:
+            raise ValueError('destination lineage conflicts with the carried ancestry at ' + current)
+        if not re.fullmatch(DELEGATION_ID, parent):
+            raise ValueError('invalid delegation record')
+        if parent != edges.get(current, parent):
+            raise ValueError('task already delegated from ' + parent)
+        current = parent
+    else:
+        raise ValueError('cyclic task delegation')
+    return resolved, missing
+
+
+class DelegationPaused(ValueError):
+    """The destination's active pause covers the proposed piece."""
+
+
+def verify_delegation_admission(data, task_id, parents, *, carried):
+    lineage, missing = delegation_plan(data, task_id, parents, carried=carried)
+    state = Path(os.environ.get('FM_STATE_OVERRIDE') or Path(os.environ.get('FM_HOME') or data.parent) / 'state')
+    if not (state / '.pause-general').exists():
+        return missing
+    script = '. "$1"; fm_general_pause_covers_lineage "$2" "$3"'
+    result = subprocess.run(['bash', '-c', script, 'fm-delegation',
+                             str(BIN / 'fm-autodispatch-pause-lib.sh'),
+                             str(state), '/'.join(lineage)], check=False)
+    if result.returncode != 1:
+        raise DelegationPaused('general pause: cannot prove an exemption for delegation ' + ' -> '.join(lineage))
+    return missing
+
+
+def record_delegation(data, missing):
+    if not missing:
+        return
+    folder = data / '.delegations'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    for child, parent in reversed(missing):
+        fd, temp = tempfile.mkstemp(prefix='.delegation.', dir=folder)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                stream.write(parent + '\n')
+            os.replace(temp, folder / child)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
+
 def add_task(data, command, *, expected=None):
     public = command[1:3] == ['public-followup', 'add']
     if (len(command) < 2 or command[:1] != ['tasks-axi']
             or (command[1] not in ('add', 'create') and not public)):
         raise ValueError('invalid task creation owner arguments')
+    if any(arg.startswith('--delegated-from=') for arg in command):
+        raise ValueError('use --delegated-from followed by one parent task reference')
+    disposable = '--disposable' in command
+    if command.count('--disposable') > 1 or (disposable and public):
+        raise ValueError('--disposable is valid once on a new internal task')
+    command = [arg for arg in command if arg != '--disposable']
+    delegated_from = None
+    missing_edges = []
+    if '--delegated-from' in command:
+        index = command.index('--delegated-from')
+        if command.count('--delegated-from') != 1 or index + 1 == len(command):
+            raise ValueError('--delegated-from requires one parent task reference')
+        ref = command[index + 1]
+        remote = ':' in ref
+        delegated_from = delegation_parents(data, ref)
+        carried = remote or '/' in ref
+        command = command[:index] + command[index + 2:]
+        id_index = 3 if public else 2
+        proposed_id = command[id_index] if '--mint' not in command and len(command) > id_index else None
+        if proposed_id is not None and not re.fullmatch(DELEGATION_ID, proposed_id):
+            raise ValueError('invalid delegated task id')
+        missing_edges = verify_delegation_admission(data, proposed_id, delegated_from, carried=carried)
     request = None
+    if delegated_from and not remote and '--request-from' not in command:
+        request = read_presentation(data.parent, delegated_from[0], data, verify=False)['presentation']['request']
     if '--request-from' in command:
         index = command.index('--request-from')
         if index + 1 == len(command) or command.count('--request-from') != 1:
@@ -209,6 +351,19 @@ def add_task(data, command, *, expected=None):
         if request is None:
             raise ValueError('--request-from needs a task with a declared request')
         command = command[:index] + command[index + 2:]
+    # A pruned row can still have its original receipt. Check it before the
+    # backend write and journal reservation so rejection has no side effects.
+    id_index = 3 if public else 2
+    proposed_id = command[id_index] if '--mint' not in command and len(command) > id_index else None
+    if disposable and proposed_id and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', proposed_id):
+        try:
+            previous = json.loads(read_text(data, proposed_id + '/creation.json', 4096))
+        except FileNotFoundError:
+            pass
+        else:
+            creation_value(previous, proposed_id)
+            if previous.get('disposable') is not True:
+                raise ValueError('--disposable cannot reclassify an existing task')
     # Reserve durable space before the backend write. Interrupted/ambiguous
     # attempts keep this journal for exact recovery rather than inventing a
     # later first-observed time. It is never a read-side creation fallback.
@@ -256,6 +411,15 @@ def add_task(data, command, *, expected=None):
             task_id, already = (added or existing)[1], existing is not None
         if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', task_id):
             raise ValueError('invalid created task identity; original attempt retained in ' + journal)
+        if already and disposable:
+            try:
+                existing = json.loads(read_text(data, task_id + '/creation.json', 4096))
+                creation_value(existing, task_id)
+                marked = existing.get('disposable') is True
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                marked = False
+            if not marked:
+                raise ValueError('--disposable cannot reclassify an existing task')
         current_request = None
         if expected is not None:
             if any(response['task'].get(key) != value for key, value in expected.items()):
@@ -268,15 +432,17 @@ def add_task(data, command, *, expected=None):
                     pending.unlink()
                     raise ValueError('closure task already belongs to another request: ' + task_id)
         recorded = data / ('.task-creation-' + task_id + '.json')
-        if not already:
+        if recorded.exists() or recorded.is_symlink():
+            receipt = json.loads(read_text(data, recorded.name, 4096))
+            creation_value(receipt, task_id)
+        elif not already:
             receipt = dict(schema='fm-task-creation.v1', id=task_id, source='fm-tasks-axi.public-followup.add' if public else 'fm-tasks-axi.add',
                            created_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z'))
+            if disposable:
+                receipt['disposable'] = True
             persist(receipt)
             os.link(pending, recorded, follow_symlinks=False)
             sync(data)
-        elif recorded.exists() or recorded.is_symlink():
-            receipt = json.loads(read_text(data, recorded.name, 4096))
-            creation_value(receipt, task_id)
         else:
             receipt = None  # Legacy duplicate: never invent a creation event.
         if receipt is not None:
@@ -290,10 +456,18 @@ def add_task(data, command, *, expected=None):
             try:
                 os.link(recorded, final, follow_symlinks=False)
             except FileExistsError:
-                if json.loads(read_text(data, task_id + '/creation.json', 4096)) != receipt:
-                    raise ValueError('creation receipt conflict; original attempt retained in ' + journal) from None
+                # Pruning Done removes the backlog row, but not the original
+                # receipt. A recreated row keeps that task's first instant.
+                previous = json.loads(read_text(data, task_id + '/creation.json', 4096))
+                creation_value(previous, task_id)
+                if disposable and previous.get('disposable') is not True:
+                    raise ValueError('--disposable cannot reclassify an existing task')
             sync(folder)
             recorded.unlink()
+        if delegated_from:
+            if task_id != proposed_id:
+                _, missing_edges = delegation_plan(data, task_id, delegated_from, carried=carried)
+            record_delegation(data, missing_edges)
         if not already or (expected is not None and current_request is None):
             shown = subprocess.run(['tasks-axi', 'show', task_id, '--full'],
                                    capture_output=True, text=True, check=True)
@@ -328,7 +502,7 @@ def add_task(data, command, *, expected=None):
                 owner.load(include_presentations=False)
             finally:
                 os.close(alias_lock)
-        if (data.parent / 'config' / 'fleet-ledger').exists():
+        if ledger_enabled(data.parent):
             fleet_event(data.parent, 'task.changed', task_id, dict(task=ledger_rows(data.parent).get(task_id)))
         pending.unlink()
         sync(data)
@@ -337,16 +511,119 @@ def add_task(data, command, *, expected=None):
         os.close(fd)
 
 
+_CANONICAL = {}
+CANONICAL_CACHE_ENTRIES = 64
+
+
+def _canonical_cache_dir():
+    """Where parsed config and backlog text is kept between processes.
+
+    FM_CANONICAL_CACHE names the directory, or 0 turns the cache off."""
+    value = os.environ.get('FM_CANONICAL_CACHE', '')
+    if value == '0':
+        return None
+    if value:
+        return Path(value)
+    base = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+    return Path(base) / 'firstmate' / 'canonical-read'
+
+
+_READER_FINGERPRINTS = {}
+
+
+def _reader_fingerprint(root):
+    """The reader program and every module of the installed tasks-axi source."""
+    if root not in _READER_FINGERPRINTS:
+        digest = hashlib.sha256(READER.encode())
+        for directory, dirs, files in os.walk(root):
+            dirs.sort()
+            for name in sorted(files):
+                path = os.path.join(directory, name)
+                info = os.stat(path)
+                digest.update(('%s\0%d\0%d\n' % (os.path.relpath(path, root), info.st_size,
+                                                  info.st_mtime_ns)).encode())
+        _READER_FINGERPRINTS[root] = digest.hexdigest()
+    return _READER_FINGERPRINTS[root]
+
+
+def _canonical_cache_write(path, text):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.write-')
+        try:
+            with os.fdopen(fd, 'w') as handle:
+                handle.write(text)
+            os.replace(temporary, path)
+        except BaseException:
+            os.unlink(temporary)
+            raise
+        entries = sorted(path.parent.glob('*.json'), key=lambda entry: entry.stat().st_mtime_ns)
+        for entry in entries[:-CANONICAL_CACHE_ENTRIES]:
+            entry.unlink(missing_ok=True)
+    except OSError:
+        pass  # the cache only saves work; the parsed answer stands without it
+
+
 def canonical_read(payload):
     cli, node = shutil.which('tasks-axi'), shutil.which('node')
     if not cli or not node:
         raise ValueError('history needs installed tasks-axi and Node canonical Markdown reader')
     root = Path(cli).resolve().parent.parent / 'src'
-    result = subprocess.run([node, '--input-type=module', '-e', READER, str(root)],
-                            input=json.dumps(payload), text=True, capture_output=True, timeout=15)
-    if result.returncode:
-        raise ValueError('tasks-axi canonical reader unavailable/incompatible')
-    return json.loads(result.stdout)
+    # A board load and its delivery history parse the same config and backlog
+    # text; each Node start cost about half a second on a loaded host. A
+    # lookup by task reads the live store, so it is never reused. Every caller
+    # gets its own copy of the answer.
+    key = None
+    cached = None
+    if 'task' not in payload:
+        key = (str(root), payload.get('config'), payload.get('text'), bool(payload.get('archive')))
+        if key in _CANONICAL:
+            return json.loads(_CANONICAL[key])
+        # Parsing is a pure function of the text and the installed reader, and
+        # separate processes asked for the same unchanged text about 840 times
+        # an hour on 8 Dec, so the answer is also kept on disk under a digest
+        # of both.
+        directory = _canonical_cache_dir()
+        if directory is not None:
+            try:
+                cached = directory / (hashlib.sha256('\0'.join(
+                    [_reader_fingerprint(str(root)), json.dumps(payload, sort_keys=True)]
+                ).encode()).hexdigest() + '.json')
+                text = cached.read_text()
+                value = json.loads(text)
+            except (OSError, ValueError):
+                pass
+            else:
+                try:
+                    os.utime(cached)  # recently used entries outlast the bound
+                except OSError:
+                    pass
+                _CANONICAL[key] = text
+                return value
+    try:
+        result = subprocess.run([node, '--input-type=module', '-e', READER, str(root)],
+                                input=json.dumps(payload), text=True, capture_output=True, timeout=15)
+        if result.returncode:
+            raise ValueError('tasks-axi canonical reader unavailable/incompatible')
+        value = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        observed = continuation_inputs.get()
+        if observed is not None:
+            observed.unknown = True
+        raise
+    if key is not None:
+        if len(_CANONICAL) >= 8:
+            _CANONICAL.pop(next(iter(_CANONICAL)))
+        _CANONICAL[key] = result.stdout
+        if cached is not None:
+            _canonical_cache_write(cached, result.stdout)
+    return value
+
+
+def backlog_worker_holds(rows):
+    """Dispositions of the current workers, including parks missing metadata."""
+    return {row['id']: (row.get('hold') or {}).get('kind', '')
+            for row in rows if row['state'] == 'in_flight' and row.get('kind') in ('ship', 'scout', 'host')}
 
 
 def event_time(value, verb):
@@ -375,10 +652,28 @@ def local_artifact(task):
         bool(lines) and lines[-1].strip() == 'local main' and not resolution)
 
 
+def is_brief_scout_close(task):
+    completion = task.get('completion')
+    return (task.get('kind') == 'scout' and task.get('state') == 'done'
+            and task.get('hold_kind') != 'captain' and (task.get('hold') or {}).get('kind') != 'captain'
+            and not task.get('report_path') and (not completion or completion.get('verb') == 'done'))
+
+
+def scout_result(task, note):
+    """Verify a result supplied by the close operation against the closed row."""
+    note = note.strip()
+    if not note.startswith('Result: ') or not is_brief_scout_close(task):
+        return None
+    lines = task.get('body_lines') or (task.get('body') or '').strip().splitlines()
+    if lines and lines[-1].strip() == note:
+        return note[len('Result: '):].strip() or None
+    return None
+
+
 def completion_receipt(home, task):
     """A successful owner close, bound to the same retained completion/artifact."""
     if task.get('closure'):
-        return None
+        return {}
     try:
         value = json.loads(read_text(home, 'data/' + task['id'] + '/completion.json', 8192))
         completion = task.get('completion') or {}
@@ -387,18 +682,29 @@ def completion_receipt(home, task):
         if (value.get('schema') != 'fm-delivery-completion.v1' or value.get('home') != str(home)
                 or value.get('id') != task['id'] or value.get('completion') != completion
                 or value.get('artifact') != artifact or value.get('valid') is not True):
-            return None
+            return {}
+        projected = {}
+        summary = value.get('result')
+        if isinstance(summary, str) and summary.strip() and is_brief_scout_close(task):
+            projected['result'] = summary
         event = event_time(value.get('at'), completion.get('verb'))
         if event and event['precision'] == 'second':
             event['source'] = 'backlog.owner.done'
-            return event
+            projected['delivered_time'] = event
+        return projected
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return None
+    return {}
 
 
-def record_completion(home, task_id, data):
-    """Called only after a new successful done transition; never status/mtime."""
+def publish_completion(home, task_id, receipt):
+    if ledger_enabled(home):
+        with WorkLock(home / 'data', 'completion') as work, work.held(ledger_home=home):
+            fleet_event(home, 'task.completion', task_id, dict(receipt=receipt))
+
+
+def record_completion(home, task_id, data, note, recovered):
+    """Record a confirmed owner close or recover its result from a pending close."""
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', task_id):
         raise ValueError('invalid completion task identity')
     # The lifecycle addressing root owns its data, including relocated homes.
@@ -418,6 +724,9 @@ def record_completion(home, task_id, data):
     report = next((r['url'] for r in links if r.get('kind') == 'report'), None)
     pr = next((r['url'] for r in links if r.get('kind') == 'pr'), None)
     local = local_artifact(task)
+    result = scout_result(task, note) if not report else None
+    if recovered and not result:
+        return
     # An installation is an explicit observed event, not inferred from landing.
     declaration = read_presentation(home, task_id, verify=False)['presentation']
     installed = declaration.get('installed_at')
@@ -432,6 +741,8 @@ def record_completion(home, task_id, data):
                           installed_at=installed, seconds=(end - start).total_seconds())
     if task.get('kind') == 'scout' and report:
         verb, artifact = 'reported', report
+    elif result:
+        verb, artifact = 'done', None
     elif pr:
         verb, artifact = 'merged', pr
     elif local:
@@ -451,8 +762,11 @@ def record_completion(home, task_id, data):
     folder.mkdir(exist_ok=True)
     receipt = dict(schema='fm-delivery-completion.v1', home=str(home), id=task_id,
                    completion=dict(verb=verb, date=task['closed']), artifact=artifact, valid=True,
-                   at=dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                    source='backlog.owner.done')
+    if not recovered:
+        receipt['at'] = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    if result:
+        receipt['result'] = result
     if metric:
         receipt['request_to_installed'] = metric
     lock = os.open(folder / '.completion.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -460,7 +774,8 @@ def record_completion(home, task_id, data):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             existing = json.loads(read_text(home, 'data/' + task_id + '/completion.json', 8192))
-            retried = (all(existing.get(key) == receipt[key] for key in ('schema', 'home', 'id', 'completion', 'artifact'))
+            retried = (all(existing.get(key) == receipt.get(key)
+                           for key in ('schema', 'home', 'id', 'completion', 'artifact', 'result'))
                        and existing.get('valid') is True)  # concurrent retries preserve the first observed close
         except (OSError, ValueError, TypeError):
             retried = False
@@ -476,15 +791,16 @@ def record_completion(home, task_id, data):
                     os.unlink(temp)
     finally:
         os.close(lock)
-    fleet_event(home, 'task.completion', task_id, dict(receipt=completion_receipt(home, task)))
+    publish_completion(home, task_id, completion_receipt(home, task).get('delivered_time'))
     # The close declares the delivery's role when its worker declared none: a
-    # report is a final result for the captain to review, anything else a step.
+    # legacy report needs review, a brief result is final, and an ordinary close is a step.
     current = read_presentation(home, task_id)
     if (current['evidence'] or {}).get('available', True) and not current['presentation'].get('outcome'):
-        result = report or (folder / 'report.md').is_file() or (folder / 'report.html').is_file()
+        file_report = report or (not result and ((folder / 'report.md').is_file() or (folder / 'report.html').is_file()))
         presentation(home, argparse.Namespace(task=task_id, data=None, presentation_file=None,
             groups=False, clear=False, repair=False, reconcile=False, replan=None,
-            outcome=dict(role='final', review='needed') if result else dict(role='step', review=None)))
+            outcome=dict(role='final' if file_report or result else 'step',
+                         review='needed' if file_report else None)))
 
 
 def invalidate_completion(home, task_id):
@@ -506,7 +822,7 @@ def invalidate_completion(home, task_id):
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
-    fleet_event(home, 'task.completion', task_id, dict(receipt=value))
+    publish_completion(home, task_id, value)
 
 
 def delivery_row(task, home, source="current", path=None):
@@ -531,7 +847,7 @@ def delivery_row(task, home, source="current", path=None):
     return task
 
 
-def retained_history(home, *, include_non_deliveries=False):
+def retained_history(home, *, include_non_deliveries=False, dispatch_rows=False):
     result = dict(schema='fm-delivery-history.v1', home=str(home), complete=True,
                   sources=[], limitations=['Retained local records only; deleted records cannot be recovered.'],
                   retention={}, records=[])
@@ -562,7 +878,9 @@ def retained_history(home, *, include_non_deliveries=False):
                     if task.get('state') != 'done':
                         continue
                     task = delivery_row(task, home, source, path)
-                    task['card_time'] = completion_receipt(home, task) or task['card_time']
+                    if not dispatch_rows:
+                        task.update(completion_receipt(home, task))
+                        task['card_time'] = task.get('delivered_time') or task['card_time']
                     value = task['completion']['date']
                     if key not in rows or (source == 'archive' and
                                            (value or '') >= (rows[key]['completion']['date'] or '')):
@@ -596,7 +914,8 @@ def retained_history(home, *, include_non_deliveries=False):
             task['closure'] = authored['presentation'].get('closure')
             if task['closure']:
                 task.update(delivery_available=False, delivered_time=None, activity='cancelled',
-                            pr_url=None, report_path=None, local_note=None, card_time=None)
+                                pr_url=None, report_path=None, local_note=None, card_time=None,
+                                result=None)
             task['presentation_evidence'] = authored['evidence']
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result['complete'] = False
@@ -687,43 +1006,73 @@ def receipt_message(state):
             'saved_unannounced': tr('Request saved without a confirmed announcement; retry with the same identifier.')}[state]
 
 
-def activity(home, args):
-    path = 'state/supervisor-activity.json'
-    now = dt.datetime.now(dt.timezone.utc)
-    if args.state:
-        if not args.summary or len(args.summary) > 2000 or any(ord(c) < 32 for c in args.summary):
-            raise ValueError('a plain summary of 1..2000 characters is required')
-        if not 1 <= args.ttl <= 900:
-            raise ValueError('ttl must be 1..900 seconds')
-        validate_intake_paths(home)
-        state = home / 'state'
-        state.mkdir(exist_ok=True)
+ACTIVITY_SUMMARY_LIMIT = 2000
+
+
+def read_activity(home, path):
+    # A non-BMP character can take two six-byte JSON escapes. Budget for
+    # either representation of the summary, the encoded home path and the
+    # fixed v1 metadata.
+    limit = ACTIVITY_SUMMARY_LIMIT * 12 + len(json.dumps(str(home))) + 512
+    value = json.loads(read_text(home, path, limit))
+    if (value.get('schema') != 'fm-supervisor-activity.v1' or value.get('home') != str(home)
+            or value.get('state') not in ('coordinating', 'waiting', 'idle')
+            or not isinstance(value.get('summary'), str) or len(value['summary']) > ACTIVITY_SUMMARY_LIMIT
+            or not isinstance(value.get('ttl_seconds'), int) or not 1 <= value['ttl_seconds'] <= 900):
+        raise ValueError('invalid supervisor declaration')
+    observed = dt.datetime.strptime(value['observed_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.timezone.utc)
+    return value, observed
+
+
+def write_activity(home, path, args):
+    if not plain_line(args.summary, ACTIVITY_SUMMARY_LIMIT):
+        raise ValueError(f'a plain summary of 1..{ACTIVITY_SUMMARY_LIMIT} characters is required')
+    if not 1 <= args.ttl <= 900:
+        raise ValueError('ttl must be 1..900 seconds')
+    validate_intake_paths(home)
+    state = home / 'state'
+    state.mkdir(exist_ok=True)
+    lock = os.open(state / '.supervisor-activity.lock',
+                   os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise ValueError('invalid supervisor activity lock')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            prior, _ = read_activity(home, path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            prior = {}
+        if prior.get('state') == args.state and prior.get('summary') == args.summary:
+            return
+        now = dt.datetime.now(dt.timezone.utc)
         value = dict(schema='fm-supervisor-activity.v1', home=str(home), state=args.state,
                      summary=args.summary, source='supervisor.declaration',
                      observed_at=now.strftime('%Y-%m-%dT%H:%M:%SZ'), ttl_seconds=args.ttl)
         fd, temp = tempfile.mkstemp(prefix='.supervisor-activity.', dir=state)
         try:
-            with os.fdopen(fd, 'w') as stream:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 json.dump(value, stream, ensure_ascii=False)
                 stream.write('\n')
             os.replace(temp, home / path)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
+    finally:
+        os.close(lock)
+
+
+def activity(home, args):
+    path = 'state/supervisor-activity.json'
+    if args.state:
+        write_activity(home, path, args)
     try:
-        value = json.loads(read_text(home, path, 8192))
-        if (value.get('schema') != 'fm-supervisor-activity.v1' or value.get('home') != str(home)
-                or value.get('state') not in ('coordinating', 'waiting', 'idle')
-                or not isinstance(value.get('summary'), str) or len(value['summary']) > 2000
-                or not isinstance(value.get('ttl_seconds'), int) or not 1 <= value['ttl_seconds'] <= 900):
-            raise ValueError('invalid supervisor declaration')
-        observed = dt.datetime.strptime(value['observed_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.timezone.utc)
-        age = int((now - observed).total_seconds())
+        value, observed = read_activity(home, path)
+        age = int((dt.datetime.now(dt.timezone.utc) - observed).total_seconds())
         fresh = 0 <= age < value['ttl_seconds']
         return dict(value, state=value['state'] if fresh else 'unknown', declared_state=value['state'],
                     freshness='fresh' if fresh else 'stale', age_seconds=age,
                     current_model_activity='unknown')
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return dict(state='unknown', summary=tr('Supervisor activity has no current declaration.'),
                     source='supervisor.declaration', observed_at=None, freshness='unknown',
                     age_seconds=None, current_model_activity='unknown', reason=str(exc))
@@ -832,7 +1181,7 @@ def presentation_path(home, task_id, data=None):
     return '/'.join(parts + [task_id, 'presentation.json'])
 
 
-def read_presentation(home, task_id, data=None, verify=True, reader=read_text):
+def read_presentation(home, task_id, data=None, verify=True, reader=read_text, *, declaration_only=False):
     empty = dict.fromkeys(k for k in PRESENTATION_FIELDS if k != 'installed_at')
     try:
         path = presentation_path(home, task_id, data)
@@ -853,13 +1202,17 @@ def read_presentation(home, task_id, data=None, verify=True, reader=read_text):
         record = value.get('progress_record')
         if record is not None:
             validate_record(record)
-        view, _ = reconcile_progress(home, task_id, fields, record, reader, verify)
-        return dict(presentation=dict(empty, **fields), outcome_occurrence=occurrence, progress_record=record, lifecycle=view,
-                    evidence=dict(source=value['source'], observed_at=value['observed_at'],
-                                  current_state=False, path=path if presentation_root(home, data) == home else str(presentation_root(home, data) / path), available=True))
+        result = dict(presentation=dict(empty, **fields), outcome_occurrence=occurrence, progress_record=record,
+                      evidence=dict(source=value['source'], observed_at=value['observed_at'],
+                                    current_state=False, path=path if presentation_root(home, data) == home else str(presentation_root(home, data) / path), available=True))
+        if not declaration_only:
+            result['lifecycle'], _ = reconcile_progress(home, task_id, fields, record, reader, verify)
+        return result
     except FileNotFoundError:
-        view, _ = reconcile_progress(home, task_id, empty, None, reader, verify)
-        return dict(presentation=empty, evidence=None, progress_record=None, lifecycle=view)
+        result = dict(presentation=empty, evidence=None, progress_record=None)
+        if not declaration_only:
+            result['lifecycle'], _ = reconcile_progress(home, task_id, empty, None, reader, verify)
+        return result
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return dict(presentation=empty, progress_record=None,
                     lifecycle=dict(progress=None, phase=None, gates={}, evidence=dict(
@@ -1010,6 +1363,17 @@ def presentation_groups(home, data=None):
     return dict(groups=[dict(group=g, tasks=n) for g, n in sorted(counts.items(), key=lambda i: (-i[1], i[0]))])
 
 
+def general_pause_applies(home, task):
+    state = Path(os.environ.get('FM_STATE_OVERRIDE') or home / 'state')
+    if not (state / '.pause-general').exists():
+        return False
+    script = '. "$1"; fm_general_pause_applies "$2" "$3"'
+    result = subprocess.run(['bash', '-c', script, 'fm-pause',
+                             str(BIN / 'fm-autodispatch-pause-lib.sh'),
+                             str(state), task], check=False)
+    return result.returncode == 0
+
+
 def progress_check(home):
     """Existing slow watcher checks/drain consume this mechanical obligation.
 
@@ -1018,7 +1382,13 @@ def progress_check(home):
     """
     grace = int(os.environ.get('FM_SIGNAL_GRACE', '30'))
     lines = []
-    candidates = sorted((home / 'state').glob('*.meta'))
+    stale_count = 0
+    needs_probe = {}  # task id -> its line's index, settled by one batched probe below
+    state = home / 'state'
+    candidates = sorted(state.glob('*.meta'))
+    custom_verbs = any(os.environ.get(name) for name in (
+        'FM_CLASSIFY_PAUSED_VERB', 'FM_CLASSIFY_CAPTAIN_HELD_VERB',
+        'FM_CLASSIFY_RESOLVE_VERB', 'FM_CAPTAIN_RE'))
     if not candidates:
         return lines
     # Reuse the work owner's actual own/inherited/freeze hold fold, without
@@ -1026,25 +1396,38 @@ def progress_check(home):
     # legacy records need a checkpoint only on legitimate authorized resume.
     from fm_work import Owner, Refusal
     try:
-        policy = Owner().load(include_presentations=False)
+        # Only the tasks with a worker record are checked; reading every
+        # retained row's presentation took seconds of each drain.
+        policy = Owner().load(include_presentations=False,
+                              presentation_ids={meta.stem for meta in candidates})
     except (OSError, ValueError, Refusal, subprocess.SubprocessError) as exc:
         return ['progress reconciliation: authoritative hold policy unavailable (' + str(exc) + ')']
+
+    def captured_status(root, path, limit):
+        if path == status_path:
+            return status_text
+        return read_text(root, path, limit)
+
     for meta in candidates:
         task_id = meta.stem
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', task_id):
             continue
         try:
+            if general_pause_applies(home, task_id):
+                continue
             raw = read_text(home, 'state/' + meta.name, 65536)
             if not re.search(r'^kind=(ship|scout)$', raw, re.M):
                 continue
             if task_id in policy.rows and policy.progress_reporting_held(task_id):
                 continue
-            status = home / 'state' / (task_id + '.status')
+            status_path = 'state/' + task_id + '.status'
+            status = home / status_path
             # Spawn records the prior log boundary before startup dialogs.
             start = re.search(r'^status_start_bytes=([0-9]+)$', raw, re.M)
             if not status.exists() or status.stat().st_size <= (int(start[1]) if start else 0):
                 continue
-            view = read_presentation(home, task_id, verify=False)['lifecycle']
+            status_text = read_text(home, status_path, 1024 * 1024)
+            view = read_presentation(home, task_id, verify=False, reader=captured_status)['lifecycle']
             reported = view['evidence'].get('reported_at')
             checkpoint_time = dt.datetime.strptime(reported, '%Y-%m-%dT%H:%M:%SZ').replace(
                 tzinfo=dt.timezone.utc).timestamp() if reported else 0
@@ -1052,31 +1435,41 @@ def progress_check(home):
             if time.time() - newest < max(0, grace):
                 continue
             if view['evidence']['freshness'] != 'current':
-                # The status fold owns decision closure and declared waits;
-                # neither needs another checkpoint request while it stands.
-                wait = run_progress_probe(['bash', '-c',
-                    '. "$1/fm-classify-lib.sh"; . "$1/fm-task-inbox-lib.sh"; '
-                    'status_has_open_needs_decision "$2" || '
-                    'status_is_paused "$(status_declared_wait_line "$2")" || '
-                    'fm_task_inbox_oldest_unhandled "$3" "$4" >/dev/null',
-                    'progress-check', str(BIN), str(status), str(home / 'state'), task_id], 2)
-                if wait.returncode == 0:
-                    continue
+                stale_count += 1
+                # A log consisting solely of canonical working reports cannot
+                # contain a pause or decision. All other status shapes use the
+                # authoritative shell fold, as do inbox and parking records.
+                routine_only = all((event := reporting_status(line)) and event[1] == 'working'
+                                   for line in status_text.splitlines() if line.strip())
+                if (custom_verbs or not routine_only or os.path.lexists(state / (task_id + '.inbox'))
+                        or os.path.lexists(state / (task_id + '.parked'))):
+                    needs_probe[task_id] = len(lines)
                 lines.append(task_id + ': ' + view['evidence']['freshness'] + ' ('
                              + ', '.join(view['evidence']['reasons']) + ')')
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             lines.append(task_id + ': progress unavailable (' + str(exc) + ')')
+    if needs_probe:
+        # A confirmed park, open decision or declared wait already accounts
+        # for the worker while the checkpoint is stale. One shell answers for
+        # the tasks that may be accounted for. Preserve the overall time
+        # allowance so a wait record can use the time saved on routine logs.
+        try:
+            wait = run_progress_probe(['bash', '-c',
+                '. "$1/fm-backend.sh"; . "$1/fm-classify-lib.sh"; . "$1/fm-task-inbox-lib.sh"; '
+                'state=$2; shift 2; for task in "$@"; do '
+                'if fm_task_parking_confirmed "$state/$task.parked" || '
+                'status_has_open_needs_decision "$state/$task.status" || '
+                'status_is_paused "$(status_declared_wait_line "$state/$task.status")" || '
+                'fm_task_inbox_oldest_unhandled "$state" "$task" >/dev/null; then printf "%s\\n" "$task"; fi; done',
+                'progress-check', str(BIN), str(state), *needs_probe], 2 * stale_count)
+            accounted = set(wait.stdout.split())
+        except (OSError, subprocess.SubprocessError) as exc:
+            accounted = set()
+            for task_id, index in needs_probe.items():
+                lines[index] = task_id + ': progress unavailable (' + str(exc) + ')'
+        drop = {needs_probe[task_id] for task_id in accounted if task_id in needs_probe}
+        lines = [line for index, line in enumerate(lines) if index not in drop]
     return lines
-
-
-def fleet_event(home, event, task_id, value):
-    """Publish a resulting entity through the existing opt-in ledger writer."""
-    config = Path(os.environ.get('FM_CONFIG_OVERRIDE') or home / 'config')
-    if not (config / 'fleet-ledger').exists():
-        return
-    subprocess.run(['bash', str(BIN / 'fm-fleet-ledger.sh'), 'entity', event, task_id],
-                   input=json.dumps(value, ensure_ascii=False), text=True, check=True,
-                   env=dict(os.environ, FM_HOME=str(home)))
 
 
 def ledger_rows(home, archive=False):
@@ -1130,11 +1523,12 @@ def ledger_application(home, note_id):
     if not isinstance(value, dict) or value.get('schema') != 'fm-captain-answer-note.v1':
         return
     task_id = value['task_id']
-    task = ledger_rows(home).get(task_id)
-    answer = read_captain_answer(home, task) if task else None
-    if answer and answer['application']['note_id'] == note_id:
-        call = json.loads(read_text(home, 'data/' + task_id + '/captain-call.json'))
-        fleet_event(home, 'call.application', task_id, dict(call=call, answer=answer))
+    with WorkLock(home / 'data', 'call.application') as work, work.held(ledger_home=home):
+        task = ledger_rows(home).get(task_id)
+        answer = read_captain_answer(home, task) if task else None
+        if answer and answer['application']['note_id'] == note_id:
+            call = json.loads(read_text(home, 'data/' + task_id + '/captain-call.json'))
+            fleet_event(home, 'call.application', task_id, dict(call=call, answer=answer))
 
 
 def ledger_call(home, args):
@@ -1144,10 +1538,11 @@ def ledger_call(home, args):
     if task['id'] != args.task or event not in ('call.opened', 'call.resolved'):
         raise ValueError('invalid call event identity')
     data = Path(args.data or home / 'data')
-    call = json.loads(read_text(data, args.task + '/captain-call.json', 16384))
-    value.update(task=ledger_rows(home).get(args.task), call=call, answer=read_captain_answer(home, task),
-                 identity=call['hold_set'] + '#' + str(value['occurrence'] - 1))
-    fleet_event(home, event, args.task, value)
+    with WorkLock(data, event) as work, work.held(ledger_home=home):
+        call = json.loads(read_text(data, args.task + '/captain-call.json', 16384))
+        value.update(task=ledger_rows(home).get(args.task), call=call, answer=read_captain_answer(home, task),
+                     identity=call['hold_set'] + '#' + str(value['occurrence'] - 1))
+        fleet_event(home, event, args.task, value)
 
 
 def presentation(home, args):
@@ -1191,92 +1586,105 @@ def presentation(home, args):
     steps = (patch.get('progress') or {}).get('steps', [])
     if len({s['label'] for s in steps}) != len(steps):
         raise ValueError('new progress labels must be unique; replan legacy duplicate labels explicitly')
-    # Ask the backlog owner, including its retained completed records; a data
-    # directory or old meta alone never establishes task identity.
-    data = Path(args.data or home / 'data').resolve(strict=True)
-    identity = canonical_read(dict(task=args.task, cwd=str(data.parent), file=str(data / 'backlog.md')))
-    retained = identity != args.task
-    if retained and not any(row['id'] == args.task for row in
-                            retained_history(home, include_non_deliveries=True)['records']):
-        raise ValueError('presentation write needs an exact task from the backlog owner')
-    folder = root
-    for part in parts_in_home(root, path)[:-1]:
-        folder = folder / part
-        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
-            raise ValueError('unsafe presentation task directory')
-        folder.mkdir(exist_ok=True)
-    lock = os.open(folder / '.presentation.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current = read_presentation(home, args.task, args.data)
-        invalid = current['evidence'] and current['evidence'].get('available') is False
-        repair_backup = None
-        if invalid:
-            if not args.repair:
-                raise ValueError('invalid existing declaration; use --repair with a separate --presentation-file')
-            # A deliberate repair preserves the bounded regular source exactly;
-            # unsafe paths and unreadable sources remain refusals, not overwrites.
-            original = read_text(root, path, 32768).encode('utf-8')
-            fd, backup = tempfile.mkstemp(prefix='.presentation-invalid.', suffix='.json', dir=folder)
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(original)
-            repair_backup = os.path.relpath(backup, home)
-            current['presentation'] = dict.fromkeys(PRESENTATION_FIELDS)
-        elif args.repair:
-            raise ValueError('--repair requires an invalid existing declaration')
-        stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        fields = dict(current['presentation'], **patch)
-        occurrence = current.get('outcome_occurrence')
-        if not fields.get('outcome'):
-            occurrence = None
-        elif not occurrence or any(fields.get(k) != current['presentation'].get(k) for k in ('summary', 'outcome')):
-            occurrence = str(uuid.uuid4())
-        record = current.get('progress_record')
-        if record and current.get('lifecycle', {}).get('gates'):
-            record = dict(record, gates=current['lifecycle']['gates'])
-        if 'progress' in patch:
-            record = checkpoint(home, args.task, fields, current['presentation'], record,
-                                read_text, stamp, args.replan)
-        view, _ = reconcile_progress(home, args.task, fields, record, read_text)
-        if args.reconcile:
-            meta, _, _, _ = progress_sources(home, args.task, read_text)
-            if meta.get('mode') == 'no-mistakes':
-                try:
-                    run = run_progress_probe(['bash', str(BIN / 'fm-crew-state.sh'), args.task, '--json'],
-                        read_timeout(8), env=dict(os.environ, FM_HOME=str(home), FM_CREW_STATE_NO_FORGE='1'))
-                    if run.returncode == 0:
-                        observed_run(view, json.loads(run.stdout), code_head(meta))
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
-        # Reconciliation preserves the declaration clock. Only explicit progress
-        # input attests a checkpoint; a card patch never does.
-        if record:
-            record = dict(record, gates=view['gates'])
-        elif view['gates']:
-            meta, _, _, context = progress_sources(home, args.task, read_text)
-            record = dict(reported_at=None, status_token=None, context=context,
-                          head=code_head(meta), gates=view['gates'])
-        fields['progress'] = view['progress']
-        if fields.get('installed_at') is None:
-            fields.pop('installed_at', None)
-        if fields.get('closure') is None:
-            fields.pop('closure', None)
-        value = dict(schema='fm-task-presentation.v1', home=str(home), id=args.task,
-                     presentation=fields, outcome_occurrence=occurrence, progress_record=record,
-                     source='task.owner.declaration', observed_at=stamp)
-        fd, temp = tempfile.mkstemp(prefix='.presentation.', dir=folder)
+    # The work lock covers backlog identity, the declaration and its journal
+    # entry. A detached drainer publishes after the work lock is free.
+    data = Path(args.data or home / 'data')
+    with WorkLock(data, 'presentation') as work, work.held(ledger_home=home):
+        # Ask the backlog owner, including its retained completed records; a data
+        # directory or old meta alone never establishes task identity.
+        data = Path(args.data or home / 'data').resolve(strict=True)
+        identity = canonical_read(dict(task=args.task, cwd=str(data.parent), file=str(data / 'backlog.md')))
+        retained = identity != args.task
+        if retained and not any(row['id'] == args.task for row in
+                                retained_history(home, include_non_deliveries=True)['records']):
+            raise ValueError('presentation write needs an exact task from the backlog owner')
+        folder = root
+        for part in parts_in_home(root, path)[:-1]:
+            folder = folder / part
+            if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+                raise ValueError('unsafe presentation task directory')
+            folder.mkdir(exist_ok=True)
+        lock = os.open(folder / '.presentation.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         try:
-            with os.fdopen(fd, 'w') as stream:
-                json.dump(value, stream, ensure_ascii=False)
-                stream.write('\n')
-            os.replace(temp, root / path)
-            result = dict(id=args.task, **read_presentation(home, args.task, args.data))
-            fleet_event(home, 'task.presentation', args.task, result)
+            # Keep the per-task lock for compatibility with earlier owners.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise WorkBusy(*exc.args) from exc
+                    time.sleep(0.05)
+            current = read_presentation(home, args.task, args.data)
+            invalid = current['evidence'] and current['evidence'].get('available') is False
+            repair_backup = None
+            if invalid:
+                if not args.repair:
+                    raise ValueError('invalid existing declaration; use --repair with a separate --presentation-file')
+                # A deliberate repair preserves the bounded regular source exactly;
+                # unsafe paths and unreadable sources remain refusals, not overwrites.
+                original = read_text(root, path, 32768).encode('utf-8')
+                fd, backup = tempfile.mkstemp(prefix='.presentation-invalid.', suffix='.json', dir=folder)
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(original)
+                repair_backup = os.path.relpath(backup, home)
+                current['presentation'] = dict.fromkeys(PRESENTATION_FIELDS)
+            elif args.repair:
+                raise ValueError('--repair requires an invalid existing declaration')
+            stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            fields = dict(current['presentation'], **patch)
+            occurrence = current.get('outcome_occurrence')
+            if not fields.get('outcome'):
+                occurrence = None
+            elif not occurrence or any(fields.get(k) != current['presentation'].get(k) for k in ('summary', 'outcome')):
+                occurrence = str(uuid.uuid4())
+            record = current.get('progress_record')
+            if record and current.get('lifecycle', {}).get('gates'):
+                record = dict(record, gates=current['lifecycle']['gates'])
+            if 'progress' in patch:
+                record = checkpoint(home, args.task, fields, current['presentation'], record,
+                                    read_text, stamp, args.replan)
+            view, _ = reconcile_progress(home, args.task, fields, record, read_text)
+            if args.reconcile:
+                meta, _, _, _ = progress_sources(home, args.task, read_text)
+                if meta.get('mode') == 'no-mistakes':
+                    try:
+                        run = run_progress_probe(['bash', str(BIN / 'fm-crew-state.sh'), args.task, '--json'],
+                            read_timeout(8), env=dict(os.environ, FM_HOME=str(home), FM_CREW_STATE_NO_FORGE='1'))
+                        if run.returncode == 0:
+                            observed_run(view, json.loads(run.stdout), code_head(meta))
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+            # Reconciliation preserves the declaration clock. Only explicit progress
+            # input attests a checkpoint; a card patch never does.
+            if record:
+                record = dict(record, gates=view['gates'])
+            elif view['gates']:
+                meta, _, _, context = progress_sources(home, args.task, read_text)
+                record = dict(reported_at=None, status_token=None, context=context,
+                              head=code_head(meta), gates=view['gates'])
+            fields['progress'] = view['progress']
+            if fields.get('installed_at') is None:
+                fields.pop('installed_at', None)
+            if fields.get('closure') is None:
+                fields.pop('closure', None)
+            value = dict(schema='fm-task-presentation.v1', home=str(home), id=args.task,
+                         presentation=fields, outcome_occurrence=occurrence, progress_record=record,
+                         source='task.owner.declaration', observed_at=stamp)
+            fd, temp = tempfile.mkstemp(prefix='.presentation.', dir=folder)
+            try:
+                with os.fdopen(fd, 'w') as stream:
+                    json.dump(value, stream, ensure_ascii=False)
+                    stream.write('\n')
+                os.replace(temp, root / path)
+                result = dict(id=args.task, **read_presentation(home, args.task, args.data))
+                fleet_event(home, 'task.presentation', args.task, result)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
         finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
-    finally:
-        os.close(lock)
+            os.close(lock)
     # A result that newly waits for the captain's review tells them once; a
     # summary-only or card change keeps the same outcome and stays silent.
     outcome = fields.get('outcome') or {}
@@ -1298,6 +1706,9 @@ def main():
     if sys.argv[1:2] in (['create-task'], ['ledger-mutation']):
         try:
             return (create_task if sys.argv[1] == 'create-task' else ledger_mutation)(sys.argv[2:])
+        except DelegationPaused as exc:
+            print('deferred: ' + str(exc), file=sys.stderr)
+            return 75
         except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
             print('fm-tasks-axi: owner publication failed: ' + str(exc), file=sys.stderr)
             return 2
@@ -1325,14 +1736,17 @@ def main():
     parser.add_argument('--clear-closure', action='store_true')
     parser.add_argument('--ttl', type=int, default=300)
     parser.add_argument('--data')
+    parser.add_argument('--completion-note', default='')
+    parser.add_argument('--recover-completion', action='store_true')
     args = parser.parse_args()
     try:
         home = home_path()
         if args.command == 'ledger-task':
-            task = ledger_rows(home).get(args.task)
-            if task is None:
-                raise ValueError('unknown task for publication')
-            fleet_event(home, 'task.changed', args.task, dict(task=task))
+            with WorkLock(home / 'data', 'ledger-task') as work, work.held(ledger_home=home):
+                task = ledger_rows(home).get(args.task)
+                if task is None:
+                    raise ValueError('unknown task for publication')
+                fleet_event(home, 'task.changed', args.task, dict(task=task))
             return 0
         if args.command == 'ledger-application':
             ledger_application(home, args.task)
@@ -1368,12 +1782,18 @@ def main():
                 args.closure = previous
             result = presentation(home, args)
             invalidate_completion(home, args.task)
-            fleet_event(home, 'task.changed', args.task, dict(task=ledger_rows(home)[args.task]))
+            with WorkLock(home / 'data', 'ledger-task') as work, work.held(ledger_home=home):
+                fleet_event(home, 'task.changed', args.task, dict(task=ledger_rows(home)[args.task]))
             rc = 0
         elif args.command == 'presentation':
-            result, rc = presentation(home, args), 0
+            try:
+                result = presentation(home, args)
+            except WorkBusy as exc:
+                print('work mutation busy: ' + str(exc), file=sys.stderr)
+                return 1
+            rc = 0
         elif args.command == 'record-completion':
-            record_completion(home, args.task, args.data)
+            record_completion(home, args.task, args.data, args.completion_note, args.recover_completion)
             return 0
         elif args.command == 'invalidate-completion':
             invalidate_completion(home, args.task)
@@ -1396,9 +1816,7 @@ def main():
                 call = read_captain_call(task, args.data or str(home / 'data'))
                 if call:
                     task['call'] = call
-                receipt = completion_receipt(home, task)
-                if receipt:
-                    task['delivered_time'] = receipt
+                task.update(completion_receipt(home, task))
                 task['dependency_records'] = [dict(id=key, title=retained[key]['title'], state='done',
                                                     source='archive.record')
                                               for key in task.get('blocked_by_ids', []) if key in retained]

@@ -39,8 +39,8 @@
 # blocking the primary's own /stow. A local endpoint probe reads this host's
 # recorded backend in process, like every other caller of that contract.
 #
-# A secondmate home never cascades: secondmates do not own secondmates, so this
-# command reports the empty cascade there rather than reaching for a registry.
+# A secondmate home or a primary in local operation reports the empty cascade
+# without reading the registry. The primary's own stow pass still runs.
 #
 # Exit status: 0 every home reported cleanly (or there were none); 3 at least
 # one home reported an exception and every home was still reported; 1 the
@@ -63,10 +63,13 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
+CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 REGISTRY="$DATA/secondmates.md"
 BUDGET_CMD=fm-startup-memory-budget.sh
 SUB_HOME_MARKER="${SUB_HOME_MARKER:-.fm-secondmate-home}"
 
+# shellcheck source=bin/fm-local-operation-lib.sh
+. "$SCRIPT_DIR/fm-local-operation-lib.sh"
 # shellcheck source=bin/fm-ff-lib.sh
 . "$SCRIPT_DIR/fm-ff-lib.sh"
 # shellcheck source=bin/fm-backend.sh
@@ -166,6 +169,13 @@ if [ -e "$FM_HOME/$SUB_HOME_MARKER" ] || [ -L "$FM_HOME/$SUB_HOME_MARKER" ]; the
   exit 0
 fi
 emit 'role=primary'
+
+if fm_local_operation "$CONFIG"; then
+  emit 'secondmates=0'
+  emit 'exceptions=0'
+  emit 'reason=cascade deferred by config/local-operation'
+  exit 0
+fi
 
 if [ ! -e "$REGISTRY" ] && [ ! -L "$REGISTRY" ]; then
   emit 'secondmates=0'

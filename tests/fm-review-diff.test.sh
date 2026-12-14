@@ -23,6 +23,8 @@
 #       /pulls/ segment names the number, never an earlier one
 #   (k) pr= forgejo URL with no remote pull ref -> offline fallback to a
 #       recorded pr_head=
+#   (l) interface migration -> find unchanged consumers in the reviewed tree,
+#       then verify repaired consumers and an old interface that still works
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -124,6 +126,10 @@ test_stale_recorded_pr_head_loses_to_fetched_pull_head() {
     "stale-recorded: diff must not use the stale local/recorded content"
   assert_not_contains "$(cat "$case_dir/stderr")" 'warning: PR head unavailable' \
     "stale-recorded: fetch of refs/pull/<n>/head should succeed"
+  out=$(run_review_diff "$case_dir" task-x1 --consumer pr-fixed) || fail 'could not review the remote head for consumers'
+  assert_contains "$out" "$PR_SHA:feature.txt" 'consumer review must use the freshly fetched head'
+  out=$(run_review_diff "$case_dir" task-x1 --consumer stale-local) || fail 'no-match consumer review must succeed'
+  assert_contains "$out" 'no tracked references' 'consumer review searched the stale recorded head'
   # Pre-fix behavior preferred reachable recorded pr_head= and would show stale-local.
   [ "$stale_sha" != "$PR_SHA" ] || fail "stale-recorded: fixture did not diverge recorded vs PR head"
   pass "fm-review-diff prefers freshly fetched PR head over a stale recorded pr_head="
@@ -294,6 +300,71 @@ test_forgejo_pr_url_falls_back_to_recorded_head() {
   pass "fm-review-diff falls back to a recorded Forgejo pr_head when the pull ref cannot be fetched"
 }
 
+test_interface_migration_consumers() {
+  local case_dir project wt old_path compatible_path command out diff
+  case_dir=$(make_case interface-migration)
+  project="$case_dir/project"
+  wt="$case_dir/wt"
+  old_path='legacy/settings[mode].txt'
+  compatible_path='config/default-mode'
+
+  mkdir -p "$project"/{bin,config,legacy,templates}
+  printf 'old\n' > "$project/$old_path"
+  printf 'compatible\n' > "$project/$compatible_path"
+  cat > "$project/bin/read-setting" <<'EOF'
+cat "$1"
+EOF
+  command="bash bin/read-setting '$old_path'"
+  printf '%s\n' "$command" > "$project/AGENTS.md"
+  printf '%s\n' "$command" > "$project/bin/client"
+  printf '%s\n' "$command" > "$project/templates/client.in"
+  printf 'bash bin/read-setting %s\n' "$compatible_path" > "$project/bin/legacy-client"
+  git -C "$project" add .
+  git -C "$project" commit -qm 'install provider and consumers on local main'
+  git -C "$wt" reset -q --hard main
+  write_task_meta "$case_dir" mode=local-only
+
+  assert_equals 'old' "$( (cd "$wt" && bash bin/client) )" 'pre-upgrade consumer works'
+  git -C "$wt" rm -q -- "$old_path"
+  mkdir -p "$wt/settings"
+  printf 'updated\n' > "$wt/settings/current-mode"
+  cat > "$wt/bin/read-setting" <<'EOF'
+cat "${1:-settings/current-mode}"
+EOF
+  git -C "$wt" add .
+  git -C "$wt" commit -qm 'switch provider to new default and remove old data path'
+  if (cd "$wt" && bash bin/client) > /dev/null 2>&1; then
+    fail 'obsolete consumer unexpectedly worked after upgrading'
+  fi
+
+  out=$(run_review_diff "$case_dir" task-x1 --consumer "$old_path") || fail 'could not review obsolete references'
+  assert_contains "$out" ':AGENTS.md' 'review misses unchanged agent instructions'
+  assert_contains "$out" ':bin/client' 'review misses the unchanged script'
+  assert_contains "$out" ':templates/client.in' 'review misses the generator input'
+  assert_not_contains "$out" "$old_path" 'consumer review should print paths without matching text'
+  diff=$(run_review_diff "$case_dir" task-x1) || fail 'could not review provider change'
+  assert_not_contains "$diff" 'AGENTS.md' 'local-only diff must use local main, where AGENTS.md already exists'
+  assert_not_contains "$diff" 'bin/client' 'the client was unchanged in the broken delivery'
+
+  printf 'bash bin/read-setting\n' > "$wt/AGENTS.md"
+  cp "$wt/AGENTS.md" "$wt/bin/client"
+  cp "$wt/AGENTS.md" "$wt/templates/client.in"
+  git -C "$wt" commit -qam 'repair the instructions, script and generator input'
+  # Review the delivery, even if the worktree has since acquired a stale edit.
+  printf '%s\n' "$command" > "$wt/AGENTS.md"
+  out=$(run_review_diff "$case_dir" task-x1 --consumer "$old_path") || fail 'no-match consumer review must succeed'
+  assert_contains "$out" 'no tracked references' 'fixed delivery should have no obsolete references'
+  assert_not_contains "$out" ':AGENTS.md' 'consumer review should ignore uncommitted files'
+  git -C "$wt" checkout -q -- AGENTS.md
+  out=$(run_review_diff "$case_dir" task-x1 --consumer "$compatible_path") || fail 'could not review compatible references'
+  assert_contains "$out" ':bin/legacy-client' 'review must surface the compatible reference for assessment'
+  assert_equals $'updated\nupdated\nupdated' "$( (cd "$wt" && bash AGENTS.md && bash bin/client && bash templates/client.in) )" \
+    'each repaired consumer follows the new path'
+  assert_equals 'compatible' "$( (cd "$wt" && bash bin/legacy-client) )" 'the supported old path still works'
+  pass 'review finds unchanged instructions, scripts and templates and verifies repaired and compatible consumers'
+}
+
+test_interface_migration_consumers
 test_pr_meta_uses_pr_head_not_stale_local
 test_pr_meta_fetches_pull_head_without_recorded_sha
 test_stale_recorded_pr_head_loses_to_fetched_pull_head

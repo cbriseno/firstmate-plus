@@ -852,7 +852,11 @@ test_home_without_branch_is_untouched() {
   out=$(env -u PI_CODING_AGENT -u FM_SUPERVISION_ACTOR FM_TEST_HARNESS=codex STATE="$home/state" bash -c '
     . "$1"
     fm_lease_guard task-none "probe"
-    if [ -e "$STATE/.fm-lease-command.lock" ]; then echo lock-taken; else echo no-lock; fi
+    if [ -e "$STATE/.fm-lease-command.lock" ] || [ -e "$STATE/.fm-lease-task-task-none.lock" ]; then
+      echo lock-taken
+    else
+      echo no-lock
+    fi
   ' _ "$ROOT/bin/fm-lease-lib.sh" 2>&1)
   [ "$out" = no-lock ] || fail "an unmarked guard with no lease file engaged the lease-command lock: $out"
 
@@ -1014,7 +1018,7 @@ test_host_home_unmarked_guard_excludes_the_first_claim() {
     env -u PI_CODING_AGENT -u FM_SUPERVISION_ACTOR CLAUDECODE=1 FM_TEST_HARNESS="$1" FM_HOME="$home" STATE="$home/state" bash -c '
       . "$1"
       fm_lease_guard task-first "probe"
-      if [ -e "$STATE/.fm-lease-command.lock" ]; then echo lock-taken; else echo no-lock; fi
+      if [ -e "$STATE/.fm-lease-task-task-first.lock" ]; then echo lock-taken; else echo no-lock; fi
       fm_lease_guard_release
     ' _ "$ROOT/bin/fm-lease-lib.sh" 2>&1
   }
@@ -1066,6 +1070,52 @@ test_host_home_unmarked_guard_excludes_the_first_claim() {
     *) fail "the first claim recorded: $out" ;;
   esac
   pass "a host home's unmarked main excludes the host's first claim for its whole mutation, and other homes take no lock"
+}
+
+# A guarded mutation retains only its own task's lock. On 10 Dec one worker's
+# park held the home-wide lock for more than three minutes, and every close,
+# steer and lifecycle command for the other workers waited behind it.
+test_guarded_mutation_leaves_other_tasks_free() {
+  local home operation_pid out
+  home="$TMP_ROOT/per-task-guard-home"
+  mkdir -p "$home/state" "$home/config"
+  printf '%s\n' "$$" > "$home/state/.lock"
+  # shellcheck disable=SC2016 # The positional parameter belongs to the nested shell.
+  env -u PI_CODING_AGENT -u FM_SUPERVISION_ACTOR CLAUDECODE=1 FM_TEST_HARNESS=claude FM_HOME="$home" STATE="$home/state" \
+    FM_TEST_READY="$home/operation-ready" FM_TEST_RELEASE="$home/operation-release" bash -c '
+      . "$1"
+      fm_lease_guard task-long "probe"
+      trap "fm_lease_guard_release" EXIT
+      : > "$FM_TEST_READY"
+      i=0
+      while [ ! -e "$FM_TEST_RELEASE" ] && [ "$i" -lt 6000 ]; do sleep 0.01; i=$((i + 1)); done
+    ' _ "$ROOT/bin/fm-lease-lib.sh" >/dev/null 2>&1 &
+  operation_pid=$!
+  while [ ! -e "$home/operation-ready" ]; do sleep 0.01; done
+  [ ! -e "$home/state/.fm-lease-command.lock" ] \
+    || fail "a guarded mutation kept the home-wide lease lock after its check"
+
+  # The mutation runs until released, or for its own 60 s bound; a regression
+  # waits for that bound instead of hanging.
+  # shellcheck disable=SC2016 # The positional parameter belongs to the nested shell.
+  out=$(env -u PI_CODING_AGENT -u FM_SUPERVISION_ACTOR CLAUDECODE=1 FM_TEST_HARNESS=claude FM_HOME="$home" STATE="$home/state" \
+    bash -c '
+      . "$1"
+      fm_lease_guard task-other "probe"
+      if [ -e "$STATE/.fm-lease-task-task-other.lock" ]; then echo guarded; else echo unguarded; fi
+      fm_lease_guard_release
+    ' _ "$ROOT/bin/fm-lease-lib.sh" 2>&1)
+  [ "$out" = guarded ] || fail "another task's guard waited behind a running mutation: $out"
+  env -u PI_CODING_AGENT FM_HOME="$home" FM_SUPERVISION_ACTOR=branch FM_LEASE_HOLDER_PID=$$ \
+    "$ROOT/bin/fm-lease.sh" claim task-other --actor branch >/dev/null 2>&1 \
+    || fail "another task's claim waited behind a running mutation"
+  kill -0 "$operation_pid" 2>/dev/null \
+    || fail "another task's guard and claim finished only after the running mutation ended"
+
+  : > "$home/operation-release"
+  wait "$operation_pid" || fail "per-task guarded mutation fixture failed"
+  [ ! -e "$home/state/.fm-lease-task-task-long.lock" ] || fail "the guard release left its task lock"
+  pass "a guarded mutation keeps only its own task's lock, so other tasks' guards and claims proceed"
 }
 
 # --- session-bound staleness and the loud accidental-override guard ---------
@@ -1635,6 +1685,7 @@ test_home_without_branch_is_untouched
 test_unmarked_main_honors_a_live_branch_lease
 test_unmarked_guard_with_a_lease_file_holds_exclusivity_through_mutation
 test_host_home_unmarked_guard_excludes_the_first_claim
+test_guarded_mutation_leaves_other_tasks_free
 test_lease_liveness_binds_to_the_session_lock
 test_claim_with_a_holder_pinned_before_a_reanchor_records_the_lock_holder
 test_concurrent_stale_lease_claims_have_one_winner

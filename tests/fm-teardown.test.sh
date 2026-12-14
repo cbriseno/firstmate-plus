@@ -68,6 +68,8 @@ set -u
 # shellcheck source=tests/lib.sh disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 fm_git_identity fmtest fmtest@example.invalid
+# Each test chooses its own Firstmate home for teardown and direct helpers.
+unset FM_HOME
 
 TEARDOWN="$ROOT/bin/fm-teardown.sh"
 PR_CHECK="$ROOT/bin/fm-pr-check.sh"
@@ -653,9 +655,10 @@ SH
 # Run teardown with PATH mocking. Args: case_dir [extra args...]
 run_teardown() {
   local case_dir=$1; shift
-  # FM_DATA_OVERRIDE is pinned to the case dir because teardown closes this
-  # home's backlog item itself; without it $DATA would resolve to the real
-  # repo's own home and a test could mutate live records.
+  # Teardown closes the backlog item in the case home, never the live backlog.
+  # Keep child fixture homes outside the acting home, as real installations do.
+  mkdir -p "$case_dir/primary/state"
+  FM_HOME="${FM_HOME:-$case_dir/primary}" \
   FM_ROOT_OVERRIDE="$ROOT" \
   FM_STATE_OVERRIDE="$case_dir/state" \
   FM_DATA_OVERRIDE="$case_dir/data" \
@@ -699,6 +702,8 @@ make_path_without_lsof() {  # <case-dir>
 test_local_only_fork_remote_allows() {
   local case_dir rc
   case_dir=$(make_case fork-allow)
+  local -x FM_HOME="$case_dir"
+  printf '%s\n' fork-allow > "$case_dir/.fm-secondmate-home"
   write_meta "$case_dir" local-only ship
   wt_commit "$case_dir" "fix the thing"
   add_fork_with_pushed_branch "$case_dir"
@@ -728,6 +733,13 @@ test_local_only_fork_remote_allows() {
     || fail "fork-allow: post-teardown branch report recreated the retired task index"
   [ "$(cat "$case_dir/state/.branch-outcome-index-ready")" = 1 ] \
     || fail "fork-allow: post-teardown branch report did not publish its ready sequence"
+  assert_present "$case_dir/state/.home-summary-request" \
+    "successful task teardown did not request a home summary refresh"
+  # Run the deferred writer at the boundary used by the owning watcher.
+  FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
+    FM_CONFIG_OVERRIDE="$case_dir/config" FM_HOME_SUMMARY_IF_IDLE=1 \
+    "$ROOT/bin/fm-home-summary-refresh.sh" \
+    || fail "fork-allow: deferred home summary refresh failed"
   jq -e --arg id task-x1 '
     .schema == "fm-secondmate-home-summary.v1"
     and all(.endpoints[]; .id != $id)
@@ -1539,7 +1551,7 @@ test_pr_check_does_not_refresh_stale_pr_head() {
   pr_head=$(git -C "$case_dir/wt" rev-parse HEAD)
   add_gh_pr_merged_for_head "$case_dir" "$pr_head"
 
-  FM_ROOT_OVERRIDE="$ROOT" \
+  FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" \
   FM_STATE_OVERRIDE="$case_dir/state" \
   PATH="$case_dir/fakebin:$PATH" \
     "$PR_CHECK" task-x1 https://github.com/example/repo/pull/7 >/dev/null
@@ -1547,7 +1559,7 @@ test_pr_check_does_not_refresh_stale_pr_head() {
   wt_commit_file "$case_dir" later.txt local-only "local follow-up"
   new_head=$(git -C "$case_dir/wt" rev-parse HEAD)
 
-  FM_ROOT_OVERRIDE="$ROOT" \
+  FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" \
   FM_STATE_OVERRIDE="$case_dir/state" \
   PATH="$case_dir/fakebin:$PATH" \
     "$PR_CHECK" task-x1 https://github.com/example/repo/pull/7 >/dev/null
@@ -1576,7 +1588,7 @@ test_pr_check_records_remote_head_when_local_lags() {
   pr_head=$(commit_tree_from_wt_head "$case_dir" "$local_head" "no-mistakes follow-up")
   add_gh_pr_merged_for_head "$case_dir" "$pr_head"
 
-  FM_ROOT_OVERRIDE="$ROOT" \
+  FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" \
   FM_STATE_OVERRIDE="$case_dir/state" \
   PATH="$case_dir/fakebin:$PATH" \
     "$PR_CHECK" task-x1 https://github.com/example/repo/pull/7 >/dev/null
@@ -1832,7 +1844,6 @@ prepare_scout_teardown() {
   local case_dir=$1
   mkdir -p "$case_dir/data/task-x1"
   printf '%s\n' 'Scout report.' > "$case_dir/data/task-x1/report.md"
-  printf '%s\n' '<!doctype html><title>Scout report</title>' > "$case_dir/data/task-x1/report.html"
   printf '%s\n' 'decisions_reviewed=1' 'followups_reviewed=1' >> "$case_dir/state/task-x1.meta"
 }
 
@@ -1871,52 +1882,103 @@ test_scout_followup_inventory_checks_tasks() {
   pass "scout follow-up inventory requires a real task"
 }
 
-test_scout_requires_html_report() {
-  local case_dir rc=0
-  case_dir=$(make_case scout-missing-html)
+test_parked_scout_closes_with_archived_followup() {
+  local case_dir backlog archive backup rc=0 diagnostic
+  case_dir=$(make_case parked-scout-followup)
   write_meta "$case_dir" local-only scout
   prepare_scout_teardown "$case_dir"
-  rm "$case_dir/data/task-x1/report.html"
+  seed_backlog_in_flight "$case_dir" scout
+  local -x FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state"
+  local -x FM_DATA_OVERRIDE="$case_dir/data" FM_CONFIG_OVERRIDE="$case_dir/config"
+  backlog="$FM_DATA_OVERRIDE/backlog.md"
+  archive="$FM_DATA_OVERRIDE/done-archive.md"
+  git -C "$case_dir/wt" checkout -q --detach HEAD || fail 'cannot detach the scout copy'
+  printf '%s\n' 'Local scout notes' > "$case_dir/wt/notes.txt"
+  printf '%s\n' 'done: Scout report recorded' > "$FM_STATE_OVERRIDE/task-x1.status"
+
+  "$ROOT/bin/fm-tasks-axi.sh" add task-fix 'Implement the recommendation' --kind ship >/dev/null ||
+    fail 'cannot register the follow-up'
+  "$ROOT/bin/fm-captain-hold.sh" followups task-x1 task-fix >/dev/null ||
+    fail 'cannot inventory the queued follow-up'
+  "$ROOT/bin/fm-captain-hold.sh" verify-followups task-x1 >/dev/null ||
+    fail 'cannot verify the queued follow-up'
+  cp "$FM_STATE_OVERRIDE/task-x1.meta" "$FM_STATE_OVERRIDE/task-x1.parked"
+  printf '%s\n' 'park_phase=parked' >> "$FM_STATE_OVERRIDE/task-x1.parked"
+  "$ROOT/bin/fm-tasks-axi.sh" 'done' task-fix >/dev/null || fail 'cannot finish the follow-up'
+  "$ROOT/bin/fm-captain-hold.sh" verify-followups task-x1 >/dev/null ||
+    fail 'cannot verify the follow-up in Done'
+  "$ROOT/bin/fm-tasks-axi.sh" prune --keep 0 >/dev/null || fail 'cannot archive the follow-up'
+  assert_grep '- [x] task-fix ' "$archive" 'the follow-up was not archived'
+  "$ROOT/bin/fm-captain-hold.sh" verify-followups task-x1 >/dev/null ||
+    fail 'cannot verify the same follow-up after archiving'
+
+  # An unreadable current list may hide a reopen and cannot certify the archive.
+  mv "$backlog" "$backlog.saved"
+  mkdir "$backlog"
+  diagnostic=$("$ROOT/bin/fm-captain-hold.sh" verify-followups task-x1 2>&1) && fail 'unreadable current backlog passed'
+  assert_contains "$diagnostic" 'could not verify follow-up task task-fix' 'read failure reported as absence'
+  rmdir "$backlog"
+  mv "$backlog.saved" "$backlog"
+  mv "$archive" "$archive.saved"
   run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-  expect_code 1 "$rc" "scout without HTML must not close"
-  assert_grep 'report.html' "$case_dir/stderr" "missing HTML diagnostic"
-  assert_present "$case_dir/state/task-x1.meta" "missing HTML removed task records"
-  pass "scout cannot close without an HTML report"
+  expect_code 1 "$rc" 'missing exact follow-up should refuse close'
+  assert_grep 'follow-up task task-fix does not exist' "$case_dir/stderr" 'missing ID diagnostic'
+  assert_present "$FM_STATE_OVERRIDE/task-x1.parked" 'missing follow-up retired parking state'
+  assert_present "$case_dir/wt/notes.txt" 'missing follow-up removed scout work'
+  mv "$archive.saved" "$archive"
+
+  # Registering a current row of the same ID supersedes the archived history.
+  "$ROOT/bin/fm-tasks-axi.sh" add task-fix 'Follow-up reopened' --kind ship >/dev/null ||
+    fail 'cannot reopen the same ID'
+  "$ROOT/bin/fm-captain-hold.sh" verify-followups task-x1 >/dev/null ||
+    fail 'cannot verify the reopened follow-up'
+  printf '%s\n' 'paused: Waiting on reopened work [wait-task=task-fix]' >> "$FM_STATE_OVERRIDE/task-x1.status"
+  # shellcheck disable=SC2016 # Source the watcher in the isolated child.
+  PATH="$case_dir/fakebin:$PATH" LAVISH_AXI_STATE_DIR="$case_dir/lavish" bash -c '
+    . "$1"
+    worker_completion_tick
+  ' _ "$ROOT/bin/fm-watch.sh" || fail 'watcher could not check the parked scout'
+  assert_present "$FM_STATE_OVERRIDE/task-x1.parked" 'explicit wait failed to hold automatic close'
+  assert_absent "$FM_STATE_OVERRIDE/.worker-close-task-x1" 'watcher attempted close over an explicit wait'
+  "$ROOT/bin/fm-tasks-axi.sh" 'done' task-fix >/dev/null || fail 'cannot finish the reopened follow-up'
+  "$ROOT/bin/fm-tasks-axi.sh" prune --keep 0 >/dev/null || fail 'cannot archive the reopened follow-up'
+  printf '%s\n' 'done: Follow-up complete and scout report recorded' >> "$FM_STATE_OVERRIDE/task-x1.status"
+
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" ||
+    fail "parked scout did not close: $(cat "$case_dir/stderr")"
+  assert_absent "$FM_STATE_OVERRIDE/task-x1.parked" 'close retained the parking record'
+  [ "$(backlog_row_state "$case_dir")" = 'done' ] || fail 'scout did not enter Done'
+  assert_grep 'report.md' "$backlog" 'scout result lost its report link'
+  [ "$(cat "$FM_DATA_OVERRIDE/task-x1/report.md")" = 'Scout report.' ] || fail 'scout report changed'
+  backup=$(find "$FM_DATA_OVERRIDE/task-x1" -maxdepth 1 -type d -name 'worktree-backup.*')
+  bash "${backup:?}/restore.sh" "$case_dir/restored" > "$case_dir/restore.log" 2>&1 ||
+    fail "cannot recover the scout work: $(cat "$case_dir/restore.log")"
+  [ "$(cat "$case_dir/restored/notes.txt")" = 'Local scout notes' ] || fail 'scout backup lost the work'
+  pass 'parked D11 scout closes and preserves its report and work with an archived follow-up'
 }
 
-test_scout_requires_report_actions() {
-  local case_dir rc=0
-  case_dir=$(make_case scout-missing-actions)
-  write_meta "$case_dir" local-only scout
-  prepare_scout_teardown "$case_dir"
-  printf '%s\n' 'https://deck.example' > "$case_dir/config/deck-url"
-  printf '%s\n' '{"outcome_occurrence":"result-v1"}' > "$case_dir/data/task-x1/presentation.json"
-  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-  expect_code 1 "$rc" "scout without visible review actions must not close"
-  assert_grep 'missing visible review actions' "$case_dir/stderr" "missing action diagnostic"
-  assert_present "$case_dir/state/task-x1.meta" "missing actions removed task records"
-  pass "scout cannot close without visible report actions"
-}
-
-test_ship_and_host_require_report_actions() {
-  local case_dir kind rc
-  for kind in ship host; do
-    case_dir=$(make_case "$kind-missing-actions")
-    write_meta "$case_dir" local-only "$kind"
-    prepare_scout_teardown "$case_dir"
-    if [ "$kind" = host ]; then
-      mkdir -p "$case_dir/data/task-x1/work"
-      write_meta "$case_dir" '' host "$case_dir/data/task-x1/work"
-    fi
-    printf '%s\n' 'https://deck.example' > "$case_dir/config/deck-url"
-    printf '%s\n' '{"outcome_occurrence":"result-v1"}' > "$case_dir/data/task-x1/presentation.json"
-    rc=0
-    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-    expect_code 1 "$rc" "$kind without visible review actions must not close"
-    assert_grep 'missing visible review actions' "$case_dir/stderr" "$kind action diagnostic"
-    assert_present "$case_dir/state/task-x1.meta" "$kind lost task records"
+test_scout_closes_with_legacy_report_or_short_status() {
+  local case_dir format out
+  for format in markdown status html; do
+    case_dir=$(make_case "scout-result-$format")
+    write_meta "$case_dir" local-only scout
+    seed_backlog_in_flight "$case_dir" scout
+    printf '%s\n' 'decisions_reviewed=1' 'followups_reviewed=1' >> "$case_dir/state/task-x1.meta"
+    mkdir -p "$case_dir/data/task-x1"
+    case "$format" in
+      markdown) printf '%s\n' 'Recovered report.' > "$case_dir/data/task-x1/report.md" ;;
+      status) printf '%s\n' 'done: Confirmed the short result.' > "$case_dir/state/task-x1.status" ;;
+      html) printf '%s\n' '<!doctype html><title>Requested report</title>' > "$case_dir/data/task-x1/report.html" ;;
+    esac
+    out=$(run_teardown "$case_dir" 2>&1) || fail "scout with $format result failed: $out"
+    [ "$(backlog_row_state "$case_dir")" = 'done' ] || fail "$format result did not close the task"
+    case "$format" in
+      markdown) assert_grep 'report.md' "$case_dir/data/backlog.md" 'Markdown report link was lost' ;;
+      status) assert_grep 'Confirmed the short result.' "$case_dir/data/backlog.md" 'short result was lost' ;;
+      html) assert_grep 'report.html' "$case_dir/data/backlog.md" 'requested HTML report link was lost' ;;
+    esac
   done
-  pass "ship and host reports require visible review actions"
+  pass "scout teardown accepts a recorded result without a visual report or actions"
 }
 
 # Clone a nested repository into the copy and add one plain scratch file.
@@ -2036,6 +2098,213 @@ SH
   [ "$(cat "$case_dir/restored/new.txt")" = untracked ] || fail 'untracked file lost'
   pass 'an integrated Codex wrapper with an unknown turn closes after informational status events and retains recoverable edits'
 }
+
+test_service_verification_keeps_landed_delivery_retryable() (
+  local case_dir head newer state receipt out rc=0
+  case_dir=$(make_case service-verification-close)
+  state="$case_dir/state"
+  write_meta "$case_dir" local-only ship
+  printf 'harness=codex-wrapper\n' >> "$state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  wt_commit_file "$case_dir" fix.txt integrated
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  receipt="$state/.post-install-continuations/task-x1-$head"
+  printf 'done: service delivery ready\n' > "$state/task-x1.status"
+  mkdir -p "$case_dir/config/restart"
+  printf "restart=touch '%s/restarted'\nverify=test -f '%s/responds'\n" "$case_dir" "$case_dir" > "$case_dir/config/restart/project"
+
+  service_fixture() {
+    FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" FM_CONFIG_OVERRIDE="$case_dir/config" \
+      FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$case_dir/data" \
+      LAVISH_AXI_STATE_DIR="$case_dir/lavish" PATH="$case_dir/fakebin:$PATH" FM_RESTART_VERIFY_TRIES=1 \
+      "$@"
+  }
+  completion_tick() {
+    # shellcheck disable=SC2016 # The child bash expands its positional parameters.
+    service_fixture bash -c '
+      . "$1"
+      CHECK_INTERVAL=0
+      fm_busy_classify_meta() { printf "%s\n" "idle fixture"; }
+      wake() { printf "%s\n" "$1"; }
+      worker_completion_tick
+    ' _ "$ROOT/bin/fm-watch.sh"
+  }
+  out=$(service_fixture bash "$ROOT/bin/fm-merge-local.sh" task-x1 2>&1) || fail "merge should succeed: $out"
+  assert_contains "$out" 'did not answer its verify command' 'verifier did not reach the counterproof'
+  assert_present "$case_dir/restarted" 'service restart was not attempted'
+  [ "$(git -C "$case_dir/project" rev-parse main)" = "$head" ] || fail 'the requested SHA did not integrate'
+  assert_present "$receipt.unverified" 'pending verification was not durable'
+  assert_absent "$receipt.pending" 'failed verifier produced an installation receipt'
+
+  out=$(completion_tick 2>&1) || fail "completion tick failed: $out"
+  assert_present "$state/task-x1.meta" 'watcher lost the owner of pending service verification'
+  assert_contains "$out" "$head" 'watcher did not report the pending commit'
+  [ "$(backlog_row_state "$case_dir")" = in_flight ] || fail 'watcher closed the backlog while verification was pending'
+  out=$(service_fixture run_teardown "$case_dir" 2>&1) || rc=$?
+  expect_code 1 "$rc" 'manual close must also retain the pending owner'
+  assert_contains "$out" "fm-merge-local.sh --expect-head $head task-x1" 'close omitted the exact retry command'
+
+  git -C "$case_dir/project" commit --allow-empty -qm 'unrelated later landing'
+  newer=$(git -C "$case_dir/project" rev-parse main)
+  rc=0
+  out=$(service_fixture bash "$ROOT/bin/fm-merge-local.sh" --expect-head "$newer" task-x1 2>&1) || rc=$?
+  expect_code 1 "$rc" 'a different commit without a pending receipt must still require review'
+  assert_contains "$out" 'differs from' 'an unrelated checkout was accepted as the requested delivery'
+  out=$(service_fixture bash "$ROOT/bin/fm-merge-local.sh" --expect-head "$head" task-x1 2>&1) || fail "retry while service is down failed: $out"
+  assert_contains "$out" 'did not answer its verify command' 'the failed effect became verified on retry'
+  [ "$(git -C "$case_dir/wt" rev-parse HEAD)" = "$head" ] || fail 'retry rebased the previously landed task'
+
+  git -C "$case_dir/wt" merge -q --ff-only "$newer"
+  completion_tick || fail 'completion tick failed after the task branch advanced'
+  assert_present "$state/task-x1.meta" 'the new branch tip hid the pending receipt for the original landing'
+  touch "$case_dir/responds"
+  out=$(service_fixture bash "$ROOT/bin/fm-merge-local.sh" --expect-head "$head" task-x1 2>&1) || fail "retry failed: $out"
+  assert_contains "$out" 'verified project responds' 'retry did not verify the service'
+  [ "$(git -C "$case_dir/project" rev-parse main)" = "$newer" ] || fail 'retry moved the default branch'
+  [ "$(git -C "$case_dir/wt" rev-parse HEAD)" = "$newer" ] || fail 'retry rewrote the task branch'
+  [ "$(cat "$receipt.pending")" = "task-x1 $head" ] || fail 'verification did not promote the original SHA'
+  assert_absent "$receipt.unverified" 'successful verification left a pending effect'
+  completion_tick || fail 'verified delivery did not reconcile'
+  assert_absent "$state/task-x1.meta" 'verified delivery kept its live owner'
+  [ "$(backlog_row_state "$case_dir")" = 'done' ] || fail 'verified delivery did not close'
+  [ "$(cat "$receipt.pending")" = "task-x1 $head" ] || fail 'close lost or rewrote the verified receipt'
+  pass 'native merge and watcher retain failed service verification and close once the original delivery verifies'
+)
+
+if [ "${FM_TEST_ONLY:-}" = service-verification-close ]; then
+  test_service_verification_keeps_landed_delivery_retryable
+  exit $?
+fi
+if [ "${FM_TEST_ONLY:-}" = scout-followup-inventory ]; then
+  test_parked_scout_closes_with_archived_followup
+  test_scout_requires_followup_inventory
+  test_scout_followup_inventory_checks_tasks
+  test_scout_closes_with_legacy_report_or_short_status
+  exit $?
+fi
+
+test_watcher_close_revalidates_after_locking() (
+  local case_dir state lane variant owner identity successor successor_identity lock i
+  local active_file='' release_file='' successor_pid='' completion_pid='' held_lock=''
+  trap 'if [ -n "$held_lock" ]; then fm_lock_release "$held_lock"; fi
+        if [ -n "$active_file" ] && [ -f "$active_file" ]; then : > "$release_file"; fi
+        if [ -n "$successor_pid" ]; then kill -TERM "$successor_pid" 2>/dev/null || true; wait "$successor_pid" 2>/dev/null || true; fi' EXIT
+
+  for variant in owner generation relay; do
+    [ -z "${FM_TEST_WATCHER_CLOSE_VARIANT:-}" ] || [ "$variant" = "$FM_TEST_WATCHER_CLOSE_VARIANT" ] || continue
+    case_dir=$(make_case "watcher-close-$variant")
+    state="$case_dir/state"; lane="$case_dir/lane"
+    mkdir -p "$lane"
+    cp -R "$ROOT/bin" "$lane/bin"
+    cat > "$lane/bin/fm-lavish-watch.sh" <<'SH'
+#!/usr/bin/env bash
+[ "$1" != in-use ] || exit 1
+if [ "$1" = owned ] && [ ! -e "$FM_HOME/boards-started" ]; then
+  : > "$FM_HOME/boards-started"
+  for ((i=0; i<1800; i++)); do
+    [ -d "$FM_HOME" ] || exit 1
+    [ ! -e "$FM_HOME/boards-release" ] || exit 0
+    sleep 0.1
+  done
+  exit 1
+fi
+exit 0
+SH
+    chmod +x "$lane/bin/fm-lavish-watch.sh"
+    write_meta "$case_dir" local-only ship
+    seed_backlog_in_flight "$case_dir"
+    printf 'done: fixture landed\n' > "$state/task-x1.status"
+    printf 'park_phase=parked\n' > "$state/task-x1.parked"
+    mkdir "$state/.watch.lock"
+    # shellcheck source=/dev/null # Production libraries are linted separately.
+    FM_HOME="$case_dir" FM_STATE_OVERRIDE="$state" . "$ROOT/bin/fm-wake-lib.sh"
+    fm_current_pid owner || fail 'fixture: watcher owner PID'
+    identity=$(fm_pid_identity "$owner") || fail 'fixture: watcher identity'
+    printf '%s\n' "$owner" > "$state/.watch.lock/pid"
+    printf '%s\n' "$identity" > "$state/.watch.lock/pid-identity"
+    printf '%s\n' "$case_dir" > "$state/.watch.lock/fm-home"
+    printf '%s\n' "$lane/bin/fm-watch.sh" > "$state/.watch.lock/watcher-path"
+    completion() {
+      FM_HOME="$case_dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$case_dir/data" \
+        FM_CONFIG_OVERRIDE="$case_dir/config" PATH="$case_dir/fakebin:$PATH" \
+        LAVISH_AXI_STATE_DIR="$case_dir/lavish" bash -c '
+          . "$1"
+          WATCHER_PID=$2 FM_WATCH_DELIVERY_IDENTITY=$3
+          worker_completion_run
+        ' _ "$lane/bin/fm-watch.sh" "$1" "$2"
+    }
+    active_file="$case_dir/boards-started"; release_file="$case_dir/boards-release"
+    completion "$owner" "$identity" > "$case_dir/stale.out" 2>&1 &
+    completion_pid=$!
+    for ((i=0; i<1200; i++)); do
+      [ -f "$active_file" ] && break
+      fm_pid_alive "$completion_pid" || break
+      sleep 0.1
+    done
+    [ -f "$active_file" ] || fail "$variant: completion never reached the slow read"
+    lock=$(fm_meta_lock_path "$state/task-x1.meta") || fail 'fixture: task metadata lock'
+    fm_lock_try_acquire "$lock" || fail 'fixture: could not hold admission at the metadata lock'
+    held_lock=$lock
+    : > "$release_file"
+    for ((i=0; i<1200; i++)); do
+      [ -s "$state/.control-task-x1.lock/pid" ] && break
+      fm_pid_alive "$completion_pid" || break
+      sleep 0.1
+    done
+    [ -s "$state/.control-task-x1.lock/pid" ] ||
+      fail "$variant: teardown never reached its lifecycle lock: $(cat "$case_dir/stale.out" "$state/.worker-close-refused-task-x1" 2>/dev/null)"
+    successor=$owner; successor_identity=$identity
+    case "$variant" in
+      owner)
+        sleep 300 & successor_pid=$!
+        successor=$successor_pid
+        successor_identity=$(fm_pid_identity "$successor") || fail 'fixture: successor identity'
+        printf '%s\n' "$successor_identity" > "$state/.watch.lock/pid-identity"
+        printf '%s\n' "$successor" > "$state/.watch.lock/pid"
+        ;;
+      generation)
+        sed 's/^spawn_gen=.*/spawn_gen=fixture-successor/' "$state/task-x1.meta" > "$case_dir/meta.next"
+        mv "$case_dir/meta.next" "$state/task-x1.meta"
+        ;;
+      relay)
+        printf 'working: context relay replacement launched; exact pending result\n' > "$case_dir/result.expected"
+        cp "$case_dir/result.expected" "$state/task-x1.relay-result"
+        ;;
+    esac
+    fm_lock_release "$held_lock" || fail 'fixture: could not release the metadata lock'
+    held_lock=
+    for ((i=0; i<1200; i++)); do
+      fm_pid_alive "$completion_pid" || break
+      sleep 0.1
+    done
+    [ "$i" -lt 1200 ] || fail "$variant: stale completion did not finish"
+    wait "$completion_pid" || fail "$variant: stale completion failed: $(cat "$case_dir/stale.out")"
+    assert_present "$state/task-x1.meta" "$variant: stale completion retired the task"
+    assert_absent "$state/.worker-close-refused-task-x1" "$variant: yield published a refusal"
+    assert_absent "$state/.worker-close-task-x1" "$variant: yield delayed the current owner's recovery"
+    [ "$(backlog_row_state "$case_dir")" = in_flight ] || fail "$variant: stale completion closed the backlog row"
+    if [ "$variant" = relay ]; then
+      cmp -s "$case_dir/result.expected" "$state/task-x1.relay-result" || fail 'stale completion lost the pending relay result'
+      # The fixture consumer acknowledges the retained result before the next pass.
+      mv "$state/task-x1.relay-result" "$case_dir/result.consumed"
+    fi
+    completion "$successor" "$successor_identity" > "$case_dir/current.out" 2>&1 || fail "$variant: successor completion failed"
+    assert_absent "$state/task-x1.meta" "$variant: successor did not recover the close"
+    [ "$(backlog_row_state "$case_dir")" = 'done' ] || fail "$variant: successor did not close the backlog row"
+    [ "$(grep -c 'worker automatically closed: task-x1' "$state/.watch-triage.log")" = 1 ] || fail "$variant: expected one recovered close"
+    if [ -n "$successor_pid" ]; then
+      kill -TERM "$successor_pid" 2>/dev/null || true
+      wait "$successor_pid" 2>/dev/null || true
+      successor_pid=
+    fi
+    pass "$variant changes during the slow read yield to one current, locked close"
+  done
+)
+
+if [ "${FM_TEST_TEARDOWN_WATCHER_CLOSE_ONLY:-0}" = 1 ]; then
+  test_watcher_close_revalidates_after_locking
+  exit 0
+fi
 
 test_scout_backup_failure_preserves_worktree() {
   local case_dir force rc before
@@ -2259,7 +2528,7 @@ test_forced_secondmate_dirty_child_return_warns_and_completes() {
   rc=0
   run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
 
-  expect_code 4 "$rc" "secondmate-child-dirty-return: a lost child slot should exit 4 after retirement"
+  expect_code 4 "$rc" "secondmate-child-dirty-return: a lost child slot should exit 4 after retirement: $(cat "$case_dir/stderr")"
   assert_grep "lost this slot" "$case_dir/stderr" \
     "secondmate-child-dirty-return: no lost-slot warning for the dirty child return"
   assert_grep "left-behind-clone" "$case_dir/stderr" \
@@ -3201,7 +3470,7 @@ test_secondmate_pr_registration_publishes_ready_line() {
   write_meta "$case_dir" no-mistakes ship
   wt_commit_file "$case_dir" feature.txt hello "add feature"
   add_gh_pr_merged_for_head "$case_dir" "$(git -C "$case_dir/wt" rev-parse HEAD)"
-  FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" \
+  FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" \
     PATH="$case_dir/fakebin:$PATH" "$PR_CHECK" task-x1 "$url" >/dev/null 2> "$case_dir/pr-check.err" \
     || fail "main-pr-ready: fm-pr-check failed"
   ! grep -q '^actionable:' "$case_dir/pr-check.err" \
@@ -3300,7 +3569,7 @@ test_secondmate_pr_ready_line_follows_green_report_with_trailing_text() {
 # every record) while the parent channel cannot be written; a rerun after the
 # repair delivers and completes.
 test_secondmate_home_teardown_delivers_final_line_or_refuses() {
-  local case_dir rc channel wt_head err seq generation
+  local case_dir rc channel wt_head seq generation
 
   case_dir=$(make_case mate-teardown-delivers)
   configure_secondmate_home "$case_dir" local "$case_dir/parent"
@@ -3317,7 +3586,7 @@ test_secondmate_home_teardown_delivers_final_line_or_refuses() {
   rc=$?
   set -e
   expect_code 0 "$rc" "mate-teardown-delivers: teardown should succeed: $(cat "$case_dir/stderr")"
-  sed -E 's/ \[at=[0-9]+\]//' "$channel" | grep -Eq '^done \[key=child-outcome-task-x1-done-[0-9a-f]{8}\]: child task-x1 done: PR https://github.com/example/repo/pull/9 checks green pr=https://github.com/example/repo/pull/9 mode=local-only$' \
+  sed -E 's/ \[at=[0-9]+\]//' "$channel" | grep -Eq '^done \[key=child-outcome-task-x1-done-[0-9a-f]{8}\]: child task-x1 done: PR https://github.com/example/repo/pull/9 checks green pr=https://github.com/example/repo/pull/9 mode=local-only head='"$wt_head"'$' \
     || fail "mate-teardown-delivers: the final ledger line did not reach the parent: $(cat "$channel" 2>/dev/null)"
   [ ! -e "$case_dir/state/task-x1.meta" ] || fail "mate-teardown-delivers: teardown left the task record"
 
@@ -3349,18 +3618,21 @@ test_secondmate_home_teardown_delivers_final_line_or_refuses() {
     && [ -d "$case_dir/tasktmp" ] \
     || fail "mate-teardown-refuses: refusal removed endpoint records before parent delivery"
   rmdir "$channel"
-  err=$(FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" \
-    "$ROOT/bin/fm-wake-drain.sh" 2>&1 > "$case_dir/drain.out")
-  seq=$(fm_test_single_wake_sequence "$case_dir/drain.out")
-  generation=$(printf '%s\n' "$err" | sed -n 's/^WAKE_ACK_REQUIRED:.*--recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\).*/\1/p')
-  [ -z "$seq" ] || FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" \
+  FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" \
+    "$ROOT/bin/fm-wake-drain.sh" > "$case_dir/drain.out" 2> "$case_dir/drain.err" \
+    || fail "mate-teardown-refuses: wake drain failed: $(cat "$case_dir/drain.err")"
+  seq=$(fm_test_wake_sequence_or_recovery "$case_dir/drain.out" "$case_dir/drain.err") \
+    || fail "mate-teardown-refuses: no recoverable outcome was presented"
+  generation=$(fm_test_wake_generation "$case_dir/drain.err")
+  [ -n "$generation" ] || fail "mate-teardown-refuses: drain omitted recovery generation"
+  FM_HOME="$case_dir/home" FM_STATE_OVERRIDE="$case_dir/state" \
     "$ROOT/bin/fm-wake-drain.sh" --ack "$seq" --recovery-generation "$generation" >/dev/null
   set +e
   FM_HOME="$case_dir/home" run_teardown "$case_dir" > "$case_dir/stdout2" 2> "$case_dir/stderr2"
   rc=$?
   set -e
   expect_code 0 "$rc" "mate-teardown-refuses: rerun after repair should succeed: $(cat "$case_dir/stderr2")"
-  sed -E 's/ \[at=[0-9]+\]//' "$channel" | grep -Eq '^done \[key=child-outcome-task-x1-done-[0-9a-f]{8}\]: child task-x1 done: PR https://github.com/example/repo/pull/9 checks green' \
+  sed -E 's/ \[at=[0-9]+\]//' "$channel" | grep -Eq '^done \[key=child-outcome-task-x1-done-[0-9a-f]{8}\]: child task-x1 done: PR https://github.com/example/repo/pull/9 checks green pr=https://github.com/example/repo/pull/9 mode=local-only head='"$wt_head"'$' \
     || fail "mate-teardown-refuses: the rerun did not deliver the final line"
   [ ! -e "$case_dir/state/task-x1.meta" ] || fail "mate-teardown-refuses: rerun left the task record"
   pass "a secondmate home's teardown delivers the child's final line or refuses until it can"
@@ -3370,9 +3642,15 @@ test_teardown_missing_busy_sidecar_completes() {
   local case_dir gen rc
   case_dir=$(make_case missing-busy-sidecar)
   write_meta "$case_dir" local-only ship
-  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$case_dir/state" task-x1)
+  gen=$(FM_HOME="$case_dir" "$ROOT/bin/fm-busy-event.sh" arm "$case_dir/state" task-x1) \
+    || fail "missing-busy-sidecar: could not arm the fixture busy event"
+  [ -n "$gen" ] && [ "$(cat "$case_dir/state/task-x1.busy-gen")" = "$gen" ] \
+    || fail "missing-busy-sidecar: arm did not publish the fixture generation"
+  assert_present "$case_dir/state/task-x1.busy-state" \
+    "missing-busy-sidecar: arm did not create the busy record"
   printf 'busy_gen=%s\n' "$gen" >> "$case_dir/state/task-x1.meta"
-  rm -f "$case_dir/state/task-x1.busy-gen"
+  rm -f "$case_dir/state/task-x1.busy-gen" \
+    || fail "missing-busy-sidecar: could not remove the fixture generation"
 
   set +e
   run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr"
@@ -3582,11 +3860,11 @@ exit 0
 SH
   chmod +x "$case_dir/fakebin/treehouse"
 
-  lock=$(FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" PATH="$case_dir/fakebin:$PATH" \
+  lock=$(FM_HOME="$case_dir" FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" PATH="$case_dir/fakebin:$PATH" \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_presentation_session_lock_path default' "$ROOT") \
     || fail "herdr-orphan-refusal: could not resolve the fixture presentation lock path"
   ready="$case_dir/lock-ready"; release="$case_dir/lock-release"
-  ROOT="$ROOT" LOCK="$lock" READY="$ready" RELEASE="$release" bash -c '
+  FM_HOME="$case_dir" ROOT="$ROOT" LOCK="$lock" READY="$ready" RELEASE="$release" bash -c '
     . "$ROOT/bin/fm-wake-lib.sh"
     fm_lock_try_acquire "$LOCK" || exit 1
     : > "$READY"
@@ -3636,6 +3914,52 @@ SH
   grep -q "teardown task-x1 complete" "$case_dir/stdout2" \
     || fail "herdr-orphan-refusal: the successful retry did not report completion"
   pass "herdr flat teardown refuses before returning the isolated copy under lock contention and the retry completes cleanly"
+}
+
+# The record stage presents and closes no pane. Holding the session-wide
+# presentation lock through it stalled every launch and close in the session.
+test_herdr_teardown_frees_presentation_lock_before_records() {
+  local case_dir log closed lock real probe
+  case_dir=$(make_case herdr-lock-before-records)
+  write_meta "$case_dir" local-only ship
+  configure_flat_herdr_teardown_case "$case_dir"
+  seed_backlog_in_flight "$case_dir"
+  log="$case_dir/herdr.log"; : > "$log"
+  closed="$case_dir/closed"
+  : > "$case_dir/state/task-x1.status"
+  : > "$case_dir/state/task-x1.turn-ended"
+  cat > "$case_dir/fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+  chmod +x "$case_dir/fakebin/treehouse"
+  lock=$(FM_HOME="$case_dir" FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" PATH="$case_dir/fakebin:$PATH" \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_presentation_session_lock_path default' "$ROOT") \
+    || fail "herdr-lock-before-records: could not resolve the fixture presentation lock path"
+  real=$(command -v tasks-axi) || fail "herdr-lock-before-records: tasks-axi is not installed"
+  probe="$case_dir/lock-at-backlog-close"
+  cat > "$case_dir/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = done ]; then
+  if FM_HOME="$case_dir" ROOT="$ROOT" bash -c '. "\$ROOT/bin/fm-wake-lib.sh"; fm_lock_try_acquire "\$1" && fm_lock_release "\$1"' _ "$lock"; then
+    printf 'free\n' >> "$probe"
+  else
+    printf 'held\n' >> "$probe"
+  fi
+fi
+exec "$real" "\$@"
+SH
+  chmod +x "$case_dir/fakebin/tasks-axi"
+
+  FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" FM_BACKEND_HERDR_IDLE_SHELL_PROOF_POLLS=1 \
+    run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "herdr-lock-before-records: teardown failed: $(cat "$case_dir/stderr")"
+  [ -e "$closed" ] || fail "herdr-lock-before-records: the pane was never closed"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "herdr-lock-before-records: the backlog item was not closed: $(backlog_row_state "$case_dir")"
+  [ "$(cat "$probe" 2>/dev/null)" = free ] \
+    || fail "herdr-lock-before-records: the presentation lock was not free at the backlog close: $(cat "$probe" 2>/dev/null || printf 'never probed')"
+  pass "herdr teardown frees the presentation lock once its pane is confirmed gone"
 }
 
 test_herdr_flat_teardown_refuses_records_on_unparseable_presence() {
@@ -3698,7 +4022,7 @@ SH
       ;;
   esac
   rc=0
-  FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
+  FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
     FM_CONFIG_OVERRIDE="$case_dir/config" FM_FAKE_HERDR_LOG="$log" FM_FAKE_HERDR_CLOSED="$closed" \
     FM_FAKE_HERDR_SESSION_LIST_GARBAGE="$([ "$mode" = unresolvable-lock ] && printf 1 || printf 0)" \
     PATH="$case_dir/fakebin:$PATH" \
@@ -3838,7 +4162,7 @@ test_herdr_teardown_presentation_lock_namespace_is_per_account() {
     [ ! -e "$case_dir/state/task-x1.meta" ] || fail "herdr-lock-ns-other-account: teardown left the metadata behind"
     grep -q "teardown task-x1 complete" "$case_dir/stdout" \
       || fail "herdr-lock-ns-other-account: teardown did not report completion"
-    lock=$(FM_FAKE_ACCOUNT_UID="$fake_uid" FM_FAKE_NS_STAT="$own_ns:$fake_uid:700" \
+    lock=$(FM_HOME="$case_dir" FM_FAKE_ACCOUNT_UID="$fake_uid" FM_FAKE_NS_STAT="$own_ns:$fake_uid:700" \
       FM_FAKE_HERDR_LOG="$case_dir/herdr.log" FM_FAKE_HERDR_CLOSED="$case_dir/closed" \
       PATH="$case_dir/fakebin:$PATH" \
       bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_presentation_session_lock_path default' "$ROOT") \
@@ -3989,7 +4313,7 @@ SH
   lock="$home/state/.control-child-b.lock"
   ready="$case_dir/lock-ready"
   release="$case_dir/lock-release"
-  ROOT="$ROOT" LOCK="$lock" READY="$ready" RELEASE="$release" \
+  FM_HOME="$home" ROOT="$ROOT" LOCK="$lock" READY="$ready" RELEASE="$release" \
     HOME_STATE="$home/state" OWNER_PID="$$" bash -c '
     export FM_STATE_OVERRIDE="$HOME_STATE"
     . "$ROOT/bin/fm-wake-lib.sh"
@@ -5725,19 +6049,23 @@ EOF
 # Symlinks keep the copy cheap; an unreadable case replaces one link with a
 # real mode-000 file so the probe is of the file itself.
 prepare_teardown_source_copy() {  # <case-dir>
-  local case_dir=$1 f base dest="$1/test-root/bin" s
-  mkdir -p "$dest/backends"
-  for f in "$ROOT"/bin/*; do
-    base=$(basename "$f")
-    if [ -d "$f" ]; then
-      mkdir -p "$dest/$base"
-      for s in "$f"/*; do
-        ln -s "$s" "$dest/$base/$(basename "$s")"
-      done
-    else
-      ln -s "$f" "$dest/$base"
-    fi
-  done
+  local case_dir=$1
+  # Build independent directories in one process. Each case can remove a
+  # required link without writing to the source tree or another case.
+  python3 -B - "$ROOT/bin" "$case_dir/test-root/bin" <<'PY' || fail 'cannot prepare the isolated teardown sources'
+from pathlib import Path
+import sys
+source, target = map(Path, sys.argv[1:])
+target.mkdir(parents=True)
+for entry in source.glob('[!.]*'):
+    dest = target / entry.name
+    if entry.is_dir():
+        dest.mkdir()
+        for child in entry.glob('[!.]*'):
+            (dest / child.name).symlink_to(child)
+    else:
+        dest.symlink_to(entry)
+PY
   printf 'manual\n' > "$case_dir/config/backlog-backend"
   cat > "$case_dir/fakebin/treehouse" <<SH
 #!/usr/bin/env bash
@@ -5752,7 +6080,9 @@ SH
 run_copied_teardown() {  # <case-dir> [args...]
   local case_dir=$1
   shift
-  FM_ROOT_OVERRIDE="$ROOT" \
+  # Keep the child home outside the acting home so the missing-source
+  # check exercises the adapter before any teardown is attempted.
+  FM_HOME="$case_dir/test-root" FM_ROOT_OVERRIDE="$ROOT" \
   FM_STATE_OVERRIDE="$case_dir/state" \
   FM_DATA_OVERRIDE="$case_dir/data" \
   FM_CONFIG_OVERRIDE="$case_dir/config" \
@@ -5836,7 +6166,7 @@ test_retained_sources_still_reach_the_ordinary_refusal() {
   case_dir=$(make_case retained-sources)
   prepare_teardown_source_copy "$case_dir"
   rc=0
-  FM_ROOT_OVERRIDE="$ROOT" \
+  FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" \
   FM_STATE_OVERRIDE="$case_dir/state" \
   FM_DATA_OVERRIDE="$case_dir/data" \
   FM_CONFIG_OVERRIDE="$case_dir/config" \
@@ -5851,7 +6181,7 @@ test_retained_sources_still_reach_the_ordinary_refusal() {
 # Archive coverage uses the real teardown entry point over isolated homes.
 test_status_archive_opt_in() {
   local case_dir rc mode
-  for mode in off on; do
+  for mode in absent on off; do
     case_dir=$(make_case "status-archive-$mode")
     write_meta "$case_dir" local-only ship
     printf 'working: started\nneeds-decision [key=choice]: choose\nresolved [key=choice]: chosen\ndone: complete\n' > "$case_dir/state/task-x1.status"
@@ -5859,7 +6189,10 @@ test_status_archive_opt_in() {
     mkdir -p "$case_dir/data/old"
     printf 'old archive\n' > "$case_dir/data/old/status.log"
     touch -t 200001010000 "$case_dir/data/old/status.log"
-    [ "$mode" = off ] || touch "$case_dir/config/status-archive"
+    case "$mode" in
+      on) touch "$case_dir/config/status-archive" ;;
+      off) printf 'off\n' > "$case_dir/config/status-archive" ;;
+    esac
     rc=0
     run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
     expect_code 0 "$rc" "status archive $mode teardown"
@@ -5871,7 +6204,7 @@ test_status_archive_opt_in() {
       assert_present "$case_dir/data/old/status.log" "default-off teardown pruned an archive"
     fi
   done
-  pass "status archival is opt-in and preserves the complete log"
+  pass "status archival preserves the complete log and honors a durable opt-out"
 }
 
 test_status_archive_reuse_and_retention() {
@@ -5943,10 +6276,10 @@ prepare_status_archive_presentation() {
   write_meta "$case_dir" local-only ship
   touch "$case_dir/config/status-archive" "$case_dir/config/supervision-host-off"
   printf 'note: archived note\ndone: archived outcome\n' > "$case_dir/state/task-x1.status"
-  FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" FM_DATA_OVERRIDE="$case_dir/data" \
+  FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" FM_DATA_OVERRIDE="$case_dir/data" \
     bash "$ROOT/bin/fm-wake-drain.sh" > "$case_dir/before" 2> "$case_dir/drain.err" || fail "initial presentation failed"
   assert_grep 'archived note' "$case_dir/before" "fixture never presented the live note"
-  FM_STATE_OVERRIDE="$case_dir/state" bash -c '
+  FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" bash -c '
     . "$1/bin/fm-wake-lib.sh"
     fm_wake_status_mark_current "$2" "$2/task-x1.status"
   ' _ "$ROOT" "$case_dir/state" || fail "could not mark fixture status seen"
@@ -5995,7 +6328,7 @@ test_status_archive_failed_publish_preserves_presentation() {
   assert_present "$case_dir/state/.task-x1.home-appends" "failed archive cleared home append ledger"
   assert_present "$case_dir/state/task-x1.status" "failed archive lost live history"
   assert_present "$case_dir/state/task-x1.meta" "failed archive removed task metadata"
-  FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" FM_DATA_OVERRIDE="$case_dir/data" \
+  FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" FM_DATA_OVERRIDE="$case_dir/data" \
     bash "$ROOT/bin/fm-wake-drain.sh" > "$case_dir/after" 2>> "$case_dir/drain.err" || fail "retry presentation failed"
   assert_no_grep 'archived note' "$case_dir/after" "failed archive re-presented note"
   assert_no_grep 'archived outcome' "$case_dir/after" "failed archive re-presented outcome"
@@ -6045,12 +6378,12 @@ test_status_archive_publish_and_cold_log_stay_inert() {
   done
   assert_no_grep 'task-x1' "$case_dir/state/.status-presentation-cursor" "retirement left presentation cursor"
   printf 'blocked: archive must stay cold\n' >> "$case_dir/data/task-x1/status.log"
-  FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" FM_DATA_OVERRIDE="$case_dir/data" \
+  FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" FM_CONFIG_OVERRIDE="$case_dir/config" FM_DATA_OVERRIDE="$case_dir/data" \
     bash "$ROOT/bin/fm-wake-drain.sh" > "$case_dir/after" 2>> "$case_dir/drain.err" || fail "post-retirement presentation failed"
   for text in task-x1 'archive must stay cold' 'archived note'; do
     assert_no_grep "$text" "$case_dir/after" "archive re-presented"
   done
-  FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" bash -c '
+  FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" bash -c '
     . "$1/bin/fm-watch.sh"
     scan_signals
     status_presentation_snapshot "$STATE"
@@ -6097,11 +6430,12 @@ test_status_archive_missing_status_noop() {
   printf '%s\n' "$$" > "$case_dir/state/.status-presentation-lock/pid"
   printf 'neighbor\tidentity\t0\t0\n' > "$case_dir/state/.status-presentation-cursor"
   cp "$case_dir/state/.status-presentation-cursor" "$case_dir/cursor.before"
-  # A regression must fail within a bound, not wait forever on our live lock.
+  # Bound the wait on the live fixture lock by CPU opportunity, as the suite does.
   . "$ROOT/bin/fm-timeout-lib.sh"
   rc=0
-  FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
+  FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
     FM_CONFIG_OVERRIDE="$case_dir/config" PATH="$case_dir/fakebin:$PATH" \
+    FM_TIMEOUT_ACTIVE_RESULT="$case_dir/archive-timeout.bound" \
     fm_run_timed 20 "$TEARDOWN" task-x1 > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$case_dir/stdout" "$case_dir/stderr" >&2
@@ -6121,7 +6455,7 @@ test_status_archive_nested_secondmate_children() {
     write_meta "$case_dir" local-only secondmate
     home="$case_dir/secondmate-home"
     nested_home="$home/nested-home"
-    mkdir -p "$home/state" "$home/data" "$home/config" "$home/projects" \
+    mkdir -p "$case_dir/primary" "$home/state" "$home/data" "$home/config" "$home/projects" \
       "$nested_home/state" "$nested_home/data" "$nested_home/config" "$nested_home/projects"
     printf 'task-x1\n' > "$home/.fm-secondmate-home"
     printf 'nested-sm\n' > "$nested_home/.fm-secondmate-home"
@@ -6139,7 +6473,7 @@ test_status_archive_nested_secondmate_children() {
       ln -s "$case_dir/outside" "$case_dir/data/task-x1/children"
     fi
     rc=0
-    run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+    FM_HOME="$case_dir/primary" run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
     if [ "$unsafe" = children ]; then
       expect_code 1 "$rc" "symlinked child archive directory"
       assert_present "$nested_home/state/grandchild.status" "unsafe child archive lost history"
@@ -6158,25 +6492,54 @@ test_status_archive_nested_secondmate_children() {
 # The incident lost the only branch naming unlanded work. Saving must retain
 # both that commit and pending untracked bytes through the public close path.
 test_preserving_close_saves_and_records_branch() {
-  local case_dir saved kind backlog
+  local case_dir saved kind backlog recovery copy inventory
+  local -x FM_WORKER_PROCESS_SCOPE=
   for kind in ship scout; do
     case_dir=$(make_case "preserve-$kind")
     write_meta "$case_dir" local-only "$kind"
     seed_backlog_in_flight "$case_dir" "$kind"
     mkdir -p "$case_dir/data/task-x1"
-    # shellcheck disable=SC2016  # The fixture stores the literal instruction for teardown to update.
+    mkdir -m 700 "$case_dir/fm-task-x1"
+    printf 'tasktmp=%s\n' "$case_dir/fm-task-x1" >> "$case_dir/state/task-x1.meta"
+    printf 'Recover pending.txt from the saved branch.\n' > "$case_dir/data/task-x1/reproduction.md"
+    # shellcheck disable=SC2016  # The fixture stores the original setup instruction.
     printf '%s\n' 'First action: create your branch: `git checkout -b fm/task-x1 --`' \
       > "$case_dir/data/task-x1/brief.md"
+    copy=$(FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
+      bash "$ROOT/bin/fm-cleanup.sh" --materialize task-x1 reproduction.md) \
+      || fail "could not create a registered scratch copy"
     wt_commit_file "$case_dir" committed.txt unlanded
     printf 'pending\n' > "$case_dir/wt/pending.txt"
     printf 'ignored.txt\n' > "$case_dir/wt/.gitignore"
     printf 'scratch\n' > "$case_dir/wt/ignored.txt"
+    python3 "$ROOT/bin/fm-task-job.py" "$case_dir/state" task-x1 pending touch "$case_dir/late-start" \
+      >/dev/null || fail "could not submit pre-retirement job"
     if [ "$kind" = ship ]; then
-      run_teardown "$case_dir" --preserve --residual 'Finish integration checks' \
+      git -C "$case_dir/project" tag fm/task-x1 main ||
+        fail "could not seed a tag with the preserved branch's name"
+      cat > "$case_dir/fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+case "$1" in
+  return)
+    marker="$(dirname "$0")/return-tried"
+    [ -e "$marker" ] && exit 0
+    touch "$marker"
+    exit 1 ;;
+esac
+SH
+      if FM_HOME="$case_dir" run_teardown "$case_dir" --preserve --residual 'Finish integration checks' \
+        > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+        fail "preserving close reported success after a failed return"
+      fi
+      if git -C "$case_dir/wt" symbolic-ref --quiet HEAD; then
+        fail "failed return did not exercise the detached close retry"
+      fi
+      assert_present "$case_dir/state/task-x1.meta" "failed return lost task metadata"
+      FM_HOME="$case_dir" run_teardown "$case_dir" --preserve --residual 'Finish integration checks' \
         > "$case_dir/stdout" 2> "$case_dir/stderr" \
         || fail "preserving $kind close with remaining work failed: $(cat "$case_dir/stderr")"
     else
-      run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" \
+      FM_HOME="$case_dir" run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" \
       || fail "preserving $kind close failed: $(cat "$case_dir/stderr")"
     fi
     saved=$(git -C "$case_dir/project" rev-parse refs/heads/fm/task-x1) \
@@ -6201,11 +6564,24 @@ test_preserving_close_saves_and_records_branch() {
         fail "--preserve --residual created a separate residual task"
       fi
     fi
-    if [ "$kind" = ship ]; then
-      assert_grep 'git checkout fm/task-x1 --' "$case_dir/data/task-x1/brief.md" \
-        "preserved task brief still tries to create its existing branch"
-    fi
+    assert_grep 'git checkout -b fm/task-x1 --' "$case_dir/data/task-x1/brief.md" \
+      "preserving close changed the original brief"
+    jq -e --arg head "$saved" '.branch == "fm/task-x1" and .head == $head' \
+      "$case_dir/data/task-x1/preserved-branch.json" >/dev/null \
+      || fail "preserving close did not record the exact branch and tip for the next launch"
+    recovery=$(FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
+      bash "$ROOT/bin/fm-cleanup.sh" --verify-recovery task-x1) \
+      || fail "preserved closure did not seal recovery: $(cat "$case_dir/stderr")"
+    assert_contains "$recovery" "$saved" 'preserved recovery lost the branch commit'
+    inventory=$(FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" FM_DATA_OVERRIDE="$case_dir/data" \
+      bash "$ROOT/bin/fm-cleanup.sh" --apply task-x1) || fail "could not recheck the pending job"
+    assert_contains "$inventory" 'task-job-active-or-unverified' 'apply ignored the pending job'
+    assert_present "$copy" 'pending work lost its scratch copy'
     assert_absent "$case_dir/state/task-x1.meta" "preserving close left worker metadata"
+    python3 "$ROOT/bin/fm-task-job.py" --dispatch "$case_dir/state" ||
+      fail "ordinary dispatch failed after preserving close"
+    assert_absent "$case_dir/state/task-x1.jobs" "retired worker kept its old job queue"
+    assert_absent "$case_dir/late-start" "ordinary dispatch launched a job for a retired worker"
   done
   pass "preserving ship/scout close saves pending files and retains unlanded branch in backlog"
 }
@@ -6251,7 +6627,7 @@ test_preserving_close_skips_reassigned_pool_slot() {
     > "$case_dir/fakebin/treehouse"
   chmod +x "$case_dir/fakebin/treehouse"
 
-  run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" \
+  FM_HOME="$case_dir" run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" \
     || fail "preserving close of a reassigned slot failed: $(cat "$case_dir/stderr")"
   assert_absent "$case_dir/treehouse.log" "reassigned preserving close returned another task's slot"
   assert_present "$slot/.fm-slot-owner" "reassigned preserving close removed the new owner's claim"
@@ -6261,6 +6637,304 @@ test_preserving_close_skips_reassigned_pool_slot() {
   pass "preserving close retires a reassigned task record without touching the new owner's slot"
 }
 
+test_close_retains_steering() {
+  local case_dir dir history
+  case_dir=$(make_case close-retains-steering)
+  write_meta "$case_dir" local-only ship
+  dir="$case_dir/state/task-x1.inbox"
+  history="$case_dir/state/steering-history/task-x1.inbox"
+  mkdir -p "$dir/handled"
+  printf 'schema=fm-task-inbox.v1\n--\nacknowledged steer' > "$case_dir/ack"
+  printf 'schema=fm-task-inbox.v1\n--\npending steer\n' > "$case_dir/pending"
+  cp "$case_dir/ack" "$dir/handled/004.msg"
+  cp "$case_dir/pending" "$dir/005.msg"
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "steering close: $(cat "$case_dir/stderr")"
+  assert_absent "$dir" 'retired task retained an active inbox'
+  cmp -s "$case_dir/ack" "$history/handled/004.msg" || fail 'close lost the acknowledged steer'
+  cmp -s "$case_dir/pending" "$history/005.msg" || fail 'close lost the pending steer'
+  FM_STATE_OVERRIDE="$case_dir/state" bash -c '
+    . "$1/bin/fm-task-inbox-lib.sh"
+    fm_task_inbox_write "$2" task-x1 "new steer"
+  ' _ "$ROOT" "$case_dir/state" > "$case_dir/new-record" || fail 'could not write after ID reuse'
+  assert_grep '/006.msg' "$case_dir/new-record" 'reuse reissued a retained citation number'
+  write_meta "$case_dir" local-only ship
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "second steering close: $(cat "$case_dir/stderr")"
+  assert_grep 'new steer' "$history/006.msg" 'close after reuse lost the new steer'
+  cmp -s "$case_dir/ack" "$history/handled/004.msg" || fail 'close after reuse changed a prior cite'
+  pass 'task close keeps exact pending and acknowledged steer bytes'
+}
+
+if [ "${FM_TEST_ONLY:-}" = test_preserving_close_saves_and_records_branch ]; then
+  test_preserving_close_saves_and_records_branch
+  exit $?
+fi
+if [ "${FM_TEST_ONLY:-}" = status-archive ]; then
+  test_status_archive_opt_in
+  test_status_archive_nested_secondmate_children
+  exit $?
+fi
+if [ "${FM_TEST_ONLY:-}" = isolated-homes ]; then
+  test_pr_check_does_not_refresh_stale_pr_head
+  test_pr_check_records_remote_head_when_local_lags
+  test_secondmate_pr_registration_publishes_ready_line
+  test_herdr_flat_teardown_preflight_refuses_before_changes
+  test_forced_child_missing_adapter_sibling_refuses_before_cleanup
+  test_missing_adapter_sibling_refuses_before_cleanup
+  test_missing_startup_source_refuses_before_cleanup
+  test_unreadable_startup_source_refuses_before_cleanup
+  test_retained_sources_still_reach_the_ordinary_refusal
+  test_status_archive_failed_publish_preserves_presentation
+  test_status_archive_cursor_failure_retries_without_duplicate
+  test_status_archive_publish_and_cold_log_stay_inert
+  test_status_archive_missing_status_noop
+  exit $?
+fi
+if [ "${FM_TEST_STEER_HISTORY_ONLY:-0}" = 1 ]; then
+  test_close_retains_steering
+  exit $?
+fi
+
+test_preserving_close_hands_installation_to_the_existing_continuation() {
+  local case_dir revision identity evidence before out wrong original note note_id appearances
+  case_dir=$(make_case operator-install)
+  write_meta "$case_dir" local-only ship
+  printf '%s\n' 'branch=fm/task-x1' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  mkdir -p "$case_dir/data/task-x1"
+  printf '%s\n' 'Operator install action: operator-card' > "$case_dir/data/task-x1/brief.md"
+  printf '%s\n' 'done: ready in branch fm/task-x1' > "$case_dir/state/task-x1.status"
+  wt_commit_file "$case_dir" installed.txt exact
+  revision=$(git -C "$case_dir/wt" rev-parse HEAD) || fail 'missing ready revision'
+  wrong=$(git -C "$case_dir/project" rev-parse HEAD) || fail 'missing installed revision'
+  local -x FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state"
+  local -x FM_DATA_OVERRIDE="$case_dir/data" FM_CONFIG_OVERRIDE="$case_dir/config"
+
+  (
+    local hold="$ROOT/bin/fm-captain-hold.sh" tasks="$ROOT/bin/fm-tasks-axi.sh"
+    "$tasks" add acceptance 'Verify installation and continue' --kind primary --queue >/dev/null ||
+      fail 'cannot seed existing continuation'
+    if run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+      fail 'preserve retired a ready worker without the installation action or obligation'
+    fi
+    assert_grep 'open the installation action operator-card' "$case_dir/stderr" 'preserve did not refuse at the operator handoff'
+    assert_present "$case_dir/state/task-x1.meta" 'refused handoff lost worker metadata'
+    "$hold" hold operator-card --origin acceptance --title 'Install the revision' \
+      --reason 'Authorized local operator needed' --action operator-install --category captain-only-fact \
+      --challenge 'Installation requires operation outside Firstmate' --call-kind action \
+      --instruction 'Apply the specific delivered commit in the installation.' --where chat >/dev/null ||
+      fail 'could not open the existing operator card'
+    "$tasks" block acceptance --by operator-card --because 'Wait for exact installed revision' >/dev/null ||
+      fail 'could not gate the continuation'
+    identity=$("$hold" open operator-card --identity) || fail 'card did not open'
+    original=$(cat "$case_dir/data/operator-card/captain-call.json")
+    "$ROOT/bin/fm-install-followup.sh" operator-handoff task-x1 "$case_dir/state/task-x1.meta" ||
+      fail 'ready handoff did not persist'
+    run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" ||
+      fail "preserving close failed: $(cat "$case_dir/stderr")"
+    assert_absent "$case_dir/state/task-x1.meta" 'worker was not retired'
+    assert_equals "$revision" "$(git -C "$case_dir/project" rev-parse refs/heads/fm/task-x1)" 'branch was lost'
+    assert_equals "$original" "$(cat "$case_dir/data/operator-card/captain-call.json")" 'handoff changed the card'
+    assert_grep 'escalate any missing evidence' "$case_dir/state/primary-actions/acceptance/install-operator-card" \
+      'missing visible escalation owned by the continuation'
+    [ "$(grep -c 'primary-action:acceptance:install-operator-card' "$case_dir/state/.wake-queue")" = 1 ] ||
+      fail 'retry duplicated the primary handoff'
+
+    evidence="$case_dir/installation-evidence"
+    printf '%s\n' 'The operator reports installation. The primary checks the local checkout.' > "$evidence"
+    if "$hold" complete-action operator-card --evidence-file "$evidence" > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+      fail 'an open card and a primary notice were accepted as installation'
+    fi
+    "$hold" install-assign operator-card operator-7 'designation record 21' || fail 'verified designation failed'
+    if "$hold" install-receive operator-card operator-8 "$revision" 'receipt 22' 2>/dev/null ||
+       "$hold" install-receive operator-card operator-7 "$wrong" 'receipt 22' 2>/dev/null; then
+      fail 'uncorrelated operator or revision produced a receipt'
+    fi
+    "$hold" install-receive operator-card operator-7 "$revision" 'receipt 23' || fail 'correlated receipt failed'
+    if "$hold" complete-action operator-card --evidence-file "$evidence" --expected-identity "$identity" \
+        > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+      fail 'operator receipt accepted the wrong installed HEAD'
+    fi
+    assert_grep "installation of $revision is pending (observed $wrong)" "$case_dir/stderr" \
+      "wrong-revision rejection was not exercised: $(cat "$case_dir/stderr")"
+    out=$("$tasks" show acceptance) || fail 'continuation disappeared across commands'
+    assert_contains "$out" 'blocked_by: operator-card' 'wrong revision unblocked continuation'
+
+    git -C "$case_dir/project" merge --ff-only "$revision" >/dev/null || fail 'fixture installation failed'
+    "$hold" complete-action operator-card --evidence-file "$evidence" --expected-identity "$identity" >/dev/null ||
+      fail 'verified installation did not close operator action'
+    out=$("$tasks" show acceptance) || fail 'cannot read resumed continuation'
+    assert_contains "$out" 'blocked: no' 'verified installation did not release the continuation'
+    assert_absent "$case_dir/state/primary-actions/acceptance/install-operator-card" 'verified install left its escalation open'
+    before=$("$tasks" show operator-card --full) || fail 'cannot read installation resolution'
+    assert_contains "$before" "$revision" 'resolution omitted the verified revision'
+    note=$(grep -l '"task_id":"operator-card".*"mode":"action-completed"' "$case_dir/state/inbox/"*.note) ||
+      fail 'verified installation did not announce the continuation'
+    note_id=${note##*/}; note_id=${note_id%.note}
+    "$ROOT/bin/fm-inbox.sh" drain --ack "$note_id" >/dev/null || fail 'continuation acknowledgement failed'
+    "$hold" complete-action operator-card --evidence-file "$evidence" >/dev/null || fail 'completion replay failed'
+    assert_equals "$before" "$("$tasks" show operator-card --full)" 'completion replay rewrote the resolution'
+    assert_present "$case_dir/state/inbox/handled/$note_id.note" 'continuation acknowledgement was lost'
+    appearances=$(grep -c "inbox:$note_id" "$case_dir/state/.wake-queue" || true)
+    [ "$appearances" -le 1 ] || fail 'completion replay duplicated the continuation wake'
+  ) || fail 'operator installation handoff failed'
+  pass 'preserving close retains one operator handoff, rejects the wrong revision and releases the existing continuation once'
+}
+
+test_closed_task_recovers_and_cleans_only_proven_copies() (
+  local case_dir scratch data out cache changed linked raced foreign head holder system
+  case_dir=$(make_case scratch-recovery)
+  export FM_HOME="$case_dir" FM_DATA_OVERRIDE="$case_dir/data" FM_STATE_OVERRIDE="$case_dir/state"
+  export FM_CONFIG_OVERRIDE="$case_dir/config" FM_CLEANUP_TEMP_ROOTS="$case_dir"
+  write_meta "$case_dir" local-only ship
+  scratch="$case_dir/fm-task-x1"
+  data="$case_dir/data/task-x1"
+  mkdir -m 700 "$scratch"
+  mkdir -p "$data" "$data/.cache" "$scratch/.cache"
+  printf 'tasktmp=%s\n' "$scratch" >> "$case_dir/state/task-x1.meta"
+  printf 'Existing task context\n' > "$data/brief.md"
+  printf 'Run bash reproduce.sh with the durable input.\n' > "$data/reproduction.md"
+  printf 'unique scratch\n' > "$scratch/.cache/notes"
+  printf 'unique data\n' > "$data/.cache/notes"
+  printf 'installed environment\n' > "$scratch/pyvenv.cfg"
+  dd if=/dev/zero of="$data/input.bin" bs=1024 count=128 2>/dev/null || fail 'fixture input failed'
+  # shellcheck disable=SC2016 # The reproduced script expands its own argument.
+  wt_commit_file "$case_dir" reproduce.sh 'wc -c < "$1"'
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  git -C "$case_dir/project" update-ref refs/heads/main "$head"
+
+  cleanup() { bash "$ROOT/bin/fm-cleanup.sh" "$@"; }
+  cache=$(cleanup --materialize task-x1 input.bin) || fail 'could not materialize the durable input'
+  changed=$(cleanup --materialize task-x1 input.bin) || fail 'could not create changed-copy fixture'
+  linked=$(cleanup --materialize task-x1 input.bin) || fail 'could not create symlink fixture'
+  raced=$(cleanup --materialize task-x1 input.bin) || fail 'could not create changed-at-apply fixture'
+  foreign=$(cleanup --materialize task-x1 input.bin) || fail 'could not create foreign-owner fixture'
+  printf 'unique addition\n' >> "$changed"
+  mv "$linked" "$case_dir/original"
+  ln -s "$data/input.bin" "$linked"
+  python3 - "$data/scratch-copies/${foreign##*/}.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+record = json.loads(p.read_text())
+record["owner"][0] = "/another/firstmate"
+p.write_text(json.dumps(record))
+PY
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "native close failed: $(cat "$case_dir/stderr")"
+  assert_absent "$case_dir/state/task-x1.meta" 'native close did not retire metadata'
+  assert_present "$scratch/.cache/notes" 'native close deleted unknown scratch'
+
+  # Restrict the process fixture to the child below. The shell exposes the
+  # common lsof field protocol, including the capability-error case.
+  cat > "$case_dir/fakebin/lsof" <<'SH'
+#!/usr/bin/env bash
+case "${FM_TEST_LSOF_CAPABILITY:-available}" in
+  unavailable) printf 'process inventory unavailable\n' >&2; exit 1 ;;
+esac
+case "$1" in
+  -a)
+    if [ -n "${FM_TEST_SCRATCH_HOLDER:-}" ] && kill -0 "$FM_TEST_SCRATCH_HOLDER" 2>/dev/null; then
+      printf 'p%s\0\nfcwd\0n%s\0\n' "$FM_TEST_SCRATCH_HOLDER" "$FM_TEST_SCRATCH_CWD"
+    else
+      printf 'p%s\0\nn%s\0\n' "$$" /
+    fi ;;
+  -t)
+    if [ -n "${FM_TEST_SCRATCH_RACE:-}" ] && [ "${3##*/}" = "${FM_TEST_SCRATCH_RACE##*/}" ] \
+        && [[ "${3%/*}" == "${FM_TEST_SCRATCH_RACE%/*}/.fm-cleanup-"* ]]; then
+      printf 'new bytes during apply\n' >> "$3"
+    fi
+    exit 1 ;;
+  *) exit 2 ;;
+esac
+SH
+  chmod +x "$case_dir/fakebin/lsof"
+  export PATH="$case_dir/fakebin:$PATH"
+  cat > "$case_dir/fakebin/df" <<'SH'
+#!/usr/bin/env bash
+[ "$1" = -Pk ] || exit 2
+case "$FM_TEST_SCRATCH_PLATFORM" in
+  Linux) device=/dev/linux-volume ;;
+  Darwin) device=/dev/macos-volume ;;
+  *) exit 2 ;;
+esac
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '%s 1000 100 900 10%% /\n' "$device"
+SH
+  chmod +x "$case_dir/fakebin/df"
+  cat > "$case_dir/fakebin/sitecustomize.py" <<'PY'
+import os
+import platform
+if os.environ.get("FM_TEST_SCRATCH_PLATFORM"):
+    platform.system = lambda: os.environ["FM_TEST_SCRATCH_PLATFORM"]
+PY
+  for system in Linux Darwin; do
+    out=$(PYTHONPATH="$case_dir/fakebin" FM_TEST_SCRATCH_PLATFORM="$system" cleanup --dry-run task-x1)
+    case "$system" in
+      Linux) assert_contains "$out" /dev/linux-volume 'Linux volume adapter did not use POSIX KiB' ;;
+      Darwin) assert_contains "$out" /dev/macos-volume 'macOS volume adapter did not use POSIX KiB' ;;
+    esac
+    assert_contains "$out" "$cache" 'portable process adapter missed the same durable copy'
+    printf 'ok - %s volume and process fixtures\n' "$system"
+  done
+  rm -- "$case_dir/fakebin/df"
+  out=$(FM_TEST_LSOF_CAPABILITY=unavailable cleanup --dry-run task-x1)
+  assert_contains "$out" 'process-use-unknown' 'unavailable process query must conserve the copy'
+  assert_contains "$out" 'reclaimable_kib 0' 'unknown process capability offered a candidate'
+  mkdir -p "$scratch/nested"
+  ( cd "$scratch/nested" && exec sleep 60 ) &
+  holder=$!
+  trap 'kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true' EXIT
+  FM_TEST_SCRATCH_HOLDER="$holder" FM_TEST_SCRATCH_CWD="$scratch/nested" \
+    cleanup --apply task-x1 > "$case_dir/active" || fail 'apply could not check the active process'
+  assert_grep 'active-process' "$case_dir/active" "an active scratch process must prevent apply: $(cat "$case_dir/active")"
+  assert_present "$cache" 'apply deleted a file while the scratch was in use'
+  kill "$holder"
+  wait "$holder" 2>/dev/null || true
+  trap - EXIT
+
+  out=$(cleanup --dry-run task-x1)
+  printf '%s\n' "$out" | awk '/^(safe |reclaimable_kib )/ {print}'
+  assert_contains "$out" "safe verified-durable-copy task-x1" 'durable source did not establish a candidate'
+  assert_contains "$out" "$cache" 'the unchanged copy was not offered'
+  assert_contains "$out" 'copy-owner-unverified' 'copy with ambiguous ownership was not explained'
+  assert_present "$cache" 'dry-run changed scratch'
+  out=$(cleanup --dry-run) || fail "the whole fixture inventory failed: $out"
+  assert_contains "$out" 'reclaimable_kib 256' 'fixture inventory did not include the two verified copies'
+  assert_contains "$out" "retain task-recovery-required $scratch" 'fixture inventory offered the unregistered root'
+  out=$(FM_TEST_SCRATCH_RACE="$raced" cleanup --apply) || fail "apply failed: $out"
+  printf '%s\n' "$out" | awk '/^(apply |removed_kib )/ {print}'
+  assert_contains "$out" 'removed_kib 128' 'the applied count did not exclude the changed copy'
+  assert_absent "$cache" 'verified copy was not removed'
+  assert_grep 'new bytes during apply' "$raced" 'apply lost a modification that arrived during verification'
+  assert_grep 'unique addition' "$changed" 'apply removed changed bytes'
+  assert_present "$foreign" 'apply removed a receipt belonging to another home'
+  [ -L "$linked" ] || fail 'apply followed a symlink'
+  [ "$(cat "$data/.cache/notes")" = 'unique data' ] || fail 'apply removed an unregistered cache'
+  [ "$(cat "$scratch/.cache/notes")" = 'unique scratch' ] || fail 'apply removed unregistered scratch'
+  assert_present "$scratch/pyvenv.cfg" 'apply deleted an installed environment'
+
+  mv "$scratch" "$case_dir/disconnected"
+  out=$(cleanup --verify-recovery task-x1) || fail "closed recovery depends on scratch: $out"
+  assert_contains "$out" "$head" 'closed checkpoint must identify the exact commit'
+  git clone -q "$case_dir/project" "$case_dir/reproduced" || fail 'could not reconstruct from project'
+  git -C "$case_dir/reproduced" checkout -q --detach "$head" || fail 'saved revision is unavailable'
+  [ "$(bash "$case_dir/reproduced/reproduce.sh" "$data/input.bin" | tr -d ' ')" = 131072 ] \
+    || fail 'closed reproduction did not recover the original input and result'
+  assert_absent "$scratch" 'closed reproduction recreated native scratch'
+  pass 'native close, candidate verification and independent reproduction without tasktmp'
+)
+
+if [ -n "${FM_TEST_ONLY:-}" ]; then
+  "$FM_TEST_ONLY"
+  exit $?
+fi
+
+test_close_retains_steering
+test_closed_task_recovers_and_cleans_only_proven_copies
+test_preserving_close_hands_installation_to_the_existing_continuation
 test_preserving_close_skips_reassigned_pool_slot
 test_preserving_close_saves_and_records_branch
 
@@ -6307,6 +6981,7 @@ test_teardown_preserves_ignored_project_polytoken_layer
 test_teardown_leaves_polytoken_layer_for_other_harnesses
 test_herdr_teardown_clears_escalation_marker
 test_herdr_flat_teardown_refuses_orphaning_records_then_retry_completes
+test_herdr_teardown_frees_presentation_lock_before_records
 test_herdr_flat_teardown_refuses_records_on_unparseable_presence
 test_herdr_flat_teardown_preflight_refuses_before_changes
 test_herdr_teardown_presentation_lock_namespace_is_per_account
@@ -6341,13 +7016,14 @@ test_dirty_worktree_refuses
 test_untracked_only_refusal_diagnostic
 test_tracked_edit_refusal_diagnostic
 test_mixed_refusal_diagnostic
-test_scout_requires_html_report
-test_scout_requires_report_actions
+test_scout_closes_with_legacy_report_or_short_status
 test_scout_requires_followup_inventory
 test_scout_followup_inventory_checks_tasks
-test_ship_and_host_require_report_actions
+test_parked_scout_closes_with_archived_followup
 test_scout_backup_restores_local_changes
 test_integrated_codex_closes_without_verified_turn
+test_service_verification_keeps_landed_delivery_retryable
+test_watcher_close_revalidates_after_locking
 test_scout_backup_failure_preserves_worktree
 test_scout_nested_clone_returns_with_no_untracked_entries
 test_ship_nested_clone_is_refused_and_bytes_stay
