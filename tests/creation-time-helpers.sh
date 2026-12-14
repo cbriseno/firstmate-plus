@@ -223,11 +223,24 @@ with tempfile.TemporaryDirectory(prefix='fm-creation-time-') as folder:
         # parent lives elsewhere; its relationship must travel with this add.
         (home/'data/secondmates.md').write_text(f'- other - Test (host: test; root: {root}; home: /tmp/fm-test-other; scope: test; projects: alpha; added 2026-01-01)\n')
         ssh = home/'capture-ssh'
-        ssh.write_text('#!/usr/bin/env python3\nimport base64,json,sys\nprint(json.dumps(base64.b64decode(sys.argv[-1]).decode().rstrip("\\0").split("\\0")))\n')
+        ssh.write_text(r'''#!/usr/bin/env python3
+import base64, json, os, sys
+args = base64.b64decode(sys.argv[-1]).decode().rstrip("\0").split("\0")
+print(json.dumps(args))
+if args[0] == "fm-pause-general.sh" and os.environ.get("FM_TEST_REJECT_GRANT"):
+    sys.exit(75)
+''')
         ssh.chmod(0o700)
         env['FM_SSH_BIN'] = str(ssh)
-        forwarded = run(['bash',str(root/'bin/fm-on.sh')],'other','fm-tasks-axi.sh','add','abroad','Abroad','--delegated-from','child')
-        assert forwarded[-2:] == ['--delegated-from','child/mother'], forwarded
+        command = ['bash', str(root/'bin/fm-on.sh'), 'other', 'fm-tasks-axi.sh',
+                   'add', 'abroad', 'Abroad', '--delegated-from', 'child']
+        grant = ['fm-pause-general.sh', '--home-only', 'allow-task', 'mother']
+        messages = [json.loads(line) for line in run(command, raw=True).splitlines()]
+        assert messages == [grant, [*command[3:-1], 'child/mother']], messages
+        env['FM_TEST_REJECT_GRANT'] = '1'
+        refused = run(command, success=False)
+        del env['FM_TEST_REJECT_GRANT']
+        assert refused.returncode and [json.loads(line) for line in refused.stdout.splitlines()] == [grant], refused
         cli('add','remote-grandchild','Nested across homes','--delegated-from','remote-piece/remote-parent',raw=True)
         cli('add','independent','Another task','--repo','alpha',raw=True)
         cli('add','grouped','Presentation group only','--request-from','mother',raw=True)

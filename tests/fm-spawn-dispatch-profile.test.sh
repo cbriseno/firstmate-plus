@@ -532,11 +532,13 @@ test_launch_preserves_inherited_git_config() {
     "$id" "$PROJ_DIR" --harness 'echo WORKER-RAN >&2; git config --get-all credential.helper; git config --get core.hooksPath')
   status=$?
   expect_code 0 "$status" "Git configuration probe should spawn: $out"
-  launch=$(fm_test_launch_payload "$(cat "$LAUNCH_LOG")")
+  # Source exactly what a pane receives. Its worker owner runs the inner
+  # payload with /bin/sh, including when the outer pane runs fish.
+  launch=$(cat "$LAUNCH_LOG")
   launch_file="$CASE_DIR/git-config-launch.sh"
   printf '%s\n' "$launch" > "$launch_file"
   expected=$'\n!gh auth git-credential\n'"$(cd "$HOME_DIR/state" && pwd -P)/$id.git-hooks"
-  for pane_shell in /bin/sh /bin/bash /bin/zsh; do
+  for pane_shell in /bin/sh /bin/bash "$(command -v zsh 2>/dev/null || printf /bin/zsh)"; do
     [ -x "$pane_shell" ] || continue
     for count in 2 02; do
       result=$(isolated_pane_env GIT_CONFIG_COUNT="$count" \
@@ -586,7 +588,7 @@ test_launch_preserves_inherited_git_config() {
       assert_not_contains "$result" WORKER-RAN "count refusal still started the worker in fish"
     done
   else
-    prefix=$(fm_test_launch_git_prefix "$launch")
+    prefix=$(fm_test_launch_git_prefix "$(fm_test_launch_payload "$launch")")
     # shellcheck disable=SC2016 # These are literal shell tokens fish rejects.
     case "$prefix" in
       *'$('* | *'${'* | *'`'* | *'case '* | *'while '* | *'esac'* | *'done'*)
@@ -1199,6 +1201,8 @@ test_keep_ai_trailers_reaches_secondmate_crew_launches() {
   rec=$(make_spawn_case profile-keep-attribution-primary claude "$sm_id")
   sm_rec=$(make_spawn_case profile-keep-attribution-sm claude "$crew_id")
   read_case_record "$rec"
+  printf '%s\n' '{"rules":[{"when":"ordinary work","category":"standard","use":{"harness":"claude","model":"claude-test","effort":"high"}}]}' \
+    > "$HOME_DIR/config/crew-dispatch.json"
   : > "$HOME_DIR/config/keep-ai-trailers"
   sm="${sm_rec#*|}"
   sm="${sm%%|*}"
@@ -1210,7 +1214,9 @@ test_keep_ai_trailers_reaches_secondmate_crew_launches() {
   [ -e "$sm/config/keep-ai-trailers" ] || fail "secondmate home did not inherit config/keep-ai-trailers"
 
   read_case_record "$sm_rec"
-  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$crew_id" "$PROJ_DIR" --model claude-test --effort high)
+  # The secondmate inherits the crew dispatch rules as well as the trailer policy.
+  printf '\nDispatch category: standard\nDispatch effort: high\n' >> "$HOME_DIR/data/$crew_id/brief.md"
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$crew_id" "$PROJ_DIR" --harness claude --model claude-test --effort high)
   status=$?
   expect_code 0 "$status" "secondmate crew spawn should succeed"$'\n'"$out"
   launch=$(fm_test_launch_payload "$(cat "$LAUNCH_LOG")")

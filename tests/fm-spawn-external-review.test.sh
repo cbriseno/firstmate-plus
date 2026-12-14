@@ -108,14 +108,27 @@ test_spawn_refusals_before_launch() {
   pass "forge=external spawn: yolo, a missing adapter, an absent or aliasing backup, an overlapping prefix, and a forge mismatch all refuse before launch"
 }
 
-test_uninspectable_upload_refuses_before_launch() {
-  local id out status
+test_publisher_refuses_before_launch() {
+  local id out status expected=${1:-fixture-publisher-refused}
   id=ext-launch-r1
   make_case launch "$id"
   : > "$HOME_DIR/config/keep-ai-trailers"
-  out=$(run_spawn "$id" --mode direct-PR --yolo off); status=$?
-  refused_before_launch "$id" "a free-form snapshot uploader" "unsupported-external-upload" "$out" "$status"
-  pass "forge=external spawn: uninspectable snapshot uploads refuse before launch, including keep-ai-trailers"
+  if [ "$#" -eq 0 ]; then
+    # A portable checkout has no default publisher extension. Exercise
+    # its public hook with a policy that declines only the external tool.
+    cat > "$CASE_DIR/policy.sh" <<'SH'
+fm_spawn_extension() {
+  [ "$1" = publisher-check ] && [ "$2" = external ] || return 0
+  echo 'fixture-publisher-refused' >&2
+  return 1
+}
+SH
+    out=$(FM_SPAWN_EXTENSION="$CASE_DIR/policy.sh" run_spawn "$id" --mode direct-PR --yolo off); status=$?
+  else
+    out=$(run_spawn "$id" --mode direct-PR --yolo off); status=$?
+  fi
+  refused_before_launch "$id" "a rejected snapshot uploader" "$expected" "$out" "$status"
+  pass "forge=external spawn: a publisher refusal prevents launch even with keep-ai-trailers"
 }
 
 test_spawn_keeps_the_normal_push_guard() {
@@ -175,9 +188,14 @@ test_identity_fallback_and_stale_copy() {
   pass 'home fallback replaces a stale worktree identity and missing identity refuses'
 }
 
+if [ "${1:-}" = --installed-publisher ]; then
+  test_publisher_refuses_before_launch "${2:?expected refusal}"
+  exit $?
+fi
+
 test_identity_fallback_and_stale_copy
 test_spawn_refusals_before_launch
-test_uninspectable_upload_refuses_before_launch
+test_publisher_refuses_before_launch
 test_spawn_keeps_the_normal_push_guard
 test_local_only_startup_with_disposable_terminal
 

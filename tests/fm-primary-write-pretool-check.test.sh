@@ -24,7 +24,6 @@ POLICY="$ROOT/bin/fm-primary-write-policy.mjs"
 
 # The fixture lives under the test temp root, so the real temp directories
 # would allow every path in it. Each run instead names one dedicated temp dir.
-REAL_HOME=$HOME
 USERHOME="$TMP_ROOT/userhome"
 SCRATCH="$TMP_ROOT/scratch-tmp"
 PRIMARY="$TMP_ROOT/primary"
@@ -431,6 +430,9 @@ test_tracked_codex_registration() {
   make_home "$codex_home" "$ROOT/bin"
   mkdir -p "$codex_home/.codex"
   cp "$ROOT/.codex/hooks.json" "$codex_home/.codex/hooks.json"
+  # The tracked command uses a login shell. Explicitly supply this fixture's
+  # tools even when jq or Node lives outside the system search path.
+  printf 'export PATH=%q\n' "$PATH" > "$USERHOME/.bash_profile"
   for tool in Bash apply_patch; do
     cmd=$(jq -r --arg t "$tool" '[.hooks.PreToolUse[] | select(.matcher as $m | $t | test($m)) | .hooks[].command
       | select(contains("fm-pretool-check.sh"))] | first // empty' "$ROOT/.codex/hooks.json")
@@ -440,11 +442,8 @@ test_tracked_codex_registration() {
     else
       payload=$(jq -cn --arg cwd "$codex_home" '{tool_name:"apply_patch",cwd:$cwd,tool_input:{command:"*** Begin Patch\n*** Add File: projects/foo/x\n+hi\n*** End Patch"}}')
     fi
-    # The tracked command runs under `bash -lc`, whose login profile rebuilds
-    # PATH from the real HOME; a fixture HOME would drop Node and fail open.
-    # The hook only evaluates the payload, so nothing is written either way.
     rc=0; : > "$OUT"; : > "$ERR"
-    (cd "$codex_home" && printf '%s' "$payload" | guard_env "$codex_home" HOME="$REAL_HOME" sh -c "$cmd") > "$OUT" 2> "$ERR" || rc=$?
+    (cd "$codex_home" && printf '%s' "$payload" | guard_env "$codex_home" sh -c "$cmd") > "$OUT" 2> "$ERR" || rc=$?
     [ "$rc" -eq 2 ] || fail "tracked Codex $tool registration must deny with exit 2, got $rc: $(cat "$ERR")"
     jq -e '.systemMessage | startswith("[primary-write")' "$ERR" >/dev/null 2>&1 || fail "tracked Codex $tool deny must reach stderr"
   done

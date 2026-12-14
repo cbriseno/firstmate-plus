@@ -9,7 +9,8 @@ export FM_LIVE=0
 TASK_HOME=$(fm_test_tmproot fm-work-history)
 mkdir -p "$TASK_HOME/data" "$TASK_HOME/state" "$TASK_HOME/config"
 printf '%s\n' '- alpha [local-only] - Test project' > "$TASK_HOME/data/projects.md"
-printf '%s\n' '## Queued' '- [ ] next - Next task (repo: alpha) (since 2026-10-31)' > "$TASK_HOME/data/backlog.md"
+# Keep one genuinely recent task eligible while the archive stays historical.
+printf '## Queued\n- [ ] next - Next task (repo: alpha) (since %s)\n' "$(date +%Y-%m-%d)" > "$TASK_HOME/data/backlog.md"
 printf '%s\n' '## Archived 2026-10-31' '- [x] previous - Previous task (repo: alpha) (since 2026-10-29) (done 2026-10-30)' > "$TASK_HOME/data/done-archive.md"
 unset FM_ROOT_OVERRIDE FM_DATA_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE TASKS_AXI_BACKEND TASKS_AXI_FILE
 FM_HOME="$TASK_HOME" bash "$ROOT/bin/fm-tasks-axi.sh" work snapshot | python3 -c '

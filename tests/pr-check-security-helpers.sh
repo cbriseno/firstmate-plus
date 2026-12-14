@@ -142,6 +142,10 @@ make_case() {
   mkdir -p "$dir/home/state" "$dir/home/data" "$dir/home/config" "$dir/wt" "$fakebin" "$fake_root/bin"
   # The disk reminder has already been observed; this case targets PR wakes.
   date +%s > "$dir/home/state/.cleanup-low-disk"
+  # Do not consult a real terminal server for synthetic task metadata. An
+  # unavailable inventory is distinct from a confirmed missing endpoint.
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$fakebin/tmux"
+  chmod 0700 "$fakebin/tmux"
   ln -sf "$REAL_JQ" "$fakebin/jq"
   git -C "$dir/wt" init -q
   git -C "$dir/wt" commit -q --allow-empty -m init
@@ -2649,27 +2653,51 @@ test_persistent_secondmate_retirement_is_poll_only() {
   pass "a merged poll on a persistent secondmate retires silently: no outcome, marker, or wake, and every lifecycle artifact preserved"
 }
 
+run_retirement_recovery() {  # <fixture> <output stem>
+  local dir=$1 stem=$2
+  # A row surviving a crash can end the first cycle before the check stage.
+  # Simulate its handling successor and leave that row unacknowledged.
+  FM_TEST_GH_STATE=MERGED run_watcher_bounded "$dir/home" "$dir/fakebin" \
+    > "$dir/$stem.out" 2> "$dir/$stem.err" || return 1
+  if grep -Fxq 'check: rearm-resurface' "$dir/$stem.out"; then
+    mv "$dir/$stem.out" "$dir/$stem.first" || return 1
+    FM_TEST_GH_STATE=MERGED FM_WATCH_HANDLING_SUCCESSOR=1 run_watcher_bounded "$dir/home" "$dir/fakebin" \
+      > "$dir/$stem.out" 2>> "$dir/$stem.err" || return 1
+  fi
+}
+
 test_retirement_crash_recovery() {
-  local dir state raw_count drain_count
+  local dir state raw_count drain_count i=0
 
   dir=$(make_case retirement-after-queue)
   state="$dir/home/state"
   write_poll_meta "$state" task-a https://github.com/o/r/pull/3
   seed_canonical_poll "$dir" task-a https://github.com/o/r/pull/3
-  # Current watcher ordering delivers a terminal poll before the generic
-  # downtime reminder. A queued predecessor row must survive that delivery.
+  # A queued predecessor row must survive delivery of the terminal poll.
   FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_wake_append check "$2" "$3"' _ \
     "$ROOT/bin/fm-wake-lib.sh" "$state/task-a.check.sh" "check: $state/task-a.check.sh: merged" \
     || fail "could not seed post-queue crash"
-  FM_TEST_GH_STATE=MERGED run_watcher_bounded "$dir/home" "$dir/fakebin" > "$dir/recovery.out" 2> "$dir/recovery.err" \
+  run_retirement_recovery "$dir" recovery \
     || fail "post-queue crash recovery wake failed: $(cat "$dir/recovery.err")"
-  grep -Fx "check: $state/task-a.check.sh: merged" "$dir/recovery.out" >/dev/null \
-    || fail "post-queue crash did not deliver its terminal poll before the generic reminder"
+  case "$(cat "$dir/recovery.out")" in
+    "check: $state/task-a.check.sh: merged") ;;
+    'check: rearm-resurface')
+      # The generic reminder may win before the asynchronous producer has
+      # finished retiring its poll. Verify both durable rows below.
+      while [ "$i" -lt 200 ] && [ -e "$state/.watch-stage-checks.lock" ]; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+      ;;
+    *) fail "unexpected recovery wake: $(cat "$dir/recovery.out")" ;;
+  esac
   assert_poll_absent "$state" task-a
   raw_count=$(grep -cF "$(printf '\tcheck\tmerged-task-a-https://github.com/o/r/pull/3\t')" \
     "$state/.wake-queue" || true)
   [ "$raw_count" -eq 1 ] || fail "post-queue retry did not publish exactly one new terminal row"
   FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$ROOT" "$ROOT/bin/fm-wake-drain.sh" > "$dir/drain.out" 2>/dev/null
+  fm_test_wake_sequence_for_key "$dir/drain.out" "$state/task-a.check.sh" >/dev/null \
+    || fail "the unacknowledged predecessor was lost or duplicated at drain"
   drain_count=$(grep -cF "$(printf '\tcheck\tmerged-task-a-https://github.com/o/r/pull/3\t')" \
     "$dir/drain.out" || true)
   [ "$drain_count" -eq 1 ] || fail "terminal merge row was lost or duplicated at drain"
@@ -2769,11 +2797,11 @@ test_retirement_template_update_recovery() {
   fm_pr_poll_retirement_publish "$state" task-a "$historical_poll" merged \
     || fail "could not publish pre-update retirement receipt"
   add_stop_custom_check "$dir"
-  FM_TEST_GH_STATE=MERGED run_watcher_bounded "$dir/home" "$dir/fakebin" > "$dir/template-recovery.out" 2> "$dir/template-recovery.err" \
+  run_retirement_recovery "$dir" template-recovery \
     || fail "template-update recovery wake failed: $(cat "$dir/template-recovery.err")"
   case "$(cat "$dir/template-recovery.out")" in
     check:*z-stop.check.sh:*stop-cycle) ;;
-    *) fail "template-update recovery did not reach the control check" ;;
+    *) fail "template-update recovery did not reach the control check: $(cat "$dir/template-recovery.out")" ;;
   esac
   [ ! -s "$dir/gh.log" ] || fail "template-update migration rebuilt and queried the retired poll"
   grep -F "$(printf '\tcheck\t%s/task-a.check.sh\t' "$state")" "$state/.wake-queue" >/dev/null \

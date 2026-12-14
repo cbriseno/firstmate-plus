@@ -33,11 +33,13 @@ cat > "$FAKE_PS" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
   "-axo pid=,ppid=") printf '1 0\n67 1\n' ;;
+  "-axo pid=,ppid=,comm=") printf '1 0 init\n67 1 sh\n' ;;
   "-p 67 -o stat=") printf 'Ss\n' ;;
   *) exit 1 ;;
 esac
 SH
 chmod +x "$FAKE_PS"
+export FM_HERDR_PS_BIN="$FAKE_PS"
 LINUX_PROCESS_INFO='{"result":{"type":"pane_process_info","process_info":{"pane_id":"w2:p1","shell_pid":67,"foreground_process_group_id":67,"foreground_processes":[{"argv":["/bin/sh"],"name":"sh","pid":67}]}}}'
 argv_pid=$(
   # shellcheck disable=SC2329 # invoked indirectly by the idle-shell proof.
@@ -161,6 +163,15 @@ fm_backend_herdr_cli() {
     "pane get")
       printf '{"result":{"pane":{"pane_id":"%s","tab_id":"%s","workspace_id":"%s"}}}\n' "$PANE" "$TAB" "$WS"
       ;;
+    "pane process-info")
+      if [ "$(cat "$FIXTURE_DIR/agent")" = live ]; then
+        printf '%s\n' "$LINUX_PROCESS_INFO" | jq '
+          .result.process_info.foreground_process_group_id = 68 |
+          .result.process_info.foreground_processes = [{argv:["claude"], name:"claude", pid:68}]'
+      else
+        printf '%s\n' "$LINUX_PROCESS_INFO"
+      fi
+      ;;
     "agent get")
       case "$(cat "$FIXTURE_DIR/agent")" in
         absent) printf '%s\n' '{"error":{"code":"agent_not_found"}}' >&2; return 1 ;;
@@ -243,8 +254,8 @@ assert_preserved() { # <case>
 }
 
 reset_fixture
-fm_herdr_session_cleanup >/dev/null 2>&1
-[ ! -e "$FM_STATE_OVERRIDE/$ID.herdr-presentation" ] || fail "positive cleanup kept the journal"
+fm_herdr_session_cleanup > "$TMP_ROOT/positive.log" 2>&1
+[ ! -e "$FM_STATE_OVERRIDE/$ID.herdr-presentation" ] || fail "positive cleanup kept the journal: $(cat "$TMP_ROOT/positive.log")"
 [ "$(wc -l < "$CLOSE_LOG" | tr -d ' ')" = 1 ] || fail "positive cleanup did not close exactly once"
 [ "$(sed -n '1p' "$LOCK_LOG")" = "$FM_STATE_OVERRIDE/.spawn-$ID.lock" ] || fail "task lock was not acquired first"
 [ "$(sed -n '2p' "$LOCK_LOG")" = "$TMP_ROOT/presentation.lock" ] || fail "presentation lock was not acquired second"
@@ -277,6 +288,7 @@ reset_fixture; printf '2\n' > "$FIXTURE_DIR/panes"; assert_preserved "multiple p
 reset_fixture; : > "$FIXTURE_DIR/process-unsafe"; assert_preserved "non-idle shell"
 reset_fixture; : > "$FIXTURE_DIR/process-unsafe"; assert_preserved "child process or shell job"
 reset_fixture; : > "$FIXTURE_DIR/error-api-snapshot"; assert_preserved "unreadable snapshot"
+reset_fixture; : > "$FIXTURE_DIR/error-pane-process-info"; assert_preserved "unreadable process inventory"
 reset_fixture; : > "$FIXTURE_DIR/error-workspace-get"; assert_preserved "unreadable topology check"
 reset_fixture; : > "$FIXTURE_DIR/race"; assert_preserved "revalidation race"
 reset_fixture; printf '%s\n' "$TAB" > "$FIXTURE_DIR/active-tab"; assert_preserved "active target"

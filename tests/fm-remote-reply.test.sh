@@ -11,7 +11,8 @@ PARENT="$TMP_ROOT/parent"
 REMOTE="$TMP_ROOT/remote"
 FAKEBIN=$(fm_fakebin "$TMP_ROOT/fake")
 CLAIMS="$TMP_ROOT/claims"
-mkdir -p "$PARENT/data" "$PARENT/state" "$REMOTE/state" "$REMOTE/data/reply" "$CLAIMS"
+mkdir -p "$PARENT/data" "$PARENT/state" "$REMOTE/state" "$REMOTE/data/reply" "$CLAIMS" "$TMP_ROOT/account"
+export FM_TEST_LOGIN_HELPER="$ROOT/tests/remote-account-helpers.sh"
 # shellcheck source=bin/fm-remote-job-lib.sh
 . "$ROOT/bin/fm-remote-job-lib.sh"
 # shellcheck source=bin/fm-procevent-lib.sh
@@ -93,6 +94,8 @@ for name in ("FM_STATE_OVERRIDE", "FM_DATA_OVERRIDE", "FM_CONFIG_OVERRIDE"):
 os.execv(root / "bin" / args[0], args)
 ' "$@"
 fi
+. "$FM_TEST_LOGIN_HELPER" || exit 93
+fm_test_remote_login "${FM_REMOTE_JOB_STATE_ROOT%/*}/account" || exit 94
 exec "$FM_FAKE_REMOTE_ENTRYPOINT" "$@"
 SH
 chmod +x "$FAKEBIN/fake-ssh"
@@ -1557,23 +1560,31 @@ exit 0
 fi
 
 if [ "$FM_TEST_SUITE_PART" = 15 ]; then
+# The receiver can still be finishing the seed listener's short read.
+# Require the long read that this case is about to interrupt.
+wait_for_long_reply_poll() {
+  local attempt job command field window phase
+  for attempt in $(seq 1 1200); do
+    for job in "$TMP_ROOT"/remote-jobs/jobs/job-*; do
+      [ -f "$job/argv" ] || continue
+      {
+        IFS= read -r -d '' command && [ "$command" = fm-remote-delta-read.sh ] &&
+          IFS= read -r -d '' field && [ "$field" = state/parent-replies.status ] &&
+          IFS= read -r -d '' field && IFS= read -r -d '' field &&
+          IFS= read -r -d '' window && [ "$window" = 120 ]
+      } 2>/dev/null < "$job/argv" || continue
+      fm_remote_job_read_state "$job" phase 2>/dev/null || continue
+      [ "$phase" != running ] || return 0
+    done
+    sleep 0.05
+  done
+  return 1
+}
 stop_reply_listener || fail "the seeded listener did not stop before preemption"
 rm -f -- "$PARENT/state/remote-replies/ios.caught-up"
 FM_REMOTE_REPLY_WAIT_SECONDS=120 remote_env "$ADAPTER" source ios > "$TMP_ROOT/preempted-source.out" 2>&1 &
 PREEMPTED_SOURCE=$!
-running_poll=''
-for _ in $(seq 1 1200); do
-  for job in "$TMP_ROOT"/remote-jobs/jobs/job-*; do
-    [ -d "$job" ] || continue
-    IFS= read -r -d '' job_command < "$job/argv" || continue
-    if [ "$job_command" = fm-remote-delta-read.sh ] && [ "$(fm_remote_job_read_state "$job" 2>/dev/null || true)" = running ]; then
-      running_poll=$job
-      break 2
-    fi
-  done
-  sleep 0.05
-done
-[ -n "$running_poll" ] || fail "the reply poll did not begin running before preemption"
+wait_for_long_reply_poll || fail "the reply poll did not begin running before preemption"
 remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-file.sh get data/reply/report.md 262144 >/dev/null
 set +e
 wait "$PREEMPTED_SOURCE"
@@ -1596,19 +1607,7 @@ FM_REMOTE_REPLY_POLL_LOG="$TMP_ROOT/preempted-polls" FM_PROCEVENT_LAUNCH_FLOOR_S
 PREEMPTED_RUNNER=$!
 wait_for_new_reply_listener "$previous_claim" || fail "the preempted-listener case never claimed the source"
 HELD_PID=$(sed -n '2p' "$CLAIMS/$SID.claim")
-running_poll=''
-for _ in $(seq 1 1200); do
-  for job in "$TMP_ROOT"/remote-jobs/jobs/job-*; do
-    [ -d "$job" ] || continue
-    IFS= read -r -d '' job_command < "$job/argv" || continue
-    if [ "$job_command" = fm-remote-delta-read.sh ] && [ "$(fm_remote_job_read_state "$job" 2>/dev/null || true)" = running ]; then
-      running_poll=$job
-      break 2
-    fi
-  done
-  sleep 0.05
-done
-[ -n "$running_poll" ] || fail "the listener's poll did not begin running before preemption"
+wait_for_long_reply_poll || fail "the listener's poll did not begin running before preemption"
 remote_env "$ROOT/bin/fm-on.sh" ios fm-remote-file.sh get data/reply/report.md 262144 >/dev/null
 polls=0
 for _ in $(seq 1 1200); do

@@ -63,6 +63,10 @@ git -C "$REMOTE_ROOT" config user.name Test
 git -C "$REMOTE_ROOT" add .
 git -C "$REMOTE_ROOT" commit -qm 'remote fixture root'
 
+# The remote worker rebuilds PATH from its login directory. Supply jq even
+# on hosts where the tool is installed outside the system directories.
+mkdir -p "$TMP_ROOT/account/.local/bin"
+ln -s "$(command -v jq)" "$TMP_ROOT/account/.local/bin/jq" || fail 'cannot stage jq for the test login'
 cat > "$FAKEBIN/fake-ssh" <<'SH'
 #!/usr/bin/env bash
 while [ "$#" -gt 0 ]; do
@@ -81,6 +85,9 @@ if printf '%s' "$4" | base64 --decode 2>/dev/null | tr '\0' '\n' | head -1 | gre
   printf 'ok: remote second-mate readiness confirmed on this host\n'
   exit 0
 fi
+# shellcheck source=tests/remote-account-helpers.sh
+. "$FM_TEST_LOGIN_HELPER" || exit 93
+fm_test_remote_login "${FM_REMOTE_JOB_STATE_ROOT%/*}/account" || exit 94
 exec "$FM_FAKE_REMOTE_ENTRYPOINT" "$@"
 SH
 chmod +x "$FAKEBIN/fake-ssh"
@@ -105,6 +112,7 @@ remote_env() {
   FM_PROCEVENT_CLAIM_ROOT="$CLAIMS" \
   FM_SSH_BIN="$FAKEBIN/fake-ssh" \
   FM_FAKE_REMOTE_ENTRYPOINT="$REMOTE_ROOT/bin/fm-remote-entrypoint.sh" \
+  FM_TEST_LOGIN_HELPER="$ROOT/tests/remote-account-helpers.sh" \
   FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux \
   FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" \
   FM_FAKE_REMOTE_CWD="$TMP_ROOT" \
@@ -142,8 +150,8 @@ run_remote_launch() {  # <label>
   local label=$1
   reset_remote_herdr_fixture "$HERDR_STATE"
   : > "$HERDR_LOG"
-  remote_env "$ROOT/bin/fm-spawn.sh" ios --secondmate >/dev/null 2>&1 \
-    || fail "$label: the remote second-mate launch failed"
+  remote_env "$ROOT/bin/fm-spawn.sh" ios --secondmate > "$TMP_ROOT/spawn.out" 2>&1 \
+    || fail "$label: the remote second-mate launch failed: $(cat "$TMP_ROOT/spawn.out")"
 }
 
 # Replay what the remote pane received, in the order it received it, under a

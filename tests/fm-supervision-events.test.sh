@@ -61,11 +61,12 @@ pass "handle_push_transition: a blocked crew enqueues a stale wake naming its wi
 
 reset_state
 fm_write_meta "$STATE_DIR/tk1.meta" "window=default:wG:pQ" "backend=herdr" "kind=ship"
-(
-  # shellcheck disable=SC2329 # Runtime override called by the isolated production owner.
-  fm_wake_append() { return 1; }
-  handle_push_transition herdr default "$(mkrec wG:pQ blocked)"
-) >/dev/null 2>&1 || true
+# Make the actual durable append fail, regardless of its locking mode.
+mkdir "$STATE_DIR/.wake-queue" || fail "could not occupy the queue path"
+if (handle_push_transition herdr default "$(mkrec wG:pQ blocked)") >/dev/null 2>&1; then
+  fail "a failed durable enqueue was reported as successful"
+fi
+rmdir "$STATE_DIR/.wake-queue" || fail "failed enqueue changed the occupied path"
 [ ! -e "$STATE_DIR/.herdr-escalated-default_wG_pQ" ] || fail "a failed durable enqueue must leave the blocked edge eligible for reconnect reconciliation"
 pass "handle_push_transition: enqueue failure cannot commit the Herdr dedupe marker"
 

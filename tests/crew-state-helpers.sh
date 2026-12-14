@@ -3078,7 +3078,8 @@ test_single_owner_terminal_declaration_supersedes_stale_decision() {
         assert_contains "$out" "final outcome" "the terminal declaration supplies the detail"
         printf 'note: cleanup complete\n' >> "$d/state/task.status"
         out=$(run_crew_state "$d" task)
-        assert_contains "$out" "state: unknown" "$kind cleanup note does not revive a pre-terminal $opener"
+        assert_contains "$out" "state: $terminal" "$kind cleanup note retains the declared outcome"
+        assert_contains "$out" 'final outcome' "cleanup does not replace the terminal detail"
         assert_not_contains "$out" "an earlier decision" "superseded decision detail stays absent after cleanup"
         expected=parked
         [ "$opener" != blocked ] || expected=blocked

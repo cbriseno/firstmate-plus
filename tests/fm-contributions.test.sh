@@ -573,7 +573,7 @@ test_shared_contribution_signal_wakes_once() {
 }
 
 test_watcher_keeps_diagnostics_separate_from_contribution_wakes() {
-  local home out rc wakes diagnostic
+  local home out rc wakes diagnostic i
   home=$(new_home watcher-diagnostics)
   # This delivery already exists and is being observed, so it is in flight.
   printf '# Backlog\n\n## In flight\n' > "$home/data/backlog.md"
@@ -592,9 +592,16 @@ test_watcher_keeps_diagnostics_separate_from_contribution_wakes() {
   with_home "$home" env FM_POLL=1 FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=0 FM_HEARTBEAT=999999 \
     "$ROOT/bin/fm-watch-checkpoint.sh" --seconds 180 > "$out" 2> "$home/watcher-diagnostics.err" || rc=$?
   [ "$rc" -eq 0 ] || fail "watcher did not surface contribution diagnostics: $(cat "$home/watcher-diagnostics.err")"
+  # The contribution can wake the foreground checkpoint while the check
+  # owner is still publishing the distinct diagnostic.
+  for ((i=0; i<200; i++)); do
+    grep -Fq "$home/state/contributions.check.sh" "$home/state/.wake-queue" && break
+    [ -e "$home/state/.watch-stage-checks.lock" ] || break
+    sleep 0.1
+  done
   diagnostic=$(awk -F '\t' -v key="$home/state/contributions.check.sh" '$3 == "check" && $4 == key { print $5 }' "$home/state/.wake-queue")
   [ "$diagnostic" = "check: $home/state/contributions.check.sh: contributions: 1 unreadable durable record(s)" ] \
-    || fail "watcher wrapped a durable contribution wake into diagnostics: $diagnostic"
+    || fail "unexpected contribution diagnostics: $diagnostic; close: $(cat "$out"); queue: $(cut -f4 "$home/state/.wake-queue")"
   wakes=$(awk -F '\t' 'NF >= 5 && $3 == "check" { count++ } END { print count + 0 }' "$home/state/.wake-queue")
   [ "$wakes" = 2 ] || fail "signal plus observer failure created $wakes durable wakes"
   pass 'watcher keeps observer diagnostics separate from contribution wakes'
@@ -1882,6 +1889,12 @@ test_arm_plumbs_the_reply_age_into_the_check_shim() {
 
 if [ "${FM_CONTRIBUTIONS_TEST_CASE:-}" = startup-arm ]; then
   test_arm_reuses_only_the_current_trusted_check
+  exit
+fi
+
+if [ "${FM_CONTRIBUTIONS_TEST_CASE:-}" = watcher-notices ]; then
+  test_watcher_keeps_diagnostics_separate_from_contribution_wakes
+  test_watcher_surfaces_new_contribution_once
   exit
 fi
 

@@ -19,7 +19,9 @@ if [ "${FM_SESSIONSTART_TEST_HARNESS:-0}" != 1 ]; then
   FM_SESSIONSTART_TEST_HARNESS=1 "$HARNESS_FIXTURE/codex" \
     -c '"$@"; rc=$?; :; exit "$rc"' _ "$0" "$@"
   HARNESS_STATUS=$?
-  fm_test_remove_tree "$HARNESS_FIXTURE"
+  # The shared test library belongs to the child. The parent created only
+  # this one symlink and its private directory.
+  unlink "$HARNESS_FIXTURE/codex" && rmdir "$HARNESS_FIXTURE" || exit 1
   exit "$HARNESS_STATUS"
 fi
 
@@ -301,7 +303,9 @@ SH
 }
 
 test_run_hook_budget_bounds_preparation() {
-  local stage fixture fakebin tool real_tool source out status started elapsed
+  local stage fixture fakebin tool real_tool source out status started elapsed owner
+  owner=$(bash -c '. "$1"; fm_harness_ancestry_pid' _ "$ROOT/bin/fm-session-lock-lib.sh") \
+    || fail "preparation fixture could not resolve its harness owner"
   for stage in gate scope state payload parse completion-clear completion-compact capture-out capture-err; do
     fixture="$TMP_ROOT/preparation-$stage"
     fakebin="$fixture/fakebin"
@@ -316,8 +320,8 @@ test_run_hook_budget_bounds_preparation() {
       completion-*)
         tool='cat'
         source=${stage#completion-}
-        printf '%s\n' "$$" > "$fixture/state/.lock"
-        printf '%s\n' "$$" > "$fixture/state/.session-start-complete"
+        printf '%s\n' "$owner" > "$fixture/state/.lock"
+        printf '%s\n' "$owner" > "$fixture/state/.session-start-complete"
         ;;
       capture-*) tool=mktemp ;;
     esac

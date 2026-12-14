@@ -427,6 +427,11 @@ test_pending_results_and_return_relays_are_primary_obligations() {
   pass "host+hook: unread and unprocessed requested results and return relays stay on MAIN"
 }
 
+if [ "${FM_SUPERVISION_TEST_ACKS:-0}" = 1 ]; then
+  test_observations_stay_on_host_and_actual_failures_rewake_main
+  exit 0
+fi
+
 test_observations_stay_on_host_and_actual_failures_rewake_main
 test_pending_results_and_return_relays_are_primary_obligations
 

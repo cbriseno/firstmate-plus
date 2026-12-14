@@ -74,9 +74,14 @@ test_admission_holds_without_touching_the_cap() {
 # watch_fn <home> <function-and-args...>: run one watcher function against a
 # scratch scripts dir whose fm-control.sh records its arguments.
 watch_fn() {
-  local home=$1; shift
+  local home=$1 lib; shift
   mkdir -p "$home/scripts"
   cp "$ROOT/bin/fm-watch-inputs.py" "$home/scripts/"
+  # Load the real backlog readers from their own directory so their
+  # sibling libraries stay available while control and capacity are fake.
+  for lib in fm-tasks-axi-lib fm-backlog-transition-lib; do
+    printf '. %q\n' "$ROOT/bin/$lib.sh" > "$home/scripts/$lib.sh" || return 1
+  done
   cat > "$home/scripts/fm-control.sh" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*${FM_PARK_REVIEWED_IDLE:+ reviewed=$FM_PARK_REVIEWED_IDLE}${FM_PARK_WAIT_JOB:+ wait-job}" >> "$FM_TEST_CONTROL_LOG"
@@ -95,7 +100,12 @@ SH
       SCRIPT_DIR="$2/scripts"
       shift 2
       "$@" || exit $?
-      [ -z "${!:-}" ] || wait "$!"
+      # The Bash timeout fallback already reaped its watchdog. Wait only
+      # for operations the watcher left to the caller, checking each exit.
+      jobs -p > "$FM_HOME/watch.jobs" || exit 1
+      while IFS= read -r pid; do
+        wait "$pid" || exit $?
+      done < "$FM_HOME/watch.jobs"
     ' _ "$ROOT" "$home" "$@"
 }
 
@@ -419,7 +429,7 @@ SH
     printf '%s\n%s\0' "$home/projects" "$task" > "$home/state/$task.spawn-deferred"
   done
   mkdir "$home/projects"
-  printf '%s\n' '{"tasks":[{"id":"covered","state":"queued"},{"id":"authorized","state":"queued"}]}' > "$home/data/continuations.json"
+  printf '%s\n' '{"tasks":[{"id":"covered","state":"queued"},{"id":"authorized","state":"queued"}],"primary_tasks":[]}' > "$home/data/continuations.json"
   FM_HOME="$home" bash "$PAUSE" allow-task authorized || fail 'authorize deferred task'
   FM_HOME="$home" FM_TEST_ROOT="$ROOT" bash -c '
     . "$1/bin/fm-watch.sh"
@@ -976,6 +986,9 @@ test_obligation_reminders_wait_for_resume() {
 test_queued_notices_wait_for_resume() {
   local home out
   home=$(make_home queued)
+  # The queue skips retired reminders even when their task is exempt.
+  printf '1\n1\nblocked\n' > "$home/state/.obligation-status-t1"
+  printf '1\n1\nblocked\n' > "$home/state/.obligation-status-t2"
   printf '1\t1\tcheck\tobligation:status-t1\tcheck: t1\n1\t2\tcheck\tobligation:status-t2\tcheck: t2\n' > "$home/state/.wake-queue"
   FM_HOME="$home" bash "$PAUSE" on x >/dev/null || fail 'cannot pause'
   printf 't2\n' >> "$home/state/.pause-general"
@@ -1044,6 +1057,11 @@ test_guard_queue_presence() (
   # shellcheck source=/dev/null # The wake library is a separate lint root.
   . "$ROOT/bin/fm-wake-lib.sh"
   printf '1\nfixture pause\nfirst\nsecond\n' > "$FM_STATE_OVERRIDE/.pause-general"
+  # Only a standing obligation can become due when its pause lifts.
+  local task
+  for task in first second held; do
+    printf '1\n1\nblocked\n' > "$FM_STATE_OVERRIDE/.obligation-status-$task"
+  done
   first=$'1\t1\tcheck\tobligation:status-first\teligible'
   second=$'1\t2\tcheck\tobligation:status-second\teligible'
   held_row=$'1\t3\tcheck\tobligation:status-held\theld'

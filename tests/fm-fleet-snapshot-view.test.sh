@@ -1036,7 +1036,7 @@ test_completed_scout_report_is_pointer_not_pending() {
   done
   for phase in terminal reopened resolved; do
     case "$phase" in
-      terminal) single='[]'; mate='["access","choice"]'; single_state=unknown; mate_state=parked ;;
+      terminal) single='[]'; mate='["access","choice"]'; single_state=terminal; mate_state=parked ;;
       reopened) single='["access","new-choice"]'; mate='["access","choice","new-choice"]'; single_state=parked; mate_state=parked ;;
       resolved) single='[]'; mate='["choice"]'; single_state=unknown; mate_state=parked ;;
     esac
@@ -1055,7 +1055,9 @@ test_completed_scout_report_is_pointer_not_pending() {
       .tasks | length == 6 and all(.[];
         (.kind == "secondmate") as $persistent
         | (.hints.open_decisions | map(.key) | sort) == (if $persistent then $mate else $single end)
-          and .current_state.state == (if $persistent then $mate_state else $single_state end)
+          and .current_state.state == (if $persistent then $mate_state
+              elif $single_state == "terminal" then (.id | split("-") | last)
+              else $single_state end)
           and .hints.blocked_event == (if $persistent then $mate else $single end | index("access") != null)
           and .hints.pending_decision == (if $persistent then $mate else $single end | any(. != "access")))
     ' >/dev/null || fail "$phase snapshot revived a completed decision or lost a current one: $out"

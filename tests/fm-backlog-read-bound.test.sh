@@ -73,6 +73,11 @@ case "${1:-}" in
     exit 0
     ;;
   list)
+    if [ "${FM_TEST_QUEUED_WEDGE:-0}" = 1 ] && [[ " $* " == *" --state queued "* ]]; then
+      # The bulk reconcile first rules out all tasks absent from this list.
+      printf 'count: 1\ntasks[1]{id,state,held,blocked}:\n  wedged-task,queued,no,no\n'
+      exit 0
+    fi
     printf 'count: 0\n'
     printf 'tasks[0]{id,state,kind,repo,title,blocked_by,hold_kind,hold_reason}:\n'
     exit 0
@@ -396,7 +401,7 @@ fm_fake_version_tool "$E2E_FAKEBIN" gh-axi FM_FAKE_GH_AXI_VERSION 0.1.29
 fm_fake_version_tool "$E2E_FAKEBIN" no-mistakes FM_FAKE_NO_MISTAKES_VERSION \
   'no-mistakes version v1.46.0 (fake) 2026-06-27T00:02:18Z'
 
-printf '# Backlog\n' > "$E2E_HOME/data/backlog.md"
+printf '# Backlog\n\n## Queued\n- [ ] wedged-task - Test recovery (repo: alpha) (kind: ship)\n' > "$E2E_HOME/data/backlog.md"
 # One owned record, so the reconcile sweep actually reads the wedged backend.
 fm_write_meta "$E2E_HOME/state/wedged-task.meta" \
   'window=firstmate:fm-wedged-task' \
@@ -410,7 +415,7 @@ DIGEST="$E2E/digest.out"
 DIGEST_START=$(date +%s)
 env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
   FM_HOME="$E2E_HOME" FM_ROOT_OVERRIDE="$E2E_ROOT" PATH="$E2E_FAKEBIN:$BASE_PATH" \
-  FM_BACKLOG_ROW_TIMEOUT_SECS="$BOUND_SECS" \
+  FM_BACKLOG_ROW_TIMEOUT_SECS="$BOUND_SECS" FM_TEST_QUEUED_WEDGE=1 \
   "$ROOT/bin/fm-session-start.sh" > "$DIGEST" 2>&1 || true
 DIGEST_ELAPSED=$(elapsed_since "$DIGEST_START")
 

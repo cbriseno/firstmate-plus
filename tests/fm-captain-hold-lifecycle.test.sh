@@ -312,7 +312,12 @@ fi
 
 require_tasks_axi_beads() {  # <what>
   [ "$TASKS_AXI_BEADS_OK" = 1 ] && return 0
-  pass "skipped on markdown-only tasks-axi: $1"
+  # The single-case suites have no result without the backend. The mixed
+  # suite still verifies the independent Markdown behavior.
+  case "${FM_CAPTAIN_HOLD_TEST_PART:-0}" in
+    53|54) printf 'skip: markdown-only tasks-axi: %s\n' "$1" ;;
+    *) pass "skipped on markdown-only tasks-axi: $1" ;;
+  esac
   return 1
 }
 
@@ -1605,6 +1610,8 @@ EOF
     "$parent/state/sample-mate.status" \
     || fail "the scout's final line did not reach the parent at teardown"
 
+  PATH="$mate/fakebin:$PATH" FM_HOME="$mate" "$ROOT/bin/fm-home-summary-refresh.sh" \
+    || fail "the secondmate could not publish the pending decision"
   json=$(run_bearings "$parent") || fail "parent Bearings could not read the secondmate captain call"
   printf '%s' "$json" | jq -e '
     .decisions_open | any(.owner == "sample-mate" and .verb == "captain-hold"
@@ -4177,12 +4184,12 @@ SH
   local_release="$local_home/local-validation-release"
   cat > "$local_home/fakebin/git" <<'SH'
 #!/usr/bin/env bash
-if [ "$*" = "-C ${FM_TEST_RACE_REPO:-} rev-parse --short main" ]; then
-  output=$("$FM_TEST_REAL_GIT" "$@") || exit $?
+# Pause at the actual write boundary after validation, independent of how
+# the integration tip was read or formatted.
+if [ "${1:-}" = -C ] && [ "${2:-}" = "$FM_TEST_RACE_REPO" ] &&
+   [ "${3:-} ${4:-}" = 'merge --ff-only' ]; then
   : > "$FM_TEST_RACE_READY"
   while [ ! -e "$FM_TEST_RACE_RELEASE" ]; do sleep 0.01; done
-  printf '%s\n' "$output"
-  exit 0
 fi
 exec "$FM_TEST_REAL_GIT" "$@"
 SH
@@ -6662,8 +6669,16 @@ test_question_guard() {
   # shellcheck disable=SC2016 # Variables belong to the fake harness shell.
   FM_HOME="$home" FM_ROOT_OVERRIDE="$home" TEST_CODE="$ROOT" "$home/fake-claude" -c '
     printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+    # Keep the watcher projection current so a stale backlog cannot block
+    # Stop independently of the question being tested.
+    refresh_queue() (
+      . "$TEST_CODE/bin/fm-watch.sh"
+      plan=$(bash "$TEST_CODE/bin/fm-tasks-axi.sh" work continuations --poll) || exit 1
+      fm_primary_backlog_tick "$plan"
+    )
+    refresh_queue || exit 30
     payload="{\"last_assistant_message\":\"The work is complete.\",\"stop_hook_active\":false}"
-    printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
+    printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null
     [ "$?" = 0 ] || exit 25
     payload="{\"last_assistant_message\":\"See https://example.test/?view=details\",\"stop_hook_active\":false}"
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
@@ -6694,6 +6709,7 @@ test_question_guard() {
     bash "$TEST_CODE/bin/fm-question-turn-reset.sh" >/dev/null || exit 22
     bash "$TEST_CODE/bin/fm-captain-hold.sh" hold guard-call --action test --reason test \
       --title Test --category product-design --challenge test --question Test --option yes=Yes --option no=No >/dev/null || exit 13
+    refresh_queue || exit 31
     printf "%s" "$payload" | bash "$TEST_CODE/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
     [ "$?" = 0 ] || exit 14
     bash "$TEST_CODE/bin/fm-question-turn-reset.sh" >/dev/null || exit 24

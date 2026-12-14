@@ -1026,6 +1026,12 @@ test_interrupted_recovery_failure_stays_visible() {
   pass "host: interrupted recovery failure is visible and retains its turn and queued work"
 }
 
+if [ "${FM_SUPERVISION_TEST_ACKS:-0}" = 1 ]; then
+  test_attended_routine_wake_is_handled_on_the_engine_and_stays_off_main
+  test_report_without_acknowledgement_hands_the_wake_to_main
+  exit 0
+fi
+
 test_interrupted_recovery_failure_stays_visible
 
 test_empty_recovery_needs_neither_main_nor_engine

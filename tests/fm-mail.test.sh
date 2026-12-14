@@ -1039,7 +1039,10 @@ SH
 test_assert_equals_rejects_mismatch() {
   # Guard against a silent false pass: assert_equals must be defined and must
   # abort on a mismatch (the retry-scan cursor test depends on it).
-  if ( assert_equals "11" "10" "deliberate mismatch" ) >/dev/null 2>&1; then
+  # A subshell still shares the suite's $$ and the reporter signals its
+  # owner on failure. Give the intentional failure its own shell.
+  if bash -c '. "$1/tests/lib.sh"; assert_equals "11" "10" "deliberate mismatch"' \
+    _ "$ROOT" >/dev/null 2>&1; then
     fail "assert_equals must fail when expected and actual differ"
   fi
   assert_equals "11" "11" "matching values must pass"

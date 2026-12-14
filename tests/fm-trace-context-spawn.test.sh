@@ -222,6 +222,8 @@ run_two_level() {
   sm="$base/sm"
   mkdir -p "$prim/config" "$prim/data" "$prim/state" "$prim/projects"
   printf 'claude\n' > "$prim/config/crew-harness"
+  printf '%s\n' '{"rules":[{"when":"ordinary work","category":"standard","use":{"harness":"claude","model":"claude-test","effort":"high"}}]}' \
+    > "$prim/config/crew-dispatch.json"
   [ "$pfile" = present ] && : > "$prim/config/trace-context"
   touch "$prim/state/.last-watcher-beat"
   start_trace_session "$prim" "$penv"
@@ -252,7 +254,8 @@ run_two_level() {
     FM_PROJECTS_OVERRIDE="$prim/projects" FM_CONFIG_OVERRIDE="$prim/config" \
     FM_SPAWN_NO_GUARD=1 CLAUDECODE=1 TMUX="fake,1,0" \
     FM_FAKE_LAUNCH_LOG="$smlog" PATH="$smfake:$PATH" \
-    "$SPAWN" "$sm_id" "$sm" --secondmate >/dev/null 2>&1 || true
+    "$SPAWN" "$sm_id" "$sm" --secondmate > "$base/secondmate.out" 2>&1 \
+    || fail "secondmate spawn failed: $(cat "$base/secondmate.out")"
 
   # Extract the EXACT env the primary put on the secondmate: the normalized
   # FM_TRACE_CONTEXT in the launch prefix, and the TRACEPARENT carrier (if any).
@@ -267,6 +270,7 @@ run_two_level() {
   fm_git_worktree "$wproj" "$wwt" "wt-$name"
   mkdir -p "$sm/state" "$sm/projects" "$sm/data/$worker_id"
   write_ship_brief "$sm/data/$worker_id/brief.md" "$worker_id"
+  printf '\nDispatch category: standard\nDispatch effort: high\n' >> "$sm/data/$worker_id/brief.md"
   touch "$sm/state/.last-watcher-beat"
   start_trace_session "$sm" "$TL_ENV_TC"
   wlog="$base/worker-launch.log"
@@ -279,7 +283,19 @@ run_two_level() {
     FM_PROJECTS_OVERRIDE="$sm/projects" FM_CONFIG_OVERRIDE="$sm/config" \
     FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$wwt" TMUX="fake,1,0" \
     FM_FAKE_LAUNCH_LOG="$wlog" PATH="$wfake:$PATH" \
-    "$SPAWN" "$worker_id" "$wproj" --model claude-test --effort high --mode no-mistakes --yolo off >/dev/null 2>&1 || true
+    "$SPAWN" "$worker_id" "$wproj" --harness claude --model claude-test --effort high --mode no-mistakes --yolo off \
+    > "$base/worker.out" 2>&1 || fail "nested worker spawn failed: $(cat "$base/worker.out")"
+
+  [ -f "$sm/state/.home-summary-request" ] || fail "secondmate launch did not request a summary"
+  if [ "$name" = enable ]; then
+    FM_HOME="$sm" HOME="$sm/user-home" FM_STATE_OVERRIDE="$sm/state" FM_CONFIG_OVERRIDE="$sm/config" \
+      FM_DATA_OVERRIDE="$sm/data" FM_FAKE_PANE_PATH="$wwt" TMUX="fake,1,0" PATH="$wfake:$PATH" \
+      "$ROOT/bin/fm-home-summary-refresh.sh" || fail "secondmate summary publication failed"
+    jq -e --arg id "$worker_id" '
+      .schema == "fm-secondmate-home-summary.v1"
+      and any(.endpoints[]; .id == $id)
+    ' "$sm/state/home-summary.json" >/dev/null || fail "published summary omitted the nested task"
+  fi
 
   TL_WORKER_TP=$(meta_traceparent "$sm/state/$worker_id.meta")
   TL_SM_FILE=absent
@@ -299,11 +315,8 @@ test_enabled_records_and_injects_identical_carrier_before_launch() {
   expect_code 0 "$status" "enabled trace-context spawn should succeed"
   assert_contains "$out" "spawned $CASE_ID" "enabled spawn should report success"
   meta="$HOME_DIR/state/$CASE_ID.meta"
-  jq -e --arg id "$CASE_ID" '
-    .schema == "fm-secondmate-home-summary.v1"
-    and any(.endpoints[]; .id == $id)
-  ' "$HOME_DIR/state/home-summary.json" >/dev/null \
-    || fail "successful task spawn did not publish the task in the home summary ledger"
+  [ ! -e "$HOME_DIR/state/.home-summary-request" ] && [ ! -e "$HOME_DIR/state/home-summary.json" ] \
+    || fail "a primary launch requested a secondmate summary"
 
   mtp=$(meta_traceparent "$meta")
   fm_trace_context_valid "$mtp" || fail "enabled spawn must record a valid traceparent= in meta (got '$mtp')"

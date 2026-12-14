@@ -3008,6 +3008,9 @@ EOF
   make_fake_toolchain "$fakebin"
   cat > "$fakebin/ps" <<'SH'
 #!/usr/bin/env bash
+# Let the lock owner use its per-process fallback for this synthetic
+# harness. All listener identity probes still reach the system ps.
+case "$*" in *"pid=PID"*"args=ARGS"*) exit 1 ;; esac
 pid=''
 previous=''
 for arg in "$@"; do
@@ -3047,7 +3050,10 @@ SH
   fm_test_track_procevent_home "$home"
   out=$(run_named_harness_session_start claude "$home" "$root" "$fakebin:$BASE_PATH") || fail 'startup failed'
   id=$(bash "$ROOT/bin/fm-procevent-lavish.sh" source-id "$board")
-  [ -f "$home/state/procevent/$id.source" ] || fail 'startup did not restore the source'
+  if [ ! -f "$home/state/procevent/$id.source" ]; then
+    printf '%s\n' "$out" | grep -Ei 'lock|startup|watch|lavish|permission|error|fail' >&2 || :
+    fail 'startup did not restore the source'
+  fi
   assert_not_contains "$out" '●  STARTUP TRUNCATED -' 'startup did not finish'
   assert_not_contains "$out" 'LAVISH_WATCH: reconciliation failed' 'startup did not start the source'
   assert_contains "$out" 'unattended Lavish board' 'startup did not surface queued feedback'

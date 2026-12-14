@@ -270,7 +270,8 @@ spawn_secondmate_harness() { # <case-dir> <id> <harness> [extra fake tools...]
     cp "$SECONDMATE_LOCAL_SETTINGS" "$sm/.claude/settings.local.json"
   fi
   : > "$case_dir/launch.log"
-  FM_BACKEND=tmux FM_FAKE_LAUNCH_LOG="$case_dir/launch.log" \
+  # A blank launch pane warns the parent before the busy-state probe.
+  FM_BACKEND=tmux FM_FAKE_LAUNCH_LOG="$case_dir/launch.log" FM_FAKE_SPAWN_SCREEN='esc to interrupt' \
     fm_test_run_spawn "$primary" "$sm" "$fakebin" "$id" "$sm" "$harness" --secondmate
 }
 
@@ -301,7 +302,12 @@ case "\${1:-}" in
     esac
     ;;
   capture-pane) printf 'working\n' ;;
-  display-message) printf '0\n' ;;
+  display-message)
+    case "\$*" in
+      *'#{pane_current_command}'*) printf 'claude\n' ;;
+      *) printf '0\n' ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 SH
@@ -359,7 +365,7 @@ test_secondmate_claude_spawn_arms_busy_for_the_stall_gate() {
   grep -F 'secondmate wake-loop stalled' "$case_dir/watch-busy.out" >/dev/null \
     && fail "a secondmate inside an armed turn was escalated as a stalled wake loop: $(cat "$case_dir/watch-busy.out")"
   [ ! -s "$state/.wake-queue" ] \
-    || fail "a secondmate inside an armed turn published a durable stall notification"
+    || fail "a secondmate inside an armed turn published a durable stall notification: $(cat "$state/.wake-queue")"
 
   rm -f "$state/$id.turn-ended"
   fire_secondmate_stop "$sm" parallel "$settings" || fail "secondmate Stop was blocked with nothing to supervise"
@@ -382,7 +388,8 @@ test_secondmate_claude_spawn_arms_busy_for_the_stall_gate() {
 
 run_secondmate_stop_guard() { # <sm-home>
   printf '{"stop_hook_active":false,"session_id":"sm-guard"}' \
-    | CLAUDECODE=1 FM_ROOT_OVERRIDE="$1" FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=100 \
+    | CLAUDECODE=1 FM_ROOT_OVERRIDE="$1" FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" \
+      FM_CONFIG_OVERRIDE="$1/config" FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=100 \
       bash "$ROOT/bin/fm-turnend-guard.sh" --claude >/dev/null 2>&1
 }
 

@@ -61,6 +61,13 @@ lines(home/'data/claude-task/sessions.jsonl', [dict(harness='claude',model='sonn
 (home/'data/no-anchor').mkdir()
 def snapshot(): return {str(p.relative_to(home)):p.read_bytes() for p in home.rglob('*') if p.is_file()}
 before=snapshot(); review=cli(); assert snapshot()==before, 'dry run wrote files'
+# A prior session index belongs to ordinary refresh. Neither a review nor
+# an accepted backfill can replace it with an index of the supplied roots.
+index = home/'data/.codex-rollout-index.json'
+index.write_bytes(b'{"previous":{}}\n')
+before=snapshot()
+cli()
+assert snapshot()==before, 'review replaced the normal rollout index'
 by={t['task_id']: t for t in review['tasks']}
 assert {k:v['confidence'] for k,v in by.items()} == dict(explicit='explicit',inferred='inferred',ambiguous='ambiguous',missing='unknown',rejected='inferred',**{'claude-task':'explicit','no-anchor':'unknown'})
 assert by['missing']['missing_reason']=='no-nearby-transcript'
@@ -99,6 +106,7 @@ by['claude-task']['candidates'][0]['decision']='accept'
 by['rejected']['candidates'][0]['decision']='reject'
 review_path.write_text(json.dumps(review))
 applied=cli('--apply',str(review_path),'--backup',str(backup))
+assert index.read_bytes()==before['data/.codex-rollout-index.json'], 'apply changed an unreviewed cache'
 assert set(applied['applied'])=={'explicit','inferred','claude-task'}
 for task in ('rejected','ambiguous','missing'):
     for file in ('sessions.jsonl','usage.json'):

@@ -36,6 +36,24 @@ FAKEBIN=$(fm_fakebin "$TMP_ROOT/fakebin")
 ln -s /bin/bash "$FAKEBIN/claude"
 FAKE_CLAUDE="$FAKEBIN/claude"
 
+# Extract only complete notices presented to this actor. The recovery
+# generation is independent of the human-readable acknowledgement prompt.
+supervision_test_ack_args() {
+  awk -F '\t' '
+    NF >= 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^(signal|stale|check|heartbeat)$/ {
+      ids = ids (ids ? "," : "") $2
+    }
+    /^WAKE_ACK_REQUIRED:/ {
+      if (match($0, /--recovery-generation [A-Za-z0-9._-]+/)) {
+        generation = substr($0, RSTART, RLENGTH)
+        empty = ($0 ~ /--ack 0 /)
+      }
+    }
+    END {
+      if (generation && (ids || empty)) print "--ack", (ids ? ids : "0"), generation
+    }'
+}
+
 # The stub engine. It records its environment and arguments, then acts like a
 # branch turn through the real scripts according to $FM_HOME/stub-mode:
 #   handle      drain, claim the task's lease, report, acknowledge, release
@@ -70,8 +88,9 @@ FAKE_CLAUDE="$FAKEBIN/claude"
 #               recovery-marker lock for a few seconds, so the host's handled-
 #               turn settle is still waiting for it (holding the queue lock)
 STUB="$TMP_ROOT/engine-stub"
-cat > "$STUB" <<'SH'
-#!/usr/bin/env bash
+printf '%s\n' '#!/usr/bin/env bash' > "$STUB"
+declare -f supervision_test_ack_args >> "$STUB"
+cat >> "$STUB" <<'SH'
 set -u
 STATE=${FM_STATE_OVERRIDE:-$FM_HOME/state}
 mode=$(cat "$FM_HOME/stub-mode" 2>/dev/null || echo handle)
@@ -98,7 +117,7 @@ printf '%s\n' "$drain" > "$FM_HOME/engine-drain.$n"
 if [ "$mode" = captain-on-wedge ]; then
   if [[ "$drain" == *'possible wedge, escalation 1'* ]]; then mode=captain; else mode=handle; fi
 fi
-ack=$(printf '%s\n' "$drain" | sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' | tail -1)
+ack=$(printf '%s\n' "$drain" | supervision_test_ack_args)
 task=$(sed -n 's/^tasks=//p' "$STATE/.supervision-host-turn" | awk '{ print $1 }')
 [ -n "$task" ] || task=fleet
 verdict=routine
@@ -478,7 +497,7 @@ hook_exited() { [ -s "$1/hook.rc" ]; }
 main_drain() {  # <home>; prints the drain and sets MAIN_ACK
   local out
   out=$(FM_HOME="$1" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")
-  MAIN_ACK=$(printf '%s\n' "$out" | sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' | tail -1)
+  MAIN_ACK=$(printf '%s\n' "$out" | supervision_test_ack_args)
   printf '%s\n' "$out"
 }
 
@@ -797,7 +816,7 @@ park_outcome() {  # <name> <park-seconds>; sets PARK_OUTCOME to boundary or hand
 main_drain_and_ack() {  # <home>
   local out ack
   out=$(FM_HOME="$1" "$ROOT/bin/fm-wake-drain.sh" 2>&1)
-  ack=$(printf '%s\n' "$out" | sed -n 's/^WAKE_ACK_REQUIRED: after handling completes run bin\/fm-wake-drain.sh //p' | tail -1)
+  ack=$(printf '%s\n' "$out" | supervision_test_ack_args)
   # shellcheck disable=SC2086 # the printed acknowledgement arguments
   [ -z "$ack" ] || FM_HOME="$1" "$ROOT/bin/fm-wake-drain.sh" $ack >/dev/null 2>&1 || fail "main's acknowledgement failed: $ack"
 }

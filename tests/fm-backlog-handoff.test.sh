@@ -176,7 +176,7 @@ SH
     FM_FAKE_TMUX_CAPTURE="$TMP_ROOT/known-fail-fake/pane.txt" \
     "$ROOT/bin/fm-backlog-handoff.sh" design known-fail 2>&1) || rc=$?
   [ "$rc" -eq 0 ] || fail "failed advisory doorbell negated durable handoff: $out"
-  assert_contains "$out" 'doorbell did not reach' \
+  assert_contains "$out" 'doorbell submission unconfirmed' \
     "failed advisory doorbell was not reported"
   assert_grep 'known-fail' "$sub/data/backlog.md" "failed doorbell lost the durable item"
   assert_contains "$(inbox_body_stream "$home/state" design)" \

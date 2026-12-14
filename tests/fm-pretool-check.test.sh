@@ -272,12 +272,15 @@ EOF
       remind
       printf "%s\n" 1 > state/.main-eligible-rows
       remind
+      printf "%s\n" 1 1 blocked > state/.obligation-status-fixture
       fm_wake_append check obligation:status-fixture "new notice for a held task"
       printf "1\nfixture pause\n" > state/.pause-general
       remind
       rm -f state/.pause-general
       remind
       printf "%s\n" 1 2 > state/.main-eligible-rows
+      # A claim can land in the same filesystem tick as the cached notice.
+      touch -r state/.primary-wake-reminder state/.main-eligible-rows
       remind
       fm_wake_append check fixture-new "new notice after the last read"
       remind

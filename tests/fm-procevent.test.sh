@@ -2438,7 +2438,12 @@ for seq in 10 2 1; do
   printf 'lavish\n' > "$HP/state/procevent-inbox/ordered-src.$seq.adapter"
   chmod 0600 "$HP/state/procevent-inbox/ordered-src.$seq.result" "$HP/state/procevent-inbox/ordered-src.$seq.adapter"
 done
-pending=$(bash -c '. "$1/bin/fm-procevent-lib.sh"; fm_procevent_pending "$2"' _ "$ROOT" "$HP/state")
+pending=$(bash -c '
+  . "$1/bin/fm-pr-lib.sh"
+  . "$1/bin/fm-wake-lib.sh"
+  . "$1/bin/fm-procevent-lib.sh"
+  fm_procevent_pending "$2"
+' _ "$ROOT" "$HP/state")
 expected=$(printf '%s\n' \
   "$HP/state/procevent-inbox/ordered-src.1.result" \
   "$HP/state/procevent-inbox/ordered-src.2.result" \
@@ -3202,8 +3207,12 @@ pass "a dead generation whose leftovers cannot be tidied never keeps owning its 
 
 HJ="$TMP_ROOT/hj"; new_home "$HJ"
 TORN_TRIGGER="$TMP_ROOT/torn-trigger"
-pe_register "$HJ" lavish torn-src -- "$BLOCKER" "$TORN_TRIGGER" "torn" >/dev/null
+TORN_STARTED="$TMP_ROOT/torn-started"
+pe_register "$HJ" lavish torn-src -- "$RACE_BLOCKER" "$TORN_STARTED" "$TORN_TRIGGER" >/dev/null
 pe "$HJ" reconcile >/dev/null
+# The claim is visible before the runner finishes its own start transaction.
+# Do not replace its token while the listener is still being launched.
+wait_for "$TORN_STARTED" started || fail "torn-read fixture listener never started"
 wait_for "$FM_PROCEVENT_CLAIM_ROOT/torn-src.claim" || fail "torn-read fixture runner did not claim its source"
 awk 'NR == 3 { print "replacement-token"; next } { print }' \
   "$FM_PROCEVENT_CLAIM_ROOT/torn-src.claim" > "$TMP_ROOT/torn-next.claim"

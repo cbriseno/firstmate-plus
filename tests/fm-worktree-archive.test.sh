@@ -229,7 +229,12 @@ fi
 exec "$FM_TEST_REAL_TREEHOUSE" "$@"
 SH
     chmod +x "$faultbin/treehouse"
-    for _ in 1 2 3; do
+    # Each maintenance pass closes at most one copy. Earlier cases in the
+    # same lab can leave older candidates, and one return loses its reply.
+    local -a passes=("$FM_HOME/state/"*.meta retry)
+    for _ in "${passes[@]}"; do
+      if [ ! -e "$FM_HOME/state/missing-row.meta" ] && [ ! -e "$FM_HOME/state/missing-copy.meta" ] &&
+         [ ! -e "$FM_HOME/state/finished-branch.meta" ]; then break; fi
       out=$(PATH="$faultbin:$PATH" FM_TEST_RETURN_COPY="$finished" FM_TEST_REAL_TREEHOUSE="$real_treehouse" \
         FM_TEST_RETURN_RECEIPT="$tmp/returned-before-interruption" \
         bash "$ROOT/bin/fm-worktree-archive.sh" maintain 2>&1) || fail "maintenance failed: $out"
@@ -421,6 +426,7 @@ git -C "$project" gc --prune=now || fail 'prune the disposable repository after 
 mkdir -p "$FM_HOME/state/old.inbox"
 printf 'durable order\n' > "$FM_HOME/state/old.inbox/001.msg"
 : > "$FM_ARCHIVE_INTERRUPT_INDEX"
+cp "$FM_HOME/data/old/brief.md" "$tmp/original-brief" || fail 'cannot retain original instructions'
 out=$(PATH="$tmp/faultbin:$PATH" bash "$control" old resume 2>&1)
 rc=$?
 expect_code 1 "$rc" "the interrupted index install did not stop the launch: $out"
@@ -444,7 +450,9 @@ assert_equals 'new file' "$(cat "$new_copy/local")" 'resume lost local file'
 assert_present "$FM_HOME/state/old.inbox/001.msg" 'resume lost pending steering'
 assert_absent "$FM_HOME/state/old.dispatch-wait" 'resume left a capacity wait'
 assert_grep "$new_copy" "$FM_ARCHIVE_TEST_LOG" 'agent did not start in the restored copy'
-assert_grep "Restored archive into $new_copy" "$FM_HOME/data/old/brief.md" 'replacement instructions omitted the new copy'
+assert_grep "Restored archive into $new_copy" "$FM_HOME/data/old/launch-brief.md" 'replacement instructions omitted the new copy'
+assert_grep "Restored archive into $new_copy" "$FM_HOME/data/old/progress-notes.md" 'replacement history omitted the new copy'
+cmp -s "$tmp/original-brief" "$FM_HOME/data/old/brief.md" || fail 'resume overwrote the original instructions'
 assert_equals 1 "$(tmux list-windows -t firstmate -F '#{window_name}' | grep -Fxc fm-old)" 'more than one resumed worker'
 assert_equals 1 "$(pool status --json | jq '[.[] | select(.lease_holder == "firstmate:old")] | length')" 'more than one replacement lease survived the retry'
 pass 'native resume restores the archived branch, index, files and inbox in a different lease'
@@ -480,6 +488,11 @@ assert_present "$FM_HOME/state/waiting.spawn-deferred" 'a launch in another proj
 active_lease=$(pool status --json | jq -er --arg path "$active" '.[] | select(.path == $path) | .lease_id') || fail 'active lease'
 pool return --force --if-lease-id "$active_lease" "$active" >/dev/null || fail 'fixture capacity did not clear'
 mv "$FM_HOME/state/active.meta" "$tmp/retired-fixture.meta"
+# The unrelated launch above has its own sample interval. Replay after that
+# interval so the released lease is the only admission change under test.
+if [ -f "$FM_HOME/state/.last-lane-launch" ]; then
+  touch -t 200001010000 "$FM_HOME/state/.last-lane-launch" || fail 'cannot age the fixture launch'
+fi
 out=$(FM_AUTODISPATCH=1 FM_SPAWN_DEFERRED_RETRY=1 bash "$spawn" "${wait_args[@]}" 2>&1)
 rc=$?
 expect_code 0 "$rc" "native replay did not start the original invocation: $out"
@@ -512,7 +525,10 @@ PY
 export FM_REAL_TREEHOUSE
 FM_REAL_TREEHOUSE=$(command -v treehouse)
 export FM_ARCHIVE_INTERRUPTION="$tmp/interruption"
-cat > "$tmp/fakebin/treehouse" <<'SH'
+# Limit the interrupted-provider fixture to the archiver commands. The
+# private terminal was created before this wrapper's environment existed.
+mkdir -p "$tmp/provider"
+cat > "$tmp/provider/treehouse" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = return ] && [ "${2:-}" = --help ] &&
    [ -f "$FM_ARCHIVE_INTERRUPTION" ] && grep -qx unsupported "$FM_ARCHIVE_INTERRUPTION"; then
@@ -533,10 +549,10 @@ if [ "${1:-}" = return ] && [ "${2:-}" != --help ] && [ -f "$FM_ARCHIVE_INTERRUP
 fi
 exec "$FM_REAL_TREEHOUSE" "$@"
 SH
-chmod +x "$tmp/fakebin/treehouse"
+chmod +x "$tmp/provider/treehouse"
 
 printf 'unsupported\n' > "$FM_ARCHIVE_INTERRUPTION"
-out=$(bash "$archiver" oldest "$project" 2>&1)
+out=$(PATH="$tmp/provider:$PATH" bash "$archiver" oldest "$project" 2>&1)
 rc=$?
 expect_code 75 "$rc" "archive authorized a provider without lease binding: $out"
 assert_contains "$out" 'cannot bind return to the saved lease identity' 'missing provider diagnostic'
@@ -544,7 +560,7 @@ assert_equals "$retry" "$(meta retry worktree)" 'unsupported provider retired th
 assert_equals '' "$(meta retry archive_ref)" 'unsupported provider began an archive transaction'
 
 printf 'partial\n' > "$FM_ARCHIVE_INTERRUPTION"
-out=$(bash "$archiver" oldest "$project" 2>&1)
+out=$(PATH="$tmp/provider:$PATH" bash "$archiver" oldest "$project" 2>&1)
 rc=$?
 expect_code 75 "$rc" "incomplete Treehouse return was acknowledged: $out"
 archive_ref=$(meta retry archive_ref)
@@ -552,7 +568,7 @@ assert_equals 0 "$(meta retry archive_source_released)" 'partial return was publ
 assert_equals 'original local bytes' "$(git -C "$project" show "$archive_ref:file-0")" 'partial return lost the original data'
 printf 'later local bytes\n' > "$retry/later"
 printf 'after-return\n' > "$FM_ARCHIVE_INTERRUPTION"
-out=$(bash "$archiver" oldest "$project" 2>&1)
+out=$(PATH="$tmp/provider:$PATH" bash "$archiver" oldest "$project" 2>&1)
 rc=$?
 expect_code 75 "$rc" "a missing return acknowledgement was mistaken for completion: $out"
 assert_equals 0 "$(meta retry archive_source_released)" 'missing acknowledgement retired the record'

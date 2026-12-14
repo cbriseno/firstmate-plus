@@ -335,6 +335,46 @@ SH
   pass "busy classification uses current and legacy metadata without a subshell"
 }
 
+test_wedge_reset_skips_absent_markers() {
+  local script="$TMP_ROOT/wedge-reset.sh"
+  cat > "$script" <<'SH'
+export FM_HOME="$2/$BASH_VERSION-${LC_ALL:-C}" FM_DIAGNOSTICS=0
+export FM_STATE_OVERRIDE="$FM_HOME/state" FM_CONFIG_OVERRIDE="$FM_HOME/config"
+mkdir -p "$FM_STATE_OVERRIDE" "$FM_CONFIG_OVERRIDE" "$FM_HOME/data"
+. "$1/bin/fm-watch.sh"
+
+calls="$STATE/rm-calls"
+rm() {
+  printf '%s\n' 'rm called' >> "$calls"
+  command rm "$@"
+}
+
+wedge_episode_end pane || printf 'empty episode reset failed\n'
+clear_write_tracking pane || printf 'empty write reset failed\n'
+[ ! -s "$calls" ] || printf 'empty episode reset launched rm\n'
+
+markers=( "$STATE/.stale-since-pane" "$STATE/.wedge-escalations-pane"
+  "$STATE/.wedge-permanent-pane" "$STATE/.wedge-terminal-queued-pane"
+  "$STATE/.wedge-rollback-failed-pane" "$STATE/.writing-since-pane"
+  "$STATE/.validating-resurfaced-pane" )
+for marker in "${markers[@]}"; do
+  ln -s absent "$marker" || exit 1
+done
+wedge_episode_end pane || printf 'legacy episode reset failed\n'
+clear_write_tracking pane || printf 'legacy write reset failed\n'
+for marker in "${markers[@]}"; do
+  [ ! -e "$marker" ] && [ ! -L "$marker" ] || printf 'legacy marker survived: %s\n' "$marker"
+done
+
+mkdir "$STATE/.stale-since-pane" || exit 1
+if wedge_episode_end pane 2>/dev/null; then
+  printf 'episode reset accepted an unremovable marker\n'
+fi
+SH
+  run_everywhere "wedge reset" "$script" "$TMP_ROOT/wedge-reset-state"
+  pass "wedge reset preserves cleanup and errors without launching rm for absent markers"
+}
+
 if [ -n "${FM_TEST_ONLY:-}" ]; then
   "$FM_TEST_ONLY"
 else
@@ -347,4 +387,5 @@ else
   test_pid_identity_preserves_binary_arguments
   test_ready_dispatch_reads_owner_without_cat
   test_busy_metadata_classification_without_subshells
+  test_wedge_reset_skips_absent_markers
 fi

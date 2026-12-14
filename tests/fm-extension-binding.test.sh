@@ -1681,6 +1681,12 @@ REMOTE_ROOT="$TMP_ROOT/remote-root"
 REMOTE_FAKEBIN=$(fm_fakebin "$TMP_ROOT/remote-fakebin")
 REMOTE_SSH_COUNT="$TMP_ROOT/remote-ssh.count"
 mkdir -p "$H_REMOTE_CONTROL/data" "$H_REMOTE" "$REMOTE_ROOT/bin"
+# Launch the extension CLI with the runtime visible to a disposable login.
+mkdir -p "$TMP_ROOT/account/.local/bin"
+for tool in node jq; do
+  location=$(command -v "$tool") || fail "missing extension test tool: $tool"
+  ln -s "$location" "$TMP_ROOT/account/.local/bin/$tool" || fail "cannot stage $tool for the test account"
+done
 printf 'fixture\n' > "$REMOTE_ROOT/AGENTS.md"
 cp -R "$ROOT/bin/." "$REMOTE_ROOT/bin/"
 chmod +x "$REMOTE_ROOT/bin"/fm-*.sh "$REMOTE_ROOT/bin/fm-extension.mjs" "$REMOTE_ROOT/bin/fm-extension-launch-barrier.mjs"
@@ -1704,10 +1710,14 @@ entry=$2
 shift 2
 [ "$host" = remote-mac ] || exit 91
 [ "$entry" = fm-remote-entrypoint.sh ] || exit 92
+# shellcheck source=tests/remote-account-helpers.sh
+. "$FM_TEST_LOGIN_HELPER" || exit 93
+fm_test_remote_login "${FM_REMOTE_JOB_STATE_ROOT%/*}/account" || exit 94
 exec "$FM_FAKE_REMOTE_ENTRYPOINT" "$@"
 SH
 chmod +x "$REMOTE_FAKEBIN/fake-ssh"
 remote_on() {
+  FM_TEST_LOGIN_HELPER="$ROOT/tests/remote-account-helpers.sh" \
   FM_HOME="$H_REMOTE_CONTROL" \
   FM_ROOT_OVERRIDE="$REMOTE_ROOT" \
   FM_SSH_BIN="$REMOTE_FAKEBIN/fake-ssh" \
@@ -1718,6 +1728,7 @@ remote_on() {
   "$ROOT/bin/fm-on.sh" --stdin ios "$@"
 }
 remote_controller() {
+  FM_TEST_LOGIN_HELPER="$ROOT/tests/remote-account-helpers.sh" \
   FM_HOME="$H_REMOTE_CONTROL" \
   FM_ROOT_OVERRIDE="$REMOTE_ROOT" \
   FM_SSH_BIN="$REMOTE_FAKEBIN/fake-ssh" \

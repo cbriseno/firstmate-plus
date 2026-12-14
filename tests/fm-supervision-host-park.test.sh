@@ -611,6 +611,11 @@ test_superseded_host_leaves_the_owner_untouched() {
   pass "host: a host under a superseded auto-arm generation stands down without touching the owner"
 }
 
+if [ "${FM_SUPERVISION_TEST_ACKS:-0}" = 1 ]; then
+  test_latch_trips_after_two_engine_errors_then_probes_and_recovers
+  exit 0
+fi
+
 test_park_exit_probe_uses_half_second_child_sleeps
 test_latch_trips_after_two_engine_errors_then_probes_and_recovers
 test_latch_keeps_attended_closes_on_main_and_skips_unopted_homes

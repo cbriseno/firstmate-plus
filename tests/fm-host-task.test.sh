@@ -747,11 +747,31 @@ result.unlink()
 run()
 subprocess.run([sys.executable,str(bin_dir/'fm-worker-relay.py'),'--dispatch',str(lab),str(state)],env=dict(os.environ,RELAY_FAIL='1'),check=True)
 wait(result, 'incomplete')
-assert 'incomplete' in result.read_text() and note.exists()
+assert result.read_text().startswith('failed: worker context relay worker incomplete; diagnostic=') and note.exists()
 result.unlink()
 (state/'worker.status').write_text('done [at=1]: complete\n')
 run()
 assert not ready.exists() and not result.exists()
+# A failed publication leaves the last complete marker readable. A late
+# recovery cannot overwrite a native safe point with an older generation.
+import runpy
+from unittest.mock import patch
+sys.path.insert(0, str(bin_dir))
+publish = runpy.run_path(str(bin_dir/'fm-worker-relay.py'))['publish_marker']
+publish(result, 'complete')
+with patch('os.replace', side_effect=OSError('injected loss')):
+    try:
+        publish(result, 'interrupted')
+    except OSError:
+        pass
+    else:
+        raise AssertionError('interrupted marker publication succeeded')
+assert result.read_text() == 'complete' and not list(state.glob('.relay-*'))
+publish(ready, 'native')
+publish(ready, 'recovery', only_missing=True)
+assert ready.read_text() == 'native'
+ready.unlink()
+result.unlink()
 # A legitimate slow delivery must finish through fm-send's own bounded protocol,
 # rather than disappearing at an unrelated 90-second wrapper deadline.
 (state/'worker.status').unlink()

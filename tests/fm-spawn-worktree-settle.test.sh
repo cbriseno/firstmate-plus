@@ -127,7 +127,14 @@ EOF
 
 run_settle_spawn() {
   local id=$1
-  FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
+  # The runner already holds real capacity. Give only the fake terminal
+  # a fixed load reading so admission cannot mask a pane-path failure.
+  printf '1\nmax-load1 4\npressure-file %s\n' "$HOME_DIR/beat.json" > "$HOME_DIR/config/lane-capacity"
+  cat > "$HOME_DIR/beat.json" <<'JSON'
+{"schema":"lookout.beat","schema_version":"1.0","host":"fixture","interval_s":60,
+ "machine":{"pressure":{"level":"ok","why":[]},"load":{"l1":1},"mem":{"avail_gb":8,"total_gb":16},"on_battery":false}}
+JSON
+  FM_USAGE_PROFILE=off FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
     FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
     FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
     FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" \
@@ -148,7 +155,7 @@ test_single_stale_first_read_is_not_accepted() {
 
   out=$(run_settle_spawn "$id")
   status=$?
-  expect_code 0 "$status" "spawn should succeed once the pane settles"
+  expect_code 0 "$status" "spawn should succeed once the pane settles: $out"
   assert_contains "$out" "spawned $id" "spawn did not report success"
   assert_grep "worktree=$WT_DIR" "$HOME_DIR/state/$id.meta" \
     "meta did not record the settled worktree"

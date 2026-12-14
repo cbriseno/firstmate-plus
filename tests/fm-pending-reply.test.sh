@@ -1859,7 +1859,8 @@ test_mechanical_helper_writes_parent_channel() {
     fail "an empty helper report must not resolve an expectation"
   fi
   rc=0
-  env -u FM_HOME "$REPORT" "done" "$empty_corr" "must require FM_HOME" \
+  # An isolated code root must never substitute for an explicit caller home.
+  env -u FM_HOME FM_ROOT_OVERRIDE="$sm_home" "$REPORT" "done" "$empty_corr" "must require FM_HOME" \
     2>/dev/null || rc=$?
   [ "$rc" -ne 0 ] || fail "helper must require FM_HOME"
   rc=0

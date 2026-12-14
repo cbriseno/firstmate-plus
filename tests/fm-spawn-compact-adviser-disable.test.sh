@@ -410,6 +410,10 @@ test_launch_exports_process_scope() {
     expected=$(sed -n 's/^process_scope=//p' "$HOME_DIR/state/prueba-scope-a1.meta")
     [ -n "$expected" ] || fail 'spawn omitted process ownership'
     assert_equals "$expected" "$seen" 'agent inherits its recorded scope after environment filtering'
+    # The process owner stages both observations. The periodic recorder
+    # publishes them, including for a worker that has already exited.
+    FM_HOME="$HOME_DIR" FM_STATE_OVERRIDE="$HOME_DIR/state" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+      bash "$ROOT/bin/fm-fleet-ledger.sh" capture --poll || fail 'could not publish staged process liveness'
     jq -es --arg home "$HOME_DIR" 'map(select(.event == "agent.liveness")) |
       (map(.value.state) == ["alive", "dead"]) and all(.[]; .home == $home and .task == "prueba-scope-a1")' \
       "$HOME_DIR/state/fleet-ledger.jsonl" >/dev/null || fail 'emitted launch lost process liveness'

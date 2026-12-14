@@ -253,20 +253,32 @@ test_empty_project_hookspath_runs_no_repository_hook() {
   pass "an empty project core.hooksPath runs no repository hook and still strips the trailer"
 }
 
+assert_invalid_hook_path() {  # <repo> <hooks> <commit stderr> <Git diagnostic>
+  local repo=$1 hooks=$2 err=$3 diagnostic=$4 hook_err
+  # Some Git versions reject the repository configuration before starting
+  # any hook. Check the real commit and the installed wrapper independently.
+  assert_equals 1 "$(printf '%s\n' "$err" | grep -Fc "$diagnostic")" "Git must explain its refusal once: $err"
+  hook_err=$(cd "$repo" && with_hooks_env "$hooks" "$hooks/pre-commit" 2>&1) \
+    && fail "the installed wrapper accepted an unresolved hooks path"
+  assert_contains "$hook_err" "refusing to skip its pre-commit hook" "the refusal did not name the skipped hook"
+  assert_equals 1 "$(printf '%s\n' "$hook_err" | grep -Fc "$diagnostic")" "the wrapper must show the Git lookup failure once"
+}
+
 test_unresolvable_project_hookspath_still_refuses() {
   local repo hooks head err
   repo="$TMP_ROOT/unresolvable-hookspath"
   make_repo "$repo"
   printf 'note\n' >>"$repo/README.md"
   git -C "$repo" add README.md
+  head=$(git -C "$repo" rev-parse HEAD) || fail 'cannot read the original head'
+  cp "$repo/.git/config" "$repo/original-config" || fail 'cannot save test configuration'
   git -C "$repo" config core.hooksPath '~fm-no-such-user-6171/hooks'
   hooks="$TMP_ROOT/hooks-unresolvable"
   "$STRIP" install "$hooks" "$repo" || fail "install should succeed with an unresolvable core.hooksPath"
-  head=$(git -C "$repo" rev-parse HEAD)
   err=$(with_hooks_env "$hooks" git -C "$repo" commit -q -m 'fix: unresolvable hooksPath' 2>&1) &&
     fail "a commit succeeded although the repository's hooks directory cannot be resolved"
-  assert_contains "$err" "refusing to skip its pre-commit hook" "the refusal did not name the skipped hook"
-  assert_equals 1 "$(printf '%s\n' "$err" | grep -c 'failed to expand user dir')" "git's lookup error was not shown exactly once"
+  assert_invalid_hook_path "$repo" "$hooks" "$err" 'failed to expand user dir'
+  mv "$repo/original-config" "$repo/.git/config" || fail 'cannot restore test configuration'
   assert_equals "$head" "$(git -C "$repo" rev-parse HEAD)" "a refused commit still moved HEAD"
   pass "an unresolvable project core.hooksPath still refuses the commit"
 }
@@ -280,11 +292,12 @@ test_valueless_project_hookspath_still_refuses() {
   head=$(git -C "$repo" rev-parse HEAD)
   printf 'note\n' >>"$repo/README.md"
   git -C "$repo" add README.md
+  cp "$repo/.git/config" "$repo/original-config" || fail 'cannot save test configuration'
   printf '[core]\n\thooksPath\n' >>"$repo/.git/config"
   err=$(with_hooks_env "$hooks" git -C "$repo" commit -q -m 'fix: valueless hooksPath' 2>&1) &&
     fail "a commit succeeded although core.hooksPath has no value"
-  assert_contains "$err" "refusing to skip its pre-commit hook" "the refusal did not name the skipped hook"
-  assert_equals 1 "$(printf '%s\n' "$err" | grep -c "missing value for 'core.hookspath'")" "git's lookup error was not shown exactly once"
+  assert_invalid_hook_path "$repo" "$hooks" "$err" "missing value for 'core.hookspath'"
+  mv "$repo/original-config" "$repo/.git/config" || fail 'cannot restore test configuration'
   assert_equals "$head" "$(git -C "$repo" rev-parse HEAD)" "a refused commit still moved HEAD"
   pass "a valueless project core.hooksPath still refuses the commit"
 }

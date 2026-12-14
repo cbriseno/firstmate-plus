@@ -28,7 +28,14 @@ TOOL_PROBE_LOG="$TMP_ROOT/tool-probe.log"
 FAKEBIN=$(fm_fakebin "$TMP_ROOT/fakebin")
 SSH_LOG="$TMP_ROOT/ssh.log"
 SSH_COUNT="$TMP_ROOT/ssh.count"
-mkdir -p "$LOCAL_HOME/data" "$REMOTE_ROOT/bin" "$REMOTE_HOME"
+ACCOUNT_HOME="$TMP_ROOT/account"
+mkdir -p "$LOCAL_HOME/data" "$REMOTE_ROOT/bin" "$REMOTE_HOME" "$ACCOUNT_HOME/.local/bin"
+export FM_TEST_LOGIN_HELPER="$ROOT/tests/remote-account-helpers.sh"
+# The source receiver resolves tasks through the CLI in the remote account.
+for tool in node tasks-axi; do
+  location=$(command -v "$tool") || continue
+  ln -s "$location" "$ACCOUNT_HOME/.local/bin/$tool" || fail "cannot prepare $tool for the fixture"
+done
 
 test_launch_brief_source_refusal() {
   local manifest="$TMP_ROOT/brief-manifest.json" payload="$TMP_ROOT/brief-payload.json" path digest output
@@ -85,6 +92,7 @@ SH
 cat > "$REMOTE_ROOT/bin/fm-probe-two.sh" <<'SH'
 #!/usr/bin/env bash
 printf 'home=%s\nroot=%s\nworker=%s\n' "$FM_HOME" "$FM_ROOT_OVERRIDE" "${FM_REMOTE_JOB_ACTIVE:-}"
+printf 'account=%s\n' "$HOME"
 if [ -n "${TOP_SECRET:-}" ]; then printf 'secret=leaked\n'; else printf 'secret=absent\n'; fi
 SH
 cat > "$REMOTE_ROOT/bin/fm-probe-path.sh" <<'SH'
@@ -134,9 +142,8 @@ entry=$2
 shift 2
 [ "$host" = remote-mac ] || exit 91
 [ "$entry" = fm-remote-entrypoint.sh ] || exit 92
-# SSH does not forward the local Bash startup hook. Inheriting the test-home
-# guard here would reject the remote account HOME before the worker can start.
-unset BASH_ENV
+. "$FM_TEST_LOGIN_HELPER" || exit 93
+fm_test_remote_login "${FM_REMOTE_JOB_STATE_ROOT%/*}/account" || exit 94
 case "${FM_FAKE_SSH_MODE:-normal}" in
   unreachable) exit 255 ;;
   ambiguous)
@@ -301,6 +308,7 @@ assert_contains "$out" "home=$REMOTE_HOME" "remote FM_HOME was not explicit"
 assert_contains "$out" "root=$REMOTE_ROOT" "remote root was not explicit"
 assert_contains "$out" 'secret=absent' "the primary ambient environment crossed the transport"
 assert_contains "$out" 'worker=1' "the fixed entrypoint executed outside the remote job worker"
+assert_contains "$out" "account=$ACCOUNT_HOME" "the remote worker escaped the fixture account"
 pass "the fixed entrypoint runs every command in the worker's explicit environment"
 
 # The child PATH is the entrypoint's own composition, so it is asserted on the
@@ -308,7 +316,6 @@ pass "the fixed entrypoint runs every command in the worker's explicit environme
 # expectation is rebuilt here from the documented contract - fixed head, the
 # package-manager directories that exist on this host, fixed tail - so a host
 # with nix, homebrew, or neither exercises both the include and omit directions.
-ACCOUNT_HOME=$(unset HOME; CDPATH='' cd ~ && pwd -P)
 ACCOUNT_USER=$(id -un)
 MANAGER_DIRS=(
   "$ACCOUNT_HOME/.asdf/shims"
@@ -535,7 +542,10 @@ untracked_root_b64=$(printf '%s' "$REMOTE_ROOT" | base64 | tr -d '\n')
 untracked_home_b64=$(printf '%s' "$REMOTE_HOME" | base64 | tr -d '\n')
 untracked_argv_b64=$(printf '%s\0' fm-untracked.sh | base64 | tr -d '\n')
 set +e
-out=$(FM_GIT_SHADOW_LOG="$GIT_SHADOW_LOG" FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux \
+out=$(
+  # shellcheck source=tests/remote-account-helpers.sh
+  . "$FM_TEST_LOGIN_HELPER" && fm_test_remote_login "$ACCOUNT_HOME" || exit 1
+  FM_GIT_SHADOW_LOG="$GIT_SHADOW_LOG" FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux \
   FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" "$REMOTE_ROOT/bin/fm-remote-entrypoint.sh" \
   1 "$untracked_root_b64" "$untracked_home_b64" "$untracked_argv_b64" 2>&1)
 rc=$?
@@ -676,7 +686,7 @@ PY
     if send_sources > "$TMP_ROOT/source.out" 2>&1; then
       fail "source transfer accepted invalid input ($reason)"
     fi
-    assert_grep "$reason" "$TMP_ROOT/source.out" "wrong reason for refusing the source batch"
+    assert_grep "$reason" "$TMP_ROOT/source.out" "source batch refusal did not report: $reason"
     [ -s "$SOURCE_MANIFEST" ] || fail "source transfer removed its request"
   }
 

@@ -178,20 +178,28 @@ empty_hash=$(printf '' | shasum -a 256 | awk '{print $1}')
 bypass_hash=$(printf 'bypass\n' | shasum -a 256 | awk '{print $1}')
 for setting in codex-approval-mode claude-permission-mode; do
   if [ "$setting" = codex-approval-mode ]; then fallback=approve-for-me; else fallback=auto; fi
-  printf '%s\n' "$fallback" > "$local_config/$setting"
-  printf '%s\n' "$fallback" > "$remote_home/config/$setting"
+  # Establish managed copies first. Unmarked local values belong to the
+  # operator and must survive the disappearance of a primary setting.
+  printf '%s\n' "$fallback" > "$primary/$setting"
+  fallback_hash=$(shasum -a 256 < "$primary/$setting" | awk '{print $1}')
+  propagate_inheritable_config "$primary" "$local_config" || fail 'initial local inheritance failed'
+  FM_HOME="$remote_home" "$ROOT/bin/fm-remote-inherit.sh" put "config/$setting" "$((${#fallback} + 1))" "$fallback_hash" 1 \
+    < "$primary/$setting" >/dev/null || fail 'initial remote inheritance failed'
+  [ "$(cat "$local_config/$setting")" = "$fallback" ] && [ "$(cat "$remote_home/config/$setting")" = "$fallback" ] \
+    || fail 'fallback did not reach both managed destinations'
+  rm "$primary/$setting"
   propagate_inheritable_config "$primary" "$local_config" || fail 'local inheritance failed'
   [ ! -e "$local_config/$setting" ] || fail 'primary absence did not clear local fallback'
-  FM_HOME="$remote_home" "$ROOT/bin/fm-remote-inherit.sh" absent "config/$setting" 0 "$empty_hash" 1 >/dev/null || fail 'remote absence transfer failed'
+  FM_HOME="$remote_home" "$ROOT/bin/fm-remote-inherit.sh" absent "config/$setting" 0 "$empty_hash" 2 >/dev/null || fail 'remote absence transfer failed'
   [ ! -e "$remote_home/config/$setting" ] || fail 'primary absence did not clear remote fallback'
   printf 'bypass\n' > "$primary/$setting"
   propagate_inheritable_config "$primary" "$local_config" || fail 'explicit primary inheritance failed'
   [ "$(cat "$local_config/$setting")" = bypass ] || fail 'explicit primary did not replace local fallback'
-  printf 'bypass\n' | FM_HOME="$remote_home" "$ROOT/bin/fm-remote-inherit.sh" put "config/$setting" 7 "$bypass_hash" 2 >/dev/null || fail 'explicit remote transfer failed'
+  printf 'bypass\n' | FM_HOME="$remote_home" "$ROOT/bin/fm-remote-inherit.sh" put "config/$setting" 7 "$bypass_hash" 3 >/dev/null || fail 'explicit remote transfer failed'
   [ "$(cat "$remote_home/config/$setting")" = bypass ] || fail 'explicit primary did not replace remote fallback'
   rm "$primary/$setting"
   propagate_inheritable_config "$primary" "$local_config" || fail 'local primary removal failed'
-  FM_HOME="$remote_home" "$ROOT/bin/fm-remote-inherit.sh" absent "config/$setting" 0 "$empty_hash" 3 >/dev/null || fail 'remote primary removal failed'
+  FM_HOME="$remote_home" "$ROOT/bin/fm-remote-inherit.sh" absent "config/$setting" 0 "$empty_hash" 4 >/dev/null || fail 'remote primary removal failed'
   [ ! -e "$local_config/$setting" ] && [ ! -e "$remote_home/config/$setting" ] || fail 'primary removal did not clear inherited modes'
   pass "$setting follows primary values and absence locally and remotely"
 done

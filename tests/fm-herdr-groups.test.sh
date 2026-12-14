@@ -367,11 +367,12 @@ PY
 }
 
 test_watcher_poll_tags_tasks() {
-  local out
+  local out i
   new_home watcher
+  mkdir -p "$HOME_DIR/data"
   printf 'on\n' > "$HOME_DIR/config/herdr-project-groups"
   printf '%s\n' "$$" > "$HOME_DIR/state/.lock"
-  touch "$HOME_DIR/state/.last-watcher-beat"
+  touch "$HOME_DIR/state/.last-watcher-beat" "$HOME_DIR/state/.last-check" "$HOME_DIR/state/.cleanup-probed"
   add_task web-run ship /p/storefront w2 'working: go'
   write_live_lists 0
   out=$(env FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" FM_STATE_OVERRIDE="$HOME_DIR/state" \
@@ -379,10 +380,18 @@ test_watcher_poll_tags_tasks() {
     PATH="$FAKEBIN:$PATH" FAKE_DIR="$FAKE_DIR" FAKE_HERDR_LOG="$FAKE_HERDR_LOG" \
     FAKE_VIEW_LOG="$FAKE_VIEW_LOG" FM_HERDR_GROUPS_AGENT_VIEW="$FAKEBIN/agent-view" \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 \
-    "$ROOT/bin/fm-watch-checkpoint.sh" --seconds 2 2>&1)
+    "$ROOT/bin/fm-watch-checkpoint.sh" --seconds 20 2>&1)
   case "$out" in *"checkpoint:"*|*"signal:"*|*"stale:"*) ;; *) fail "watcher checkpoint did not run: $out" ;; esac
+  # The maintenance observer may finish after the foreground checkpoint.
+  # Wait for the fake adapter's actual publication, never a real session.
+  for ((i=0; i<300; i++)); do
+    if grep -Fq 'fm_group=storefront' "$FAKE_HERDR_LOG" && grep -Fq 'set' "$FAKE_VIEW_LOG"; then
+      break
+    fi
+    sleep 0.1
+  done
   assert_contains "$(reports pane)" "pane report-metadata w2:p2 --source firstmate --token fm_group=storefront" \
-    "the watcher poll tagged the task pane"
+    "the watcher did not tag the task pane: $out"
   assert_contains "$(cat "$FAKE_VIEW_LOG")" "set" "the watcher poll set the agents view"
   pass "watcher: one poll cycle reconciles the project-group tags"
 }
