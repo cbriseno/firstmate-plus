@@ -170,15 +170,23 @@ Worker observations can stay current while an automatic close is stuck.
 The watcher reports a stalled completion pass independently and bounds each automatic close to five minutes by default.
 The [watcher](../bin/fm-watch.sh) delegates each close to `fm-watch-close.py`, which keeps exclusive access through watcher turnover and retirement of its own cleanup group.
 An interrupted close leaves the next owner responsible for rechecking the task, its checkout and pending input.
+If the child stops, the supervisor retires its isolated group and records the interruption without waiting out the full deadline.
+When a launch needs a free copy, the task-set owner cannot start another preserving close after spending its automatic close budget. It returns to ordinary capacity retry. A close already in progress keeps its protection.
 
 The maintenance pass also checks for older cleanup shells that predate this protection.
 The [pressure check](../bin/fm-cleanup-pressure.py) uses repeated CPU samples, the operating system's process identity, the installed script and the working directory.
-It ignores idle, young, changing and already stopped processes.
+The CPU check ignores idle, young, changing and already stopped processes.
 It can interrupt an identified cleanup owner or orphan, and can suspend a confirmed spinning shell when safe retirement is uncertain.
 It never clears a lock or removes a working copy.
 The latest intervention is recorded in `state/.cleanup-pressure.json` with process IDs, outcome and the last known stage.
 An unknown stage can occur with a shell that predates progress reporting.
 The ordinary watcher can retry only after ownership is available.
+
+An older completion pass can outlive its watcher with a stopped teardown still holding up the pass.
+Recovery requires a different live watcher, matching stall and lock records, expired progress, an orphaned pass and a single chain of same-user shells ending at the installed teardown with no children.
+The maintenance check compares kernel birth identities and the open script and directory repeatedly, then takes the same exclusive guard as current closes.
+Only the still-stopped leaf can be killed, without resuming it. Its caller must reap it and release ownership normally.
+Ambiguous processes and locks remain untouched. A recovery request appears in the pressure record as `stopped-close`.
 
 ### Manual recovery and other harnesses
 

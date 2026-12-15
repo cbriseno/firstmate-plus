@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Find and contain old, CPU-bound teardown shells in one Firstmate home.
+"""Contain old CPU-bound teardowns and abandoned, stopped automatic closes.
 
 Usage: fm-cleanup-pressure.py inspect|recover HOME
 
-Inspect is read-only. Recovery needs two CPU samples, a matching script
+Inspect is read-only. CPU recovery needs two CPU samples, a matching script
 descriptor, birth time, account, home and an unchanged, childless leaf.
 Never remove a lock, close a pane, signal a process group, or finalize a
-task. A stopped shell is never resumed by a sweep. A busy action with
+task. A stopped shell is never resumed by a sweep. Only the separate
+orphan check can retire a stopped close. A busy action with
 unrelated children is left alone. The ordinary close path must revalidate
 the worktree, inbox and delivery after a failed attempt.
 """
 
 import argparse
 from collections import namedtuple
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -89,7 +92,8 @@ def descriptors(home, script, rows):
             pid, fd = int(field[1:]), None
         elif field.startswith("f"):
             fd = field[1:]
-        elif field.startswith("n") and shell(rows.get(pid)) and fd in ("cwd", "255"):
+        elif (field.startswith("n") and pid in rows and rows[pid].uid == os.geteuid()
+              and SHELL.fullmatch(rows[pid].command) and fd in ("cwd", "255")):
             name = field[1:].removesuffix(" (deleted)")
             if name.startswith("/"):
                 result.setdefault(pid, {})[fd] = os.path.normpath(name)
@@ -183,6 +187,147 @@ def progress(state, process):
     return "unknown", None
 
 
+def completion_evidence(state, limit):
+    """A stale orphaned pass must have been reported by the next watcher."""
+    lock = state / ".watch-worker-completion.lock"
+    marker = state / ".watch-worker-completion.stalled"
+    if not marker.is_file() or not lock.is_dir():
+        return None
+
+    def receipt(path):
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_uid != os.geteuid()
+                or not 0 < before.st_size <= 32):
+            raise ValueError("invalid completion receipt")
+        value = path.read_bytes().strip()
+        if not re.fullmatch(rb"[1-9][0-9]{0,9}", value):
+            raise ValueError("invalid completion identity")
+        return int(value), before.st_dev, before.st_ino, before.st_mtime_ns
+
+    directory = lock.resolve(strict=True)
+    if (directory.parent != state or directory.stat().st_uid != os.geteuid()
+            or not (directory == lock or directory.name.startswith(lock.name + ".owner."))):
+        return None
+    owner, alarm = receipt(directory / "pid"), receipt(marker)
+    current = receipt(state / ".watch.lock/pid")
+    if owner[0] == current[0] or owner[0] != alarm[0] or alarm[-1] < owner[-1]:
+        return None
+    progress = state / ".watch-worker-completion.progress"
+    newest = owner[-1]
+    if progress.exists() or progress.is_symlink():
+        visit = receipt(progress)
+        if visit[-1] > newest and visit[0] != owner[0]:
+            return None
+        newest = max(newest, visit[-1])
+    if time.time_ns() - newest < limit * 10**9:
+        return None
+    return owner, alarm, current, newest
+
+
+def stopped_chain(rows, evidence, limit):
+    """Single line of same-user shells from the orphan to a stopped leaf."""
+    owner, _, current, _ = evidence
+    root = rows.get(owner[0])
+    if not shell(root) or root.parent != 1 or not shell(rows.get(current[0])):
+        return ()
+    # A live process that started after the lock is not the recorded owner.
+    if time.time() - root.age > owner[-1] / 10**9 + 2:
+        return ()
+    children = parents(rows)
+    chain = [root.pid]
+    while len(chain) < 9:
+        below = children.get(chain[-1], set())
+        if len(below) != 1:
+            return ()
+        pid = next(iter(below))
+        item = rows[pid]
+        if (pid in chain or pid == current[0] or item.uid != os.geteuid()
+                or not SHELL.fullmatch(item.command) or item.age < limit):
+            return ()
+        chain.append(pid)
+        if item.state.startswith("T") and not children.get(pid):
+            return tuple(chain)
+        if not shell(item):
+            return ()
+    return ()
+
+
+def stopped_close(home, script, rows, act):
+    """Retire only a proved, stopped, pre-supervisor close with no children.
+
+    Do not touch a healthy pass, a supervised process group, a manually
+    stopped shell elsewhere, a checkout writer, or any watcher lock.
+    """
+    state = home / "state"
+    raw = os.environ.get("FM_WORKER_CLOSE_TIMEOUT_SECS", "")
+    limit = int(raw) if re.fullmatch(r"[1-9][0-9]{0,4}", raw) else 300
+    evidence = completion_evidence(state, limit)
+    if not evidence:
+        return []
+    chain = stopped_chain(rows, evidence, limit)
+    if not chain:
+        return []
+    leaf = chain[-1]
+    from fm_codex_process import process_info
+
+    def identify(table):
+        # Match the installed script via its open descriptor, not argv or
+        # a task name. Include subsecond kernel births for the entire chain.
+        if stopped_chain(table, evidence, limit) != chain or leaf not in descriptors(home, script, table):
+            return None
+        value = tuple((fingerprint(table[p]), process_info(p)) for p in chain)
+        if any(info[:2] != (parent, os.geteuid()) for (_, parent, *_), info in value):
+            return None
+        if completion_evidence(state, limit) != evidence:
+            return None
+        return value
+
+    first = identify(rows)
+    if not first:
+        return []
+    time.sleep(SAMPLE_SECONDS)
+    if identify(inventory()) != first:
+        return []
+    report = dict(pid=leaf, root=chain[0], stage="stopped-close", outcome="observed",
+                  seconds=int(rows[leaf].age), cpu_seconds=int(rows[leaf].cpu))
+    if not act:
+        return [report]
+    path = state / ".watch-worker-close.guard"
+    guard = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    handle = None
+    try:
+        info = os.fstat(guard)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            return []
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            handle = os.pidfd_open(leaf)
+        if identify(inventory()) != first or not os.path.samestat(info, path.lstat()):
+            return []
+        final = inventory()
+        if (stopped_chain(final, evidence, limit) != chain
+                or any(fingerprint(final[p]) != fp or process_info(p) != birth
+                       for p, (fp, birth) in zip(chain, first))
+                or completion_evidence(state, limit) != evidence or process_info(leaf) != first[-1][1]):
+            return []
+        # Never resume a stopped teardown midway through its transaction.
+        # Only this still-stopped leaf can be retired. Its caller reaps it
+        # and the existing completion owner remains responsible for release.
+        if handle is not None:
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        else:
+            os.kill(leaf, signal.SIGKILL)
+        report["outcome"] = "retirement-requested"
+        return [report]
+    finally:
+        if handle is not None:
+            os.close(handle)
+        os.close(guard)
+
+
 def sweep(home, act):
     state = home / "state"
     script = home / "bin/fm-teardown.sh"
@@ -190,6 +335,13 @@ def sweep(home, act):
             or not script.is_file() or script.resolve() != Path(__file__).resolve().with_name("fm-teardown.sh")):
         raise ValueError("not the installed cleanup home")
     before = inventory()
+    if (state / ".watch-worker-completion.stalled").is_file():
+        try:
+            recovered = stopped_close(home, script, before, act)
+        except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+            recovered = []
+        if recovered:
+            return recovered
     possible = eligible(before)
     if not possible:
         return []
@@ -289,4 +441,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     main()

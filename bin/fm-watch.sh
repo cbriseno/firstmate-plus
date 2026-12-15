@@ -6609,7 +6609,8 @@ ready_work_tick() {
 # directories to remove 780 KiB, because what fills the disk is not disposable.
 cleanup_tick() {
   local now total free floor reason last marker pid log=$STATE/cleanup-last.log settled_at settled_free pressure
-  [ -f "${FM_DATA_OVERRIDE:-$FM_HOME/data}/backlog.md" ] || return 0
+  [ -f "${FM_DATA_OVERRIDE:-$FM_HOME/data}/backlog.md" ] ||
+    [ -f "$STATE/.watch-worker-completion.stalled" ] || return 0
   now=$(date +%s)
   [ "$(age_of "$STATE/.cleanup-probed")" -ge 60 ] || return 0
   touch "$STATE/.cleanup-probed" || return 1
@@ -6620,13 +6621,18 @@ cleanup_tick() {
     if pressure=$(python3 -IB "$SCRIPT_DIR/fm-cleanup-pressure.py" recover "$FM_HOME"); then
       if [ -n "$pressure" ]; then
         triage_log "worker cleanup pressure: $pressure"
+        reason='worker cleanup used sustained CPU'
+        case "$pressure" in
+          *'"stopped-close"'*) reason='a stopped teardown was retired under an abandoned completion pass' ;;
+        esac
         watch_event_append check cleanup-pressure \
-          "check: worker cleanup used sustained CPU. Review state/.cleanup-pressure.json before retrying affected closes. Keep the checkout and queue." || return 1
+          "check: $reason. Review state/.cleanup-pressure.json before retrying affected closes. Keep the checkout and queue." || return 1
       fi
     else
-      triage_log "worker cleanup CPU observation unavailable"
+      triage_log "worker cleanup process observation unavailable"
     fi
   fi
+  [ -f "${FM_DATA_OVERRIDE:-$FM_HOME/data}/backlog.md" ] || return 0
   [ -f "$STATE/.cleanup-weekly" ] || printf '%s\n' "$now" > "$STATE/.cleanup-weekly" || return 1
   read -r total free < <(df -Pk "$FM_HOME" 2>/dev/null | awk 'NR==2{print $2, $4}')
   [[ "$total" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || return 0

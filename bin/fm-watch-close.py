@@ -31,6 +31,23 @@ def owns(path, pid):
         return False
 
 
+def exhausted_allocation(state, launcher, limit):
+    """Do not renew a full teardown budget for every refused pool slot.
+
+    Only a reclaim launched by the current task-set owner can defer here.
+    Never interrupt an admitted close or modify the allocator's lock.
+    """
+    lock = state / ".task-set.lock"
+    owner = lock / "pid"
+    if not owns(owner, launcher):
+        return False
+    try:
+        return ((lock / "role").read_text().strip() == "task-spawn"
+                and time.time() - owner.stat().st_mtime >= limit and owns(owner, launcher))
+    except OSError:
+        return False
+
+
 def run(state, guard, parent, watcher, limit, grace, args, archive):
     if min(parent, limit, grace) < 1 or watcher < 0:
         return 125
@@ -44,6 +61,9 @@ def run(state, guard, parent, watcher, limit, grace, args, archive):
         if parent != archive and process_info(parent)[0] != archive:
             return 76
         identity = process_info(archive)
+        if not watcher and exhausted_allocation(state, identity[0], limit):
+            print("deferred: the allocation reached its automatic close budget", file=sys.stderr)
+            return 76
     elif (not watcher or args[-4:-2] != ["--watcher-close", str(watcher)]
           or len(args) not in (5, 6) or args[1:-4] not in ([], ["--landed"])):
         return 125
@@ -73,16 +93,25 @@ def run(state, guard, parent, watcher, limit, grace, args, archive):
                                  start_new_session=True, pass_fds=(guard,), stdin=subprocess.DEVNULL,
                                  stdout=output, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + limit
+        stopped = False
         lost = None
         try:
             while True:
-                try:
-                    status = child.wait(timeout=0.25)
+                # Popen.wait ignores a stopped shell. Observe the child we
+                # created directly and keep its process group pinned until
+                # escalation finishes. A stopped close must never resume a
+                # half-finished checkout operation or become a refusal.
+                seen, event = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+                if seen:
+                    if os.WIFSTOPPED(event):
+                        stopped = True
+                        reason = "teardown stopped"
+                        break
+                    status = child.returncode = os.waitstatus_to_exitcode(event)
                     output.seek(max(0, output.tell() - 8192))
                     sys.stdout.buffer.write(output.read(8192))
                     return status if status >= 0 else 128 - status
-                except subprocess.TimeoutExpired:
-                    now = time.monotonic()
+                now = time.monotonic()
                 if os.getppid() != parent or interrupted:
                     reason = "close owner exited"
                     break
@@ -108,6 +137,7 @@ def run(state, guard, parent, watcher, limit, grace, args, archive):
                 if now >= deadline:
                     reason = "deadline exceeded"
                     break
+                time.sleep(min(0.25, deadline - now))
             # Retain a fault even if the receiving pass was killed outright.
             with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as record:
                 record.write(f"{args[0]} ({reason})\n")
@@ -123,7 +153,7 @@ def run(state, guard, parent, watcher, limit, grace, args, archive):
                     except ProcessLookupError:
                         break
                     if sig == signal.SIGTERM:
-                        time.sleep(grace)
+                        time.sleep(min(grace, max(0, deadline - time.monotonic())) if stopped else grace)
                 try:
                     child.wait(timeout=grace)
                 except subprocess.TimeoutExpired:
