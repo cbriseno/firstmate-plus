@@ -787,12 +787,15 @@ fm_backlog_check_close_requirements() {  # <data-dir> <id> <previous-state> <kin
   local data=$1 id=$2
   [ "$3" != "done" ] || return 0
   case "$id" in ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.-]*) return 0 ;; esac
-  [ -f "$data/$id/brief.md" ] || return 0
+  [ -f "$data/$id/brief.md" ] || [ -e "$data/$id/acceptance.json" ] || [ -L "$data/$id/acceptance.json" ] || return 0
   FM_BACKLOG_TRANSITION_ERROR=$(
     # The DoD library is linted separately and only loaded in this subshell.
     # shellcheck source=/dev/null
     . "${BASH_SOURCE[0]%/*}/fm-dod-lib.sh"
-    fm_brief_task_heading_present "$data/$id/brief.md" "## Captain's requirements" || exit 0
+    if ! fm_brief_task_heading_present "$data/$id/brief.md" "## Captain's requirements"; then
+      fm_dod_legacy_acceptance "$data/$id/acceptance.json"
+      exit $?
+    fi
     FM_DATA_OVERRIDE="$data" fm_dod_accept_requirements "$data/$id/brief.md" "$data/$id/acceptance.json" "$4"
   )
 }

@@ -58,6 +58,36 @@ refusal_stands() (
   worker_close_refusal_stands "$1" "$FM_STATE_OVERRIDE/.worker-close-$1" 301
 )
 
+test_missing_study_heading() (
+  local source kind
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-backlog-transition-lib.sh"
+  mkdir -p "$data/legacy"
+  for source in "$home/child" "$home/unresolved"; do
+    kind=scout
+    [ "$source" != "$home/unresolved" ] || kind=ship
+    cp "$source" "$data/legacy/acceptance.json"
+    sed 's/^# Task$/# Assignment/' "$data/study/brief.md" > "$data/legacy/brief.md"
+    for heading in renamed missing; do
+      [ "$heading" = renamed ] || rm "$data/legacy/brief.md"
+      refuse gate legacy "$kind"
+      if fm_backlog_check_close_requirements "$data" legacy in_flight "$kind"; then
+        fail "a $heading heading bypassed the backlog check for $kind"
+      fi
+      assert_contains "$FM_BACKLOG_TRANSITION_ERROR" 'study gaps require' 'missing study contract was not explained'
+    done
+  done
+  printf '# Assignment\nHistorical report\n' > "$data/legacy/brief.md"
+  printf '%s\n' '{"notes":"The words open-in-owner and study_gaps are examples."}' > "$data/legacy/acceptance.json"
+  gate legacy || fail 'legacy prose was treated as a structured gap'
+  fm_backlog_check_close_requirements "$data" legacy in_flight scout || fail 'legacy acceptance was blocked'
+  rm "$data/legacy/acceptance.json"
+  gate legacy || fail 'ordinary legacy scout was blocked'
+  fm_backlog_check_close_requirements "$data" legacy in_flight scout || fail 'ordinary legacy close was blocked'
+  pass 'a missing Task heading cannot hide either side of a study link, and plain legacy records still pass'
+)
+test_missing_study_heading || exit 1
+
 # The same words in two studies must never credit the wrong child.
 jq '.requirements[0].study_gaps[0] += {status:"resolved",evidence:"Device report A"}' \
   "$home/unresolved" > "$owner"

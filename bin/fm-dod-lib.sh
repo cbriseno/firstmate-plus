@@ -155,8 +155,8 @@
 # the source brief and the gate verifies the destination brief carries the same
 # scope; for a partial assignment, fulfilled evidence must cover the remainder.
 # A scout with reassigned scope uses the same owner link for its study gap.
-# Missing definitions on legacy briefs warn and continue; a defined list fails
-# closed if it differs from the original, or its acceptance is missing/stale.
+# Missing definitions on legacy briefs warn and continue only without study
+# links. A gap on either side always requires a verifiable numbered brief.
 fm_brief_requirements() {  # <brief>
   [ -f "$1" ] || { printf 'brief not found: %s\n' "$1" >&2; return 1; }
   fm_brief_source_validate "$1" || return 1
@@ -169,10 +169,40 @@ fm_dod_accept_requirements() {  # <brief> <acceptance.json> [kind]
   _fm_dod_requirements "$1" "$2" "${3:-}"
 }
 
+# A removed or renamed heading cannot turn a known link into a legacy task.
+# Check structured fields, including repeated keys, without interpreting prose.
+fm_dod_legacy_acceptance() {  # <acceptance.json>
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  if [ ! -f "$1" ] || [ -L "$1" ]; then
+    echo 'requirements acceptance refused: cannot verify legacy acceptance'
+    return 1
+  fi
+  python3 -I - "$1" <<'PY'
+import json
+import sys
+
+
+def check(fields):
+    for key, value in fields:
+        if key == "study_gaps" or (key == "status" and value == "open-in-owner"):
+            raise ValueError("study gaps require a verifiable numbered requirements section under # Task")
+    return dict(fields)
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        json.load(stream, object_pairs_hook=check)
+except (OSError, ValueError) as error:
+    print(f"requirements acceptance refused: {error}")
+    sys.exit(1)
+PY
+}
+
 _fm_dod_requirements() {  # <brief> <acceptance> <kind> [owner scout-requirement evidence]
   local brief=$1 acceptance=$2 kind=${3:-} original listed reassigned home=${FM_HOME:-.}
   if ! fm_brief_task_heading_present "$brief" "## Captain's requirements"; then
     [ "$#" = 3 ] || { echo "cannot resolve a gap without numbered requirements" >&2; return 1; }
+    fm_dod_legacy_acceptance "$acceptance" || return 1
     printf '%s\n' "warning: requirements list undefined in $brief; continuing legacy task" >&2
     return 0
   fi
