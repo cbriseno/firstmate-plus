@@ -28,6 +28,8 @@
 # Unresolved obligations are rechecked after 300 seconds by default. Set
 # config/obligation-seconds to a positive whole number, or override it for a
 # watcher with FM_OBLIGATION_SECONDS. The producer rechecks the live condition.
+# FM_WORKER_CLOSE_TIMEOUT_SECS bounds each automatic close (default 300).
+# Completion reports a live pass without progress independently of inventory.
 #
 # The singleton permits one watcher per home. A live holder past the shared
 # hard stall bound is identity-verified before TERM/replacement; a surviving
@@ -207,6 +209,8 @@ HEARTBEAT=${FM_HEARTBEAT:-600}        # base seconds between heartbeat scans
 HEARTBEAT_MAX=${FM_HEARTBEAT_MAX:-7200}  # heartbeat backoff cap
 CHECK_INTERVAL=${FM_CHECK_INTERVAL:-300}  # seconds between *.check.sh sweeps
 CHECK_TIMEOUT=${FM_CHECK_TIMEOUT:-30}     # seconds allowed per *.check.sh
+WORKER_CLOSE_TIMEOUT=${FM_WORKER_CLOSE_TIMEOUT_SECS:-300}
+[[ "$WORKER_CLOSE_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] || WORKER_CLOSE_TIMEOUT=300
 # Longest the process-event and Lavish coverage scan may wait while none of its
 # inputs changed (watcher_events_due); a change in them starts it sooner.
 EVENTS_INTERVAL=${FM_EVENTS_INTERVAL:-60}
@@ -4701,7 +4705,7 @@ worker_parked_step_review() {  # <task> <parked generation> <declaration> [actio
 
 worker_completion_tick() {
   local meta task kind last declared activity pending project wt base overlay ref integrated output rc marker reason kept finished landed parked request generation data=${FM_DATA_OVERRIDE:-$FM_HOME/data} boards='' boards_state='' board report age
-  local last_verb declared_verb park_phase wait_line own_open
+  local last_verb declared_verb park_phase wait_line own_open close_started
   local observation failure error_class error_message
   local watch_scan_rows watch_scan_completed='' scan_sig scan_prior completion_now completion_due receipt_gen
   local sample_time sample_gen sample_target sample_presence completion_wait completion_until completion_target completion_remote
@@ -4741,6 +4745,10 @@ worker_completion_tick() {
     fi
     if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
       worker_completion_owner_current || return 0
+      if [ -n "${WORKER_COMPLETION_RUN_PID:-}" ] && [ "$SECONDS" -ge "$WORKER_COMPLETION_PROGRESS_AT" ]; then
+        watcher_write_memo "$STATE/.watch-worker-completion.progress" "$WORKER_COMPLETION_RUN_PID"
+        WORKER_COMPLETION_PROGRESS_AT=$((SECONDS + 15))
+      fi
       # A new watcher resumes after the last visited worker if the old one
       # retired during a slow control operation. Workers visited ahead of
       # the rotation leave its place unchanged.
@@ -4988,14 +4996,38 @@ worker_completion_tick() {
       [ "$parked" = 1 ] || worker_wait_park "$task" "$last" "${generation:-}"
       continue
     fi
-    touch "$marker"
+    # An interrupted pass must not leave a fresh refusal timestamp. Only
+    # publish one after teardown actually refuses, preserving the start time.
+    close_started=$marker
+    if [ -n "${WORKER_COMPLETION_RUN_PID:-}" ]; then
+      close_started="$STATE/.watch-worker-completion.progress"
+      watcher_write_memo "$close_started" "$WORKER_COMPLETION_RUN_PID"
+    else
+      touch "$marker"
+    fi
     rc=0
     teardown_args=("$task")
     [ "$landed" = 0 ] || teardown_args+=(--landed)
     if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
       teardown_args+=(--watcher-close "$WORKER_COMPLETION_OWNER" "$WORKER_COMPLETION_OWNER_IDENTITY" "$generation")
     fi
-    output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" bash "$SCRIPT_DIR/fm-teardown.sh" "${teardown_args[@]}" 2>&1) || rc=$?
+    if [ -n "${WORKER_COMPLETION_RUN_PID:-}" ]; then
+      output=$(exec env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+        python3 -B "$SCRIPT_DIR/fm-watch-close.py" "$WORKER_COMPLETION_RUN_PID" \
+          "$WORKER_COMPLETION_OWNER" "$WORKER_CLOSE_TIMEOUT" "$(fm_timeout_grace)" "${teardown_args[@]}" 2>&1) || rc=$?
+      if fm_timed_out "$rc" || [ "$rc" = 125 ] || [ "$rc" = 143 ]; then
+        # A stopped close proves neither a refusal nor safe retirement.
+        # Leave the records for ordinary locked revalidation on a later pass.
+        WORKER_COMPLETION_INCOMPLETE=1
+        if [ "$rc" != 124 ]; then
+          watcher_write_memo "$STATE/.watch-worker-close.interrupted" "$task (supervisor exit $rc)"
+        fi
+        triage_log "automatic close interrupted: $task (exit $rc)"
+        continue
+      fi
+    else
+      output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" bash "$SCRIPT_DIR/fm-teardown.sh" "${teardown_args[@]}" 2>&1) || rc=$?
+    fi
     if [ "$rc" -eq 75 ] && [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
       rm -f -- "$marker"
       worker_completion_owner_current || worker_completion_revisit_first "$meta" "$task" || :
@@ -5016,7 +5048,7 @@ worker_completion_tick() {
       reason="check: worker automatic close refused: $task; $(printf '%s\n' "$output" | tail -3 | tr '\n' ' ')"
       # Keep the attempt time as the marker's time: an input that changed
       # while teardown ran must still count as newer than the refusal.
-      if ! { printf 'refused\n' > "$marker.$$" && touch -r "$marker" "$marker.$$" && mv -f -- "$marker.$$" "$marker"; }; then
+      if ! { printf 'refused\n' > "$marker.$$" && touch -r "$close_started" "$marker.$$" && mv -f -- "$marker.$$" "$marker"; }; then
         rm -f -- "$marker.$$"
       fi
     fi
@@ -5037,10 +5069,12 @@ worker_completion_tick() {
 
 worker_completion_cleanup() {
   local rc=$? elapsed=$((SECONDS - WORKER_COMPLETION_STARTED)) ended
+  [ "${WORKER_COMPLETION_INCOMPLETE:-0}" = 0 ] || rc=124
   fm_diag_emit operation.stage operation=worker-completion stage=pass run="$WORKER_COMPLETION_RUN_PID" \
     ms="$((elapsed * 1000))" rc="$rc"
   if [ "$rc" = 0 ] && worker_completion_owner_current; then
     ended=${EPOCHSECONDS:-$(fm_platform_epoch)} && printf '%s %s\n' "$ended" "$elapsed" > "$STATE/.watch-worker-completion.done" 2>/dev/null || :
+    [ ! -f "$STATE/.watch-worker-completion.stalled" ] || rm -f -- "$STATE/.watch-worker-completion.stalled"
   fi
   fm_lock_release "$WORKER_COMPLETION_LOCK"
 }
@@ -5052,7 +5086,16 @@ worker_completion_run() {
   fm_current_pid WORKER_COMPLETION_RUN_PID || return 1
   WORKER_COMPLETION_LOCK="$STATE/.watch-worker-completion.lock"
   fm_lock_try_acquire "$WORKER_COMPLETION_LOCK" || return 0
+  # A killed pass can leave its close supervisor finishing the TERM grace.
+  # Its kernel lock covers that gap even after the ordinary PID lock expires.
+  if [ -s "$STATE/.watch-worker-close.guard" ] &&
+    ! FM_STATE_OVERRIDE="$STATE" python3 -B "$SCRIPT_DIR/fm-watch-close.py" --available; then
+    fm_lock_release "$WORKER_COMPLETION_LOCK"
+    return 0
+  fi
   WORKER_COMPLETION_STARTED=$SECONDS
+  WORKER_COMPLETION_PROGRESS_AT=$((SECONDS + 15))
+  WORKER_COMPLETION_INCOMPLETE=0
   trap worker_completion_cleanup EXIT
   trap 'exit 143' TERM
   worker_completion_owner_current || return 0
@@ -5091,15 +5134,60 @@ worker_completion_rested() {
 }
 
 WORKER_COMPLETION_PID=
+worker_completion_health() {
+  local file="$STATE/.watch-worker-close.interrupted" detail owner progress holder prior reason
+  local marker="$STATE/.watch-worker-completion.stalled" guard="$STATE/.watch-worker-close.guard"
+  if [ ! -e "$file.reading" ] && [ -f "$file" ] && [ ! -L "$file" ]; then
+    mv -f -- "$file" "$file.reading" 2>/dev/null || :
+  fi
+  file="$file.reading"
+  if [ -f "$file" ] && [ ! -L "$file" ] && IFS= read -r detail < "$file"; then
+    reason="check: worker completion interrupted an automatic close: $detail. Recheck its task and pending work."
+    if watch_event_append_try check worker-completion:close "$reason"; then
+      triage_log "$reason"
+      rm -f -- "$file"
+    fi
+  fi
+  holder="$STATE/.watch-worker-completion.lock/pid"
+  [ -s "$holder" ] || holder=$guard
+  [ -f "$holder" ] && [ ! -L "$holder" ] && [ -s "$holder" ] || return 0
+  [ "$SECONDS" -ge "${WORKER_COMPLETION_HEALTH_AT:-0}" ] || return 0
+  WORKER_COMPLETION_HEALTH_AT=$((SECONDS + 15))
+  fm_lock_read_value owner "$holder"
+  progress="$STATE/.watch-worker-completion.progress"
+  [ ! -L "$progress" ] && [ "$progress" -nt "$holder" ] || progress=$holder
+  [ "$(age_of "$progress")" -ge 300 ] || return 0
+  if [ "$holder" = "$guard" ]; then
+    # The kernel can confirm an inherited lock even after its creator died.
+    FM_STATE_OVERRIDE="$STATE" python3 -B "$SCRIPT_DIR/fm-watch-close.py" --available && return 0
+    detail="automatic close guard still held or unverifiable"
+  else
+    fm_pid_alive "$owner" || return 0
+    detail="owner $owner"
+  fi
+  fm_lock_read_value prior "$marker"
+  [ "$prior" != "$owner" ] || return 0
+  fm_lock_read_value prior "$holder"
+  [ "$prior" = "$owner" ] || return 0
+  reason="check: worker completion stalled for at least five minutes ($detail). Inventory refresh does not verify automatic close or park. Inspect ownership before recovery."
+  if watch_event_append_try check worker-completion:stalled "$reason"; then
+    triage_log "$reason"
+    watcher_write_memo "$marker" "$owner"
+  fi
+}
+
 worker_completion_start() {
   # Run before both the active-pass and the adaptive rest checks.
   if [ "$(age_of "$STATE/.watch-worker-inventory.done")" -ge 60 ]; then
     watcher_stage_start inventory worker_inventory_tick
   fi
+  worker_completion_health
   if [ -n "$WORKER_COMPLETION_PID" ]; then
     fm_pid_alive "$WORKER_COMPLETION_PID" && return 0
     wait "$WORKER_COMPLETION_PID" 2>/dev/null || true
+    WORKER_COMPLETION_PID=
   fi
+  pause_operation_running "$STATE/.watch-worker-completion.lock" && return 0
   worker_completion_rested || return 0
   # A successor can encounter an older pass finishing a lifecycle operation.
   # The child owns its lock until that operation returns and stops at the next task.

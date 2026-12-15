@@ -6168,8 +6168,11 @@ WORKER_COMPLETION_PID=$!
 trap 'kill "$WORKER_COMPLETION_PID" 2>/dev/null || :' EXIT
 for ((i=0; i<100; i++)); do [ ! -f "$STATE/closing" ] || break; sleep 0.05; done
 [ -f "$STATE/closing" ] || exit 1
+touch -t 202001010000 "$STATE/.watch-worker-completion.lock/pid"
+worker_completion_start || exit 1
 worker_completion_start || exit 1
 [ -d "$STATE/.watch-worker-completion.lock" ] && kill -0 "$WORKER_COMPLETION_PID" || exit 1
+[ "$(grep -c 'worker-completion:stalled' "$FM_WAKE_QUEUE")" = 1 ] || exit 1
 [ "$(cut -f2-4 "$STATE/worker-inventory/w")" = "$(printf "g1\tdefault:w9:p2\tpresent")" ] || exit 1
 [ ! -e "$STATE/worker-inventory/remote" ] && [ -s "$STATE/.watch-worker-inventory.cursor" ] || exit 1
 echo done > "$STATE/release"
@@ -6196,6 +6199,142 @@ SH
   FM_HOME="$dir" FM_STATE_OVERRIDE="$state" bash "$dir/check.sh" "$WATCH" ||
     fail 'a stalled or replaced completion prevented independent worker evidence'
   pass 'a blocked close leaves the inventory live and stale passes impose no rest'
+}
+
+test_worker_completion_close_watchdog() {
+  local dir out
+  dir=$(make_case completion-watchdog)
+  cat > "$dir/fakebin/bash" <<'SH'
+#!/bin/bash
+case "$1" in
+  */fm-lavish-watch.sh) exit 0 ;;
+  */fm-teardown.sh)
+    [ "$3" = --watcher-close ] && [ "${6:-}" = g1 ] || exit 8
+    echo "$2" >> "$FM_HOME/attempts"
+    if [ -e "$FM_HOME/stall" ]; then
+      trap '' TERM HUP
+      echo "$$" > "$FM_HOME/closing"
+      /bin/sleep 30 &
+      echo "$!" > "$FM_HOME/leaf"
+      wait
+      exit 9
+    fi
+    echo "$2" >> "$FM_HOME/finished"
+    exit 0 ;;
+esac
+exec "$FM_TEST_REAL_BASH" "$@"
+SH
+  chmod +x "$dir/fakebin/bash"
+  cat > "$dir/check.sh" <<'SH'
+FM_WORKER_CLOSE_TIMEOUT_SECS=2
+. "$1"
+export PATH="$FM_HOME/fakebin:$PATH"
+export FM_TIMEOUT_GRACE=1
+mkdir -p "$WATCH_LOCK"
+fm_busy_classify_meta() { printf 'idle fixture\n'; }
+fm_backlog_meta_spawn_gen_optional() { FM_BACKLOG_META_SPAWN_GEN=g1; }
+codex_weekly_refresh() { :; }
+codex_weekly_quiet_notice() { :; }
+watcher_stage_start() { :; }
+worker_wait_park() { touch "$FM_HOME/parked"; }
+CHECK_INTERVAL=300
+FM_WATCH_DELIVERY_IDENTITY=
+printf 'kind=scout\nspawn_gen=g1\n' > "$STATE/a.meta"
+printf 'done: fixture\n' > "$STATE/a.status"
+printf 'preserved work\n' > "$FM_HOME/work"
+for mode in deadline owner pass; do
+  rm -f "$FM_HOME/leaf" "$FM_HOME/finished" "$FM_HOME/attempts" "$STATE/.watch-worker-completion.done"
+  : > "$FM_HOME/stall"
+  WATCHER_PID=$$
+  if [ "$mode" != deadline ]; then
+    WORKER_CLOSE_TIMEOUT=60
+    if [ "$mode" = owner ]; then /bin/sleep 40 & WATCHER_PID=$!; fi
+  fi
+  echo "$WATCHER_PID" > "$WATCH_LOCK/pid"
+  (worker_completion_run) &
+  runner=$!
+  for ((i=0; i<300; i++)); do [ ! -s "$FM_HOME/leaf" ] || break; sleep .05; done
+  [ -s "$FM_HOME/leaf" ] || { echo "$mode: did not enter teardown"; exit 1; }
+  read -r leaf < "$FM_HOME/leaf"
+  read -r closing < "$FM_HOME/closing"
+  case "$mode" in
+    owner) kill "$WATCHER_PID"; wait "$WATCHER_PID" 2>/dev/null || :; WATCHER_PID=$$; echo "$$" > "$WATCH_LOCK/pid" ;;
+    pass) kill -KILL "$runner"; wait "$runner" 2>/dev/null || : ;;
+  esac
+  (worker_completion_run) || exit 1
+  [ "$(wc -l < "$FM_HOME/attempts")" -eq 1 ] || { echo "$mode: two concurrent teardowns"; exit 1; }
+  for ((i=0; i<240; i++)); do
+    if ! fm_pid_alive "$leaf" && ! fm_pid_alive "$closing" && ! fm_pid_alive "$runner"; then break; fi
+    sleep .05
+  done
+  if [ "$i" = 240 ]; then
+    echo "$mode: automatic close outlived its bound"
+    for pid in "$leaf" "$closing" "$runner"; do fm_pid_alive "$pid" && kill -KILL "$pid"; done
+    exit 1
+  fi
+  wait "$runner" 2>/dev/null || :
+  [ ! -f "$STATE/.watch-worker-completion.done" ] && [ ! -f "$FM_HOME/parked" ] &&
+    [ ! -e "$STATE/.worker-close-refused-a" ] && [ -s "$STATE/a.meta" ] &&
+    [ "$(cat "$FM_HOME/work")" = 'preserved work' ] || { echo "$mode: interrupted close was committed"; exit 1; }
+  rm "$FM_HOME/stall"
+  WORKER_COMPLETION_PID=
+  worker_completion_start || exit 1
+  wait "$WORKER_COMPLETION_PID" || exit 1
+  [ "$(cat "$FM_HOME/finished")" = a ] && [ -s "$STATE/.watch-worker-completion.done" ] &&
+    [ ! -e "$STATE/.watch-worker-completion.lock" ] || { echo "$mode: successor failed"; exit 1; }
+done
+grep -q 'worker-completion:close' "$FM_WAKE_QUEUE" || exit 1
+SH
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_TEST_REAL_BASH="$(command -v bash)" \
+    bash "$dir/check.sh" "$WATCH" 2>&1) || fail "close watchdog: $out"
+  pass 'automatic close is bounded across watcher and pass loss, preserving work for a single successor'
+}
+
+test_worker_completion_inherited_guard() {
+  local dir out
+  dir=$(make_case completion-inherited)
+  # An inherited descriptor can outlive both the pass and its supervisor.
+  # The stale PID is never a signal target or authority to take this lock.
+  cat > "$dir/check.sh" <<'SH'
+. "$1"
+WATCHER_PID=$$ FM_WATCH_DELIVERY_IDENTITY=
+mkdir -p "$WATCH_LOCK"
+echo "$$" > "$WATCH_LOCK/pid"
+watcher_stage_start() { :; }
+codex_weekly_refresh() { :; }
+codex_weekly_quiet_notice() { :; }
+worker_completion_tick() { touch "$STATE/visited"; }
+python3 - "$STATE" <<'PY' &
+import fcntl, os, pathlib, sys, time
+state = pathlib.Path(sys.argv[1])
+guard = state / ".watch-worker-close.guard"
+with guard.open("w") as locked:
+    fcntl.flock(locked, fcntl.LOCK_EX)
+    locked.write("99999999\n")
+    locked.flush()
+    os.utime(guard, (1, 1))
+    (state / "held").touch()
+    for _ in range(400):
+        if (state / "release").exists():
+            break
+        time.sleep(.05)
+PY
+holder=$!
+trap 'touch "$STATE/release"; wait "$holder" 2>/dev/null || :' EXIT
+for ((i=0; i<200; i++)); do [ ! -f "$STATE/held" ] || break; sleep .05; done
+[ -f "$STATE/held" ] || exit 1
+worker_completion_start && wait "$WORKER_COMPLETION_PID" || exit 1
+[ ! -e "$STATE/visited" ] && [ ! -e "$STATE/.watch-worker-completion.done" ] &&
+  grep -q 'worker-completion:stalled.*guard' "$FM_WAKE_QUEUE" && kill -0 "$holder" || exit 1
+touch "$STATE/release"
+wait "$holder" || exit 1
+trap - EXIT
+worker_completion_start && wait "$WORKER_COMPLETION_PID" || exit 1
+[ -f "$STATE/visited" ] && [ -f "$STATE/.watch-worker-completion.done" ]
+SH
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" bash "$dir/check.sh" "$WATCH" 2>&1) \
+    || fail "completion with inherited guard: $out"
+  pass 'a remaining close guard alarms without overlapping or signalling the holder and clears after release'
 }
 
 test_worker_completion_pass_rests_without_record_changes() {
@@ -7391,6 +7530,8 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_parked_resolution_needs_an_owner
     test_parked_action_reused_after_resolution
     test_inventory_survives_blocked_completion
+    test_worker_completion_close_watchdog
+    test_worker_completion_inherited_guard
     test_worker_completion_pass_rests_without_record_changes
     test_worker_completion_visits_changed_workers_first
     test_deferred_close_is_retried_first
