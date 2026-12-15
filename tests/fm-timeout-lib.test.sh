@@ -527,6 +527,35 @@ test_load_scaled_seconds_stretches_a_default_bound_with_host_load() {
 test_load_scaled_seconds_stretches_a_default_bound_with_host_load
 test_passes_the_command_status_and_output_through
 test_system_bash_preserves_completion_and_signal_statuses
+test_bash_deadline_keeps_its_clock_separate_from_the_command() (
+  local shim="$TMP_ROOT/instant-polls" rc=0
+  mkdir "$shim"
+  cat > "$shim/sleep" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$POLL_LOG"
+SH
+  chmod +x "$shim/sleep"
+  PATH="$shim:$TEST_ORIGINAL_PATH"
+  export POLL_LOG="$TMP_ROOT/polls" FM_TIMEOUT_MECHANISM_OVERRIDE=bash
+  . "$ROOT/bin/fm-timeout-lib.sh"
+  # A preflight poll already resolved this helper in the parent shell.
+  sleep 0.01
+  : > "$POLL_LOG"
+  fm_run_timed 5 bash -c 'sleep 0.1; /bin/sleep 0.2; exit 7' || rc=$?
+  [ "$rc" -eq 7 ] || fail "a command-local poll skipped the watchdog deadline (status $rc)"
+  [ "$(cat "$POLL_LOG")" = 0.1 ] || fail 'the watchdog used the command-local timer'
+  rc=0
+  fm_run_timed 1 bash -c 'exec /bin/sleep 15' || rc=$?
+  [ "$rc" -eq 124 ] || fail "the real Bash deadline did not fire (status $rc)"
+  [ "$(cat "$POLL_LOG")" = 0.1 ] || fail 'the watchdog grace period used the command-local timer'
+  pass 'the Bash deadline and grace use a system clock while the child retains its own tools'
+)
+
+if [ "${FM_TEST_ONLY:-}" = bash-deadline ]; then
+  test_bash_deadline_keeps_its_clock_separate_from_the_command
+  exit $?
+fi
+test_bash_deadline_keeps_its_clock_separate_from_the_command
 test_run_timed_reports_the_bound_when_the_wrapper_records_a_signal_death
 test_run_timed_passes_a_natural_exit_through_a_fired_bound
 test_run_timed_keeps_stdout_and_nonzero_status_when_a_function_shadows_timeout

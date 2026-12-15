@@ -248,10 +248,15 @@ fm_run_bash_timeout() {
   child_pid=$!
   (
     set +m
-    sleep "$seconds"
+    # A command can supply its own short-poll helpers on PATH. Its clock
+    # must not shorten the watchdog deadline or the termination grace.
+    # Bash 3.2 consults inherited cached paths even for command -p.
+    # Clear that cache only inside this private watchdog.
+    hash -r
+    command -p sleep "$seconds"
     printf 'expired\n' > "$deadline_status"
     kill -TERM -- "-$child_pid" 2>/dev/null || true
-    sleep "$_FM_TIMEOUT_GRACE"
+    command -p sleep "$_FM_TIMEOUT_GRACE"
     kill -KILL -- "-$child_pid" 2>/dev/null || true
     exit 124
   ) &
