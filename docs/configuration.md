@@ -846,8 +846,9 @@ An empty file enables archival.
 Save `off` on the first line to disable future archival and pruning while keeping the local override across updates.
 It is off by default: without the flag, teardown deletes status logs as before and leaves existing archives untouched.
 The flag applies to teardown run by this home, including forced retirement of its secondmate children; it is not inherited by other homes.
-Each opted-in archival prunes owned logs older than 30 completed days by mtime; housekeeping failures warn and never abort teardown.
-Age-based retention works independently of the selected backlog backend and keeps histories available for a predictable audit period.
+After a successful archive, teardown removes owned logs and staging files older than 30 completed days by modification time from that task's archive directory only.
+Each retired child has its own directory. A task that never archives another status can retain older files.
+Housekeeping failures warn and leave the completed archive in place.
 [`architecture.md`](architecture.md#task-status-archives) describes archive locations and isolation from live state; [`bin/fm-teardown.sh`](../bin/fm-teardown.sh) owns the mechanics.
 
 ## Turn-end pane-churn absorb (config/turnend-churn-absorb)

@@ -369,8 +369,9 @@
 # outside the home being removed. Remote-home retirement with no status is a
 # no-op. Symlinked/non-regular sources and symlinked archive directories refuse
 # cleanup rather than following them; the configured data root may be a symlink.
-# Existing archive filenames are never overwritten. Each archival prunes owned
-# logs and orphaned staging files older than 30 completed days by mtime.
+# Existing archive filenames are never overwritten. Only the directory
+# receiving this status is checked for logs and orphaned staging files
+# older than 30 completed days by mtime.
 # Pruning failures warn, never abort teardown, and leave other task data and
 # symlinks alone.
 set -eu
@@ -485,7 +486,7 @@ teardown_archive_directory() {  # <directory>
 }
 
 teardown_prune_status_archives() {  # <task-directory>
-  local dir=$1 child file suffix
+  local dir=$1 file suffix
   [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
   while IFS= read -r -d '' file; do
     suffix=${file##*/}
@@ -498,15 +499,11 @@ teardown_prune_status_archives() {  # <task-directory>
   done < <(find "$dir" -maxdepth 1 -type f \
     \( -name status.log -o -name 'status.[0-9]*.log' -o -name '.status-archive.*' \) \
     -mtime +30 -print0 || echo "warning: could not scan status archives: $dir" >&2)
-  [ ! -L "$dir/children" ] || return 0
-  for child in "$dir/children"/*; do
-    teardown_prune_status_archives "$child"
-  done
   return 0
 }
 
 teardown_retire_status() {  # <state> <task-id> [<archive-relative-directory>]
-  local state=$1 task=$2 relative=${3:-$2} dir part archive n=0 entry archive_setting=
+  local state=$1 task=$2 relative=${3:-$2} dir part archive n=0 archive_setting=
   if [ -f "$CONFIG/status-archive" ]; then
     IFS= read -r archive_setting < "$CONFIG/status-archive" || :
   fi
@@ -546,9 +543,9 @@ teardown_retire_status() {  # <state> <task-id> [<archive-relative-directory>]
     echo "error: status archival failed for $task; retaining live status for retry" >&2
     return 1
   }
-  for entry in "$DATA"/*; do
-    teardown_prune_status_archives "$entry"
-  done
+  # Every descendant retirement receives its own verified directory.
+  # Do not visit other tasks or race a concurrent close in a sibling.
+  teardown_prune_status_archives "$dir"
 }
 
 if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then

@@ -6214,6 +6214,7 @@ test_status_archive_opt_in() {
     assert_absent "$case_dir/state/task-x1.status" "live status survived teardown"
     if [ "$mode" = on ]; then
       cmp -s "$case_dir/expected" "$case_dir/data/task-x1/status.log" || fail "opt-in archive lost history"
+      assert_present "$case_dir/data/old/status.log" "archival pruned another task's log"
     else
       assert_absent "$case_dir/data/task-x1/status.log" "default-off teardown created an archive"
       assert_present "$case_dir/data/old/status.log" "default-off teardown pruned an archive"
@@ -6236,17 +6237,40 @@ test_status_archive_reuse_and_retention() {
   printf 'report survives\n' > "$case_dir/data/old/report.md"
   printf 'unowned file survives\n' > "$case_dir/data/old/status.notes.log"
   touch -t 200001010000 "$case_dir/data/old/"* "$case_dir/outside/status.log"
+  mkdir -p "$case_dir/data/task-x1/children/another" "$case_dir/data/other/children/nested"
+  for archive in status.7.log .status-archive.stale status.notes.log children/another/status.log; do
+    printf 'older copy\n' > "$case_dir/data/task-x1/$archive"
+    touch -t 200001010000 "$case_dir/data/task-x1/$archive"
+  done
+  printf 'cold evidence\n' > "$case_dir/data/other/children/nested/status.log"
+  touch -t 200001010000 "$case_dir/data/other/children/nested/status.log"
+  cat > "$case_dir/fakebin/find" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *'.status-archive.'*) printf '%s\n' "$1" >> "$FM_ARCHIVE_SCAN_LOG" ;;
+esac
+exec "$FM_ARCHIVE_FIND" "$@"
+SH
+  chmod +x "$case_dir/fakebin/find"
   printf 'done: second generation\n' > "$case_dir/state/task-x1.status"
   touch -t 200001010000 "$case_dir/state/task-x1.status"
   rc=0
-  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  FM_ARCHIVE_SCAN_LOG="$case_dir/scans" FM_ARCHIVE_FIND="$(command -v find)" \
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
   expect_code 0 "$rc" "status archive reuse"
   assert_grep 'first generation' "$case_dir/data/task-x1/status.log" "first archive overwritten"
   archive="$case_dir/data/task-x1/status.2.log"
   assert_grep 'second generation' "$archive" "reused ID did not select a fresh archive"
   assert_grep 'outside sentinel' "$case_dir/outside/status.log" "archive or pruning followed a symlink"
   [ -L "$case_dir/data/task-x1/status.1.log" ] || fail "archive replaced an existing symlink"
-  assert_absent "$case_dir/data/old/status.log" "expired status archive survived pruning"
+  [ "$(cat "$case_dir/scans")" = "$(cd "$case_dir/data/task-x1" && pwd -P)" ] ||
+    fail "retention visited another directory or repeated the sweep"
+  assert_absent "$case_dir/data/task-x1/status.7.log" "expired owned log survived"
+  assert_absent "$case_dir/data/task-x1/.status-archive.stale" "expired staging file survived"
+  assert_present "$case_dir/data/task-x1/status.notes.log" "unowned local file was pruned"
+  assert_present "$case_dir/data/task-x1/children/another/status.log" "child archive was pruned"
+  assert_present "$case_dir/data/other/children/nested/status.log" "unrelated child archive was pruned"
+  assert_present "$case_dir/data/old/status.log" "other task's expired log was pruned"
   assert_present "$case_dir/data/old/report.md" "pruning removed other task data"
   assert_present "$case_dir/data/old/status.notes.log" "pruning removed an unowned filename"
   pass "reused task IDs never overwrite archives and retention removes only old owned logs"
@@ -6414,26 +6438,27 @@ test_status_archive_pruning_failure_warns_and_completes() {
     write_meta "$case_dir" local-only ship
     touch "$case_dir/config/status-archive"
     printf 'done: current history\n' > "$case_dir/state/task-x1.status"
-    mkdir -p "$case_dir/data/unrelated-old"
-    printf 'expired\n' > "$case_dir/data/unrelated-old/status.log"
-    touch -t 200001010000 "$case_dir/data/unrelated-old/status.log"
+    mkdir -p "$case_dir/data/task-x1"
+    printf 'expired\n' > "$case_dir/data/task-x1/status.3.log"
+    touch -t 200001010000 "$case_dir/data/task-x1/status.3.log"
     cat > "$case_dir/fakebin/$operation" <<'SH'
 #!/usr/bin/env bash
-for arg in "$@"; do
-  case "$arg" in */unrelated-old|*/unrelated-old/status.log) exit 1 ;; esac
-done
+case "${0##*/}:$*" in
+  find:*/task-x1\ -maxdepth\ 1*'.status-archive.'*|rm:*/task-x1/status.3.log) exit 1 ;;
+esac
 exec "${FM_ARCHIVE_TEST_COMMAND:?}" "$@"
 SH
     chmod +x "$case_dir/fakebin/$operation"
     rc=0
     FM_ARCHIVE_TEST_COMMAND="$(command -v "$operation")" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
-    expect_code 0 "$rc" "unrelated archive $operation failure aborted teardown"
-    grep -E 'warning:.*unrelated-old' "$case_dir/stderr" >/dev/null || fail "pruning failure did not name its path"
+    expect_code 0 "$rc" "local archive $operation failure aborted teardown"
+    grep -E 'warning: could not (prune|scan) status archive.*task-x1' "$case_dir/stderr" >/dev/null ||
+      fail "pruning failure did not name its path"
     assert_grep 'current history' "$case_dir/data/task-x1/status.log" "pruning failure lost current archive"
     assert_absent "$case_dir/state/task-x1.meta" "pruning failure retained current metadata"
-    assert_present "$case_dir/data/unrelated-old/status.log" "failure fixture did not preserve expired archive"
+    assert_present "$case_dir/data/task-x1/status.3.log" "failure fixture did not preserve expired archive"
   done
-  pass "retention failures warn without aborting unrelated teardown"
+  pass "retention failures warn without aborting the current teardown"
 }
 
 test_status_archive_missing_status_noop() {
@@ -6687,6 +6712,13 @@ if [ "${FM_TEST_ONLY:-}" = test_preserving_close_saves_and_records_branch ]; the
 fi
 if [ "${FM_TEST_ONLY:-}" = status-archive ]; then
   test_status_archive_opt_in
+  test_status_archive_nested_secondmate_children
+  exit $?
+fi
+if [ "${FM_TEST_ONLY:-}" = archive-scope ]; then
+  test_status_archive_reuse_and_retention
+  test_status_archive_pruning_failure_warns_and_completes
+  test_status_archive_unsafe_paths_refuse
   test_status_archive_nested_secondmate_children
   exit $?
 fi
