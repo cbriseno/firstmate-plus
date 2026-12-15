@@ -78,7 +78,12 @@ The usual watcher and backlog checks continue to apply.
 Use `worker-wait` in [the worker review tool](../bin/fm-overseer-observations.py) when the primary has reviewed a specific blocker and cannot safely resolve it yet.
 Record the remaining requirement, an owner (or `none` if unassigned), the event that would allow progress and the time in seconds before the next review.
 The full inventory shows the wait, its condition and its deadline.
-The next ordinary Stop checks the evidence again and requests attention if it changed, verification failed or the review is due.
+The next ordinary Stop checks the evidence again and names the change that needs attention, a failed verification or a due review.
+Starting or relaunching the same linked task and reporting routine progress leave its prerequisite open without extending the review deadline.
+Only a Stop from the lock-owning primary records the first linked brief and launch observed after review, separately from the original decision.
+Reading the inventory alone leaves that record unchanged.
+A result, blocker, decision, changed hold, new instruction or change to the reviewed worker's identity or checkout requires attention.
+Older waits remain valid while their original fingerprint matches, but cannot identify which input changed.
 A dated hold on the task or a linked follow-up can bring the deadline forward.
 Describe external changes in the condition and choose a review interval that allows the primary to check them.
 The tool cannot observe an external event until it affects local evidence.

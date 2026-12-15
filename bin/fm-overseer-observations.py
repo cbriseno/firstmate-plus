@@ -7,6 +7,11 @@ Usage: fm-overseer-observations.py worker-review STATE MAX-AGE-SECONDS [--defer-
            --requirement TEXT --owner NAME|none --condition TEXT --review-in SECONDS
 Print one "task<TAB>reason" line per gap, including preserved registrations.
 --blocking omits verified unchanged preservations and reviewed waits until due.
+The primary Stop guard adds --at-stop to remember the first linked brief and
+launch observed after review, separately from the decision and deadline.
+For a linked task, starting work and routine progress leave the wait open.
+New results, decisions, blockers, holds and changes to the reviewed worker
+or its instructions require another review. Notices name the evidence category.
 worker-wait records a pending requirement, the person or task responsible
 (or none), what will unblock it, and a positive interval to review it again.
 It does not satisfy acceptance, finish a park, change a hold or steer a pane.
@@ -20,6 +25,8 @@ caller.
 """
 import argparse
 import datetime as dt
+import fcntl
+import functools
 import hashlib
 import importlib.util
 import json
@@ -350,6 +357,8 @@ def disposition_path(state, task):
 
 
 def write_disposition(path, receipt):
+    if len(json.dumps(receipt)) + 1 > 32768:
+        raise ValueError('worker review exceeds the receipt size limit')
     path.parent.mkdir(mode=0o700, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.review-')
     try:
@@ -371,6 +380,163 @@ def input_stamp(path):
     if not stat.S_ISREG(stamp[2]):
         raise ValueError('unsafe review input')
     return stamp
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def reviewed_text(path, stamp):
+    """Compare file content and permissions, independent of a touch or atomic rewrite."""
+    from fm_delivery import read_text
+    if stamp is None:
+        return None
+    text = read_text(path.parent, path.name)
+    if input_stamp(path) != stamp or '\0' in text:
+        raise ValueError('review input unreadable or changed while reading')
+    return stamp[2:5], hashlib.sha256(text.encode()).hexdigest()
+
+
+def linked_status(path, stamp):
+    """Keep actionable declarations even when a routine update follows one."""
+    from fm_delivery import read_text
+    text = read_text(path.parent, path.name)
+    if '\0' in text or tuple(input_stamp(path) or ()) != stamp:
+        raise ValueError('linked status unreadable or changed while reading')
+    result = subprocess.run(['bash', '-c', r'''
+. "$1/fm-classify-lib.sh" || exit 1
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in *[![:space:]]*) ;; *) continue ;; esac
+  status_line_verb "$line" verb || exit 1
+  # An ordinary-looking pause can be a request to the primary. The shared
+  # verb reader resolves it. A local review delivery has its own action.
+  if [[ "${line%%:*}" == *'[review-action='* ]]; then
+    verb=review
+  else
+    if [ "$verb" = working ] || status_is_paused "$line"; then continue; fi
+    if [ "$verb" = note ] && ! status_is_captain_relevant "$line"; then continue; fi
+  fi
+  printf '%s\t%s\n' "$verb" "$line"
+done
+''', 'worker-review-status', str(BIN)], input=text, capture_output=True, text=True, timeout=5, check=True)
+    # Only a known status verb may reach the reminder. Keep the
+    # digest of every actionable event, including ones before the latest.
+    event = 'routine'
+    if result.stdout:
+        event = result.stdout.rstrip('\n').rpartition('\n')[2].partition('\t')[0]
+        if event not in ('done', 'failed', 'blocked', 'needs-decision', 'captain-held', 'resolved', 'review'):
+            event = 'other'
+    return [event, digest([stamp[2:5], result.stdout])]
+
+
+def linked_evidence(key, row, paths, stamps, classify):
+    """A repair can start or relaunch without clearing the prerequisite."""
+    label = f'linked task {key}'
+    binding = None
+    if stamps[1]:
+        fields = worker_fields(paths[1])
+        if (fields.get('endpoint_task_id', key) != key or not SLUG.fullmatch(fields.get('spawn_gen', ''))
+                or (row.get('kind') and fields.get('kind') != row['kind']) or input_stamp(paths[1]) != stamps[1]):
+            raise ReviewRequired(f'{label} registration could not be verified')
+        assignment = {name: fields.get(name) for name in ('kind', 'project', 'worktree', 'remote_host')}
+        binding = digest([stamps[1][2:5], assignment])
+    status = None
+    if stamps[0]:
+        status = classify(paths[0], tuple(stamps[0]))
+        if status is None:
+            raise ReviewRequired(f'{label} status could not be verified')
+    facts = {
+        'registration': binding,
+        'backlog state': row.get('state'),
+        'start date': digest(row['created']) if row.get('created') else None,
+        'hold': digest(row.get('hold')),
+        'assignment': digest({k: v for k, v in row.items() if k not in ('state', 'raw', 'hold', 'created')}),
+        'status': status,
+    }
+    for name, path, stamp in zip(('acceptance', 'report', 'brief'), paths[2:], stamps[2:]):
+        facts[name] = digest(reviewed_text(path, stamp)) if stamp else None
+    if stamps != [input_stamp(path) for path in paths]:
+        raise ReviewRequired(f'{label} changed during verification')
+    return facts
+
+
+def linked_observations(path, receipt):
+    """Only the first verified additions under this decision are reusable."""
+    from fm_delivery import read_text
+    try:
+        saved = json.loads(read_text(path.parent, path.name, 32768))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as exc:
+        raise ReviewRequired('linked launch observation could not be verified') from exc
+    if not isinstance(saved, dict) or not isinstance(saved.get('review'), str):
+        raise ReviewRequired('linked launch observation could not be verified')
+    links = saved.get('links')
+    if not isinstance(links, dict) or saved.get('digest') != digest([saved['review'], links]):
+        raise ReviewRequired('linked launch observation could not be verified')
+    if saved['review'] != digest(receipt):
+        return {}  # A new primary review supersedes the old observations.
+    for key, values in links.items():
+        original = receipt['evidence']['linked'].get(key)
+        if (not original or not isinstance(values, dict)
+                or set(values) - {'brief', 'registration', 'backlog state', 'start date'}
+                or any(name in values and original.get(name) is not None for name in ('brief', 'registration'))
+                or ('backlog state' in values and
+                    (original.get('backlog state') != 'queued' or values['backlog state'] != 'in_flight'))):
+            raise ReviewRequired('linked launch observation conflicts with the reviewed assignment')
+    return links
+
+
+def remember_launches(state, receipt, path, previous, additions):
+    """Never update the review itself. Reject a concurrent review or observation."""
+    review = disposition_path(state, receipt['task'])
+    primary_owner(state)
+    with os.fdopen(os.open(review, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (json.load(stream) != receipt or linked_observations(path, receipt) != previous
+                or not os.path.samestat(os.fstat(stream.fileno()), review.lstat())
+                or not receipt['recorded_at'] <= time.time() < receipt['review_at']):
+            raise ReviewRequired('worker review changed while checking the linked launch')
+        links = dict(previous)
+        for key, update in additions.items():
+            links[key] = {**links.get(key, {}), **update}
+        identity = digest(receipt)
+        write_disposition(path, dict(review=identity, links=links, digest=digest([identity, links])))
+
+
+def changed_evidence(previous, current, observed):
+    """Report safe categories and separate the first ordinary launch from later changes."""
+    changes = [name for name, value in current.items() if name != 'linked' and previous.get(name) != value]
+    additions = {}
+    for key in sorted(previous['linked'].keys() - current['linked'].keys()):
+        changes.append(f'linked task {key} removed')
+    for key, facts in current['linked'].items():
+        old = previous['linked'].get(key)
+        if old is None:
+            changes.append(f'new linked task {key}')
+            continue
+        old = {**old, **observed.get(key, {})}
+        starting = (old['backlog state'] == 'queued' and facts['backlog state'] == 'in_flight'
+                    and facts['registration'] is not None)
+        for label, value in facts.items():
+            if old.get(label) == value:
+                continue
+            if ((label == 'registration' and old[label] is None)
+                    or (label == 'brief' and old[label] is None and old['registration'] is None
+                        and old['backlog state'] == 'queued')
+                    or (label in ('backlog state', 'start date') and starting)):
+                additions.setdefault(key, {})[label] = value
+                continue
+            if label == 'backlog state':
+                label += ' is ' + ('in flight' if value == 'in_flight' else value or 'unavailable')
+            if label == 'registration' and value is None:
+                label += ' removed'
+            if label == 'status' and value:
+                if old.get(label) is None and value[0] == 'routine':
+                    continue
+                label += ' (' + value[0] + ')'
+            changes.append(f'linked task {key} {label}')
+    return changes, additions
 
 
 def board_use(home, state, task, boards):
@@ -449,16 +615,35 @@ def review_context(home, state, data):
             if field in ('worktree', 'home') and value and os.path.isabs(value):
                 slots.setdefault(os.path.realpath(value), []).append((meta.name, field))
 
-    def fingerprint(task, fields, sample, wait=None):
+    linked = {}
+
+    # Several waits may share a prerequisite. A stalled or faulty classifier
+    # gets one attempt per version and a fresh attempt on the next inventory.
+    @functools.lru_cache(maxsize=None)
+    def classify(path, stamp):
+        try:
+            return linked_status(path, stamp)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def fingerprint(task, fields, sample, wait=None, detailed=False):
         if not wait and task in owners:
             raise ReviewRequired('task owns an open review board')
         folder = data / task
         if folder.is_symlink() or (state / (task + '.inbox')).is_symlink():
             raise ValueError('unsafe task directory')
-        paths = [state / (task + suffix) for suffix in ('.meta', '.status', '.turn-ended')]
-        paths.extend(folder / name for name in ('brief.md', 'acceptance.json', 'report.md',
-                                                'park-note.md', 'handoff.md'))
-        paths.extend(sorted((state / (task + '.inbox')).glob('*.msg')))
+        paths = [(state / (task + suffix), label) for suffix, label in (
+            ('.meta', 'worker registration'), ('.status', 'worker status'), ('.turn-ended', 'worker turn'))]
+        paths.extend((folder / name, label) for name, label in (
+            ('brief.md', 'brief'), ('acceptance.json', 'acceptance'), ('report.md', 'report'),
+            ('park-note.md', 'park note'), ('handoff.md', 'handoff')))
+        inbox = state / (task + '.inbox')
+        try:
+            paths.extend((path, 'inbox') for path in sorted(inbox.iterdir()) if path.name.endswith('.msg'))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ReviewRequired('worker inbox could not be verified') from exc
         checkout = fields.get('worktree')
         slot = None
         if checkout:
@@ -469,21 +654,47 @@ def review_context(home, state, data):
             if tree.is_dir():
                 info = tree.stat()
                 slot.extend([info.st_dev, info.st_ino])
-                paths.append(tree.parent / '.fm-slot-owner')
+                paths.append((tree.parent / '.fm-slot-owner', 'slot ownership'))
         # The sample time advances even when nothing else changes. Its age
         # and the current pane list are verified separately on every read.
-        payload = [str(state.resolve()), task, fields, sample[1:], rows.get(task), slot,
-                   [(str(path), input_stamp(path)) for path in paths]]
-        # Preserve the exact schema-1 digest for previously accepted absences.
+        # Keep the original ordered digest for both kinds of older receipt.
+        # New waits also bind each category separately, without saving paths,
+        # messages or task content. A turn marker is itself a timed event.
+        payload = [str(state.resolve()), task, fields, sample[1:], rows.get(task), slot]
+        evidence = {}
+        if detailed:
+            evidence.update({'linked': {}, 'worker identity': digest(payload[:2]), 'pane observation': digest(sample[1:]),
+                             'worker backlog': digest(rows.get(task)), 'checkout assignment': digest(slot)})
+        stamps, messages = [], []
+        for path, label in paths:
+            try:
+                stamp = input_stamp(path)
+                stamps.append((str(path), stamp))
+                if detailed:
+                    if label == 'inbox':
+                        messages.append((path.name, reviewed_text(path, stamp)))
+                    elif label in ('worker turn', 'slot ownership'):
+                        evidence[label] = digest(stamp)
+                    else:
+                        evidence[label] = digest(reviewed_text(path, stamp))
+            except (ValueError, OSError) as exc:
+                raise ReviewRequired(f'{label} could not be verified') from exc
+        payload.append(stamps)
+        if detailed:
+            evidence['steering inbox'] = digest(messages)
         deadlines = []
         if wait:
             kind = wait['kind']
             if kind == 'stopping':
                 payload.append(interrupted_park(state, data, task, fields, rows.get(task, {})))
+                evidence['park checkpoint or refusal'] = digest(payload[-1])
             elif kind == 'cwd-mismatch':
                 payload.append(foreground_identity(state, task, fields, sample))
+                evidence['foreground terminal or directory'] = digest(payload[-1])
             payload.extend([kind, wait['requirement'], wait['owner'], wait['condition'],
                             board_use(home, state, task, owners.get(task))])
+            evidence['wait terms'] = digest(payload[-5:-1])
+            evidence['board use'] = digest(payload[-1])
             # Follow-up and owner work can be held or completed independently.
             dependencies = set(filter(None, re.split(r'[,\s]+', fields.get('followup_keys', ''))))
             if wait['owner'] != 'none' and wait['owner'] in rows:
@@ -496,11 +707,20 @@ def review_context(home, state, data):
                 if until and dt.date.fromisoformat(until) > dt.date.today():
                     deadlines.append(int(dt.datetime.fromisoformat(until).timestamp()))
                 if key != task:
-                    evidence = [state / (key + '.status'), state / (key + '.meta'),
-                                data / key / 'acceptance.json', data / key / 'report.md', data / key / 'brief.md']
-                    payload.append([key, row, [input_stamp(p) for p in evidence]])
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        return digest, min(deadlines) if deadlines else None
+                    inputs = [state / (key + '.status'), state / (key + '.meta'),
+                              data / key / 'acceptance.json', data / key / 'report.md', data / key / 'brief.md']
+                    try:
+                        versions = [input_stamp(p) for p in inputs]
+                        payload.append([key, row, versions])
+                        if detailed:
+                            if key not in linked or linked[key][0] != versions:
+                                linked[key] = versions, linked_evidence(key, row, inputs, versions, classify)
+                            evidence['linked'][key] = linked[key][1]
+                    except ReviewRequired:
+                        raise
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        raise ReviewRequired(f'linked task {key} evidence could not be verified') from exc
+        return digest(payload), min(deadlines) if deadlines else None, evidence
     return fingerprint
 
 
@@ -571,18 +791,19 @@ def record_review(args, candidates):
     data = Path(os.environ.get('FM_DATA_OVERRIDE') or home / 'data')
     context = review_context(home, state, data)
     wait = receipt if waiting else None
-    fingerprint, hold = context(task, fields, sample, wait)
+    fingerprint, hold, evidence = context(task, fields, sample, wait, waiting)
     if not waiting:
         check_acceptance(home, state, data, task, fields['kind'])
     verify_pane(task, fields, kind, pane_checker())
     primary_owner(state)
     fresh_context = review_context(home, state, data)
-    if ((fingerprint, hold) != fresh_context(task, fields, sample, wait)
+    if ((fingerprint, hold, evidence) != fresh_context(task, fields, sample, wait, waiting)
             or not unchanged(state, task, fields, sample, kind, args.max_age)):
         raise ValueError('worker changed during review, recheck before retrying')
     now = int(time.time())
     receipt.update(recorded_at=now, fingerprint=fingerprint)
     if waiting:
+        receipt.update(evidence=evidence, evidence_digest=digest([fingerprint, evidence]))
         deadline = now + args.review_in
         receipt['review_at'] = min(deadline, hold) if hold else deadline
         message = 'waiting: ' + wait_summary(receipt)
@@ -605,11 +826,19 @@ def read_disposition(path, task, generation, kind):
             and all(note_valid(receipt.get(key)) for key in ('requirement', 'owner', 'condition'))
             and type(receipt.get('review_at')) is int and receipt['review_at'] > receipt['recorded_at']):
         wait_summary(receipt)  # Reject unrepresentable deadlines before rendering a reminder.
+        if 'evidence' in receipt or 'evidence_digest' in receipt:
+            evidence = receipt.get('evidence')
+            if (not isinstance(evidence, dict) or not isinstance(evidence.get('linked'), dict)
+                    or any(not SLUG.fullmatch(key) or not isinstance(facts, dict)
+                           or not {'registration', 'backlog state', 'brief'}.issubset(facts)
+                           for key, facts in evidence['linked'].items())
+                    or receipt.get('evidence_digest') != digest([receipt.get('fingerprint'), evidence])):
+                raise ValueError('invalid wait evidence')
         return receipt
     raise ValueError('invalid worker disposition')
 
 
-def reviewed_gaps(state, gaps, candidates, pane_present, blocking, max_age):
+def reviewed_gaps(state, gaps, candidates, pane_present, blocking, max_age, at_stop=False):
     """Leave every gap actionable unless all evidence still agrees."""
     home = Path(os.environ.get('FM_HOME') or state.parent)
     data = Path(os.environ.get('FM_DATA_OVERRIDE') or home / 'data')
@@ -622,7 +851,8 @@ def reviewed_gaps(state, gaps, candidates, pane_present, blocking, max_age):
         generation = fields['spawn_gen']
         wait = None
         try:
-            receipt = read_disposition(disposition_path(state, task), task, generation, kind)
+            path = disposition_path(state, task)
+            receipt = read_disposition(path, task, generation, kind)
             if receipt:
                 wait = receipt if receipt['schema'] == 2 else None
                 verify_pane(task, fields, kind, pane_present)
@@ -632,17 +862,28 @@ def reviewed_gaps(state, gaps, candidates, pane_present, blocking, max_age):
                     context = review_context(home, state, data)
                 if not context:
                     raise ValueError('board state unavailable')
-                digest, _ = context(task, fields, sample, wait)
+                detailed = bool(wait and 'evidence' in wait)
+                fingerprint, _, evidence = context(task, fields, sample, wait, detailed)
+                if detailed:
+                    linked_path = path.with_name('.linked-' + path.name)
+                    observed = linked_observations(linked_path, receipt)
+                    changes, additions = changed_evidence(wait['evidence'], evidence, observed)
+                else:
+                    changes = [] if fingerprint == receipt.get('fingerprint') else [
+                        'legacy fingerprint cannot identify the changed input']
+                if not unchanged(state, task, fields, sample, kind, max_age):
+                    changes.append('worker registration, pane or park changed during verification')
                 if wait and not wait['recorded_at'] <= time.time() < wait['review_at']:
                     reason += ' [review due]'
-                elif (digest == receipt.get('fingerprint')
-                      and unchanged(state, task, fields, sample, kind, max_age)):
+                elif not changes:
+                    if detailed and at_stop and additions:
+                        remember_launches(state, receipt, linked_path, observed, additions)
                     if not blocking:
                         detail = 'waiting: ' + wait_summary(wait) if wait else 'preserved: ' + receipt['reason']
                         yield task, reason + ' [' + detail + ']'
                     continue
-                else:
-                    reason += ' [reviewed evidence changed]'
+                if changes:
+                    reason += ' [reviewed evidence changed: ' + ', '.join(changes) + ']'
         except ReviewRequired as exc:
             reason = str(exc)
         except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
@@ -662,6 +903,7 @@ def main():
     review.add_argument('max_age', type=int)
     review.add_argument('--defer-to-pass', action='store_true')
     review.add_argument('--blocking', action='store_true')
+    review.add_argument('--at-stop', action='store_true', help='record first linked launches for a verified primary Stop')
     preserve = actions.add_parser('worker-preserve')
     wait = actions.add_parser('worker-wait')
     for action in (preserve, wait):
@@ -681,7 +923,10 @@ def main():
     if args.action != 'worker-review':
         record_review(args, candidates)
         return
-    for task, reason in reviewed_gaps(args.state, gaps, candidates, pane_present, args.blocking, args.max_age):
+    if args.at_stop and not args.blocking:
+        parser.error('--at-stop requires --blocking')
+    for task, reason in reviewed_gaps(args.state, gaps, candidates, pane_present,
+                                      args.blocking, args.max_age, args.at_stop):
         print(task + '\t' + reason)
 
 

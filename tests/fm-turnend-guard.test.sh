@@ -2208,6 +2208,143 @@ MD
   pass 'watcher and Stop share one successful projection and recheck changed or missing inputs'
 )
 
+# These cases share the primary lock, pane list and ordinary Stop adapters
+# of test_worker_review_waits. A second task owns the prerequisite.
+worker_wait_linked_owner() (
+  local dir=$1 state=$2
+  local receipt=$state/worker-dispositions/right.json prior="$dir/old-review" phase out rc count=0
+  local backlog=$dir/data/backlog.md reviewed="$dir/linked-review" event
+  cp "$receipt" "$prior"
+  cp "$backlog" "$dir/original-backlog"
+  mkdir -p "$state/right.inbox" "$dir/data/repair" "$dir/repair-copy"
+  printf 'Existing instruction\n' > "$state/right.inbox/001.msg"
+  repair_state() {
+    awk -v section="## $1" '/repair - Repair/ {next}
+      {print} $0 == section {print (section=="## Done" ? "- [x]" : "- [ ]") " repair - Repair (kind: ship)" \
+          (section=="## In flight" ? " (since 2026-01-01)" : "")}' \
+      "$dir/original-backlog" > "$backlog"
+  }
+  repair_state Queued
+  record_wait right repair 3600 || fail 'cannot record linked wait'
+  cp "$receipt" "$reviewed"
+  # A pre-upgrade wait stored only the exact fingerprint.
+  jq 'del(.evidence, .evidence_digest)' "$reviewed" > "$receipt"
+  out=$(review --blocking) || fail 'could not verify the older wait'
+  [ -z "$out" ] || fail "a verifiable old wait reopened: $out"
+  touch -t 202001010000 "$state/right.inbox/001.msg"
+  rc=0; out=$(primary claude stop 2>&1) || rc=$?
+  expect_code 2 "$rc" 'a changed legacy wait suppressed Stop without evidence'
+  assert_contains "$out" 'legacy fingerprint' 'a changed legacy wait claimed an unknown cause'
+  cp "$reviewed" "$receipt"
+  for phase in retouch launch progress; do
+    case "$phase" in
+      retouch)
+        touch -t 202001020000 "$state/right.inbox/001.msg"
+        printf 'Original scope\n' > "$dir/data/repair/brief.md"
+        out=$(review --blocking) || fail 'read-only review failed before launch'
+        [ -z "$out" ] || fail "a first brief changed the pending assignment: $out"
+        out=$(review --blocking --at-stop) || fail 'could not inspect unowned Stop'
+        assert_contains "$out" 'could not be verified' 'foreign session recorded a launch'
+        [ ! -e "$state/worker-dispositions/.linked-right.json" ] || fail 'read-only or foreign review recorded a launch' ;;
+      launch)
+        repair_state 'In flight'
+        printf 'kind=ship\nbackend=herdr\nspawn_gen=first\nendpoint_task_id=repair\nwindow=lab:p-owner\nherdr_session=lab\nherdr_pane_id=p-owner\nworktree=%s\n' \
+          "$dir/repair-copy" > "$state/repair.meta"
+        printf '%s\tfirst\tlab:p-owner\tpresent\tworking\tterm-owner\n' "$(date +%s)" > "$state/worker-inventory/repair"
+        printf 'working: preparing the check\n' > "$state/repair.status" ;;
+      progress)
+        printf 'working: validation running\npaused: [wait-job=validation] waiting for tests\n' >> "$state/repair.status" ;;
+    esac
+    rc=0
+    out=$(primary claude stop 2>&1) || rc=$?
+    if [ "$rc" -eq 2 ] && [[ "$out" == *'right'*'no matching park receipt'* ]]; then
+      count=$((count + 1))
+    elif [ "$rc" != 0 ]; then
+      fail "unexpected $phase interruption: $out"
+    fi
+  done
+  printf 'Routine owner changes blocked %s of 3 Stops\n' "$count"
+  [ "$count" = 0 ] || fail 'routine owner progress interrupted the reviewed wait'
+  out=$(primary codex stop 2>&1) || fail "Codex repeated the wait: $out"
+  assert_contains "$(review)" 'owner=repair' 'the open prerequisite disappeared'
+  cmp -s "$receipt" "$reviewed" || fail 'a read-only check extended or replaced the receipt'
+  cp "$state/worker-dispositions/.linked-right.json" "$dir/saved-launch" || fail 'missing first launch observation'
+  printf '{}\n' > "$state/worker-dispositions/.linked-right.json"
+  assert_contains "$(review --blocking)" 'linked launch observation could not be verified' 'broken launch evidence was trusted'
+  mv "$dir/saved-launch" "$state/worker-dispositions/.linked-right.json"
+  printf 'New scope\n' > "$dir/data/repair/brief.md"
+  assert_contains "$(review --blocking)" 'linked task repair brief' 'the original wait hid a later assignment change'
+  printf 'Original scope\n' > "$dir/data/repair/brief.md"
+  sed -i.bak 's/repair-copy/replaced-copy/' "$state/repair.meta"
+  assert_contains "$(review --blocking)" 'linked task repair registration' 'the first launch hid a later checkout change'
+  mv "$state/repair.meta.bak" "$state/repair.meta"
+  cp "$state/repair.status" "$dir/routine"
+  for event in failed blocked needs-decision 'done'; do
+    printf '%s: sensitive content\nworking: cleanup\n' "$event" > "$state/repair.status"
+    out=$(review --blocking) || fail "cannot read $event"
+    assert_contains "$out" "linked task repair status ($event)" 'a later update buried a new event'
+    assert_not_contains "$out" 'sensitive content' 'a reminder copied linked task contents'
+    assert_not_contains "$out" "$dir" 'a reminder copied a private path'
+  done
+  printf 'working [review-action=review-head]: ready for review\n' > "$state/repair.status"
+  assert_contains "$(review --blocking)" 'linked task repair status (review)' 'a request for review was hidden'
+  mv "$dir/routine" "$state/repair.status"
+  printf 'New instruction\n' > "$state/right.inbox/002.msg"
+  assert_contains "$(review --blocking)" 'steering inbox' 'an added message was ignored'
+  rm "$state/right.inbox/002.msg"
+  printf 'Replaced instruction\n' > "$state/right.inbox/001.msg"
+  assert_contains "$(review --blocking)" 'steering inbox' 'changed message contents were ignored'
+  printf 'Existing instruction\n' > "$state/right.inbox/001.msg"
+  printf 'Ready\n' > "$dir/data/repair/report.md"
+  assert_contains "$(review --blocking)" 'linked task repair report' 'a report was ignored'
+  rm "$dir/data/repair/report.md"
+  sed -i.bak 's/endpoint_task_id=repair/endpoint_task_id=another/' "$state/repair.meta"
+  assert_contains "$(review --blocking)" 'registration could not be verified' 'an unrelated launch was trusted'
+  mv "$state/repair.meta.bak" "$state/repair.meta"
+  cp "$backlog" "$dir/in-flight"
+  cp "$dir/original-backlog" "$backlog"
+  assert_contains "$(review --blocking)" 'linked task repair removed' 'lost ownership did not reopen the wait'
+  mv "$dir/in-flight" "$backlog"
+  record_wait right repair 3600 || fail 'cannot review the active owner'
+  mv "$state/repair.meta" "$dir/owner"
+  assert_contains "$(review --blocking)" 'linked task repair registration' 'a lost registration was ignored'
+  mv "$dir/owner" "$state/repair.meta"
+  sed -i.bak 's/spawn_gen=first/spawn_gen=second/' "$state/repair.meta"
+  sed -i.bak 's/first/second/' "$state/worker-inventory/repair"
+  out=$(review --blocking) || fail 'unable to inspect relaunched owner'
+  [ -z "$out" ] || fail "valid relaunch interrupted the reviewed prerequisite: $out"
+  printf 'working: updating a shared prerequisite\n' > "$state/next.status"
+  export REVIEW_BASH
+  REVIEW_BASH=$(command -v bash)
+  cat > "$dir/tools/bash" <<'TRACE'
+#!/bin/sh
+if [ "${1:-}" = -c ] && [ "${3:-}" = worker-review-status ]; then
+  printf 'probe\n' >> "$FM_HOME/status-probes"
+  [ ! -e "$FM_HOME/unavailable" ] || exit 1
+fi
+exec "$REVIEW_BASH" "$@"
+TRACE
+  chmod +x "$dir/tools/bash"
+  out=$(review --blocking) || fail 'shared linked state could not be read'
+  [ -z "$out" ] && [ "$(wc -l < "$dir/status-probes")" -eq 2 ] ||
+    fail "expected one probe for each distinct linked worker: $out"
+  : > "$dir/status-probes"
+  touch "$dir/unavailable"
+  out=$(review --blocking) || fail 'failure could not be surfaced'
+  assert_contains "$out" 'status could not be verified' 'a failed probe reused the previous result'
+  [ "$(wc -l < "$dir/status-probes")" -le 2 ] || fail 'each wait retried the same failed probe'
+  rm "$dir/unavailable" "$state/next.status" "$dir/tools/bash"
+  repair_state Done
+  rc=0; out=$(primary codex stop 2>&1) || rc=$?
+  expect_code 2 "$rc" 'completed prerequisite did not block Stop'
+  assert_contains "$out" 'repair' 'changed prerequisite was not identified'
+  assert_contains "$out" 'done' 'the new prerequisite state was omitted'
+  mv "$prior" "$receipt"
+  mv "$dir/original-backlog" "$backlog"
+  rm "$state/repair.meta" "$state/repair.status" "$state/worker-inventory/repair" "$state/right.inbox/001.msg"
+  pass 'routine owner progress keeps the wait visible and completion interrupts Stop'
+)
+
 test_worker_review_waits() (
   local dir="$TMP_ROOT/worker-waits" state task kind tree now out pid rc harness key
   make_primary_dir "$dir" >/dev/null
@@ -2357,6 +2494,7 @@ MD
     out=$(primary "$harness" stop 2>&1) || fail "$harness repeated an unchanged review: $out"
   done
   snapshot | cmp -s - "$dir/before" || fail 'a wait changed task state or local work'
+  worker_wait_linked_owner "$dir" "$state" || exit $?
   primary claude worker-preserve state left g --reason 'Pending' >/dev/null 2>&1 && fail 'a wait authorized completion'
   key=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$dir/data/board/draft")
   printf '{"app":"lavish-axi","state_dir":"%s/boards","listeners":[{"key":"%s"}]}\n' "$dir" "$key" > "$dir/health"
