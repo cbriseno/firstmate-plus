@@ -1077,6 +1077,100 @@ EOF
   pass "repeated snapshots keep the same current landed baseline and ignore prior reports"
 }
 
+test_verified_worker_status() (
+  local home fakebin id state jobs out json pid scope target
+  home=$(make_home observed-workers)
+  fakebin=$(make_fakebin "$home")
+  state=$home/state
+  jobs=$state/checks.jobs
+  mkdir -p "$home/work" "$jobs"
+  cat > "$fakebin/herdr" <<'SH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  'status --json') echo '{"server":{"running":true}}' ;;
+  'pane read') [ "$3" = w1:p1 ] || exit 1; echo 'Old turn output' ;;
+  'pane get')
+    case "$3" in
+      w1:p1) echo '{"result":{"pane":{"pane_id":"w1:p1"}}}' ;;
+      w1:p2) echo '{"error":{"code":"pane_not_found"}}'; exit 1 ;;
+      *) exit 1 ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$fakebin/herdr"
+  printf '## In flight\n' > "$home/data/backlog.md"
+  for id in checks active absent offline; do
+    printf -- '- [ ] %s - Fixture (repo: sample) (kind: scout)\n' "$id" >> "$home/data/backlog.md"
+    case "$id" in
+      checks) target=p1 ;;
+      absent) target=p2 ;;
+      offline) target=p3 ;;
+      active) target= ;;
+    esac
+    if [ -n "$target" ]; then
+      fm_write_meta "$state/$id.meta" "backend=herdr" "window=demo:w1:$target" "worktree=$home/work" kind=scout harness=claude
+    else
+      fm_write_meta "$state/$id.meta" "window=sample:fm-$id" "worktree=$home/work" kind=scout harness=claude
+    fi
+    printf 'working: obsolete claim\n' > "$state/$id.status"
+    record_claude_state "$state" "$id" busy
+  done
+  printf '\n## Queued\n\n## Done\n' >> "$home/data/backlog.md"
+  record_claude_state "$state" checks idle
+  printf 'paused: [wait-job=tests] running tests and lint\n' > "$state/checks.status"
+  scope=0123456789abcdef0123456789abcdef
+  FM_TASK_JOB_SCOPE="$scope" sleep 120 >/dev/null 2>&1 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+  printf '{"state":"running","pid":%s,"scope":"%s","argv":["PRIVATE_JOB_ARGUMENT"]}\n' "$pid" "$scope" > "$jobs/tests.json"
+  printf '{"state":"done","exit_code":0,"env":{"HOME":"PRIVATE_ENV"}}\n' > "$jobs/lint.json"
+  printf '{"state":"running","pid":%s,"scope":"another-job"}\n' "$pid" > "$jobs/stale.json"
+  printf '{"state":"done","exit_code":0,"kind":"lifecycle"}\n' > "$jobs/internal.json"
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$ROOT/bin/fm-crew-state.sh" checks)
+  assert_contains "$out" 'state: paused' 'the worker has a verified wait'
+  assert_contains "$out" 'agent: idle' 'direct report distinguishes the idle turn'
+  assert_contains "$out" 'tests running' 'live test job is distinct'
+  assert_contains "$out" 'lint passed' 'completed lint is not still running'
+  assert_not_contains "$out" 'running tests and lint' 'the stale wait cannot describe current checks'
+  json=$(run "$home" "$fakebin" --json) || fail 'worker status projection failed'
+  assert_not_contains "$json" 'PRIVATE_' 'worker report exposed job arguments or environment'
+  jq -e '
+    (.in_flight | map({key:.id,value:.}) | from_entries) as $t
+    | $t.active.agent_state == "active_turn" and $t.active.native_activity.verified
+      and $t.checks.agent_state == "idle" and $t.checks.state == "paused"
+      and ($t.checks.doing | contains("tests running") and contains("lint passed"))
+      and ($t.checks.background_jobs.items | any(.name == "tests" and .state == "running" and .waited))
+      and ($t.checks.background_jobs.items | any(.name == "lint" and .state == "passed" and (.waited | not)))
+      and ($t.checks.background_jobs.items | any(.name == "stale" and .state == "unknown"))
+      and ($t.checks.background_jobs.items | all(.name != "internal"))
+      and $t.absent.agent_state == "absent" and $t.offline.agent_state == "unknown"
+      and (any(.unhealthy_endpoints[]; .id == "absent")) and (all(.unhealthy_endpoints[]; .id != "offline"))
+  ' <<< "$json" >/dev/null || fail "wrong worker observations: $json"
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$ROOT/bin/fm-fleet-view.sh")
+  assert_contains "$out" 'agent: idle · background: tests running (wait)' 'fleet view shows idle worker waiting on tests'
+  assert_contains "$out" 'lint passed' 'fleet view shows the recorded pass'
+  assert_contains "$out" 'agent: active turn' 'fleet view identifies a real active turn'
+  assert_contains "$out" 'pane absent' 'fleet view identifies a missing pane'
+  kill "$pid"; wait "$pid" 2>/dev/null || true
+  trap - EXIT
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$ROOT/bin/fm-crew-state.sh" checks --json)
+  jq -e '.background_jobs.items | any(.name == "tests" and .state == "unknown")' <<< "$out" >/dev/null ||
+    fail "the dead job remained live: $out"
+  for id in {1..40}; do printf '{"state":"done","exit_code":0}\n' > "$jobs/old-$id.json"; done
+  printf '{"state":"failed","exit_code":1}\n' > "$jobs/failed.json"
+  printf '{"state":"done"}\n' > "$jobs/legacy.json"
+  ln -s lint.json "$jobs/link.json"
+  out=$(python3 -B "$ROOT/bin/fm-task-job.py" --observe "$state" checks \
+    <<< '[wait-job=tests] [wait-job=link] [wait-job=failed] [wait-job=legacy] [wait-job=missing]')
+  jq -e '.omitted > 0 and (.items | length == 8
+    and any(.name == "failed" and .state == "failed")
+    and any(.name == "legacy" and .state == "done")
+    and ([.[] | select(.waited and .state == "unknown") | .name] | sort == ["link","missing","tests"]))' \
+    <<< "$out" >/dev/null || fail "bounded status lost declared waits or invented results: $out"
+  pass 'worker reports separate active turns, idle waits, live jobs, completed checks and verified absence'
+)
+
 test_default_is_bounded_and_local_only() {
   local home fakebin toon json backlog
   home=$(make_home bounded); write_fixture "$home"
@@ -3694,6 +3788,11 @@ EOF
   pass 'optional card times retain authoritative precision, ownership, and lifecycle across polls and timezone changes'
 }
 
+if [ "${FM_TEST_ONLY:-}" = test_verified_worker_status ]; then
+  test_verified_worker_status
+  exit $?
+fi
+
 if [ "${FM_TEST_ONLY:-}" = test_report_pointers_surface ]; then
   test_report_pointers_surface
   exit 0
@@ -3736,6 +3835,7 @@ test_parent_evidence_reconciles_by_verb_and_key
 test_nonprogressing_child_states_are_explicit
 test_registry_unavailability_and_bounds_are_explicit
 test_current_landed_baseline_is_repeatable_and_prior_report_independent
+test_verified_worker_status
 test_default_is_bounded_and_local_only
 test_toon_json_parity
 test_landed_includes_secondmate_home_merges

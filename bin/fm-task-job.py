@@ -14,6 +14,10 @@ point, record it in the relay note, and wait for completion before task teardown
 Jobs survive conversation relaunch, not machine restart or task teardown;
 --dispatch removes TASK.jobs once TASK.meta is gone and no autodispatch
 retry (the one job submitted before TASK.meta exists) is pending or running.
+--observe STATE TASK reads an optional current wait from stdin and reports
+up to eight worker jobs from the 32 most recently updated records, taking
+[wait-job=NAME] first. A running record requires a live PID and matching scope when
+recorded. Only a successful exit confirms a pass. No command or log is shown.
 Temporary children should continue using the normal worker process scope.
 Internal: --dispatch STATE (owning watcher), --run RECORD (outside worker scope),
 --stop STATE TASK REASON (park controller with a pause marker or checkpoint),
@@ -34,6 +38,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent
 ACTIVE = ('starting', 'running', 'stopping')
@@ -67,6 +72,65 @@ def job_kind(item):
                for arg, next_arg in zip(argv, argv[1:])):
             return 'lifecycle'
     return 'worker'
+
+
+def observe(state, task, wait):
+    directory = state / (task + '.jobs')
+    wanted = set(re.findall(r'\[wait-job=([A-Za-z0-9_-][A-Za-z0-9._-]*)\]', wait))
+    rows = []
+    if directory.is_symlink():
+        raise ValueError('invalid job directory')
+    paths = {p for p in directory.glob('*.json') if re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]*', p.stem)}
+    paths.update(directory / (name + '.json') for name in wanted)
+    candidates = []
+    for path in paths:
+        try:
+            stamp = path.lstat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        candidates.append((path.stem not in wanted, -stamp, path))
+    for other, newest, path in sorted(candidates)[:32]:
+        item, status = {}, 'unknown'
+        try:
+            if not path.is_symlink() and path.is_file():
+                info = path.stat()
+                if info.st_size <= 262144:
+                    item = json.loads(path.read_bytes())
+                    if not isinstance(item, dict):
+                        raise ValueError('invalid job')
+                    if job_kind(item) != 'worker':
+                        continue
+                    status = item.get('state')
+                    if status == 'done':
+                        code = item.get('exit_code')
+                        if type(code) is int:
+                            status = 'passed' if code == 0 else 'failed'
+                    elif status not in (*ACTIVE, 'pending', 'stopped', 'failed'):
+                        status = 'unknown'
+        except (OSError, ValueError, TypeError):
+            status = 'unknown'
+        rows.append((other, status not in ACTIVE, newest, path.stem, status, item))
+
+    # Only inspect the selected PIDs. Never walk a machine-wide process tree
+    # or copy the job's environment into the report.
+    visible = []
+    environment = live = None
+    for other, _, _, name, status, item in sorted(rows)[:8]:
+        if status == 'running':
+            pid, scope = item.get('pid'), item.get('scope')
+            valid = type(pid) is int and 0 < pid < 2**31
+            if valid and 'scope' in item:
+                environment = environment or runpy.run_path(str(ROOT / 'fm-worker-processes.py'))['environment']
+                # A zombie, an unreadable scope and a reused PID cannot attest this job.
+                valid = isinstance(scope, str) and bool(scope) and os.fsencode(SCOPE + '=' + scope) in environment(pid)
+            elif valid:
+                live = live or runpy.run_path(str(ROOT / 'fm-pause-job.py'))['live']
+                valid = live(pid)
+            if not valid:
+                status = 'unknown'
+        visible.append(dict(name=name, state=status, waited=not other))
+    return dict(items=visible, omitted=max(0, len(candidates) - 32) + len(rows) - len(visible),
+                observed_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
 
 
 def paused(path, item):
@@ -229,6 +293,12 @@ def run_job(path):
 
 
 def main():
+    if sys.argv[1] == '--observe':
+        state, task = sys.argv[2:]
+        if not re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9._-]*', task):
+            raise ValueError('invalid task name')
+        print(json.dumps(observe(Path(state), task, sys.stdin.read())))
+        return
     if sys.argv[1] == '--autodispatch':
         _, _, state, task, home, config, *order = sys.argv
         if len(order) > 1 or order and order[0] and not re.fullmatch(r'[0-9a-f]{64}', order[0]):

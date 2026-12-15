@@ -33,6 +33,10 @@
 # run event), and a 60-second observation TTL.
 # Consumers expire it rather than treating a cached read as continuing activity.
 # A run-step or status declaration alone establishes no native activity.
+# agent_state separates active_turn, idle, absent (no live pane), no_agent
+# (shell remains) and unknown from task state. background_jobs is the bounded
+# observation from fm-task-job.py --observe, independent of the turn. The
+# display summary keeps an old wait's wording from overriding job results.
 #
 # Logic, in order:
 #   1. Resolve worktree + backend target + kind from state/<id>.meta. A meta
@@ -200,6 +204,7 @@ case "${2:-}" in ''|--json) ;; *) echo 'usage: fm-crew-state.sh <id> [--json]' >
 OUTPUT_FORMAT=${2:-text}
 RUN_STEP_JSON=null
 NATIVE_ACTIVITY_JSON=null
+OBSERVED_AGENT=unknown
 
 # Fleet snapshot composition supplies its captured metadata path here so every
 # state read resolves the same task generation selected by that snapshot.
@@ -230,12 +235,42 @@ SEP=' · '
 
 # Emit the one canonical line and exit 0. Detail is optional.
 emit() {  # <state> <source> [detail]
-  local line="state: $1${SEP}source: $2"
+  local prefix="state: $1${SEP}source: $2" line jobs=null wait_line='' agent=''
+  line=$prefix
   [ -n "${3:-}" ] && line="$line${SEP}$3"
-  if [ "$OUTPUT_FORMAT" = --json ]; then
-    jq -cn --arg state "$1" --arg source "$2" --arg detail "${3:-}" --arg raw "$line" \
+  case "$OBSERVED_AGENT" in
+    active_turn) agent='agent: active turn' ;;
+    idle) agent='agent: idle' ;;
+    absent) agent='pane absent' ;;
+    no_agent) agent='pane present, no agent' ;;
+  esac
+  if [ -z "${REMOTE_HOST:-}" ] && [ "${KIND:-}" != secondmate ] && [ -f "$META" ]; then
+    [ "$1" != paused ] || wait_line=${LOG_LINE:-}
+    if [ -d "$STATE/$ID.jobs" ] || [[ "$wait_line" == *'[wait-job='* ]]; then
+      jobs=$(python3 -B "$SCRIPT_DIR/fm-task-job.py" --observe "$STATE" "$ID" <<< "$wait_line" 2>/dev/null) || jobs=null
+    fi
+  fi
+  [ -z "$agent" ] || line="$line${SEP}$agent"
+  if [ "$OUTPUT_FORMAT" = --json ] || [ "$jobs" != null ]; then
+    jq -cnr --arg state "$1" --arg source "$2" --arg detail "${3:-}" --arg raw "$line" \
+      --argjson jobs "$jobs" --arg agent "$agent" --arg agent_state "$OBSERVED_AGENT" \
+      --arg format "$OUTPUT_FORMAT" --arg prefix "$prefix" \
       --argjson run_step "$RUN_STEP_JSON" --argjson native_activity "$NATIVE_ACTIVITY_JSON" \
-      '{state:$state,source:$source,detail:$detail,raw:$raw,run_step:$run_step,native_activity:$native_activity}'
+      '($jobs.items // []) as $items
+       | (if ($items | length) == 0 then null else "background: " +
+            ($items | map(.name + " " + .state + (if .waited then " (wait)" else "" end)) | join(", ")) +
+            (if $jobs.omitted > 0 then " (+" + ($jobs.omitted|tostring) + " more)" else "" end)
+          end) as $background
+       | ($state == "paused" and any($items[]; .waited)) as $job_wait
+       | (if $background == null then $agent
+          else (if $agent == "" then "agent: unknown" else $agent end) + " · " + $background end) as $summary
+       | (if $job_wait then $prefix + " · " + $summary
+          elif $background != null then $raw + " · " + $background
+          else $raw end) as $display
+       | if $format == "text" then $display else
+           {state:$state,source:$source,detail:(if $job_wait then $summary else $detail end),raw:$display,run_step:$run_step,
+            native_activity:$native_activity,agent_state:$agent_state,background_jobs:$jobs,activity_summary:$summary}
+         end'
   else
     printf '%s\n' "$line"
   fi
@@ -1379,9 +1414,11 @@ if ! pane_readable "$BACKEND_TARGET"; then
     tmux:alive|herdr:alive)
       ;;
     tmux:missing|herdr:missing)
+      OBSERVED_AGENT=absent
       emit unknown none "backend target gone: $BACKEND_TARGET"
       ;;
     tmux:dead|herdr:dead)
+      OBSERVED_AGENT=no_agent
       emit unknown none "backend target gone: $BACKEND_TARGET (agent gone, pane shell remains)"
       ;;
     tmux:*|herdr:*)
@@ -1402,8 +1439,8 @@ if [ "$KIND" != secondmate ]; then
   NATIVE_ACTIVITY_JSON=$(crew_busy_verdict "$BACKEND_TARGET")
   BUSY_VERDICT=$(printf '%s' "$NATIVE_ACTIVITY_JSON" | jq -r '.state + " " + .source')
   case "${BUSY_VERDICT%% *}" in
-    busy) emit working pane "harness busy (${BUSY_VERDICT#* })" ;;
-    idle) ;;
+    busy) OBSERVED_AGENT=active_turn; emit working pane "harness busy (${BUSY_VERDICT#* })" ;;
+    idle) OBSERVED_AGENT=idle ;;
     *) emit unknown pane "harness state unavailable ($BUSY_VERDICT)" ;;
   esac
 fi

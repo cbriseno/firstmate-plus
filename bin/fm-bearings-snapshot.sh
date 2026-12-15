@@ -169,7 +169,7 @@ Default collection performs bounded concurrent remote-ledger reads for registere
 remote homes under one shared snapshot budget and may refresh the parent-side cache.
 --include-prs additionally performs live GitHub discovery and checks.
 
-Default fields: schema, home, generated, prs, in_flight{id,kind,state,repo,name,doing,blocked_by},
+Default fields: schema, home, generated, prs, in_flight{id,kind,state,agent_state,background_jobs,repo,name,doing,blocked_by},
   secondmates{id,state,doing,provenance,freshness,age_seconds,contradiction,reason},
   secondmate_reconcile{id,spawn_gen,host,kind,ids},
   decisions_open{id,key,verb,summary,owner}, landed{id,what,artifact,owner},
@@ -560,6 +560,8 @@ MODEL=$(printf '%s' "$SNAP" | jq \
        | flow_registration($now) + {id, kind, card_time:(.card_time // null),
         state: .current_state.state,
         state_source:(.current_state.source // null),
+        agent_state:(.current_state.agent_state // "unknown"),
+        background_jobs:(.current_state.background_jobs // null),
         wait_until:(.wait_until // null),
         hold_bucket:(.backlog.hold_bucket // null), hold_until:(.backlog.hold_until // null),
         flow:flow_context(.backlog; .current_state; .declaration; "(main)"; $canonical.backlog.records; .hints.open_decisions),
