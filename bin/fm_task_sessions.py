@@ -11,6 +11,7 @@ New launch rows also carry project (the recorded path, null for host), launch
 (spawn generation), status (active or archived), and reason (null when bound).
 model and effort retain the requested values; observed_model and observed_effort
 hold transcript observations or null when the harness has not recorded them.
+For optional closing_credits and the scope of that estimate, see fm_task_usage.py.
 start archives earlier active launches of this task; exit alone does not archive
 its resumable chat. Historical rows are retained unchanged, never guessed active.
 list HOME [--task ID | --project PATH] [--status active|archived|unknown] reads
@@ -48,6 +49,7 @@ import subprocess
 from pathlib import Path
 import re
 import sys
+import tempfile
 import uuid
 
 
@@ -170,6 +172,29 @@ def bind(state, task, gen, session):
 
 def unbound(state, task, gen, reason):
     record(state, task, gen=gen, reason=reason)
+
+
+def record_closing_credits(meta, transcript, thread, micros):
+    """Attach one client observation to the verified launch, never a successor."""
+    path = Path(meta["sessions_file"])
+    original = path.read_bytes()
+    rows = [json.loads(line) for line in original.splitlines()]
+    matches = [r for r in rows if r.get("launch") == meta["spawn_gen"]
+               and r.get("harness") == "codex" and r.get("status") == "active"
+               and r.get("session") == str(transcript)]
+    if len(matches) != 1:
+        return
+    matches[0]["closing_credits"] = dict(thread_id=thread, micros=micros,
+        observed_at=dt.datetime.now(dt.timezone.utc).isoformat())
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+        staged = Path(out.name)
+        try:
+            out.writelines(json.dumps(row) + "\n" for row in rows)
+            out.close()
+            if not path.is_symlink() and path.read_bytes() == original:
+                staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def list_sessions(home, task=None, project=None, status=None):

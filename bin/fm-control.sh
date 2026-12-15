@@ -827,7 +827,7 @@ retire_busy_incarnation() {
 # do_exit: stop the running agent, preserving endpoint and worktree. Prints
 # `already-stopped`, `endpoint-gone`, or `stopped`.
 do_exit_agent() {
-  local state cmd hazard verdict composer_state cancel absence interrupt_result=not-needed dialog activity failure
+  local state cmd hazard verdict composer_state cancel absence interrupt_result=not-needed dialog activity failure usage_gen
   require_state_verified_backend exit
   state=$(agent_state)
   case "$state" in
@@ -878,6 +878,14 @@ do_exit_agent() {
   [ "$RELAUNCH_IF_DEAD" != 1 ] || die "task $ID is no longer confirmed dead"
   if [ -n "$RELAUNCH_PRESENTATION_LOCK" ] && [ -z "$RELAUNCH_HERDR_ROUTE" ]; then
     die "task $ID became live without a verified Herdr relaunch route"
+  fi
+  # Sample while the task-owned server exists, before the final activity
+  # and composer checks so the optional read cannot age their verdicts.
+  if [ "$HARNESS" = codex ] && [ "$KIND" != secondmate ] &&
+     usage_gen=$(fm_busy_current_gen "$STATE" "$ID") &&
+     [ -f "$STATE/$ID.codex-owner.$usage_gen.json" ]; then
+    _fm_wake_require_timeout && fm_run_timed 2 python3 "$SCRIPT_DIR/fm-codex-activity.py" \
+      closing-usage "$STATE" "$ID" >/dev/null 2>&1 || true
   fi
   # An ordinary explicit exit may interrupt. Automatic retirement must
   # instead yield if a new turn started after its earlier idle observation.

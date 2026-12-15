@@ -287,6 +287,31 @@ PY
   assert_equals "$(jq -r '.decisions[0]' <<< "$out")" 'adopt: yes' "half the cost per accepted unit with equal defects adopts"
   assert_contains "$(jq -r '.decisions[]' <<< "$out")" 'restrict the cheap tier' "over 30% scoped strong escalations restricts the cheap tier"
   assert_equals "$(jq -r '.arms.treatment.usd_per_accepted' <<< "$out")" 1.0 "cost per accepted unit per arm"
+  python3 - "$home/data" <<'PY'
+import json, pathlib, sys
+data = pathlib.Path(sys.argv[1])
+row = dict(harness='codex', model='unpriced-fixture', effort='high', usd=0, tokens=22, output_tokens=2,
+           usd_known=False, price_unknown=['missing-price'], sessions=1)
+session = dict(harness='codex', session_id='one', by=[row],
+               closing_credits=dict(thread_id='one', observed_at='2026-01-01T00:00:00Z', micros=2500000))
+(data / 'treatment-0/usage.json').write_text(json.dumps(dict(by=[row], sessions=[session])))
+review = data / 'linked-review'
+review.mkdir()
+(review / 'usage.json').write_text(json.dumps(dict(by=[row], sessions=[session,
+    dict(harness='codex', session_id='two', by=[row])])))
+with (data / 'pilot/units.jsonl').open('a') as ledger:
+    ledger.write(json.dumps(dict(unit='treatment-0', event='review', review_task='linked-review')) + '\n')
+PY
+  out=$(pilot "$home" report --json) || fail "partial pilot report failed"
+  jq -e '.units[] | select(.unit=="treatment-0") |
+    .tokens == 44 and .usage_complete == false and .unpriced_models == ["unpriced-fixture"]
+    and .credits.observed == 2.5 and .credits.observed_sessions == 1 and .credits.total_sessions == 2
+    and .credits.complete == false' <<< "$out" >/dev/null || fail "review usage lost credit or pricing coverage"
+  jq -e '.arms.treatment.usd_per_accepted == null and (.decisions[0] | contains("data incomplete"))' \
+    <<< "$out" >/dev/null || fail "partial prices cannot justify adopting a cheaper arm"
+  out=$(pilot "$home" report) || fail "partial text report failed"
+  assert_contains "$out" 'unpriced-fixture' "report names unpriced models"
+  assert_contains "$out" '2.5 (1/2, partial)' "visible client credits include session coverage"
   pass "the report shows per-unit metrics and applies the pre-registered decision rules"
 }
 

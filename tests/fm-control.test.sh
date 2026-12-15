@@ -250,6 +250,21 @@ test_exit_types_each_harness_verified_command() {
   pass "fm-control exit: every verified harness gets its own verified exit command"
 }
 
+test_codex_exit_samples_credits() {
+  local dir mode
+  for mode in exit unavailable; do
+    dir=$(new_case "credits-$mode")
+    add_task "$dir" t1 codex
+    alive_as "$dir" codex
+    env PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
+      FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=1 \
+      python3 -B "$ROOT/tests/fixtures/codex-usage.py" t1 "$mode" "$CONTROL" t1 exit \
+      || fail "Codex usage sampling failed during $mode"
+    [ "$(literals "$dir")" = /quit ] || fail "telemetry must not prevent exit"
+  done
+  pass "Codex exit reads its own thread once and a missing reading cannot block shutdown"
+}
+
 # OpenCode's composer exit key changed between major lines: 1.x exits on the
 # typed /exit, 2.x on a raw Ctrl-C. Spawn records the detected major in meta;
 # fm-control must send the key the recorded version's TUI understands. The
@@ -2129,6 +2144,7 @@ test_task_jobs_leave_with_their_task
 
 test_live_lavish_board_blocks_stop_pause_and_relaunch
 test_exit_types_each_harness_verified_command
+test_codex_exit_samples_credits
 test_interrupt_sends_each_harness_verified_key
 test_unverified_harness_is_refused
 test_harness_family_resolution

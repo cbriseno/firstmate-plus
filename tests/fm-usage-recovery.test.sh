@@ -137,4 +137,49 @@ cli('--restore',str(base/'unpriced-before.json'))
 cli('--restore',str(backup)); assert snapshot()==before, 'restore lost bytes or original absence'
 assert cli('--tasks','missing')['tasks'][0]['confidence']=='unknown'
 print('ok - synthetic client dry/review/apply/re-read/restore; explicit, inferred, ambiguous, rejected, unknown; unique sessions')
+
+# Repeated response IDs across rollouts refer to one request. A model change
+# or a non-null account balance never creates another session observation.
+metered = home/'data/metered'; metered.mkdir()
+first = transcript('metered', 10)
+second = transcript('unobserved', 20, model='unpriced-model')
+request = dict(type='token_usage_record', payload=dict(response_id='res-1',
+    usage=dict(input_tokens=30, cached_input_tokens=25, output_tokens=5)))
+def rollout(sid, model):
+    return [dict(type='session_meta', payload=dict(id=sid,session_id=sid)),
+            dict(type='turn_context', payload=dict(model=model))]
+lines(first, rollout('metered','gpt-6.1-sol')+[request, request])
+lines(codex/'rollout-metered-copy.jsonl', rollout('metered','gpt-6.1-sol')+[request])
+lines(second, rollout('unobserved','unpriced-model')+[dict(request, payload=dict(request['payload'],response_id='res-2')),
+    dict(type='event_msg',payload=dict(type='token_count',rate_limits=dict(credits=dict(balance=999))))])
+bound = dict(harness='codex',session=str(first),status='archived',launch='prior',
+             closing_credits=dict(thread_id='metered',micros=1350000,observed_at='2026-12-01T00:00:00Z'))
+unobserved = dict(harness='codex',session=str(second),status='active',launch='latest')
+lines(metered/'sessions.jsonl', [bound, unobserved, dict(harness='codex',session=None)])
+def read_meter():
+    subprocess.run([sys.executable,'-B',str(root/'bin/fm_task_usage.py'),'refresh',str(metered)],check=True)
+    return json.loads((metered/'usage.json').read_text())
+doc = read_meter()
+assert sum(r['tokens'] for r in doc['by']) == 70 and doc['priced_tokens']==35
+assert doc['unpriced_models']==['unpriced-model'] and not doc['usd_complete']
+assert doc['credits']==dict(basis='codex-thread-estimate',observed=1.35,observed_sessions=1,total_sessions=2,
+                            unbound_launches=1,unknown_tasks=0,complete=False)
+unobserved['closing_credits'] = dict(bound['closing_credits'])
+lines(metered/'sessions.jsonl', [bound, unobserved])
+assert read_meter()['credits']['observed']==1.35, 'a reading for a different thread was counted'
+unobserved['closing_credits'].update(thread_id='unobserved', micros=600000)
+lines(metered/'sessions.jsonl', [bound, unobserved])
+doc=read_meter()
+assert doc['credits']['complete'] and doc['credits']['observed']==1.95
+assert doc['tokens_complete'] and not doc['usd_complete']
+second.unlink()
+doc=read_meter()
+assert doc['credits']['observed']==1.95 and not doc['tokens_complete']
+print('ok - partial and retired sessions, duplicate responses, credit coverage and missing prices')
 PY
+
+# A real private Unix socket and an offline protocol peer exercise the meter.
+mkdir -p "$TMP_ROOT/close/state"
+printf 'worktree=%s\n' "$TMP_ROOT/close" > "$TMP_ROOT/close/state/demo.meta"
+FM_HOME="$TMP_ROOT/close" FM_STATE_OVERRIDE="$TMP_ROOT/close/state" FM_DATA_OVERRIDE="$TMP_ROOT/close/data" \
+  python3 -B "$ROOT/tests/fixtures/codex-usage.py" demo probe

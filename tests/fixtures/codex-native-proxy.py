@@ -93,6 +93,14 @@ while True:
                   "message": "PRIVATE_ERROR_CANARY"}})
             continue
         result = {"userAgent": "fixture"}
+    elif method == "account/usage/read":
+        assert params == {"threadId": thread}
+        with (home / "usage-reads").open("a") as log:
+            log.write(thread + "\n")
+        if (home / "drop-usage").exists():
+            break
+        result = {"threadUsage": json.loads((home / "usage-response").read_text()),
+                  "summary": {"account": "PRIVATE_ACCOUNT_CANARY"}}
     elif method == "thread/read":
         assert params == {"threadId": thread, "includeTurns": False}
         if (home / "change-primary-lock").exists():
@@ -105,6 +113,8 @@ while True:
                              "status": {"type": "active" if state == "wrong-cwd" else state},
                              "preview": "PRIVATE_PREVIEW_CANARY",
                              "turns": [{"text": "PRIVATE_CONTENT_CANARY"}]}}
+        if (home / "usage-workspace").exists():
+            result["thread"].update(cwd=(home / "usage-workspace").read_text(), ephemeral=False)
     elif method == "thread/queue/list":
         assert params["threadId"] == thread and params["limit"] == 1
         index = int(params.get("cursor", "0"))

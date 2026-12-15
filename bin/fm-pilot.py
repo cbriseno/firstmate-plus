@@ -43,6 +43,8 @@ The ledger is data/pilot/units.jsonl (FM_DATA_OVERRIDE or $FM_HOME/data), one
 JSON event per line; meter readings the governor takes go to
 data/pilot/meter.jsonl. Per-unit usage comes from data/<unit>/usage.json
 (bin/fm_task_usage.py) of the unit and of its linked review tasks.
+Report USD is a list-price estimate. Comparisons require complete prices for
+all accepted units. Client credit estimates show separate session coverage.
 
 Arms alternate per unit: the arm with fewer units, ties broken against the
 last assigned arm, the first unit in control. A unit keeps its first arm.
@@ -719,19 +721,19 @@ def cmd_pace(args):
 
 # ---- report ------------------------------------------------------------------
 
-def usage_of(task):
-    try:
-        doc = json.loads((data_dir() / task / 'usage.json').read_text())
-    except (OSError, ValueError):
-        return None
-    usd = 0.0
-    tokens = 0
-    known = True
-    for row in doc.get('by') or []:
-        usd += float(row.get('usd') or 0)
-        tokens += int(row.get('tokens') or 0)
-        known = known and bool(row.get('usd_known', True))
-    return {'usd': round(usd, 4), 'tokens': tokens, 'usd_known': known and not doc.get('unknown')}
+def usage_of(tasks):
+    from fm_task_usage import SessionTotals, read, validated_usage
+    totals = SessionTotals()
+    incomplete = False
+    for task in dict.fromkeys(tasks):
+        raw = read(data_dir() / task / 'usage.json')
+        doc = validated_usage(raw, summary_only=True)
+        totals.add(task, doc)
+        incomplete |= bool(doc.get('unknown')) or not doc.get('by')
+    summary = totals.coverage(incomplete)
+    return dict(summary, usd=round(sum(r['usd'] for r in totals.rows), 4) if totals.rows else None,
+                usd_basis='api-list-price', tokens=sum(r['tokens'] for r in totals.rows) if totals.rows else None,
+                usage_complete=summary['usd_complete'])
 
 
 def summarize(events):
@@ -772,11 +774,7 @@ def summarize(events):
         elif kind == 'accept':
             row['accepted'] = True
     for row in units.values():
-        parts = [usage_of(row['unit'])] + [usage_of(t) for t in row['review_tasks']]
-        known = [p for p in parts if p]
-        row['usd'] = round(sum(p['usd'] for p in known), 4) if known else None
-        row['tokens'] = sum(p['tokens'] for p in known) if known else None
-        row['usage_complete'] = len(known) == len(parts) and all(p['usd_known'] for p in known)
+        row.update(usage_of([row['unit'], *row['review_tasks']]))
     return [units[u] for u in sorted(units)]
 
 
@@ -785,13 +783,15 @@ def arm_stats(rows):
     for arm in ARMS:
         mine = [r for r in rows if r['arm'] == arm]
         accepted = [r for r in mine if r['accepted']]
-        costed = [r for r in accepted if r['usd'] is not None]
+        costed = [r for r in accepted if r['usage_complete'] and r['usd'] is not None]
         scoped = [r for r in mine if r['category'] == 'scoped' and r['launches']]
         findings = sum(r['findings'] for r in mine)
         stats[arm] = {
             'units': len(mine),
             'accepted': len(accepted),
-            'usd_per_accepted': round(sum(r['usd'] for r in costed) / len(costed), 4) if costed else None,
+            'priced_accepted': len(costed),
+            'usd_per_accepted': (round(sum(r['usd'] for r in costed) / len(costed), 4)
+                                 if costed and len(costed) == len(accepted) else None),
             'defect_rate': round(sum(1 for r in accepted if r['defects']) / len(accepted), 4) if accepted else None,
             'scoped_units': len(scoped),
             'scoped_escalation_rate': round(sum(1 for r in scoped if r['strong_escalations']) / len(scoped), 4) if scoped else None,
@@ -833,6 +833,8 @@ def decisions(stats):
 
 
 def cmd_report(args):
+    # The pilot also runs under Python isolated mode.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     rows = summarize(read_jsonl(ledger_path()))
     stats = arm_stats(rows)
     rules = decisions(stats)
@@ -842,9 +844,15 @@ def cmd_report(args):
         return 0
     cols = ('unit', 'arm', 'work', 'category', 'provider', 'model', 'effort', 'usd', 'tokens',
             'review_rounds', 'escalations', 'rework', 'defects', 'accepted')
-    print('\t'.join(cols))
+    print('\t'.join(cols) + '\tlist_price_coverage\tunpriced_models\tcodex_credit_estimate')
     for row in rows:
-        print('\t'.join('-' if row[c] is None else str(row[c]) for c in cols))
+        meter = row['credits']
+        amount = meter['observed'] if meter['observed'] is not None else '-'
+        scope = 'complete' if meter['complete'] else 'partial' if meter['observed_sessions'] else 'unknown'
+        credit = f"{amount} ({meter['observed_sessions']}/{meter['total_sessions']}, {scope})"
+        models = ','.join(m or 'unknown' for m in row['unpriced_models']) or '-'
+        print('\t'.join('-' if row[c] is None else str(row[c]) for c in cols),
+              'complete' if row['usage_complete'] else 'partial', models, credit, sep='\t')
     for arm in ARMS:
         print(f'arm {arm}: ' + ', '.join(f'{k}={v}' for k, v in stats[arm].items()))
     for line in rules:

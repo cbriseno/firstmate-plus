@@ -419,6 +419,20 @@ exec /bin/bash "$@"
         projected = ucli('work','snapshot')['requests'][0]['usage']
         check(len(projected['sessions'])==2 and projected['tokens']==sum(r['tokens'] for r in measured['by']),
               'request projection deduplicates sessions shared by tasks')
+        check(projected['credits']['observed'] is None and projected['credits']['total_sessions']==1
+              and not projected['credits']['complete'], 'missing credit evidence is not zero usage')
+        meter = dict(thread_id='shared', micros=1234500, observed_at='2026-02-01T00:00:00Z')
+        credited = copy.deepcopy(measured)
+        next(s for s in credited['sessions'] if s['harness']=='codex')['closing_credits'] = meter
+        (uh/'data/queued/usage.json').write_text(json.dumps(credited))
+        projected = ucli('work','snapshot')['requests'][0]['usage']
+        check(projected['credits']['observed']==1.2345 and projected['credits']['complete']
+              and projected['credits']['observed_sessions']==projected['credits']['total_sessions']==1,
+              'a shared session retains its reading even when the first task has no observation')
+        cache.write_text(json.dumps(credited))
+        projected = ucli('work','snapshot')['requests'][0]['usage']
+        check(projected['credits']['observed']==1.2345, 'shared sessions contribute their closing reading once')
+        cache.write_text(json.dumps(measured))
         (uh/'data/queued/usage.json').unlink()
         haiku = next(r for r in measured['by'] if r['harness']=='claude')
         check(measured.get('pricing', {}).get('version') and all('breakdown' in r for r in measured['by']), 'usage records versioned rates and token breakdown')
@@ -472,6 +486,14 @@ exec /bin/bash "$@"
             stream.write(json.dumps(dict(type='cost-state',modelUsage={'claude-haiku-5-5':dict(costUSD=.77,inputTokens=100001,outputTokens=2)}))+'\n')
         subprocess.run(refresh,check=True)
         check(abs(next(r for r in json.loads(cache.read_text())['by'] if r['harness']=='claude')['usd']-.0500055)<1e-9 and json.loads(cache.read_text())['estimated'], 'closing cost-state does not replace reproducible list-price estimate')
+        recorded = claude_path.read_text()
+        claude_path.write_text(recorded + json.dumps(dict(type='cost-state', modelUsage={
+            'claude-haiku-5-5':dict(inputTokens=110001,outputTokens=2)}))+'\n')
+        subprocess.run(refresh,check=True)
+        partial = ucli('work','snapshot')['requests'][0]['usage']
+        check(not partial['tokens_complete'] and not partial['usd_complete'] and partial['tokens']==100223
+              and partial['unpriced_models']==[], 'a larger closing summary leaves the recorded subtotal incomplete')
+        claude_path.write_text(recorded)
         with (folder/'sessions.jsonl').open('a') as stream:
             stream.write(json.dumps(dict(harness='codex',model=None,effort='high',status='active',session=str(codex_path.parent/'rollout-child.jsonl')))+'\n')
         subprocess.run(refresh,check=True)
@@ -483,6 +505,10 @@ exec /bin/bash "$@"
         write_lines(codex_path.parent/'rollout-child.jsonl',unknown_rows)
         subprocess.run(refresh,check=True)
         check(any(not r['usd_known'] for r in json.loads(cache.read_text())['by']), 'unpriced models preserve tokens with unknown USD')
+        projected = ucli('work','snapshot')['requests'][0]['usage']
+        check(projected['unpriced_models']==['unpriced-model'] and not projected['usd_complete']
+              and projected['tokens_complete'] and projected['tokens']==100223
+              and projected['priced_tokens']==100113, 'token and list-price coverage are independent')
         write_lines(codex_path.parent/'rollout-child.jsonl',codex_rows)
         subprocess.run(refresh,check=True)
         closed = claude_path.read_text(); resumed = copy.deepcopy(assistant); resumed['message']['id'] = 'resumed'
@@ -520,7 +546,9 @@ exec /bin/bash "$@"
         held = subprocess.run(['bash',str(root/'bin/fm-captain-hold.sh'),'hold','decision','--reason','Fixture','--action','fixture','--category','product-design','--challenge','fixture','--question','Choose?', '--option','a=Yes','--option','b=No'], env=ue, text=True, capture_output=True)
         check(held.returncode==0, held.stderr+held.stdout)
         projected = ucli('work','snapshot')['requests'][0]['usage']
-        check(not projected['usd_complete'] and projected['tasks']['no_agent']==1 and projected['tasks']['unknown']==1 and any(r['task']=='missing' for r in projected['unknown']), 'agent-free decisions and missing launched sessions are distinct')
+        check(not projected['usd_complete'] and projected['tasks']['no_agent']==1 and projected['tasks']['unknown']==1
+              and projected['credits']['unknown_tasks']==1 and any(r['task']=='missing' for r in projected['unknown']),
+              'agent-free decisions and missing launched sessions are distinct')
         cache.unlink()
         check(ucli('work','snapshot')['requests'][0]['usage']['tasks']['not_started']==2, 'unstarted tasks are explicit when no cache exists')
         ucli('add','answered','Answered decision','--repo','alpha','--kind','captain','--request-from','used')

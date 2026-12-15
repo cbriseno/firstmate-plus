@@ -37,6 +37,10 @@ The portable regression entry point is `FM_LIVE=0 bash bin/fm-test-run.sh tests/
 The historical client recovery interface now defaults to a read-only review; its apply and exact restore procedure is owned by `python3 bin/fm_task_sessions.py --help`.
 On 2026-11-14, Linux with Python 3.11.2 ran `FM_LIVE=0 bash bin/fm-test-run.sh tests/fm-usage-recovery.test.sh` and reported `ok - synthetic client dry/review/apply/re-read/restore; explicit, inferred, ambiguous, rejected, unknown; unique sessions`.
 This is synthetic client proof, without Mac originals or execution on macOS; unknown model costs remain unknown and no historical client data was installed.
+On 2026-12-15, Linux with Python 3.11.2 ran `FM_LIVE=0 FM_TEST_REMOTE=0 bash bin/fm-test-run.sh --json "$report" tests/fm-usage-recovery.test.sh` with a disposable Unix socket and synthetic transcripts.
+The meter test reported `ok - verified thread-only closing credits (probe)`.
+The `codex-cli 0.177.3` schema from `codex app-server generate-json-schema --experimental --out "$schemas"` defines optional `threadUsage` with `threadId` and `estimatedUsageCreditsMicros` for `account/usage/read`.
+This verifies the protocol shape and the local handling in [the usage reader](../../bin/fm_task_usage.py), without exercising a live billing route or macOS.
 The common spawn path records launches before backend delivery for tmux and Herdr, independent of the harness command; session capture currently uses only Claude's existing hook and Codex's existing pin.
 On 2026-11-14, Linux with Python 3.11.2 and codex-cli 0.169.0 verified project attribution, active launch state and a null binding reason on the real transcript through `FM_CODEX_SESSION_BIND_LIVE=1 bash bin/fm-heavy-run.sh bash tests/fm-codex-session-bind-live-e2e.test.sh`.
 It reported `ok - codex-cli 0.169.0: real worker transcript bound; activity qualification unchanged`.

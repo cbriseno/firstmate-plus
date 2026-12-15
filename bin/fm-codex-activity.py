@@ -13,6 +13,9 @@ classify STATE ID prints the shared busy classifier's two-field result.
 observe STATE ID adds tab-separated identity, class and message fields when
 the current worker turn has a verified failure. It reports that failure
 separately from verified idleness.
+closing-usage STATE ID asks only the verified private worker server for its
+bound thread's credit estimate at shutdown. No meter runs on activity polls.
+The client may consult its usage service. An unavailable reading is a no-op.
 The generation-specific ID.codex-owner.GEN.json binding is immutable after launch;
 busy-gen selects it, so an old launcher cannot overwrite a replacement. The
 first validated session is pinned in ID.codex-session.GEN.json; an in-process
@@ -66,7 +69,7 @@ import time
 from types import SimpleNamespace
 
 from fm_codex_process import native_image, peer_identity
-from fm_task_sessions import bind, metadata, unbound
+from fm_task_sessions import bind, metadata, record_closing_credits, unbound
 
 
 QUALIFIED_VERSIONS = {"0.166.0", "0.169.0", "0.172.0"}
@@ -824,9 +827,7 @@ def native_thread_activity(client, session, workspace, *, observe=False):
     return "unknown" if auxiliary_error else "idle"
 
 
-def private_activity(binding, state, task, gen, observe=False):
-    # A task-owned server can attest even an auxiliary thread with no rollout.
-    # Every loaded thread must be accounted for before a worker can be idle.
+def private_rollout(binding, state, task, gen):
     verify_private_endpoint(binding)
     meta = metadata(state, task)
     path = launch_transcript(meta)
@@ -843,6 +844,50 @@ def private_activity(binding, state, task, gen, observe=False):
             or first.get("cwd") != binding["workspace"] or first.get("source") != binding["source"]
             or not header_version_ok(first.get("cli_version"), binding, session) or meta.get("busy_gen") != gen):
         raise ValueError("unrelated worker thread")
+    return meta, path, session, snapshot
+
+
+def closing_usage(state, task):
+    """Read once, before the endpoint disappears. Never launch or resume a client."""
+    gen = generation(state, task)
+    binding = decode(owner_path(state, task, gen).read_text())
+    if (binding.get("schema") != 1 or binding.get("gen") != gen
+            or not binding.get("endpoint") or binding.get("source") != "vscode"):
+        return
+    meta, path, session, snapshot = private_rollout(binding, state, task, gen)
+    if (meta.get("harness") != "codex" or not meta.get("worktree")
+            or str(Path(meta["worktree"]).resolve()) != binding["workspace"]):
+        return
+    rpc = runpy.run_path(str(Path(__file__).with_name("fm-codex-native-rpc.py")))
+    args = SimpleNamespace(remote="unix://" + binding["endpoint"], executable=binding["executable"],
+                           owner_pid=binding["pid"], wait_for_idle=0)
+    args.socket_owner = rpc["owner_proof"](args)
+    client = rpc["Client"](args, {})
+    try:
+        client.deadline = time.monotonic() + 1.5
+        client.upgrade()
+        client.request("initialize", {"clientInfo": {"name": "firstmate-worker-usage", "version": "1"},
+                                       "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+        client.send({"method": "initialized"})
+        thread = client.request("thread/read", {"threadId": session, "includeTurns": False}, worker_activity=True)
+        if (thread["ephemeral"] or thread["parent"] or thread["cwd"] != binding["workspace"]
+                or thread["status"] not in ("idle", "systemError")):
+            return
+        micros = client.request("account/usage/read", {"threadId": session})
+    finally:
+        client.close()
+    after = path.stat()
+    if (generation(state, task) == gen and metadata(state, task) == meta
+            and decode(owner_path(state, task, gen).read_text()) == binding
+            and os.path.samestat(snapshot, after) and snapshot.st_size == after.st_size
+            and snapshot.st_mtime_ns == after.st_mtime_ns and launch_transcript(meta) == path):
+        record_closing_credits(meta, path, session, micros)
+
+
+def private_activity(binding, state, task, gen, observe=False):
+    # A task-owned server can attest even an auxiliary thread with no rollout.
+    # Every loaded thread must be accounted for before a worker can be idle.
+    meta, path, session, snapshot = private_rollout(binding, state, task, gen)
     rpc = runpy.run_path(str(Path(__file__).with_name("fm-codex-native-rpc.py")))
     client = rpc["Client"](SimpleNamespace(remote="unix://" + binding["endpoint"],
                                             executable=binding["executable"], wait_for_idle=1), {})
@@ -1114,6 +1159,11 @@ def main():
                           source=args[3] if len(args) == 4 else "cli")
     elif action in ("classify", "observe") and not args:
         print(classify(state, task, observe=action == "observe"))
+    elif action == "closing-usage" and not args:
+        try:
+            closing_usage(state, task)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, EOFError, subprocess.SubprocessError):
+            pass  # The client may lack a thread meter or have already stopped.
     else:
         raise ValueError("usage: fm-codex-activity.py launch STATE ID GEN WORKSPACE CODEX [ARGS...] | classify STATE ID")
 

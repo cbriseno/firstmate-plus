@@ -748,6 +748,21 @@ test_local_only_fork_remote_allows() {
   pass "local-only worktree with HEAD on a fork remote is torn down and the home summary is refreshed"
 }
 
+test_teardown_captures_closing_credits() {
+  local case_dir
+  case_dir=$(make_case closing-credits)
+  write_meta "$case_dir" local-only ship
+  seed_backlog_in_flight "$case_dir"
+  mkdir -p "$case_dir/primary/state"
+  FM_HOME="$case_dir/primary" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" \
+    FM_DATA_OVERRIDE="$case_dir/data" FM_CONFIG_OVERRIDE="$case_dir/config" PATH="$case_dir/fakebin:$PATH" \
+    python3 -B "$ROOT/tests/fixtures/codex-usage.py" task-x1 teardown "$TEARDOWN" task-x1 \
+    || fail "teardown failed to retain the closing credit observation"
+  jq -e '.credits.observed == 1.2345 and .credits.complete and .sessions[0].closing_credits.micros == 1234500' \
+    "$case_dir/data/task-x1/usage.json" >/dev/null || fail "the final cache lost closing credits"
+  pass "teardown preserves the verified closing credit observation before removing the endpoint"
+}
+
 test_teardown_closes_the_backlog_item_itself() {
   local case_dir out
   case_dir=$(make_case tasks-axi-close)
@@ -6957,6 +6972,7 @@ test_forced_child_missing_adapter_sibling_refuses_before_cleanup
 test_retained_sources_still_reach_the_ordinary_refusal
 test_local_only_fork_remote_allows
 test_teardown_closes_the_backlog_item_itself
+test_teardown_captures_closing_credits
 test_residual_closes_delivered_work_and_files_a_held_follow_up
 test_keep_running_closes_records_but_leaves_endpoint_and_copy
 test_residual_flags_refuse_incomplete_or_unsafe_requests

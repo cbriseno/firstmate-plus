@@ -40,7 +40,8 @@ native acceptance alone does not establish handling or policy application.
 The control socket uses RFC6455 upgrade and masked JSON text frames.
 The vendor's ephemeral `app-server proxy --sock` command is a byte relay.
 Only initialize, an exact thread/read, bounded queue/list, an exact queue/delete,
-our queue/add, a guarded turn/start, and bounded turns/list
+our queue/add, a guarded turn/start, worker thread-scoped account/usage/read,
+and bounded turns/list
 are allowed. stdout is a metadata projection, stderr never contains vendor
 responses. Queue reads one complete UTF-8 input of at most 128 KiB.
 Batch keeps complete notices together when they fit. A larger notice uses
@@ -551,6 +552,9 @@ class Client:
         return json.loads(parts)
 
     def request(self, method, params, *, worker_activity=False, expected_input=None):
+        if method == "account/usage/read":
+            # This method falls back to account-wide usage without a thread.
+            identifier(params["threadId"])
         self.diagnostic["operation"] = method
         self.sequence += 1
         self.send({"id": self.sequence, "method": method, "params": params})
@@ -565,6 +569,14 @@ class Client:
                     raise ValueError()
                 self.diagnostic["phase"] = "project"
                 result = obj["result"]
+                if method == "account/usage/read":
+                    usage = result.get("threadUsage")
+                    if not isinstance(usage, dict) or usage.get("threadId") != params["threadId"]:
+                        raise ValueError("unattributed thread usage")
+                    micros = usage.get("estimatedUsageCreditsMicros")
+                    if type(micros) is not int or not 0 <= micros < 2**63:
+                        raise ValueError("unavailable credit estimate")
+                    return micros
                 if method == "thread/read":
                     thread = result["thread"]
                     if thread["id"] != params["threadId"]:

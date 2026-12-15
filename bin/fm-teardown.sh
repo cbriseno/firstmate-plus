@@ -4021,6 +4021,12 @@ if [ "$RESIDUAL_GIVEN" = 1 ] && [ "$PRESERVE" != 1 ]; then
   teardown_record_residual || exit 1
 fi
 
+if [ "$KEEP_RUNNING" != 1 ] && [ "$KIND" != secondmate ] && [ -n "$BUSY_GEN" ] &&
+   [ -f "$STATE/$ID.codex-owner.$BUSY_GEN.json" ]; then
+  _fm_wake_require_timeout && fm_run_timed 2 python3 "$SCRIPT_DIR/fm-codex-activity.py" \
+    closing-usage "$STATE" "$ID" >/dev/null 2>&1 || true
+fi
+
 if [ "$LANDED" = 1 ]; then
   conclude_task_no_mistakes_run "$WT"
   reap_task_worktree_processes worktree "$WT" "$TASK_TMP"
