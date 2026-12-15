@@ -980,7 +980,10 @@ if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
       exit 1
       ;;
   esac
-  if [ "$TEARDOWN_BACKLOG_TRANSITION" = close ] && [ "$PRESERVE" != 1 ] && [ -f "$DATA/$ID/brief.md" ]; then
+  # An existing study record must be reconciled even if its brief was
+  # lost. Run this before touching the endpoint or returning the copy.
+  if [ "$TEARDOWN_BACKLOG_TRANSITION" = close ] && [ "$PRESERVE" != 1 ] &&
+     { [ -f "$DATA/$ID/brief.md" ] || [ -e "$DATA/$ID/acceptance.json" ] || [ -L "$DATA/$ID/acceptance.json" ]; }; then
     TEARDOWN_BACKLOG_ROW_STATE=
     if fm_backlog_row_probe "$DATA" "$ID"; then
       TEARDOWN_BACKLOG_ROW_STATE=${FM_BACKLOG_ROW_STATE%% *}

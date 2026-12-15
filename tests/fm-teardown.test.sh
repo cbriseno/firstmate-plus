@@ -1862,6 +1862,27 @@ prepare_scout_teardown() {
   printf '%s\n' 'decisions_reviewed=1' 'followups_reviewed=1' >> "$case_dir/state/task-x1.meta"
 }
 
+test_unresolved_study_keeps_copy_without_brief() {
+  local case_dir rc=0
+  case_dir=$(make_case missing-study-brief)
+  write_meta "$case_dir" local-only scout
+  prepare_scout_teardown "$case_dir"
+  seed_backlog_in_flight "$case_dir" scout
+  printf '%s\n' 'done: study delivered' > "$case_dir/state/task-x1.status"
+  printf '%s\n' '{"requirements":[{"status":"open-in-owner","text":"Verify the sample.","owner":"parent","evidence":"Partial study"}]}' \
+    > "$case_dir/data/task-x1/acceptance.json"
+  printf 'pending notes\n' > "$case_dir/wt/notes"
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  if [ "$rc" != 1 ] || ! grep -qi 'study' "$case_dir/stderr"; then
+    fail "a missing study brief did not refuse the close: $(cat "$case_dir/stderr")"
+  fi
+  assert_present "$case_dir/state/task-x1.meta" 'a refusal removed task metadata'
+  assert_present "$case_dir/state/task-x1.status" 'a refusal archived the live result'
+  assert_grep 'pending notes' "$case_dir/wt/notes" 'a refusal changed the copy'
+  assert_grep '- [ ] task-x1 ' "$case_dir/data/backlog.md" 'a refusal closed the task'
+  pass 'a missing brief cannot retire a task with an unresolved study link'
+}
+
 test_scout_requires_followup_inventory() {
   local case_dir rc=0
   case_dir=$(make_case scout-missing-followups)
@@ -7145,6 +7166,7 @@ test_untracked_only_refusal_diagnostic
 test_tracked_edit_refusal_diagnostic
 test_mixed_refusal_diagnostic
 test_scout_closes_with_legacy_report_or_short_status
+test_unresolved_study_keeps_copy_without_brief
 test_scout_requires_followup_inventory
 test_scout_followup_inventory_checks_tasks
 test_parked_scout_closes_with_archived_followup
