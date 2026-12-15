@@ -987,6 +987,7 @@ fm_lock_process_birth() {  # <pid> -> FM_LOCK_PROCESS_BIRTH
     IFS=$' \t' read -r observed state weekday month day clock year extra <<< "$raw"
     [ "$observed" = "$pid" ] && [ -z "$extra" ] || return 2
     case "$state" in Z*|X*) return 1 ;; esac
+    day=${day#0}
     FM_LOCK_PROCESS_BIRTH="ps:$weekday $month $day $clock $year"
   fi
   fm_lock_birth_valid "$FM_LOCK_PROCESS_BIRTH" || return 2
@@ -1040,7 +1041,14 @@ PY
 
 fm_lock_owner_gone() {  # <lock-directory> <recorded pid>
   local dir=$1 pid=$2 file="$1/pid-birth.$2" stored rc=0 diagnostic
-  [ -n "$pid" ] || return 0  # mid-acquire grace is checked by the caller
+  if [ -z "$pid" ]; then
+    # Only an absent or truly empty PID may age out as an interrupted
+    # acquisition. A failed read or an invalid record proves no exit.
+    [ ! -L "$dir/pid" ] || return 1
+    [ ! -d "$dir" ] || [ -x "$dir" ] || return 1
+    [ ! -e "$dir/pid" ] || { [ -f "$dir/pid" ] && [ -r "$dir/pid" ] && [ ! -s "$dir/pid" ]; }
+    return
+  fi
   [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
   # A different user's service can deny a zero-signal probe. Only ESRCH
   # proves absence. No signal is sent to the occupant of a reused PID.
@@ -1092,7 +1100,7 @@ fm_lock_set_role() {
     *) return 1 ;;
   esac
   fm_current_pid current || return 1
-  pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fm_lock_read_value pid "$lockdir/pid"
   [ "$pid" = "$current" ] || return 1
   fm_lock_birth_matches "$lockdir" "$current" || return 1
   printf '%s\n' "$role" > "$lockdir/role" 2>/dev/null || return 1
@@ -1139,7 +1147,8 @@ fm_lock_owner_dir() {
 # Preserve embedded newlines and trim trailing newlines, like command substitution.
 fm_lock_read_value() {  # <output-variable> <path>
   local fm_lock_output=$1 fm_lock_file=$2 fm_lock_value=
-  if IFS= read -r -d '' fm_lock_value 2>/dev/null < "$fm_lock_file"; then
+  if [ -f "$fm_lock_file" ] && [ ! -L "$fm_lock_file" ] &&
+    IFS= read -r -d '' fm_lock_value 2>/dev/null < "$fm_lock_file"; then
     fm_lock_value=
   fi
   while [[ "$fm_lock_value" == *$'\n' ]]; do fm_lock_value=${fm_lock_value%$'\n'}; done
@@ -1255,8 +1264,8 @@ fm_lock_claim() {
 # mid-acquire, the same evidence fm_lock_recheck_stale_owner demands of a
 # linked owner, and only a fm_lock_reap_dead_link tombstone whose reaper is dead
 # and whose original owner the link no longer names, since a tombstone the link
-# still needs is how a later reaper re-elects itself. A live recorded pid always
-# keeps its directory.
+# still needs is how a later reaper re-elects itself. A potentially live
+# original owner always keeps its directory.
 fm_lock_reap_abandoned_owners() {
   local lockdir=$1 own=$2 candidate pid
   for candidate in "${own%.owner.*}".owner.*; do
@@ -1271,8 +1280,7 @@ fm_lock_reap_abandoned_owners() {
         fm_lock_points_to_owner "$lockdir" "${candidate%.reaped.*}" && continue
         ;;
       *)
-        pid=
-        if [ -f "$candidate/pid" ]; then read -r pid 2>/dev/null < "$candidate/pid" || true; fi
+        fm_lock_read_value pid "$candidate/pid"
         fm_lock_owner_gone "$candidate" "$pid" || continue
         fm_lock_mid_acquire_is_fresh "$candidate" "$pid" && continue
         ;;
@@ -1930,13 +1938,13 @@ fm_lock_reap_dead_link() {
 # hold abandoned by this very process (a trap interrupted its critical section)
 # is reclaimed like fm_lock_try_acquire's self-held branch.
 fm_lock_try_acquire_steal_mutex() {  # <steal-lock>
-  local lockdir=$1 current
+  local lockdir=$1 current pid
   FM_LOCK_OWNER_DIR=
   fm_lock_try_create "$lockdir" && return 0
   fm_current_pid current || return 1
   fm_lock_reap_dead_link "$lockdir.steal" || true
-  if [ "$(cat "$lockdir/pid" 2>/dev/null || true)" = "$current" ] &&
-    fm_lock_birth_matches "$lockdir" "$current"; then
+  fm_lock_read_value pid "$lockdir/pid"
+  if [ "$pid" = "$current" ] && fm_lock_birth_matches "$lockdir" "$current"; then
     fm_lock_remove_path "$lockdir" || true
   elif [ -e "$lockdir" ] || [ -L "$lockdir" ]; then
     fm_lock_reap_dead_link "$lockdir" || return 1

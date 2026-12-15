@@ -164,6 +164,14 @@ PS
   kill -0 "$live" || fail 'recovery disturbed the reused PID'
   fm_lock_release "$lock"
   mkdir "$lock"
+  printf 'invalid\000record\n' > "$lock/pid"
+  touch -t 200001010000 "$lock"
+  fm_lock_try_acquire "$lock" && fail 'an unreadable PID was treated as a missing PID'
+  rm "$lock/pid"
+  ln -s "$dir/missing" "$lock/pid"
+  touch -t 200001010000 "$lock"
+  fm_lock_try_acquire "$lock" && fail 'a broken PID symlink was mistaken for an abandoned claim'
+  rm "$lock/pid"
   printf '%s\n' "$live" > "$lock/pid"
   fm_lock_try_acquire "$lock" && fail 'recent legacy owner was stolen'
   touch -t 200001010000 "$lock/pid"
