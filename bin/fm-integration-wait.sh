@@ -9,7 +9,7 @@ dir=$(cd "$(dirname "$0")" && pwd) || exit 1
 status=$1.status
 parked=$1.parked
 meta=$1.meta
-current='' saved='' reviewed='' inventory=''
+line='' verb='' key='' current='' saved='' reviewed='' inventory=''
 if [ -f "$status" ] && [ ! -L "$status" ]; then
   status_declared_wait_line "$status" line
   if until_epoch=$(status_paused_until "$line") && [ -n "$until_epoch" ]; then

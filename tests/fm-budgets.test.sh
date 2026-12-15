@@ -401,7 +401,7 @@ PY
   tasks-axi unhold captain-request --file "$backlog" >/dev/null || fail 'clear first ship'
   presented=$(fm_wake_print_presentable_notices "$queue") || fail 'read released notice'
   printf '%s\n' "$presented" | grep -Fxq "$before" || fail 'original notice was not restored unchanged'
-  tasks-axi done another --note 'Delivered' --file "$backlog" >/dev/null || fail 'complete second ship'
+  tasks-axi 'done' another --note 'Delivered' --file "$backlog" >/dev/null || fail 'complete second ship'
   fm_wake_row_decide check budget:operational-progress "$(cat "$alarm")"
   [ "$FM_WAKE_ROW_STATE" = retired ] || fail 'completed ship still requests a turn'
   fm_wake_result_retired budget:operational-progress "$(cat "$alarm")" || fail 'completed notice cannot retire'
