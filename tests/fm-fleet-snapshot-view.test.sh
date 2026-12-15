@@ -1208,6 +1208,52 @@ test_parked_worker_survives_metadata_capture() {
   pass 'fleet snapshot carries parked state beside the captured task generation'
 }
 
+test_parked_work_observation() {
+  local home fb obs calls i
+  home=$(make_home parked-observation)
+  fb=$(make_fakebin "$home")
+  calls="$home/crew-probes"
+  : > "$calls"
+  cat > "$fb/env" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in */fm-crew-state.sh) printf 'probe\n' >> "$TEST_CREW_PROBES" ;; esac
+done
+exec /usr/bin/env "$@"
+SH
+  chmod +x "$fb/env"
+  # Keep the parked identities but never project an old status or native
+  # activity from before retirement. The last phase is authoritative.
+  for i in 1 2 3 4 5 6 7 8; do
+    printf 'kind=ship\nkind=scout\nspawn_gen=g%s\n' "$i" > "$home/state/archive-$i.meta"
+    printf 'park_phase=stopping\npark_phase=parked\n' > "$home/state/archive-$i.parked"
+    printf 'paused: until 2099-09-01T11:00Z\n' > "$home/state/archive-$i.status"
+  done
+  printf 'window=firstmate:fm-transition\nharness=claude\n' > "$home/state/transition.meta"
+  printf 'park_phase=parked\npark_phase=stopping\n' > "$home/state/transition.parked"
+  obs=$(PATH="$fb:$PATH" FM_HOME="$home" TEST_CREW_PROBES="$calls" "$SNAPSHOT" --work-observation) ||
+    fail 'work observation could not read a mixed inventory'
+  jq -e '(.tasks | length) == 9 and
+    ([.tasks[] | select(.id | startswith("archive-"))] | length == 8 and
+     all(.[]; .kind == "scout" and .wait_until == null and .run_step == null and
+          .native_activity == {state:"unknown",verified:false,observed_at:null,source:null,identity:null})) and
+    (.tasks[-1].id == "transition" and .tasks[-1].kind == "ship")' <<< "$obs" >/dev/null ||
+    fail "a parked identity or the unfinished transition was lost: $obs"
+  [ "$(wc -l < "$calls")" -eq 1 ] || fail "expected only the unfinished transition to run a crew probe, got $(wc -l < "$calls")"
+  pass 'work inventory keeps parked identities and probes only unconfirmed retirement'
+}
+
+case "${FM_TEST_ONLY:-}" in
+  test_parked_work_observation) test_parked_work_observation; exit $? ;;
+  snapshot-observations)
+    test_parked_work_observation
+    test_parked_worker_survives_metadata_capture
+    test_work_observation_matches_full_rows
+    test_empty_fleet_json
+    test_fixture_snapshot_json
+    exit $? ;;
+esac
+test_parked_work_observation
 test_parked_worker_survives_metadata_capture
 test_work_observation_matches_full_rows
 test_empty_fleet_json
