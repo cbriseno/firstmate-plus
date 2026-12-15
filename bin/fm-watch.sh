@@ -7262,11 +7262,14 @@ watch_queued_event_actionable() {  # <kind> <key> <payload> [epoch sequence]
 }
 
 main_has_eligible_queued_row() {  # [status | check | first | latest [maximum row] | exact <row>]
+  # shellcheck disable=SC2034 # The shared wake predicate consumes this pass's samples.
+  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
   local epoch seq kind key payload row pick=${1:-} limit=${2:-} grant=''
   local watch_queue_probe=1 watch_queue_now='' watch_scan_rows watch_scan_completed='' scan_sig scan_prior
   FM_PRIMARY_WAKE_ROW=
   FM_PRIMARY_WAKE_PROCESS_EVENT=0
   FM_WAKE_CLOCK_OBSERVATIONS=
+  FM_WAKE_HELD_STALE_ROWS=''
   [ -f "$FM_WAKE_QUEUE" ] || return 1
   [ -r "$FM_WAKE_QUEUE" ] || { [ -z "$pick" ]; return; }
   # The row predicate already checks holds. Counting first revisits unrelated
@@ -7293,6 +7296,7 @@ main_has_eligible_queued_row() {  # [status | check | first | latest [maximum ro
     if ! watch_queued_event_actionable "$kind" "$key" "$payload" "$epoch" "$seq"; then
       if [ "$FM_WAKE_ROW_STATE" = held ]; then
         FM_WAKE_CLOCK_OBSERVATIONS+="$row held"$'\n'
+        [ "$kind" != stale ] || FM_WAKE_HELD_STALE_ROWS+="$row "
       fi
       continue
     fi
@@ -7572,6 +7576,7 @@ if [ -n "$EVICTED_PID" ]; then
   echo "watcher: replaced stalled pid $EVICTED_PID (beacon ${EVICTED_BEAT_AGE}s past hard bound ${WATCHER_STALL_BOUND}s)"
 fi
 WATCHER_RECOVERY_PENDING=0
+WATCHER_DEFERRED_STALE_ROWS=''
 if [ -n "${FM_LOCK_RECOVERED_PID:-}" ]; then
   WATCHER_RECOVERY_PENDING=1
 fi
@@ -7819,11 +7824,19 @@ recovery_needs_main() {
 }
 
 # Leave a busy recovery episode intact for the next poll.
-watcher_recovery_poll() {
+watcher_recovery_poll() {  # [first eligible row]
   local rc=0
   fm_recovery_marker_arm_check "$WATCHER_DOWNTIME_MARKER" try || rc=$?
   case "$rc" in
-    0) return 0 ;;
+    0)
+      # This watcher saw the exact row held and did not offer it. A due
+      # recheck can be its first delivery even when downtime was announced.
+      # Never reopen a handling handoff or inherit this proof on restart.
+      if [ -n "${1:-}" ] && [ "$FM_RECOVERY_MARKER_ACTION" = wait ] &&
+        [[ "$FM_RECOVERY_MARKER_TOKEN" = announced:downtime:* && " ${WATCHER_DEFERRED_STALE_ROWS:-}" = *" $1 "* ]]; then
+        FM_RECOVERY_MARKER_ACTION=recover
+      fi
+      return 0 ;;
     75) return 1 ;;
     *)
       watcher_require_home
@@ -7833,10 +7846,14 @@ watcher_recovery_poll() {
 }
 
 resurface_after_downtime() {  # [priority: offer existing due rows only]
-  local rc=0 priority=${1:-}
-  if [ "$priority" = priority ] && ! main_has_eligible_queued_row; then
-    fm_wake_clock_observe "$FM_WAKE_CLOCK_OBSERVATIONS" || true
-    return 0
+  local rc=0 priority=${1:-} candidate=''
+  if [ "$priority" = priority ]; then
+    if ! main_has_eligible_queued_row; then
+      WATCHER_DEFERRED_STALE_ROWS=$FM_WAKE_HELD_STALE_ROWS
+      fm_wake_clock_observe "$FM_WAKE_CLOCK_OBSERVATIONS" || true
+      return 0
+    fi
+    candidate=$FM_PRIMARY_WAKE_ROW
   fi
   # A result can arrive after the poll's first adapter scan. Give its owner
   # another look after the locked recovery decision, before a generic wake.
@@ -7847,7 +7864,7 @@ resurface_after_downtime() {  # [priority: offer existing due rows only]
   # main a recoverable downtime episode.
   if [ "${FM_WATCH_HANDLING_SUCCESSOR:-0}" = 1 ]; then
     if [ "$WATCHER_RECOVERY_PENDING" -ne 1 ]; then
-      watcher_recovery_poll || return 0
+      watcher_recovery_poll "$candidate" || return 0
       [ "$FM_RECOVERY_MARKER_ACTION" = recover ] || return 0
     fi
     recovery_needs_main || rc=$?
@@ -7866,9 +7883,8 @@ resurface_after_downtime() {  # [priority: offer existing due rows only]
     return 0
   fi
   if [ "$WATCHER_RECOVERY_PENDING" -ne 1 ]; then
-    watcher_recovery_poll || return 0
-    # An announced episode keeps its existing rows until acknowledgement.
-    # Only a new durable append makes those rows eligible for recovery again.
+    watcher_recovery_poll "$candidate" || return 0
+    # A previously offered row waits for acknowledgement.
     [ "$FM_RECOVERY_MARKER_ACTION" != wait ] || return 0
     [ "$FM_RECOVERY_MARKER_ACTION" = recover ] || main_has_eligible_queued_row || return 0
   fi

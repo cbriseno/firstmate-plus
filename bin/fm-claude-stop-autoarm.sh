@@ -79,7 +79,8 @@
 #     to this generation.
 #     To this hook it is an arm that also takes away-posture wakes itself and
 #     ends its own park before the hook timeout with a "supervision-host:"
-#     line; empty rearm closes are acknowledged and reparked here, while
+#     line. Empty rearms and closes carrying only verified idle waits
+#     are acknowledged and reparked here, while
 #     the park boundary still renews the hook before its timeout. Its banner
 #     carries every "supervision-host:" line the host printed, in order, while
 #     its wake lines keep the arm's eight-line cap. A "supervision-host stood
@@ -459,6 +460,26 @@ start_handling_successor() {  # <closed-arm-pid>
   return 1
 }
 
+# The worker can have declared a wait since the watcher closed. Under the
+# queue lock, require every row to be an ordinary observation still held by
+# that proof. A specific close must match one of those rows. Nothing here
+# consumes a row or changes a branch grant.
+quiet_close_locked() {  # <single actionable reason>
+  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
+  local epoch seq kind key payload matched=0
+  [ "$1" != 'check: rearm-resurface' ] || matched=1
+  if [ ! -s "$FM_WAKE_QUEUE" ]; then [ "$matched" = 1 ]; return; fi
+  [ -f "$FM_WAKE_QUEUE" ] && [ -r "$FM_WAKE_QUEUE" ] && [ ! -L "$FM_WAKE_QUEUE" ] || return 1
+  fm_wake_branch_grant_live "$STATE/.branch-eligible-rows" "$STATE/.branch-eligible-owner" && return 1
+  while IFS=$'\t' read -r epoch seq kind key payload || [ -n "$epoch" ]; do
+    [[ "$epoch" =~ ^[0-9]+$ && "$seq" =~ ^[1-9][0-9]*$ ]] && [ "$kind" = stale ] || return 1
+    fm_wake_row_decide "$kind" "$key" "$payload" '' "$epoch" "$seq"
+    [ "$FM_WAKE_ROW_STATE" = held ] || return 1
+    [ "$payload" != "$1" ] || matched=1
+  done < "$FM_WAKE_QUEUE"
+  [ "$matched" = 1 ]
+}
+
 OUT=
 ACTIONABLE=0
 HEALTHY=0
@@ -527,14 +548,15 @@ while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
   if [ -n "$OUT" ]; then
     grep -Eq "$ACTIONABLE_RE" "$OUT" 2>/dev/null && ACTIONABLE=1
   fi
-  # A mechanical close with no queued work needs only acknowledgement and
-  # another park. Keep this in the hook so it costs no model turn.
+  # Mechanical recovery and a stale that became a verified wait during
+  # handoff can repark without a model turn. A mixed close still wakes.
   if [ "$ACTIONABLE" -eq 1 ] && [ "${HOST_RC:-0}" -eq 0 ] \
-    && ! grep -E "$ACTIONABLE_RE" "$OUT" | grep -Ev '^check: rearm-resurface$' >/dev/null \
+    && CLOSE_REASON=$(grep -E "$ACTIONABLE_RE" "$OUT") \
+    && { [ "$CLOSE_REASON" = 'check: rearm-resurface' ] || [[ "$CLOSE_REASON" =~ ^stale:[[:space:]][^[:space:]]+$ ]]; } \
     && fm_supervision_main_clear "$FM_HOME" "$STATE"; then
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || break
     QUIET_CLOSE=0
-    if [ ! -s "$FM_WAKE_QUEUE" ] && fm_autoarm_still_owner "$STATE" "$MY_GEN" \
+    if quiet_close_locked "$CLOSE_REASON" && fm_autoarm_still_owner "$STATE" "$MY_GEN" \
       && fm_recovery_marker_snapshot "$STATE/.watcher-down" \
       && fm_recovery_marker_ack "$STATE/.watcher-down" "${FM_RECOVERY_MARKER_TOKEN##*:}"; then
       QUIET_CLOSE=1

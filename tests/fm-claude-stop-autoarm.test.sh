@@ -2218,7 +2218,7 @@ printf '%s\n' "${FM_SUPERVISION_HOST_PARK_SECONDS:-}" >> "$FM_HOME/state/host-bo
 SH
     printf 'printf "gen=%%s owner=%%s primary=%%s mode=%%s\\n" "${FM_SUPERVISION_HOST_AUTOARM_GEN:-}" "${FM_SUPERVISION_HOST_OWNER_PID:-}" "${FM_SUPERVISION_HOST_PRIMARY:-}" "${1:-}" > "$FM_HOME/state/host-env"\n'
     case "$kind" in
-      rearm)
+      rearm|wait-stale)
         cat <<'SH'
 if [ "$(wc -l < "$FM_HOME/state/host-ran")" -gt 1 ]; then
   cp "$FM_HOME/state/.watcher-down" "$FM_HOME/state/quiet-ack"
@@ -2228,8 +2228,12 @@ if [ "$(wc -l < "$FM_HOME/state/host-ran")" -gt 1 ]; then
 fi
 printf 'pending:downtime:fixture-generation\n' > "$FM_HOME/state/.watcher-down"
 sleep 1
-printf 'check: rearm-resurface\n'
 SH
+        if [ "$kind" = wait-stale ]; then
+          printf 'echo "stale: test:fm-worker"\n'
+        else
+          printf 'echo "check: rearm-resurface"\n'
+        fi
         ;;
       boundary)
         printf "printf 'pending:downtime:fixture-generation\\n' > \"\$FM_HOME/state/.watcher-down\"\n"
@@ -2322,6 +2326,33 @@ test_host_absent_flag_runs_the_host() {
     || fail "the host was not told its primary harness: $(cat "$dir/state/host-env")"
   pass "auto-arm: a Claude home without config/supervision-host runs the host by default"
 }
+
+# An observation can become redundant after the host prints it. Acknowledge
+# the mechanical close only and offer the next actual signal in this Stop.
+test_verified_wait_reparks_at_stop() (
+  local dir kind out status handled=0 signals=0
+  # shellcheck source=tests/wake-helpers.sh
+  . "$ROOT/tests/wake-helpers.sh"
+  for kind in rearm wait-stale; do
+    dir=$(make_case "wait-stop-$kind")
+    make_primary_dir "$dir" >/dev/null
+    rm -f "$dir/config/supervision-host-off"
+    cp -R "$ROOT/bin/." "$dir/bin/" || fail 'cannot install isolated hook dependencies'
+    write_host_fixture "$dir" "$kind"
+    write_waiting_worker "$dir" 'paused: awaiting access' || fail 'cannot arm wait fixture'
+    printf '100\t1\tstale\ttest:fm-worker\tstale: test:fm-worker\n' > "$dir/state/.wake-queue"
+    out=$(FM_ROOT_OVERRIDE="$dir" PATH="$dir/fakebin:$PATH" FM_FAKE_TMUX_WINDOW=test:fm-worker FM_FAKE_TMUX_CURRENT_COMMAND=claude \
+      run_autoarm "$dir" 2>/dev/null); status=$?
+    expect_code 2 "$status" 'the next signal must request a handling turn'
+    assert_contains "$out" 'firstmate watcher wake' 'the native handling banner disappeared'
+    if [[ "$out" = *'rearm-resurface'* || "$out" = *'stale: test:fm-worker'* ]]; then handled=$((handled + 1)); fi
+    if [[ "$out" = *'signal: fixture.status'* ]]; then signals=$((signals + 1)); fi
+    [ -s "$dir/state/.wake-queue" ] || fail 'quiet rearm consumed the unacknowledged notice'
+  done
+  printf 'Native handling turns: redundant=%s next-signal=%s\n' "$handled" "$signals"
+  [ "$handled:$signals" = 0:2 ] || fail 'an idle wait spent a handling turn before the next signal'
+  pass 'a verified wait after the watcher close reparks without losing the next signal'
+)
 
 test_host_boundary_rewakes_with_the_host_line() {
   local dir out status
@@ -2582,6 +2613,12 @@ test_fm_lock_status_still_works_with_shared_lib() {
   pass "fm-lock: shared session-lock lib preserves the status path"
 }
 
+if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = wait ]; then
+  test_verified_wait_reparks_at_stop
+  test_host_boundary_rewakes_with_the_host_line rearm
+  exit
+fi
+
 if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = receipt ]; then
   test_first_relay_delivery_during_open_arm
   test_confirmed_part_continues_during_open_arm
@@ -2611,6 +2648,7 @@ test_native_delivery_receipt
 test_superseded_generation_receipt_retires_once
 test_queued_command_receipt_retires_once
 test_due_rows_are_delivered_without_a_watcher_close
+test_verified_wait_reparks_at_stop
 test_idle_continuity_rewakes_for_durable_work
 test_actionable_close_rewakes_with_reason
 test_actionable_close_with_live_successor_rewakes_once

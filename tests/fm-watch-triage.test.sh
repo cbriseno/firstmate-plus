@@ -1943,6 +1943,204 @@ test_endpoint_checks_share_observation_policy() {
   pass 'enriched wedges escalate while ordinary observations retain their policy'
 }
 
+# Exercise both the watcher and the native Stop path, which can offer a
+# pending row without waiting for another watcher poll.
+test_verified_idle_wait_stale_delivery() (
+  local dir window=test:fm-worker reason phase presented=0 enqueued=0 offers=0 rearms=0 output
+  dir=$(make_case verified-wait)
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" PATH="$dir/fakebin:$PATH"
+  export FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CURRENT_COMMAND=claude
+  # shellcheck source=/dev/null # Production modules are linted separately.
+  . "$WATCH"
+  reason="stale: $window"
+  for phase in needs-decision blocked paused captain-held; do
+    write_waiting_worker "$dir" "$phase [key=access]: waiting for access" || fail "cannot record $phase"
+    watch_event_append stale "$window" "$reason" || fail "cannot observe $phase"
+    if [ -s "$FM_WAKE_QUEUE" ]; then enqueued=$((enqueued + 1)); fi
+    : > "$FM_WAKE_QUEUE"
+    # An older watcher could already have published the observation.
+    fm_wake_append stale "$window" "$reason" || fail 'cannot stage inherited stale'
+    if main_has_eligible_queued_row; then rearms=$((rearms + 1)); fi
+    if fm_wake_stop_delivery_due; then offers=$((offers + 1)); fi
+    output=$(fm_wake_delivery_snapshot main) || fail 'native delivery failed'
+    if [ -n "$output" ]; then presented=$((presented + 1)); fi
+    : > "$FM_WAKE_QUEUE"
+  done
+  printf 'Idle wait observations: queued=%s rearm=%s Stop=%s native=%s\n' "$enqueued" "$rearms" "$offers" "$presented"
+  [ "$enqueued:$rearms:$offers:$presented" = 0:0:0:0 ] || fail 'verified waits reached the primary as stale'
+  printf '1\n' > "$STATE/.last-info-summary"
+  (watch_info_summary_tick) > "$dir/summary"
+  [ ! -s "$dir/summary" ] || fail 'idle observations requested a separate summary turn'
+
+  # A real result beside a now-redundant stale still owns its handling turn.
+  fm_wake_append stale "$window" "$reason" || fail 'cannot queue prior observation'
+  printf 'done: new report\n' > "$STATE/report.status"
+  fm_wake_append signal report.status 'signal: report.status' || fail 'cannot queue independent result'
+  main_has_eligible_queued_row || fail 'watcher lost a mixed queue'
+  fm_wake_stop_delivery_due || fail 'Stop lost a mixed queue'
+  fm_wake_delivery_snapshot main | jq -es 'length == 1 and (.[0].body | contains("done: new report"))' >/dev/null ||
+    fail 'the native batch must contain just the independent result'
+  bash "$DRAIN" > "$dir/drain" 2> "$dir/err" || fail 'fallback drain failed'
+  grep -Fq 'done: new report' "$dir/drain" || fail 'fallback lost the independent result'
+  ! grep -Fq "$reason" "$dir/drain" || fail 'fallback delivered the redundant stale'
+  pass 'verified idle waits skip stale publication, recovery and native delivery without hiding other work'
+)
+
+test_idle_wait_recheck_and_failure() (
+  local dir log meta gen boundary window=test:fm-worker
+  dir=$(make_case wait-release)
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" PATH="$dir/fakebin:$PATH"
+  export FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CURRENT_COMMAND=claude
+  # shellcheck source=/dev/null # Production modules are linted separately.
+  . "$WATCH"
+  log="$STATE/worker.status"; meta="$STATE/worker.meta"
+  write_waiting_worker "$dir" 'paused [key=access]: waiting for access' || fail 'cannot arm worker'
+  fm_wake_append stale "$window" "stale: $window" || fail 'cannot queue prior observation'
+  ! fm_wake_stop_delivery_due || fail 'fresh wait did not hold the queued observation'
+  FM_FAKE_TMUX_CURRENT_COMMAND=bash fm_wake_stop_delivery_due || fail 'wait hid a dead agent'
+  FM_FAKE_TMUX_WINDOWS=other fm_wake_stop_delivery_due || fail 'wait hid a missing endpoint'
+  FM_FAKE_TMUX_CURRENT_COMMAND=unknown fm_wake_stop_delivery_due || fail 'ambiguous liveness qualified as a healthy wait'
+  : > "$STATE/worker.inbox/001.msg"
+  fm_wake_stop_delivery_due || fail 'unread steering was hidden'
+  rm "$STATE/worker.inbox/001.msg"
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$STATE" worker idle --current-gen --source claude-hook --event stop-failure ||
+    fail 'cannot record a failed stop'
+  fm_wake_stop_delivery_due || fail 'wait hid a failed Claude turn'
+  gen=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$STATE" worker) || fail 'cannot rearm worker'
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$STATE" worker idle --gen "$gen" --source claude-hook --event stop ||
+    fail 'cannot stop replacement worker'
+  fm_wake_stop_delivery_due || fail 'new busy generation matched old metadata'
+  boundary=$(size_of "$log")
+  sed '/^busy_gen=/d; /^spawn_gen=/d; /^status_start_bytes=/d' "$meta" > "$dir/new-meta"
+  printf 'busy_gen=%s\nspawn_gen=next\nstatus_start_bytes=%s\n' "$gen" "$boundary" >> "$dir/new-meta"
+  mv "$dir/new-meta" "$meta"
+  printf 'note: resumed the session\n' >> "$log"
+  prime_status_seen "$STATE" "$log"
+  fm_wake_stop_delivery_due || fail 'a note revived the previous launch wait'
+  printf 'paused [key=access]: waiting for access\n' >> "$log"
+  fm_wake_stop_delivery_due || fail 'the previous wait silenced a changed declaration before classification'
+  prime_status_seen "$STATE" "$log"
+  ! fm_wake_stop_delivery_due || fail 'the new declaration was not recognized'
+  printf 'resolved [key=access]: access granted\n' >> "$log"
+  prime_status_seen "$STATE" "$log"
+  fm_wake_stop_delivery_due || fail 'a resolved wait still silenced the worker'
+  printf 'paused: waiting until 2000-01-01T00:00:00Z\n' >> "$log"
+  prime_status_seen "$STATE" "$log"
+  fm_wake_stop_delivery_due || fail 'an expired deadline still silenced the worker'
+  printf 'blocked [key=access] [at=%s]: waiting for access\n' "$(( $(date +%s) - 600 ))" >> "$log"
+  prime_status_seen "$STATE" "$log"
+  FM_PAUSE_RESURFACE_SECS=300 fm_wake_stop_delivery_due || fail 'a due recheck was lost'
+  if FM_PAUSE_RESURFACE_SECS=3600 fm_wake_stop_delivery_due; then fail 'a future recheck woke early'; fi
+  printf 'failed: new worker fault\n' >> "$log"
+  prime_status_seen "$STATE" "$log"
+  fm_wake_stop_delivery_due || fail 'wait hid a fresh failure'
+  pass 'ordinary stale delivery resumes on changed waits, new launches, deadlines, faults and steering'
+)
+
+test_idle_wait_native_activity() (
+  local dir n window=fm-remote:wCY:p2
+  dir=$(make_case wait-native)
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_HERDR_PAIR_DIR="$dir/pair"
+  # shellcheck source=tests/herdr-client-pair-fixture.sh
+  . "$ROOT/tests/herdr-client-pair-fixture.sh"
+  make_herdr_client_pair "$FM_HERDR_PAIR_DIR"
+  export PATH="$FM_HERDR_PAIR_DIR/current:$dir/fakebin:$PATH"
+  # shellcheck source=/dev/null # Production modules are linted separately.
+  . "$WATCH"
+  write_waiting_worker "$dir" 'blocked [key=access]: waiting for access' || fail 'cannot arm worker'
+  sed '/^window=/d' "$STATE/worker.meta" > "$dir/meta"
+  printf 'window=%s\nbackend=herdr\nendpoint_task_id=worker\nherdr_session=fm-remote\nherdr_workspace_id=wCY\nherdr_tab_id=wCY:t2\nherdr_pane_id=wCY:p2\n' \
+    "$window" >> "$dir/meta"
+  mv "$dir/meta" "$STATE/worker.meta"
+  fm_wake_append stale "$window" "stale: $window" || fail 'cannot queue Herdr observation'
+  ! fm_wake_stop_delivery_due || fail 'Herdr wait ignored a healthy worker'
+  grep -q 'pane process-info' "$FM_HERDR_PAIR_DIR/current.log" || fail 'Herdr registration alone was trusted'
+  # Duplicates may survive an upgrade. The native view owns the queue lock.
+  # Probe their shared endpoint once and never inspect another actor's rows.
+  for n in 2 3 4; do
+    printf '100\t%s\tstale\t%s\tstale: %s\n' "$n" "$window" "$window" >> "$FM_WAKE_QUEUE"
+  done
+  : > "$FM_HERDR_PAIR_DIR/current.log"
+  fm_wake_delivery_snapshot main > "$dir/manifest" || fail 'native wait snapshot failed'
+  [ ! -s "$dir/manifest" ] && [ "$(grep -c 'pane process-info' "$FM_HERDR_PAIR_DIR/current.log")" = 1 ] ||
+    fail 'one snapshot must sample the worker exactly once'
+  bash "$ROOT/bin/fm-wake-grant.sh" activate "$$" wait-test || fail 'cannot activate branch'
+  bash "$ROOT/bin/fm-wake-grant.sh" publish wait-test 1 2 3 4 || fail 'cannot grant worker rows'
+  : > "$FM_HERDR_PAIR_DIR/current.log"
+  fm_wake_delivery_snapshot main > "$dir/manifest" || fail 'reserved wait snapshot failed'
+  [ ! -s "$dir/manifest" ] && [ ! -s "$FM_HERDR_PAIR_DIR/current.log" ] ||
+    fail 'main probed a reserved worker'
+  fm_wake_delivery_snapshot branch > "$dir/manifest" || fail 'branch wait snapshot failed'
+  [ ! -s "$dir/manifest" ] && [ "$(grep -c 'pane process-info' "$FM_HERDR_PAIR_DIR/current.log")" = 1 ] ||
+    fail 'branch failed to recheck the worker once'
+  bash "$ROOT/bin/fm-wake-grant.sh" deactivate "$$" wait-test || fail 'cannot release branch rows'
+  printf 'endpoint_task_id=replacement\n' >> "$STATE/worker.meta"
+  fm_wake_stop_delivery_due || fail 'conflicting endpoint ownership hid a stale'
+
+  window=test:fm-worker
+  export FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CURRENT_COMMAND=codex
+  write_waiting_worker "$dir" 'paused: waiting on a report' || fail 'cannot arm Codex worker'
+  sed 's/^harness=claude$/harness=codex/' "$STATE/worker.meta" > "$dir/meta"
+  mv "$dir/meta" "$STATE/worker.meta"
+  export REAL_PYTHON
+  REAL_PYTHON=$(command -v python3)
+  cat > "$dir/fakebin/python3" <<'PYTHON'
+#!/usr/bin/env bash
+case "$1" in
+  */fm-codex-activity.py)
+    if [ "$2" = observe ]; then printf '%s\n' "$OBSERVATION"; else echo 'idle codex-rollout'; fi
+    exit 0 ;;
+esac
+exec "$REAL_PYTHON" "$@"
+PYTHON
+  chmod +x "$dir/fakebin/python3"
+  : > "$FM_WAKE_QUEUE"
+  export OBSERVATION='idle codex-runtime'
+  fm_wake_append stale "$window" "stale: $window" || fail 'cannot queue Codex observation'
+  ! fm_wake_stop_delivery_due || fail 'confirmed idle Codex runtime still woke the primary'
+  if OBSERVATION='idle codex-rollout' fm_wake_stop_delivery_due; then fail 'confirmed idle rollout woke'; fi
+  OBSERVATION='unknown codex-unverified' fm_wake_stop_delivery_due || fail 'unknown activity silenced a stale'
+  OBSERVATION=$'unknown codex-runtime\tcurrent:session:turn\tsystemError\tturn failed' fm_wake_stop_delivery_due ||
+    fail 'a Codex failure was mistaken for a successful stop'
+  pass 'Herdr process proof and current Codex turn outcomes govern stale delivery'
+)
+
+test_idle_wait_rearm_deadline() (
+  local dir state window=test:fm-worker pid round
+  dir=$(make_case wait-deadline); state="$dir/state"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CURRENT_COMMAND=claude
+  write_waiting_worker "$dir" 'paused: until 2099-01-01T00:00Z waiting for access' || fail 'cannot arm paused worker'
+  date +%s > "$state/.last-info-summary"
+  : > "$state/.last-check"
+  printf '100\t1\tstale\t%s\tstale: %s\n' "$window" "$window" > "$state/.wake-queue"
+  printf 'pending:downtime:waiting\n' > "$state/.watcher-down"
+  watch_bg "$state" "$dir/fakebin" "$dir/out" env FM_PAUSE_RESURFACE_SECS=600 FM_OBLIGATION_SECONDS=86400
+  pid=$!
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "early wake: $(cat "$dir/out")"; }
+  [ ! -s "$dir/out" ] || { reap "$pid"; fail 'initial activation delivered a fresh wait'; }
+  # No new queue append. A long recheck is now due on that exact row.
+  set_mtime "$(( $(date +%s) - 1200 ))" "$state/worker.status"
+  for round in 1 2 3; do wait_pane_observation "$state" "$pid" || break; done
+  if kill -0 "$pid" 2>/dev/null; then reap "$pid"; fail 'the rearmed watcher missed a due observation'; fi
+  wait "$pid" || fail 'watcher failed at the recheck'
+  grep -Eq '^(check: rearm-resurface|stale: test:fm-worker)$' "$dir/out" || fail "unexpected recheck: $(cat "$dir/out")"
+  [ "$(wc -l < "$state/.wake-queue")" -eq 1 ] || fail 'recheck duplicated or consumed its notice'
+  watch_bg "$state" "$dir/fakebin" "$dir/next" env FM_PAUSE_RESURFACE_SECS=600 FM_OBLIGATION_SECONDS=86400 \
+    FM_WATCH_HANDLING_SUCCESSOR=1
+  pid=$!
+  wait_pane_observation "$state" "$pid" || { reap "$pid"; fail "successor repeated the recheck: $(cat "$dir/next")"; }
+  reap "$pid"
+  [ ! -s "$dir/next" ] || fail 'the handling successor inherited a stale recheck'
+  pass 'a previously quiet rearm surfaces a due observation without waiting for unrelated work'
+)
+
+test_idle_wait_delivery_cases() {
+  test_verified_idle_wait_stale_delivery
+  test_idle_wait_recheck_and_failure
+  test_idle_wait_native_activity
+  test_idle_wait_rearm_deadline
+}
+
 test_queued_decision_rechecks_current_state() {
   local dir state FM_HOME FM_STATE_OVERRIDE
   dir=$(make_case queued-decision); state="$dir/state"
@@ -7094,6 +7292,7 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_incremental_status_scans
     test_new_pause_signal_wakes
     test_endpoint_checks_share_observation_policy
+    test_idle_wait_delivery_cases
     test_queued_decision_rechecks_current_state
     test_queued_result_precedes_routine_status_scan
     test_review_delivery_before_pause

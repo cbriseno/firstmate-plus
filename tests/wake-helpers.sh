@@ -153,6 +153,19 @@ prime_status_seen() {  # <state> <file>
   ' _ "$ROOT/bin/fm-wake-lib.sh" "$1" "$2"
 }
 
+# A completed worker turn in a make_case home. Use the production generation
+# and status cursors so a rearmed watcher sees the same worker as Stop.
+write_waiting_worker() {  # <dir> <status-line>
+  local dir=$1 state="$1/state" gen
+  mkdir -p "$state/worker.inbox"
+  gen=$(bash "$ROOT/bin/fm-busy-event.sh" arm "$state" worker) || return 1
+  printf 'window=test:fm-worker\nkind=ship\nharness=claude\nbusy_gen=%s\nspawn_gen=launch\nstatus_start_bytes=0\nproject=%s\nworktree=%s\n' \
+    "$gen" "$dir" "$dir/work" > "$state/worker.meta"
+  printf '%s\n' "$2" > "$state/worker.status"
+  prime_status_seen "$state" "$state/worker.status" &&
+    bash "$ROOT/bin/fm-busy-event.sh" apply "$state" worker idle --gen "$gen" --source claude-hook --event stop
+}
+
 # Print the generation from a recovery marker token of any status/kind.
 recovery_marker_generation() {  # <marker-file>
   sed -n 's/^[^:]*:[^:]*:\(.*\)$/\1/p' "$1"

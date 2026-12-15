@@ -360,6 +360,95 @@ fm_wake_pause_held() { # <kind> <key> <payload>
   fm_task_notice_paused "$task"
 }
 
+# A queue reader can own the append lock. Spend at most one probe budget
+# across a pass and sample each unchanged worker only once, including
+# failed probes. The cache is local to each reader, never to a watcher
+# lifetime. The caller separately rechecks deadlines and instructions.
+_fm_wake_idle_probe() {  # <input signature> <backend> <window> <meta> <task> <generation>
+  local seconds=5 verdict=idle
+  case "${fm_wake_idle_samples:-}" in
+    *"$1"$'\tidle\n'*) return 0 ;;
+    *"$1"$'\tdue\n'*) return 1 ;;
+  esac
+  if [ -n "${fm_wake_idle_samples+x}" ]; then
+    [ -n "${fm_wake_idle_deadline:-}" ] || fm_wake_idle_deadline=$((SECONDS + seconds))
+    seconds=$((fm_wake_idle_deadline - SECONDS))
+    [ "$seconds" -gt 0 ] || return 1
+  fi
+  # Probe the endpoint and worker activity directly. Neither needs a
+  # nested queue read, a claim on a branch row or a supervisor command.
+  # shellcheck disable=SC2016 # Arguments expand in the bounded child.
+  fm_run_timed "$seconds" bash -c '
+    . "$1/fm-backend.sh" && . "$1/fm-busy-lib.sh" &&
+      [ "$(fm_backend_agent_state "$2" "$3")" = alive ] &&
+      fm_busy_verified_stop "$4" "$5" "$6" "$7"
+  ' _ "$FM_WAKE_LIB_DIR" "$2" "$3" "$4" "$5" "$STATE" "$6" </dev/null 2>/dev/null || verdict=due
+  if [ -n "${fm_wake_idle_samples+x}" ]; then fm_wake_idle_samples+="$1"$'\t'"$verdict"$'\n'; fi
+  [ "$verdict" = idle ]
+}
+
+# A plain pane observation adds nothing to an already classified worker
+# wait. Never apply this to a fault, a prompt, a wedge or a status signal.
+# Recheck at every offer, including native Stop delivery before a watcher
+# runs. A held row keeps its sequence for receipts and becomes eligible
+# again if the proof lapses.
+fm_wake_idle_wait() {  # <window>
+  local window=$1 meta task log line generation boundary since now due until bytes owner file
+  local -a inputs
+  local FM_BACKEND_VALIDATED_BACKEND FM_BACKEND_VALIDATED_TARGET
+  local interval=${FM_PAUSE_RESURFACE_SECS:-}
+  [ -n "$window" ] && [ -f "$FM_WAKE_LIB_DIR/fm-backend.sh" ] || return 1
+  # shellcheck source=/dev/null # Separate canonical lint root.
+  declare -F fm_backend_meta_for_window >/dev/null || . "$FM_WAKE_LIB_DIR/fm-backend.sh"
+  fm_backend_meta_for_window "$window" "$STATE" meta || return 1
+  task=${meta##*/}; task=${task%.meta}
+  log="$STATE/$task.status"
+  inputs=("$meta" "$log" "$STATE/$task.busy-gen")
+  # A native Codex observation does not require a stored hook record.
+  [ ! -e "$STATE/$task.busy-state" ] || inputs+=("$STATE/$task.busy-state")
+  for file in "${inputs[@]}"; do
+    [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ] || return 1
+  done
+  _fm_wake_require_classify || return 1
+  # A reported status read error is not a classified declaration.
+  owner=$(cksum "${inputs[@]}") || return 1
+  bytes=$(_fm_status_file_size "$log") || return 1
+  [ "$bytes" -gt 0 ] && [ "$(fm_wake_signal_seen_size "$STATE" "$log")" = "$bytes" ] || return 1
+  status_declared_wait_line "$log" line
+  if [ -z "$line" ]; then
+    status_worker_wait_verb "$log" >/dev/null || return 1
+    line=$(last_status_line "$log") || return 1
+  fi
+  since=$(status_line_at_epoch "$line") || since=$(fm_path_mtime "$log") || return 1
+  interval=${interval:-$FM_PAUSE_RESURFACE_SECS_DEFAULT}
+  [[ "$interval" =~ ^[0-9]{1,12}$ && "$since" =~ ^[0-9]{1,12}$ ]] || return 1
+  due=$((10#$since + 10#$interval))
+  if status_paused_until "$line" until && [ "$until" -lt "$due" ]; then due=$until; fi
+  fm_epoch_seconds_to now
+  [ "$since" -le "$now" ] && [ "$now" -lt "$due" ] || return 1
+  fm_backend_validate_task_endpoint "$meta" "$task" 2>/dev/null &&
+    [ "$FM_BACKEND_VALIDATED_TARGET" = "$window" ] || return 1
+  case "$(fm_backend_meta_exact_value "$meta" kind)" in ship|scout|host) ;; *) return 1 ;; esac
+  fm_backend_meta_exact_value "$meta" spawn_gen >/dev/null || return 1
+  generation=$(fm_backend_meta_exact_value "$meta" busy_gen) || return 1
+  boundary=$(fm_backend_meta_exact_value "$meta" status_start_bytes) || return 1
+  [[ "$boundary" =~ ^[0-9]{1,15}$ ]] || return 1
+  # A relaunch keeps the status history, even in the same clock second.
+  # A later note cannot make a predecessor's declaration current again.
+  if [ "$boundary" != 0 ]; then
+    LC_ALL=C FM_WAIT_LINE="$line" awk -v start="$boundary" '
+      { offset += length($0) + 1
+        if (aligned && $0 == ENVIRON["FM_WAIT_LINE"]) found=1
+        if (offset == start) aligned=1 }
+      END { exit !found }
+    ' "$log" || return 1
+  fi
+  _fm_wake_idle_probe "$owner" "$FM_BACKEND_VALIDATED_BACKEND" "$window" "$meta" "$task" "$generation" || return 1
+  fm_epoch_seconds_to now
+  [ "$now" -lt "$due" ] && [ "$owner" = "$(cksum "${inputs[@]}")" ] &&
+    ! compgen -G "$STATE/$task.inbox/*.msg" >/dev/null
+}
+
 # One eligibility decision for queue consumers. A batch member can be
 # presented with due work without requesting a turn of its own.
 fm_wake_row_decide() { # <kind> <key> <payload> [ack [epoch sequence]]; sets FM_WAKE_ROW_STATE
@@ -370,7 +459,9 @@ fm_wake_row_decide() { # <kind> <key> <payload> [ack [epoch sequence]]; sets FM_
     if [ "$mode:$FM_WAKE_ROW_STATE" = ack:retired ]; then FM_WAKE_ROW_STATE=due; fi
     return 0
   fi
-  if fm_wake_pause_held "$kind" "$key" "$payload"; then
+  if [ "$kind" = stale ] && [ "$payload" = "stale: $key" ] && [ "$mode" != ack ] && fm_wake_idle_wait "$key"; then
+    FM_WAKE_ROW_STATE=held
+  elif fm_wake_pause_held "$kind" "$key" "$payload"; then
     FM_WAKE_ROW_STATE=held
   elif [ "$kind" = check ]; then
     fm_wake_result_retired "$key" "$payload" "$mode" "${5:-}" "${6:-}" || retired=$?
@@ -392,6 +483,7 @@ fm_wake_notice_presentable() { # <kind> <key> <payload> [ack]
 }
 
 fm_wake_print_presentable_notices() { # <queue-file> [<clock-observations>]
+  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
   local line epoch seq kind key payload observations=${2:-/dev/null}
   while IFS= read -r line || [ -n "$line" ]; do
     IFS=$'\t' read -r epoch seq kind key payload <<< "$line"
@@ -3353,6 +3445,7 @@ fm_wake_filter_rows_locked() {  # <queue view> <sequence file> <include|exclude>
 }
 
 _fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>]
+  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
   local actor=$1 rows="$STATE/.branch-eligible-rows" owner="$STATE/.branch-eligible-owner"
   local mode=${2:-} observations=${3:-/dev/null} grant row epoch sequence kind key payload
   case "$actor" in
@@ -3772,6 +3865,7 @@ _fm_wake_filter_pending_rows() {  # <actor> <live-grant-file> <claimed-file>, qu
 }
 
 _fm_wake_actor_pending() {
+  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
   local mode=$1
   shift
   local actor=${1:-main} rows=${2:-$STATE/.branch-eligible-rows} claimed=${4:-}

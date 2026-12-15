@@ -355,6 +355,25 @@ fm_busy_turn_failure() {  # <meta-file> <id> <state-dir>
   [ -n "$occurrence" ] && [ -n "$category" ] && printf '%s\t%s\n' "$occurrence" "$category"
 }
 
+# A clean idle observation can explain an ordinary stale pane. Codex's
+# observe mode distinguishes a failed turn from a successful stop. Claude
+# also publishes idle on StopFailure, SessionEnd and forced interruption.
+fm_busy_verified_stop() {  # <meta-file> <id> <state-dir> <expected-gen>
+  local observed
+  [ -n "$4" ] && [ "$(fm_busy_current_gen "$3" "$2")" = "$4" ] || return 1
+  observed=$(fm_busy_classify_meta "$1" "$2" "$3" '' observe) || return 1
+  case "$observed" in
+    'idle codex-rollout'|'idle codex-runtime') ;;
+    'idle claude-hook')
+      case "$(fm_busy_record_read "$3" "$2")" in
+        'idle claude-hook stop '*) ;;
+        *) return 1 ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+  [ "$(fm_busy_current_gen "$3" "$2")" = "$4" ]
+}
+
 # Native observation shared by crew-state and work bootstrap/events. The raw
 # busy record remains separate: a submitted launch is not observed execution.
 # observed_at dates this classification, never the underlying activity event.
