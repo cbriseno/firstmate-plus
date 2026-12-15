@@ -4,6 +4,68 @@ set -eu
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 TMP_ROOT=$(fm_test_tmproot fm-worker-park-safe)
+python3 -B - "$ROOT" "$TMP_ROOT" <<'PY'
+from pathlib import Path
+import json, os, runpy, sys
+from types import SimpleNamespace
+from unittest.mock import patch
+root, scratch = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root/'bin'))
+import fm_codex_process
+
+state = scratch/'desktop'; state.mkdir()
+scope = f'{state}/probe:launch'
+meta = state/'probe.meta'
+meta.write_text(f'process_scope={scope}\nspawn_gen=launch\nharness=codex\nbusy_gen=turn\nworktree={scratch}\n')
+probe = runpy.run_path(str(root/'bin/fm-worker-processes.py'))['park_safe']
+g = probe.__globals__
+rows = {10:(1,'w'),11:(10,'s'),12:(11,'a'),13:(12,'one'),14:(12,'two')}
+next_rows = rows.copy()
+g['snapshot'] = lambda: snapshots.pop(0)
+g['owned'] = lambda scope, rows, strict: dict(rows)
+g['executable_and_args'] = lambda pid: procs[pid]
+receipt = state/'probe.codex-owner.turn.json'
+owner = dict(pid=12,workspace=str(scratch),identity=['start'],gen='turn',executable='/test/codex')
+receipt.write_text(json.dumps(owner))
+expected = '/usr/lib/chatgpt/resources/cua_node/bin/node_repl'
+image = os.fsencode(expected)
+procs = {10:('python3',[b'/bin/fm-worker-processes.py',b'run',os.fsencode(scope)]),
+         11:('sh',[]),12:('codex',[]),13:('node_repl',[image,b'']),
+         14:('node_repl',[image,b'--require-browser-access',b''])}
+def check():
+    global snapshots
+    snapshots = [rows, next_rows]
+    return probe(meta)
+stat = Path.stat
+resolve = Path.resolve
+def tool_stat(path, *args, **kwargs):
+    if str(path) == expected:
+        return SimpleNamespace(st_uid=0,st_mode=0o100755)
+    return stat(path,*args,**kwargs)
+def tool_path(path, *args, **kwargs):
+    return path if str(path) == expected else resolve(path,*args,**kwargs)
+def native(pid):
+    return SimpleNamespace(samefile=lambda other: str(other) == ('/test/codex' if pid == 12 else expected))
+with patch.object(sys,'platform','linux'), patch.object(Path,'stat',tool_stat), \
+     patch.object(Path,'resolve',tool_path), patch.object(fm_codex_process,'native_image',native), \
+     patch.object(fm_codex_process,'worker_identity',return_value=['start']):
+    assert check()==0, 'the two idle desktop tool hosts prevented retirement'
+    rows[15]=(13,'work'); procs[15]=('command',[])
+    assert check()==1, 'a tool with a live command was accepted'
+    del rows[15]; next_rows[15]=(14,'new')
+    assert check()!=0, 'new work started during the check'
+    del next_rows[15]
+    procs[13]=('node_repl',[image,b'script.js',b''])
+    assert check()!=0, 'a user command is not an idle tool host'
+    procs[13]=('node_repl',[b'/tmp/node_repl',b''])
+    assert check()!=0, 'a matching basename alone was trusted'
+    procs[13]=('node_repl',[image,b''])
+    receipt.write_text(json.dumps(dict(owner,identity=['other'])))
+    assert check()!=0, 'a receipt for another process birth was trusted'
+    receipt.unlink()
+    assert check()!=0, 'a tool host without a worker binding was trusted'
+PY
+pass 'only bundled Codex tool hosts with a verified idle process tree can park'
 python3 - "$ROOT" "$TMP_ROOT" <<'PY'
 import os, pathlib, signal, subprocess, sys, time
 root, tmp = map(pathlib.Path, sys.argv[1:])

@@ -6,9 +6,27 @@ import os
 from pathlib import Path
 import socket
 import stat
+import subprocess
 import struct
 import sys
 import tempfile
+
+
+def worker_identity(pid):
+    """Birth and boot identity saved in a worker activity receipt."""
+    if sys.platform == "darwin":
+        started = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="],
+                                          env=dict(os.environ, LC_ALL="C"), text=True, timeout=3).strip()
+        boot = subprocess.check_output(["sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=3).strip()
+        if not started or not boot:
+            raise ValueError("cannot identify process")
+        return [boot, started]
+    proc = Path("/proc") / str(pid)
+    fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    if fields[0] in ("Z", "X"):
+        raise ValueError("process exited")
+    return [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), fields[19],
+            os.readlink(proc / "ns/pid")]
 
 
 def native_image(pid):

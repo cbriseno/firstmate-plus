@@ -449,6 +449,42 @@ def private_codex_tree(state, task, meta, launcher, members, rows, processes):
     return children
 
 
+def desktop_helper(state, task, meta, agent, pid, arguments):
+    """Identify a bundled, argument-free tool host of this exact Codex worker."""
+    if not arguments:
+        return False
+    args = list(arguments)
+    if sys.platform == 'linux' and args[-1] == b'':
+        args.pop()
+    if not args or args[1:] not in ([], [b'--require-browser-access']):
+        return False
+    roots = {
+        'linux': ('/usr/lib/chatgpt/resources',),
+        'darwin': ('/Applications/ChatGPT.app/Contents/Resources',
+                   '/Applications/Codex.app/Contents/Resources'),
+    }
+    tool = Path(os.fsdecode(args[0]))
+    if tool not in [Path(root) / 'cua_node/bin/node_repl' for root in roots.get(sys.platform, ())]:
+        return False
+    generation = meta.get('busy_gen')
+    if not generation or '/' in generation or not meta.get('worktree'):
+        return False
+    receipt = state / f'{task}.codex-owner.{generation}.json'
+    if receipt.is_symlink() or not receipt.is_file():
+        return False
+    binding = json.loads(receipt.read_bytes())
+    if (not isinstance(binding, dict) or binding.get('gen') != generation
+            or binding.get('pid') != agent or binding.get('workspace') != meta['worktree']
+            or not binding.get('executable')):
+        return False
+    from fm_codex_process import native_image, worker_identity
+    info = tool.stat()
+    return (info.st_uid == 0 and not info.st_mode & 0o022
+            and tool.resolve(strict=True) == tool and native_image(pid).samefile(tool)
+            and native_image(agent).samefile(binding['executable'])
+            and worker_identity(agent) == binding.get('identity'))
+
+
 def park_safe(path, gone=False, strict=False):
     """Return success only for a verified idle worker process tree."""
     if sys.platform not in ('linux', 'darwin'):
@@ -511,10 +547,20 @@ def park_safe(path, gone=False, strict=False):
             return 1
         shell, runner, runtime = launches[0]
         allowed = {wrapper, shell, runner} | runtime
-        # A code-mode server with an active child still owns work.
+        # Native desktops also attach tool hosts to the Codex process. The
+        # caller verifies an idle turn separately. A child or an unrecognized
+        # helper must keep the tree open even when the turn has ended.
+        helpers = {}
         for agent in runtime:
             for pid in children(agent):
-                if harness != 'codex' or processes[pid][0] != 'codex-code-mode' or children(pid):
+                if harness != 'codex' or children(pid):
+                    return 1
+                name, arguments = processes[pid]
+                if name == 'node_repl':
+                    if not desktop_helper(path.parent, path.stem, meta, agent, pid, arguments):
+                        return 1
+                    helpers[pid] = agent
+                elif name != 'codex-code-mode':
                     return 1
                 allowed.add(pid)
         scoped = {pid: rows[pid] for pid in members}
@@ -531,8 +577,17 @@ def park_safe(path, gone=False, strict=False):
         if set(members) != {wrapper} | attached | descendants(scoped, orphans):
             return 1
         later = snapshot()
+        if helpers:
+            if any(parent in runtime | set(helpers) and pid not in allowed
+                   for pid, (parent, _) in later.items()):
+                return 1
+            if any(later.get(pid) != rows[pid] or executable_and_args(pid) != processes[pid]
+                   or not desktop_helper(path.parent, path.stem, meta, agent, pid, processes[pid][1])
+                   for pid, agent in helpers.items()):
+                return 2
         return 0 if all(later.get(pid, (0, None))[1] == rows[pid][1] for pid in allowed | attached) else 2
-    except (OSError, KeyError, ValueError, RuntimeError, struct.error, subprocess.TimeoutExpired):
+    except (OSError, KeyError, ValueError, RuntimeError, TypeError, struct.error,
+            ImportError, subprocess.SubprocessError):
         return 2
 
 

@@ -70,7 +70,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from fm_codex_process import native_image, peer_identity
+from fm_codex_process import native_image, peer_identity, worker_identity as identity
 from fm_task_sessions import bind, metadata, record_closing_credits, unbound
 
 
@@ -117,22 +117,6 @@ def generation(state, task):
 
 def owner_path(state, task, gen):
     return state / (task + ".codex-owner." + gen + ".json")
-
-
-def identity(pid):
-    if sys.platform == "darwin":
-        started = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="],
-                                          env=dict(os.environ, LC_ALL="C"), text=True, timeout=3).strip()
-        boot = subprocess.check_output(["sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=3).strip()
-        if not started or not boot:
-            raise ValueError("cannot identify process")
-        return [boot, started]
-    proc = Path("/proc") / str(pid)
-    fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-    if fields[0] in ("Z", "X"):
-        raise ValueError("process exited")
-    return [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), fields[19],
-            os.readlink(proc / "ns/pid")]
 
 
 def configured_codex_home():
