@@ -172,12 +172,15 @@ try:
             if "FIRSTMATE_OP: v1 launch-brief" in text:
                 break
             native_instructions = native_instructions or "REPO_NATIVE_GUARD" in text
-            if "Available skills" in text and "amber-ledger" in text:
+            if "Available skills" in text and any(
+                line.startswith("- amber-ledger: Use when emitting an admission attestation for Rover.")
+                for line in text.splitlines()
+            ):
                 matching.append(rollout)
         if rollout in matching:
             assert native_instructions, "CLAUDE.md instructions were absent before the task"
-    assert matching, "actual worker's initial native catalog omitted the repository skill"
-    print("ok - native catalog and CLAUDE.md loaded before the unnamed task", flush=True)
+    assert matching, "actual worker's initial native catalog omitted the repository skill description"
+    print("ok - native skill description and CLAUDE.md loaded before the unnamed task", flush=True)
 finally:
     try:
         print("# real worker pane:\n" + tmux("capture-pane", "-p", "-S", "-200", "-t", "proof:0"), flush=True)

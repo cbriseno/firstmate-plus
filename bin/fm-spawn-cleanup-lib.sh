@@ -35,7 +35,6 @@ spawn_abort_cleanup() {
   local status=$?
   [ -z "${BRIEF_DRAFT:-}" ] || rm -f -- "$BRIEF_DRAFT"
   [ -z "${BRIEF_SOURCE_DRAFT:-}" ] || rm -f -- "$BRIEF_SOURCE_DRAFT"
-  [ -z "${BRIEF_OVERLAY:-}" ] || rm -f -- "$BRIEF_OVERLAY"
   if [ -n "${SPAWN_LAUNCH_ATTEMPT:-}" ] && [ -f "$SPAWN_LAUNCH_ATTEMPT" ]; then
     SPAWN_LAUNCH_SENT=1
     if grep -Fxq committed "$SPAWN_LAUNCH_ATTEMPT"; then

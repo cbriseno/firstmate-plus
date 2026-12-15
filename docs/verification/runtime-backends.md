@@ -253,7 +253,9 @@ The first native Skill activation carries a hidden AGENTS.md value before any co
 `FM_LIVE=0 bash bin/fm-test-run.sh tests/fm-claude-native-skills.test.sh --jobs 1` checks the portable discovery wiring, native-directory preservation and retargeting after relaunch.
 `bin/fm-claude-native-skills.sh` owns the task-local discovery bridge; `bin/fm-spawn.sh` owns native instruction selection.
 This changes only Claude ship/scout launch arguments, shared by the supported runtime backends; other harnesses, secondmates and primaries keep their own native loaders.
-macOS live execution remains unverified; the helper uses portable Bash and symlinks.
+The full four-case guard was verified on Linux.
+The 2026-12-15 macOS report records a Claude Code 2.1.318 worker loading the skill exposed by `fm-claude-native-skills.sh` through `--add-dir` before writing its required marker.
+That worker also invoked the explicitly requested review skill. The report does not establish a Claude replacement or same-chat resume.
 
 ## Claude native wake receipts
 
@@ -325,10 +327,20 @@ It does not cover shared or resumed sessions, hooks that finish before binding, 
 
 ## Codex worker editing and native repository skills
 
+Codex workers use the native catalog's descriptions for automatic skill selection.
+`bin/fm-codex-activity.py` asks the selected client whether it supports `omit_skill_descriptions` and turns that feature off for the local worker when available.
+The existing native roots and explicit skill requests provide the skills for new and resumed sessions.
+Launch briefs carry the task and its explicit requests.
+The 2026-12-15 macOS report records `omit_skill_descriptions stable true` from `codex features list` on codex-cli 0.177.4 and `stable false` with `-c features.omit_skill_descriptions=false`.
+The reported direct worker using the local candidate displayed both user and repository descriptions, read both skill files and wrote the required marker.
+That evidence covers the direct `exec` path. It does not establish the terminal, replacement or native resume behavior on the managed Mac.
+The Linux feature query on the same date reported `under development false` on codex-cli 0.175.0 and `stable true` on 0.177.3.
+Both returned `false` for the launch-scoped override.
+
 Verified 2026-11-11 on Linux with `codex-cli 0.166.0`.
 `FM_LIVE=0 FM_CODEX_HOOK_LAYER_LIVE=1 bash bin/fm-test-run.sh tests/fm-codex-hook-layer-live-e2e.test.sh` captures the production `fm-spawn.sh` command and runs it in private tmux with a disposable Codex profile.
 The repository contains only `CLAUDE.md` and `.claude/skills`, and the worker brief names neither the skill nor its required admission format version.
-The guard checks the initial native skill catalog before the task, the repository instruction and skill format in an actual `README.md` edit, busy/idle classification, and the worker's completion notification.
+The guard checks the skill description in the initial native catalog before the task, the repository instruction and skill format in an actual `README.md` edit, busy/idle classification, and the worker's completion notification.
 The exact verdicts were `ok - codex-cli 0.166.0: native skill, repository instructions, edit and completion verified` and `ok - native catalog and CLAUDE.md loaded before the unnamed task`.
 The launch retained `--approve-for-me`, native hooks, and hook trust review; the disposable profile and project contained no hooks requiring consent.
 `bin/fm-codex-activity.py` owns native root registration, its qualified runtime, completion attribution, and the editable fallback when registration is unsupported.

@@ -27,7 +27,18 @@ Before finishing, close the servers, browsers, temporary services, and backgroun
 Outside your worktree, read the owning home's diagnostics and task-relevant records by default, including existing and newly generated records, as needed for the assigned work.
 Do not read credentials without explicit authority; write only the task paths the brief names and never inspect or change any other home's endpoint namespace.
 Project instructions still govern the work wherever they do not conflict with this worker identity.
+Read any distinct root `AGENTS.md` and `CLAUDE.md` instructions missing from the client's context.
+Respect the active overrides and the scope of each instruction. Skip duplicate imports.
 For Firstmate changes, follow the Linux and macOS portability rules under "Portability of Firstmate changes" in the Firstmate checkout's `CONTRIBUTING.md` and load `firstmate-coding-guidelines`.
+
+## Skills
+
+Check the client's native skill catalog before starting, whenever work enters a different procedure, and after a handoff or resume.
+If the catalog omits trigger descriptions or a project root, consult the applicable `SKILL.md` metadata in the task copy's `.agents/skills` and `.claude/skills` and the available user skill roots.
+Load each explicitly requested skill and each skill whose description matches the work you are about to do, respecting its invocation settings.
+Use the client's skill loader, or read the listed `SKILL.md` when the client uses file reads to load skills.
+Follow the current guide and its required checks before taking the action it covers.
+After a replacement, load the applicable guides from the current copy. A name in the handoff does not supply the procedure.
 
 ## Escenario del capitán
 

@@ -223,18 +223,10 @@ SH
   pass "a Claude launch delivers a typed reference to its own exact launch brief"
 }
 
-# The launch brief lists the task copy's own repository skills with their
-# descriptions, once per skill even when two skill roots share it, ahead of the
-# --intent overlay that must stay last; a copy without skills adds nothing.
-test_launch_brief_lists_target_repository_skills() {
-  local rec out brief skills_line intent_line
-  rec=$(make_spawn_case repo-skills-none claude repo-skills-none)
-  read_case_record "$rec"
-  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" repo-skills-none "$PROJ_DIR" --model claude-test --effort high 2>&1)
-  expect_code 0 "$?" "spawn without repository skills failed: $out"
-  assert_not_contains "$(cat "$HOME_DIR/data/repo-skills-none/launch-brief.md")" '# Target repository skills' \
-    'a copy without skills or instruction files gained a repository skills section'
-
+# The launch brief preserves explicit invocations in the source and leaves
+# automatic catalog discovery to the native client.
+test_launch_brief_leaves_repository_skills_to_client() {
+  local rec out brief
   rec=$(make_spawn_case repo-skills claude repo-skills-z1)
   read_case_record "$rec"
   mkdir -p "$PROJ_DIR/.agents/skills/ci-build" "$PROJ_DIR/.claude"
@@ -246,19 +238,17 @@ test_launch_brief_lists_target_repository_skills() {
     && git -C "$PROJ_DIR" push -q origin HEAD; }; then
     fail 'could not publish the fixture skill'
   fi
+  printf '\nUse /operator-invoked for this task.\n' >> "$HOME_DIR/data/repo-skills-z1/brief.md"
   out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" repo-skills-z1 "$PROJ_DIR" --model claude-test --effort high 2>&1)
   expect_code 0 "$?" "spawn with repository skills failed: $out"
   brief="$HOME_DIR/data/repo-skills-z1/launch-brief.md"
-  assert_contains "$(cat "$brief")" "- \`ci-build\`: Use before triggering a CI build; signs in first." \
-    'launch brief did not list the repository skill with its description'
-  [ "$(grep -c "^- .ci-build.: " "$brief")" = 1 ] || fail "a skill shared by two roots was not listed once: $(cat "$brief")"
-  assert_contains "$(cat "$brief")" "/AGENTS.md\`; read any your tool did not load automatically" \
-    'launch brief did not name the repository instruction file'
-  skills_line=$(grep -n '^# Target repository skills$' "$brief" | cut -d: -f1)
-  intent_line=$(grep -n '^## Captain intent authorized for --intent$' "$brief" | cut -d: -f1)
-  [ -n "$skills_line" ] && [ -n "$intent_line" ] && [ "$skills_line" -lt "$intent_line" ] \
-    || fail "the --intent overlay no longer ends the launch brief: $(cat "$brief")"
-  pass "the launch brief lists target repository skills once, before the --intent overlay"
+  assert_not_contains "$(cat "$brief")" 'ci-build' 'launch brief exposed a discovered skill'
+  assert_not_contains "$(cat "$brief")" 'Use before triggering a CI build' 'launch brief copied the trigger'
+  assert_not_contains "$(cat "$brief")" 'Target repository skills' 'launch brief rebuilt a second catalog'
+  assert_contains "$(cat "$brief")" '/operator-invoked' 'launch brief lost the explicit skill request'
+  [ "$(grep -Fc '/operator-invoked' "$brief")" = 1 ] || fail 'launch duplicated an explicit invocation'
+  assert_contains "$(cat "$brief")" '## Captain intent authorized for --intent' 'launch brief lost its approved intent'
+  pass "launch brief preserves explicitly requested skills and leaves discovery to the native client"
 }
 
 # A secondmate's launch brief belongs to the secondmate home that pane runs in,
@@ -1984,7 +1974,7 @@ test_pilot_scoped_unit_launch
 test_worker_relay_factory_startup
 test_no_profile_requires_concrete_model_and_effort
 test_claude_launch_brief_publishes_record_doorbell
-test_launch_brief_lists_target_repository_skills
+test_launch_brief_leaves_repository_skills_to_client
 test_claude_secondmate_launch_brief_publishes_into_its_own_home
 test_claude_spawn_refuses_when_the_brief_record_cannot_publish
 test_relative_home_overrides_launch_with_absolute_cross_process_paths

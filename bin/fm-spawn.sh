@@ -765,7 +765,6 @@ SPAWN_CONTROL_PARENT=0
 SPAWN_META_TMP=
 BRIEF_DRAFT=
 BRIEF_SOURCE_DRAFT=
-BRIEF_OVERLAY=
 BRIEF_READ_SCOPE=
 SPAWN_META_LOCK=
 SPAWN_META_LOCK_HELD=0
@@ -2428,9 +2427,6 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ] || [ "$KIND" = host ]; then
       esac &&
       if [ -n "$FM_BACKLOG_DISPATCH_PLAN" ]; then
         printf '\n# Reviewed implementation plan\n%s\n' "$FM_BACKLOG_DISPATCH_PLAN"
-      fi &&
-      if [ "$HARNESS" = codex ]; then
-        printf '\n## Native loader evidence\nThis launch attempts native registration of additional repository skills. Unsupported registration is reported without restricting edits or changing configured approval. Continue the assigned work, including edits. Native activation evidence must come from the running worker, not this brief.\n'
       fi &&
       if [ "$KIND" = ship ] && [ "$MODE" = no-mistakes ]; then
         fm_brief_intent_overlay "$CAPTAIN_INTENT"
@@ -4355,29 +4351,6 @@ LAUNCH=${LAUNCH//__OPINPUT__/$sq_opinput}
 case "$HARNESS" in
 esac
 LAUNCH=${LAUNCH//__WORKTREE__/$sq_worktree}
-# The task copy exists only now, so its repository skills
-# (bin/fm-repo-skills.py) join the launch brief here, ahead of any --intent
-# overlay, which bin/fm-dod-lib.sh requires to end the brief.
-if { [ "$KIND" = ship ] || [ "$KIND" = scout ]; } && [ -d "$WT" ]; then
-  repo_skills=$(python3 "$SCRIPT_DIR/fm-repo-skills.py" "$WT") || {
-    echo "warning: could not list $WT's repository skills in the launch brief; continuing with native skill discovery" >&2
-    repo_skills=
-  }
-  if [ -n "$repo_skills" ]; then
-    intent_at=$(grep -nxF '# Current no-mistakes intent contract' "$BRIEF" | tail -n 1 | cut -d: -f1)
-    if [ "$KIND" != ship ] || [ "$MODE" != no-mistakes ] || [ -z "$intent_at" ]; then
-      intent_at=$(($(wc -l <"$BRIEF") + 2))
-    fi
-    BRIEF_OVERLAY=$(mktemp "$DATA/$ID/.launch-overlay.XXXXXX") || exit 1
-    if ! { {
-      head -n "$((intent_at - 2))" "$BRIEF" && printf '\n%s\n' "$repo_skills" && tail -n "+$((intent_at - 1))" "$BRIEF"
-    } >"$BRIEF_OVERLAY" && mv "$BRIEF_OVERLAY" "$BRIEF"; }; then
-      echo "error: could not add repository skills to $BRIEF" >&2
-      exit 1
-    fi
-    BRIEF_OVERLAY=
-  fi
-fi
 # One launch argument cannot exceed 128 KiB on Linux (MAX_ARG_STRLEN), and
 # macOS bounds the whole command line near 1 MiB. A brief that grew past that
 # through relays left its pane at a shell with "Argument list too long", so an

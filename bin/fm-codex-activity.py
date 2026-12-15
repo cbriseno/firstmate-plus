@@ -8,6 +8,7 @@ CLI mode the observer checks the worker's rollout and matching writer lock.
 A distinct WORKSPACE/.claude/skills root uses skills/extraRoots/set on an
 owned server. The launch preserves the caller's approval arguments. Repositories
 with CLAUDE.md and no native AGENTS file use project_doc_fallback_filenames.
+Workers keep the native skill trigger descriptions on clients that can hide them.
 
 classify STATE ID prints the shared busy classifier's two-field result.
 observe STATE ID adds tab-separated identity, class and message fields when
@@ -421,6 +422,25 @@ def prefers_private_observer(command):
     return product == "codex-cli" and bool(TOKEN.fullmatch(release)) and release not in ("0.166.0", "0.169.0")
 
 
+def skill_description_flags(executable, workspace):
+    # Older clients reject unknown feature overrides. Ask the selected binary
+    # before using the native option, independent of its release number.
+    if Path(executable).name != "codex":
+        return []
+    try:
+        features = subprocess.check_output([executable, "features", "list"], cwd=workspace,
+                                           encoding="utf-8", timeout=5, stdin=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return []
+    for line in features.splitlines():
+        fields = line.split()
+        if (len(fields) >= 3 and fields[0] == "omit_skill_descriptions"
+                and fields[-1] in ("true", "false")):
+            return ["-c", "features.omit_skill_descriptions=false"]
+    return []
+
+
 def launch(state, task, gen, workspace, command):
     repo = Path(workspace)
     if (repo / "CLAUDE.md").is_file() and not any((repo / name).is_file()
@@ -429,7 +449,6 @@ def launch(state, task, gen, workspace, command):
     root = Path(workspace) / ".claude/skills"
     extra_root = root if root.is_dir() and root.resolve() != (repo / ".agents/skills").resolve() else None
     config = Path(os.environ.get("FM_CONFIG_OVERRIDE") or state.parent / "config")
-    private_server = (config / "codex-worker-private-server").is_file() or prefers_private_observer(command)
     # The private server is local to this worker. A real remote receiver is
     # never converted into a local replay or started with different authority.
     explicit_remote = any(arg == "--remote" or arg.startswith("--remote=") for arg in command[1:])
@@ -438,6 +457,8 @@ def launch(state, task, gen, workspace, command):
         # local worker observer. Preserve its configured command and notify.
         command = wrap_notify(state, task, gen, workspace, command, "notify-cli")
         os.execvp(command[0], command)
+    private_server = (config / "codex-worker-private-server").is_file() or prefers_private_observer(command)
+    command = [command[0], *skill_description_flags(command[0], workspace), *command[1:]]
     resuming = "resume" in command[1:]
     try:
         archived = resume_header(command, workspace)

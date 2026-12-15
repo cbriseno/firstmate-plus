@@ -71,8 +71,21 @@ printf 'Follow the repository convention.\n' > "$workspace/CLAUDE.md"
 cat > "$fakebin/codex" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = --version ]; then printf 'codex-cli 0.167.0\n'; exit 0; fi
+if [ "$*" = 'features list' ]; then
+  [ -z "${FM_TEST_PROBE_LOG:-}" ] || printf 'probe\n' >> "$FM_TEST_PROBE_LOG"
+  case "${FM_TEST_CODEX_DESCRIPTIONS:-}" in
+    unavailable) exit 2 ;;
+    malformed) printf '%s\n' 'omit_skill_descriptions not available' 'other_omit_skill_descriptions stable true'; exit 0 ;;
+  esac
+  if [ "${FM_TEST_CODEX_DESCRIPTIONS:-}" = omit ]; then
+    printf '%s\n' 'omit_skill_descriptions stable true'
+  fi
+  exit 0
+fi
 if [ "${1:-}" = app-server ]; then
-  printf '%s\n' "$@" > "$FM_TEST_CODEX_SERVER_ARGS"
+  if [ "${2:-}" != proxy ]; then
+    printf '%s\n' "$@" > "$FM_TEST_CODEX_SERVER_ARGS"
+  fi
   exit 64
 fi
 printf '%s\n' "$@" > "$FM_TEST_CODEX_ARGS"
@@ -90,6 +103,50 @@ cmp "$TMP_ROOT/expected-args" "$TMP_ROOT/args"
 grep -Fq 'Codex private worker initialization unavailable (' "$TMP_ROOT/fallback.log"
 grep -Fq 'continuing with the configured approval.' "$TMP_ROOT/fallback.log"
 printf 'ok - newer Codex attempts native registration; unavailable API retains editable configured launch\n'
+
+PATH="$fakebin:$PATH" CODEX_HOME="$codex_home" FM_TEST_CODEX_ARGS="$TMP_ROOT/args" \
+  FM_TEST_CODEX_DESCRIPTIONS=omit FM_TEST_CODEX_SERVER_ARGS="$TMP_ROOT/server-args" \
+  FM_TEST_CODEX_RESULT="$workspace/result" python3 "$ROOT/bin/fm-codex-activity.py" \
+  launch "$state" "$task" "$gen" "$workspace" "$fakebin/codex" --approve-for-me 'original task' \
+  > "$TMP_ROOT/fallback.log" 2>&1
+for args in "$TMP_ROOT/server-args" "$TMP_ROOT/args"; do
+  grep -Fxq 'features.omit_skill_descriptions=false' "$args" || {
+    printf 'not ok - native skill description override missing from %s\n' "${args##*/}" >&2
+    exit 1
+  }
+done
+grep -Fxq -- '--approve-for-me' "$TMP_ROOT/args"
+printf 'ok - the native server and editable CLI both disclose skill descriptions on capable Codex versions\n'
+
+# A replacement can gain a second, distinct instruction document. Preserve
+# its native precedence, the exact saved chat and the original task text.
+printf 'Apply project conventions.\n' > "$workspace/AGENTS.md"
+exercise_catalog() {
+  local response=$1
+  shift
+  PATH="$fakebin:$PATH" CODEX_HOME="$codex_home" FM_TEST_CODEX_ARGS="$TMP_ROOT/args" \
+    FM_TEST_PROBE_LOG="$TMP_ROOT/probes" FM_TEST_CODEX_DESCRIPTIONS="$response" \
+    FM_TEST_CODEX_SERVER_ARGS="$TMP_ROOT/server-args" FM_TEST_CODEX_RESULT="$workspace/result" \
+    python3 "$ROOT/bin/fm-codex-activity.py" launch "$state" "$task" "$gen" "$workspace" \
+      "$fakebin/codex" "$@" > "$TMP_ROOT/fallback.log" 2>&1
+}
+exercise_catalog omit resume "$session" --cd "$workspace" --approve-for-me 'Keep /operator-invoked'
+printf '%s\n' -c 'features.omit_skill_descriptions=false' resume "$session" --cd "$workspace" \
+  --approve-for-me 'Keep /operator-invoked' > "$TMP_ROOT/expected-resume"
+cmp "$TMP_ROOT/expected-resume" "$TMP_ROOT/args"
+grep -Fxq 'features.omit_skill_descriptions=false' "$TMP_ROOT/server-args"
+for response in unavailable malformed; do
+  exercise_catalog "$response" --approve-for-me 'original task'
+  printf '%s\n' --approve-for-me 'original task' > "$TMP_ROOT/expected-unchanged"
+  cmp "$TMP_ROOT/expected-unchanged" "$TMP_ROOT/args"
+  if grep -q 'omit_skill_descriptions' "$TMP_ROOT/server-args"; then exit 1; fi
+done
+cp "$TMP_ROOT/probes" "$TMP_ROOT/before-remote"
+exercise_catalog omit --remote unix:///fixture --approve-for-me 'original task'
+printf '%s\n' --remote unix:///fixture --approve-for-me 'original task' > "$TMP_ROOT/expected-remote"
+cmp "$TMP_ROOT/expected-remote" "$TMP_ROOT/args"
+cmp "$TMP_ROOT/before-remote" "$TMP_ROOT/probes"
+printf 'ok - descriptions follow exact resumes and unavailable or remote capabilities keep their original command\n'
 
 # A newer capable server has no qualified activity binding, but its primary
 # completion must still reach the configured callback. Keep real parent/file
