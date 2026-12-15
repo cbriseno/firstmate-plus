@@ -94,7 +94,9 @@
 #              lock with a bounded wait before changing the brief or stopping
 #              the worker; a lock still held by another relaunch exits 75
 #              with a `deferred:` line and the worker untouched. The launch
-#              half takes over that same reservation.
+#              half takes over that same reservation. A live projected worker
+#              also requires a verified route before exit. An unavailable
+#              route defers with exit 75 and leaves the worker running.
 #              An explicit `default` model or effort clears that
 #              axis for the replacement. With no explicit axis, a secondmate
 #              re-resolves its durable config/secondmate-harness pin (harness
@@ -235,6 +237,7 @@ PAUSE_ORDER_LOCK=
 RELAUNCH_ACTIVE=0
 RELAUNCH_PHASE=start
 RELAUNCH_PRESENTATION_LOCK=
+RELAUNCH_HERDR_ROUTE=
 
 release_relaunch_presentation() {
   [ -n "$RELAUNCH_PRESENTATION_LOCK" ] || return 0
@@ -873,6 +876,9 @@ do_exit_agent() {
   # An automatic recovery may have observed a dead endpoint just before this
   # check. Never turn that stale observation into an exit of a live agent.
   [ "$RELAUNCH_IF_DEAD" != 1 ] || die "task $ID is no longer confirmed dead"
+  if [ -n "$RELAUNCH_PRESENTATION_LOCK" ] && [ -z "$RELAUNCH_HERDR_ROUTE" ]; then
+    die "task $ID became live without a verified Herdr relaunch route"
+  fi
   # An ordinary explicit exit may interrupt. Automatic retirement must
   # instead yield if a new turn started after its earlier idle observation.
   if [ -n "${park_failure:-}" ]; then
@@ -1019,6 +1025,7 @@ NOTE_FILE="$JOURNAL.note"
 RELAUNCH_META_PUBLISHED=0
 RELAUNCH_AGENT_CONFIRMED=0
 RELAUNCH_TX=
+RECOVERED_RELAY_GEN=
 RELAUNCH_BRIEF=
 PRIOR_HARNESS=$HARNESS
 PRIOR_RECORDED_HARNESS=$RECORDED_HARNESS
@@ -1061,7 +1068,7 @@ journal_write() {  # <phase> [extra-line]...
 }
 
 relaunch_rollback() {
-  local state stop_status=${1:-1}
+  local state stop_status=${1:-1} saved_note=note=none
   [ "$RELAUNCH_ACTIVE" = 1 ] || return 0
   [ "$RELAUNCH_PHASE" != complete ] || return 0
   RELAUNCH_ACTIVE=0
@@ -1109,7 +1116,11 @@ relaunch_rollback() {
         journal_write "failed:$RELAUNCH_PHASE" "rollback=none-new-record-kept" || true
         echo "error: $ID was relaunched on $TARGET_HARNESS but no running agent could be confirmed; its work is preserved at $WT" >&2
       else
-        journal_write "failed:$RELAUNCH_PHASE" "rollback=prior-record-kept" || true
+        [ -z "$NOTE" ] || saved_note="note_file=$NOTE_FILE"
+        journal_write "failed:$RELAUNCH_PHASE" ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} \
+          "rollback=prior-record-kept" "$saved_note" "relaunch_tx=$RELAUNCH_TX" \
+          "relay_generation=${RELAY_GENERATION:-$RECOVERED_RELAY_GEN}" \
+          "recovery=verify the recorded endpoint and restore placement before retrying the saved handoff" || true
         echo "error: $ID's agent was stopped but the replacement did not launch; no agent is running, and its work plus the recorded progress note are preserved at $WT" >&2
       fi
       ;;
@@ -1373,6 +1384,65 @@ reserve_relaunch_presentation() {
   [ "$(fm_backend_herdr_presentation_session_lock_path "$session")" = "$lock_path" ]
 }
 
+# The dead-worker watcher supplies generic recovery instructions. Recover
+# the original handoff before the next transaction replaces its journal.
+# The busy token retires at exit, but the launch token survives until a
+# replacement actually publishes. Never carry a note across that boundary.
+restore_failed_relay_note() {
+  local launch gen raw saved checkpoint
+  [ "$RELAUNCH_IF_DEAD" = 1 ] && [ "$KIND" != secondmate ] &&
+    [ -f "$JOURNAL" ] && [ ! -L "$JOURNAL" ] &&
+    [ -f "$META_PRIOR" ] && [ ! -L "$META_PRIOR" ] &&
+    [ -f "$NOTE_FILE" ] && [ ! -L "$NOTE_FILE" ] || return 0
+  launch=$(fm_backend_meta_exact_value "$META" spawn_gen) || return 0
+  [ "$(fm_backend_meta_exact_value "$META_PRIOR" spawn_gen)" = "$launch" ] &&
+    [ "$(fm_backend_meta_exact_value "$JOURNAL" task)" = "$ID" ] &&
+    [ "$(fm_backend_meta_exact_value "$JOURNAL" phase)" = failed:launching ] &&
+    [ "$(fm_backend_meta_exact_value "$JOURNAL" rollback)" = prior-record-kept ] &&
+    [ "$(fm_backend_meta_exact_value "$JOURNAL" endpoint)" = "$T" ] &&
+    [ "$(fm_backend_meta_exact_value "$JOURNAL" worktree)" = "$WT" ] || return 0
+  if grep -q '^relay_generation=' "$JOURNAL"; then
+    gen=$(fm_backend_meta_exact_value "$JOURNAL" relay_generation) || return 0
+  else
+    # Earlier releases only recorded the generation in the prior metadata.
+    gen=$(fm_backend_meta_exact_value "$META_PRIOR" busy_gen) || return 0
+  fi
+  fm_busy_token_valid "$gen" || return 0
+  raw="$DATA/$ID/relay-note-$gen.md"
+  [ -f "$DATA/$ID/relay-request-$gen" ] && [ -f "$raw" ] && [ ! -L "$raw" ] || return 0
+  saved=$(cat "$raw") || return 0
+  checkpoint=$(cat "$NOTE_FILE") || return 0
+  [[ "$saved" =~ [^[:space:]] ]] &&
+    [[ "$checkpoint"$'\n\n' = *$'\n\n'"$saved"$'\n\n'* ]] || return 0
+  RECOVERED_RELAY_GEN=$gen
+  [[ "$NOTE" = *"$saved"* ]] || NOTE="$saved"$'\n\n'"$NOTE"
+}
+
+verify_live_relaunch_route() {
+  local activity reason='presentation binding'
+  [ -n "$RELAUNCH_PRESENTATION_LOCK" ] || return 0
+  activity=$(agent_state) || return 1
+  case "$activity" in
+    dead|missing) return 0 ;; # Nothing to stop. The launch owner proves absence.
+    alive) ;;
+    *) die "task $ID has no verified Herdr agent state for relaunch" ;;
+  esac
+  if ! fm_backend_validate_task_endpoint "$META" "$ID" >/dev/null ||
+    [ "$FM_BACKEND_VALIDATED_BACKEND" != herdr ] || [ "$FM_BACKEND_VALIDATED_TARGET" != "$T" ] ||
+    [ "$(fm_backend_meta_exact_value "$META" worktree)" != "$WT" ] ||
+    { [ -n "$RELAY_GENERATION" ] && [ "$(fm_backend_meta_exact_value "$META" busy_gen)" != "$RELAY_GENERATION" ]; }; then
+    die "task $ID changed while reserving its Herdr relaunch route"
+  fi
+  if RELAUNCH_HERDR_ROUTE=$(fm_backend_herdr_handoff_route "${T%%:*}" "$STATE/$ID.herdr-presentation" "$ID" "$META" "$T"); then
+    [ -n "$RELAUNCH_HERDR_ROUTE" ] || return 1
+    return 0
+  else
+    [ "$?" != 2 ] || reason='presentation parent'
+  fi
+  echo "deferred: Herdr relaunch cannot verify $reason for $ID before exit; the worker keeps running" >&2
+  return 75
+}
+
 do_relaunch() {
   local exit_result state note_line presentation_rc
   local FM_BACKLOG_WORK_BUSY_WAITED=0
@@ -1429,6 +1499,8 @@ do_relaunch() {
   fi
   [ "$presentation_rc" -eq 0 ] ||
     die "Herdr relaunch could not acquire its presentation lock for $ID before stopping the agent; retry when the session is available"
+  verify_live_relaunch_route || return $?
+  restore_failed_relay_note
   cp -p "$META" "$META_PRIOR" || die "could not preserve task $ID's durable record before relaunching"
   RELAUNCH_ACTIVE=1
   journal_write checkpoint ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line"
@@ -1452,6 +1524,7 @@ do_relaunch() {
   if FM_CONTROL_RESUME_SESSION="${RESUME_SESSION:-}" FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" FM_CONTROL_RELAUNCH_VERB="$VERB" \
       FM_CONTROL_QUOTA_RESUME="${FM_CONTROL_QUOTA_RESUME:-0}" \
       FM_CONTROL_RELAUNCH_PRESENTATION="${RELAUNCH_PRESENTATION_LOCK:-off}" \
+      FM_CONTROL_HERDR_ROUTE="$RELAUNCH_HERDR_ROUTE" \
       "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1
     # $T was resolved from the record before the launch. When the recorded

@@ -127,6 +127,7 @@ A direct `relaunch` remains a deliberate fresh-chat recovery operation.
    Ship and scout replacements also pass the [worker tool exclusion checks](configuration.md#worker-tool-exclusions-configcrew-exclude-tools) at this step.
 2. **Safe checkpoint.**
    The recorded worktree must exist and be a worktree root; its head and dirty state are recorded.
+   Before a live Herdr handoff, control also verifies the [replacement route](herdr-backend.md#presentation-journal).
    For a `kind=secondmate` task, the home's identity marker must match and its child records must be readable, so a relaunch can never strand child work behind an unreadable home.
    A secondmate's own crewmates run in their own endpoints and outlive its relaunch; the relaunched secondmate reconciles them from its home's durable records at startup.
 3. **Record the note.**
@@ -147,6 +148,9 @@ Switching harness is therefore one ordinary relaunch rather than a separate mech
 Worker Claude Stop and Codex completed-turn callbacks have a bundled relay-lite checker, delivered with the checkout.
 The worker finishes its current operation and prepares a handoff note through its existing steering inbox.
 The owning watcher then performs this same relaunch outside the worker's process scope and emits a session-history check wake for the primary.
+An unavailable Herdr route reports each unchanged reason once while automatic retries remain pending.
+If the route changes during exit, the failure points to the transaction journal with the original worktree checkpoint, saved note and recovery instructions.
+Dead-worker recovery includes the original handoff with its new instructions only when the failed transaction still matches the same launch, endpoint, worktree and saved note.
 Secondmates keep their primary relay integration.
 The checkout's `defaults/config/relay-lite.json` supplies thresholds when an installation has no `config/relay-lite.json`.
 An installation configuration replaces the default as a whole, including empty threshold maps and zero thresholds that disable relay.

@@ -476,6 +476,10 @@ Any of these preserves the candidate and lets session startup continue with at m
 - Spaces have no cross-home cleanup path, and a secondmate child can clean up only from its exact home.
 - Every stale-looking space outside that narrow startup proof still requires manual cleanup in Herdr's UI after human inspection.
 - Control-plane relaunch, including context handoff and parked resume, preserves a correctly projected endpoint.
+  Before stopping a live worker, control verifies its home, session, exact parent, unique projection and task endpoint under the presentation lock.
+  A change in sidebar order alone does not move a live handoff.
+  An unavailable route leaves the worker in place and the watcher retries an automatic handoff from verified idle.
+  A different binding at launch prevents a replacement and leaves the checkpoint for recovery.
   A missing or flattened endpoint with a presentation journal receives a newly created dedicated space in its recorded session after the recorded and token-matched endpoints are proven agent-free.
   The original version 2 parent binding is retained; an unbound attempt journal resolves its parent through the ordinary launcher identity.
   The journal receives a fresh attempt token before creation and advances to the new exact binding before metadata publication.

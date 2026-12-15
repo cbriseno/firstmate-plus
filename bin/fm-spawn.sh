@@ -3105,7 +3105,17 @@ if [ "$RELAUNCH" -eq 1 ]; then
       }
       HERDR_PARENT_WORKSPACE_ID=$FM_BACKEND_HERDR_JOURNAL_PARENT_WORKSPACE_ID
     fi
-    if [ "$FM_BACKEND_HERDR_JOURNAL_VERSION" = 2 ] &&
+    if [ "$SPAWN_CONTROL_PARENT" = 1 ] && [ -n "${FM_CONTROL_HERDR_ROUTE:-}" ]; then
+      # Never downgrade a verified live handoff to a new workspace if the
+      # original binding changed while the old worker was exiting.
+      current_route=$(fm_backend_herdr_handoff_route "$HERDR_SES" "$HERDR_PRESENTATION_JOURNAL" \
+        "$ID" "$RELAUNCH_META" "$RELAUNCH_TARGET") &&
+        [ "$current_route" = "$FM_CONTROL_HERDR_ROUTE" ] && [ "$RELAUNCH_REBIND" = 0 ] || {
+        echo "error: Herdr handoff route for $ID changed during exit; restore the original binding before recovery" >&2
+        exit 1
+      }
+      unset FM_CONTROL_HERDR_ROUTE
+    elif [ "$FM_BACKEND_HERDR_JOURNAL_VERSION" = 2 ] &&
       [ "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_ID" = "$HERDR_WORKSPACE_ID" ] &&
       [ "$FM_BACKEND_HERDR_JOURNAL_TAB_ID" = "$HERDR_TAB_ID" ] &&
       [ "$FM_BACKEND_HERDR_JOURNAL_PANE_ID" = "$HERDR_PANE_ID" ] &&

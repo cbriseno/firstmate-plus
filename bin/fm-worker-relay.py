@@ -25,6 +25,8 @@ A safe-point note with unavailable activity emits one actionable failure per
 verdict through the existing request marker; busy waits, idle recovers.
 fm-control exit 75 is retryable. A native Stop can retry immediately while
 the watcher revisits a deferred relay from verified idle after a cooldown.
+A blocked Herdr route reports once per change of reason in this generation.
+A launch failure after exit points to the retained control checkpoint.
 A turn that never ends never runs the callback: --dispatch checks each busy
 Claude worker and every Codex worker at most once a minute (--midturn) and may
 send the request; only a completed turn publishes the safe point.
@@ -419,7 +421,12 @@ def main():
         return
     if mode != ['--control'] or not note.exists() or not note.read_text().strip():
         return
-    status(state, task, 'relaunching from session ' + current['session'] + '; note=' + str(note))
+    try:
+        previous_wait = deferred.read_text().strip()
+    except FileNotFoundError:
+        previous_wait = ''
+    if not previous_wait:
+        status(state, task, 'relaunching from session ' + current['session'] + '; note=' + str(note))
     # Keep command output in memory; logs and transcript content stay out of notices.
     control = subprocess.run(['bash', str(ROOT / 'fm-control.sh'), task, 'relaunch',
                               '--harness', record['harness'], '--model', record['model'],
@@ -431,6 +438,17 @@ def main():
                        input=control.stdout + control.stderr, text=True, stdout=stream, check=True)
     if control.returncode == 75:
         # Keep the safe point, even when completion produces no Stop callback.
+        route = re.search(r'^deferred: Herdr relaunch cannot verify (presentation (?:parent|binding)) for ',
+                          control.stderr, re.MULTILINE)
+        if route:
+            reason = route.group(1)
+            if previous_wait != reason:
+                publish_marker(state / (task + '.relay-result'),
+                               f'failed: worker context relay {task} deferred; verify Herdr {reason}; '
+                               f'worker still running; automatic retry pending; diagnostic={log}')
+                event(env, task, 'deferred', 'herdr-' + reason.replace(' ', '-'))
+            publish_marker(deferred, reason + '\n')
+            return
         deferred.write_text('deferred\n')
         # A contended lock names itself on a `deferred:` line; the exit picker
         # of background work does not.
@@ -442,8 +460,15 @@ def main():
             event(env, task, 'deferred', 'background-work')
         return
     if control.returncode:
+        recovery = ''
+        journal = state / (task + '.control-relaunch')
+        if journal.is_file() and not journal.is_symlink():
+            checkpoint = dict(line.split('=', 1) for line in journal.read_text().splitlines() if '=' in line)
+            if (checkpoint.get('task') == task and checkpoint.get('relay_generation') == gen
+                    and checkpoint.get('phase') == 'failed:launching' and checkpoint.get('recovery')):
+                recovery = '; verify the endpoint before relaunching; checkpoint=' + str(journal)
         publish_marker(state / (task + '.relay-result'),
-                       'failed: worker context relay ' + task + ' incomplete; diagnostic=' + str(log))
+                       'failed: worker context relay ' + task + ' incomplete; diagnostic=' + str(log) + recovery)
         event(env, task, 'incomplete', 'control-relaunch-failed')
         return
     deferred.unlink(missing_ok=True)

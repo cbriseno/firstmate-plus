@@ -2805,6 +2805,8 @@ fm_backend_herdr_projection_parent_workspace_exact() {  # <session> <parent-labe
 # fm_backend_herdr_projection_live_binding_matches: verify one exact projected
 # workspace, its single task tab/pane, its unique token label, and its current
 # position inside the exact parent workspace's contiguous child block.
+# A live handoff reuses the exact endpoint without moving anything. A change
+# to sidebar ordering alone must not turn that into a create-and-close.
 # This read-only predicate grants no mutation authority by itself.
 fm_backend_herdr_projection_live_binding_matches() {  # <session> <token> <workspace> <tab> <pane> <parent-workspace> <parent-label> <workspace-label> <task-label>
   local session=$1 token=$2 workspace=$3 tab=$4 pane=$5 parent_workspace=$6
@@ -2815,6 +2817,7 @@ fm_backend_herdr_projection_live_binding_matches() {  # <session> <token> <works
     --arg workspace "$workspace" \
     --arg parent_workspace "$parent_workspace" \
     --arg parent_label "$parent_label" \
+    --arg mode "${10:-ordered}" \
     --arg workspace_label "$workspace_label" '
       def is_new_child:
         (.label | type) == "string"
@@ -2835,9 +2838,12 @@ fm_backend_herdr_projection_live_binding_matches() {  # <session> <token> <works
       | select(($parents | length) == 1 and ($children | length) == 1)
       | ($parents[0]) as $parent_index
       | ($children[0]) as $child_index
-      | select($child_index > $parent_index)
-      | reduce range($parent_index + 1; $child_index) as $i
-          (true; . and (($spaces[$i] | is_new_child) or ($spaces[$i] | is_legacy_child_for($parent_label))))
+      | if $mode == "handoff" then $child_index != $parent_index
+        else
+          select($child_index > $parent_index)
+          | reduce range($parent_index + 1; $child_index) as $i
+              (true; . and (($spaces[$i] | is_new_child) or ($spaces[$i] | is_legacy_child_for($parent_label))))
+        end
       | select(. == true)
     ' >/dev/null 2>&1 || return 1
   tabs=$(fm_backend_herdr_cli "$session" tab list --workspace "$workspace" 2>/dev/null) || return 1
@@ -2854,6 +2860,44 @@ fm_backend_herdr_projection_live_binding_matches() {  # <session> <token> <works
     and .result.panes[0].pane_id == $pane
     and .result.panes[0].tab_id == $tab
   ' >/dev/null 2>&1
+}
+
+# Verify the same replacement route on both sides of a live exit while the
+# control transaction holds the presentation lock. Print its identity only
+# on success. A return of 2 distinguishes a parent refusal from a bad binding.
+fm_backend_herdr_handoff_route() {  # <session> <journal> <task> <meta> <target>
+  local session=$1 journal=$2 id=$3 meta=$4 target=$5 home label ws tab pane parent token response
+  fm_backend_herdr_projection_journal_snapshot "$journal" "$id" || return 1
+  home=$(fm_backend_herdr_projection_home_identity "$FM_HOME") || return 1
+  label=$(fm_backend_herdr_workspace_label) || return 1
+  ws=$(fm_backend_meta_exact_value "$meta" herdr_workspace_id) || return 1
+  tab=$(fm_backend_meta_exact_value "$meta" herdr_tab_id) || return 1
+  pane=$(fm_backend_meta_exact_value "$meta" herdr_pane_id) || return 1
+  [ "$target" = "$session:$pane" ] &&
+    [ "$(fm_backend_meta_exact_value "$meta" window)" = "$target" ] &&
+    [ "$(fm_backend_meta_exact_value "$meta" herdr_session)" = "$session" ] || return 1
+  token=$FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID
+  if [ "$FM_BACKEND_HERDR_JOURNAL_VERSION" = 2 ]; then
+    [ "$FM_BACKEND_HERDR_JOURNAL_HOME" = "$home" ] &&
+      [ "$FM_BACKEND_HERDR_JOURNAL_SESSION" = "$session" ] &&
+      [ "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_ID" = "$ws" ] &&
+      [ "$FM_BACKEND_HERDR_JOURNAL_TAB_ID" = "$tab" ] &&
+      [ "$FM_BACKEND_HERDR_JOURNAL_PANE_ID" = "$pane" ] || return 1
+    [ "$FM_BACKEND_HERDR_JOURNAL_PARENT_LABEL" = "$label" ] || return 2
+    parent=$FM_BACKEND_HERDR_JOURNAL_PARENT_WORKSPACE_ID
+  else
+    # An unfinished create has no recorded parent. Only a unique home
+    # workspace and an exact task endpoint can prove a non-mutating reuse.
+    parent=$(fm_backend_herdr_projection_parent_workspace_exact "$session" "$label") || return 2
+  fi
+  response=$(fm_backend_herdr_cli "$session" workspace get "$parent") || return 2
+  jq -es --arg id "$parent" --arg label "$label" \
+    'length == 1 and (.[0] | .error == null and
+     (.result.workspace | .workspace_id == $id and .label == $label))' \
+    <<< "$response" >/dev/null || return 2
+  fm_backend_herdr_projection_live_binding_matches "$session" "$token" "$ws" "$tab" "$pane" \
+    "$parent" "$label" "$(fm_backend_herdr_projection_workspace_label "$id" "$token")" "fm-$id" handoff || return 1
+  printf '%s\n' "$FM_BACKEND_HERDR_JOURNAL_VERSION" "$home" "$session" "$token" "$parent" "$label" "$ws" "$tab" "$pane"
 }
 
 fm_backend_herdr_projection_reclaim_rollback() {  # <session> <new-pane>

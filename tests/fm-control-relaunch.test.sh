@@ -3667,6 +3667,112 @@ SH
   pass "$flow launches exactly one successor after real work-controls contention"
 }
 
+test_dead_recovery_matches_the_failed_handoff() {
+  local variant dir task meta data journal out
+  for variant in legacy replaced edited; do
+    task="dead-$variant"
+    dir=$(new_case "$variant" "$task")
+    add_ship_task "$dir" "$task" claude
+    data=$dir/home/data/$task
+    meta=$dir/home/state/$task.meta
+    journal=$dir/home/state/$task.control-relaunch
+    printf 'zsh' > "$dir/fake/command"
+    printf 'working: finish the report\n' > "$dir/home/state/$task.status"
+    printf 'spawn_gen=current\n' >> "$meta"
+    cp "$meta" "$journal.meta-prior"
+    printf 'busy_gen=previous\n' >> "$journal.meta-prior"
+    printf 'v1\ntask=%s\nphase=failed:launching\nendpoint=fmses:fm-%s\nworktree=%s\nrollback=prior-record-kept\n' \
+      "$task" "$task" "$dir/wt" > "$journal"
+    printf 'Progress note\n\nDo not repeat the delivery.\n\n' > "$journal.note"
+    printf 'Do not repeat the delivery.\n' > "$data/relay-note-previous.md"
+    printf 'requested\n' > "$data/relay-request-previous"
+    case "$variant" in
+      legacy) ;;
+      replaced)
+        printf 'relay_generation=previous\n' >> "$journal"
+        printf 'spawn_gen=other\nbusy_gen=previous\n' > "$journal.meta-prior" ;;
+      edited)
+        printf 'relay_generation=previous\n' >> "$journal"
+        printf 'Do not repeat\n' > "$data/relay-note-previous.md" ;;
+    esac
+    out=$(run_control "$dir" "$task" relaunch --if-dead --note 'Read the existing status.') ||
+      fail "dead-worker recovery failed ($variant): $out"
+    assert_grep 'Read the existing status.' "$data/launch-brief.md" 'new recovery instruction missing'
+    if [ "$variant" = legacy ]; then
+      assert_grep 'Do not repeat the delivery.' "$data/launch-brief.md" 'lost handoff across upgrade'
+    elif grep -Fq 'Do not repeat' "$data/launch-brief.md"; then
+      fail "recovery inherited an unrelated handoff ($variant)"
+    fi
+  done
+  pass "dead-worker recovery keeps a pre-upgrade handoff and ignores a later launch or changed note"
+}
+
+test_herdr_live_handoff_identity() {
+  local dir="$TMP_ROOT/relay-route"
+  mkdir -p "$dir/state"
+  FM_HOME="$dir" bash -s -- "$ROOT/bin" <<'ROUTE' || fail 'Herdr handoff identity checks'
+set -euo pipefail
+. "$1/fm-backend.sh"
+fm_backend_source herdr
+meta=$FM_HOME/state/worker.meta
+journal=$FM_HOME/state/worker.herdr-presentation
+cat > "$meta" <<'META'
+window=one:w2:p1
+herdr_session=one
+herdr_workspace_id=w2
+herdr_tab_id=w2:t1
+herdr_pane_id=w2:p1
+META
+token=$(fm_backend_herdr_projection_journal_create "$FM_HOME/state" worker)
+label=$(fm_backend_herdr_projection_workspace_label worker "$token")
+mode=normal
+fm_backend_herdr_cli() {
+  [ "$1" = one ] || return 1
+  case "$2 $3 ${4:-}" in
+    'workspace get w1')
+      [ "$mode" != unavailable ] || return 1
+      jq -cn --arg id "$parent_reply" '{result:{workspace:{workspace_id:$id,label:"firstmate"}}}'
+      [ "$mode" != failed-command ] ;;
+    'workspace list ')
+      jq -cn --arg name "$child_label" --arg mode "$mode" '
+        {result:{workspaces:[{workspace_id:"w1",label:"firstmate"},
+          {workspace_id:"w3",label:(if $mode == "two" then "firstmate" else "personal" end)},
+          {workspace_id:"w2",label:$name}]}}' ;;
+    'tab list --workspace')
+      [ "$5" = w2 ] || return 1
+      echo '{"result":{"tabs":[{"tab_id":"w2:t1","label":"fm-worker"}]}}' ;;
+    'pane list --workspace')
+      [ "$5" = w2 ] || return 1
+      jq -cn --arg pane "$current_pane" '{result:{panes:[{pane_id:$pane,tab_id:"w2:t1"}]}}' ;;
+    *) return 1 ;;
+  esac
+}
+route() { fm_backend_herdr_handoff_route one "$journal" worker "$meta" one:w2:p1; }
+refused() { if route >/dev/null; then echo "unexpected route for $1" >&2; exit 1; fi; }
+parent_reply=w1 current_pane=w2:p1 child_label=$label
+unbound=$(route)
+mode=two
+refused ambiguous
+fm_backend_herdr_projection_journal_bind "$journal" worker "$(fm_backend_herdr_projection_home_identity "$FM_HOME")" \
+  one w2 w2:t1 w2:p1 w1 firstmate "$label" fm-worker
+bound=$(route)
+[ -n "$bound" ] && [ "$bound" != "$unbound" ] || exit 1
+mode=normal
+[ "$(route)" = "$bound" ] || exit 1
+mode=unavailable refused unreadable-parent
+mode=failed-command refused failed-parent-read
+parent_reply=w3 refused mismatched-id
+current_pane=w2:p2 refused moved-pane
+child_label=renamed refused renamed-task
+FM_HOME="$FM_HOME/state" refused wrong-home
+if fm_backend_herdr_projection_live_binding_matches one "$token" w2 w2:t1 w2:p1 w1 firstmate "$label" fm-worker; then
+  echo "handoff weakened the ordering requirement for restart" >&2
+  exit 1
+fi
+ROUTE
+  pass "Herdr handoff verifies exact placement across sidebar moves without weakening restart checks"
+}
+
 test_lifecycle_waits_for_work_controls() {
   check_lifecycle_waits_for_work_controls relay
   check_lifecycle_waits_for_work_controls resume
@@ -3680,6 +3786,8 @@ if [ -n "${FM_TEST_ONLY:-}" ]; then
 fi
 
 test_automatic_relaunch_refuses_a_live_agent
+test_dead_recovery_matches_the_failed_handoff
+test_herdr_live_handoff_identity
 test_parked_task_recovers_without_tasktmp
 test_automatic_relaunch_refuses_agent_recovered_after_gate
 test_relaunch_keeps_profile_without_revalidating_category
