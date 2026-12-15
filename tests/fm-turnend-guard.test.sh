@@ -2208,6 +2208,129 @@ MD
   pass 'watcher and Stop share one successful projection and recheck changed or missing inputs'
 )
 
+test_preserved_worker_review() (
+  local dir="$TMP_ROOT/review" state task tree now out rc pid harness
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  state=$dir/state
+  tree=$dir/slot/copy
+  mkdir -p "$state/worker-inventory" "$dir/data/shared" "$tree" "$dir/boards" "$dir/config"
+  fixture() {
+    env FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      FM_BACKEND_HERDR_BIN="$dir/herdr" FM_BACKEND_HERDR_CLIENT_SESSION=lab LAVISH_AXI_STATE_DIR="$dir/boards" "$@"
+  }
+  cat > "$dir/herdr" <<'SH'
+#!/usr/bin/env bash
+[ "$1 $2" = "pane list" ] || exit 1
+echo call >> "$FM_HOME/calls"
+cat "$FM_HOME/panes"
+SH
+  chmod +x "$dir/herdr"
+  printf '%s\n' '{"result":{"panes":[]}}' > "$dir/panes"
+  now=$(date +%s)
+  for task in shared unknown; do
+    printf 'kind=ship\nbackend=herdr\nendpoint_task_id=%s\nwindow=lab:p-%s\nherdr_session=lab\nherdr_pane_id=p-%s\nspawn_gen=g1\n' \
+      "$task" "$task" "$task" > "$state/$task.meta"
+  done
+  printf 'worktree=%s\n' "$tree" >> "$state/shared.meta"
+  printf 'worktree=%s\n' "$tree" > "$state/peer.meta"
+  printf 'task=shared\nhome=%s\n' "$dir" > "$dir/slot/.fm-slot-owner"
+  printf 'keep edits\n' > "$tree/edit"
+  printf 'still waiting\n' > "$dir/data/shared/handoff.md"
+  printf 'paused: waiting\n' > "$state/shared.status"
+  printf '%s\tg1\tlab:p-shared\tdead\tpaused\tterm-one\n' "$now" > "$state/worker-inventory/shared"
+  printf '%s\tg1\t\tunknown\tpaused\t-\n' "$now" > "$state/worker-inventory/unknown"
+  printf '# Backlog\n\n## In flight\n\n- [ ] shared - Keep (kind: ship) (hold: Review) (hold-kind: parked)\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  ln -s "$BASH" "$dir/claude"
+  ln -s "$BASH" "$dir/codex"
+  sleep 90 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+  record_watcher_lock "$dir" "$pid" "$(watcher_identity "$dir" "$pid")"
+  touch "$state/.last-watcher-beat"
+  review() { fixture python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$state" 900 "$@"; }
+  primary() {
+    # shellcheck disable=SC2016 # The fixture harness owns this lock.
+    fixture "$dir/$1" -c '
+      cd "$FM_HOME" || exit 1
+      echo "$$" > state/.lock
+      if [ "$2" = preserve ]; then
+        python3 -B bin/fm-overseer-observations.py worker-preserve state "$3" "$4" --reason "Keep the checkout for review."
+        exit $?
+      fi
+      case "$1" in
+        claude) set -- bin/fm-turnend-guard.sh --claude ;;
+        codex) set -- bin/fm-codex-stop-autoarm.sh --guard ;;
+      esac
+      echo "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":false}" | bash "$@"
+    ' _ "$@"
+  }
+  snapshot() {
+    cksum "$state"/*.meta "$state/shared.status" "$dir/data/backlog.md" "$dir/data/shared/handoff.md" \
+      "$tree/edit" "$dir/slot/.fm-slot-owner"
+  }
+  snapshot > "$dir/before"
+  for harness in claude codex; do
+    rc=0; out=$(primary "$harness" stop 2>&1) || rc=$?
+    expect_code 2 "$rc" 'a fresh absence must reach the primary'
+    assert_contains "$out" 'no matching park receipt' 'shared registration was not surfaced'
+    assert_contains "$out" 'worktree identity is missing' 'unbound registration was not surfaced'
+  done
+  fixture python3 -B "$dir/bin/fm-overseer-observations.py" worker-preserve "$state" shared g1 --reason 'Keep' >/dev/null 2>&1 &&
+    fail 'an unrelated session preserved a worker'
+  [ ! -e "$state/worker-dispositions" ] || fail 'a refused request wrote a receipt'
+  primary claude preserve shared g1 || fail 'could not preserve a verified absence on a shared checkout'
+  primary codex preserve unknown g1 || fail 'could not preserve an absent pane missing checkout identity'
+  : > "$dir/calls"
+  out=$(review) || fail 'could not read the reviewed inventory'
+  [ "$(grep -c 'preserved' <<< "$out")" = 2 ] || fail "lost preserved cases: $out"
+  [ "$(wc -l < "$dir/calls")" -eq 1 ] || fail 'rechecked one session more than once'
+  printf '%s\tg1\tlab:p-shared\tdead\tpaused\tterm-one\n' "$((now - 1))" > "$state/worker-inventory/shared"
+  for harness in codex claude; do
+    out=$(primary "$harness" stop 2>&1) || fail "$harness blocked a reviewed absence: $out"
+  done
+  snapshot | cmp -s - "$dir/before" || fail 'preservation touched a checkout, record, handoff or hold'
+  [ ! -e "$state/shared.parked" ] && [ ! -e "$state/unknown.parked" ] || fail 'preservation manufactured a park'
+  printf '%s\n' '{"result":{"panes":[{"pane_id":"p-shared"}]}}' > "$dir/panes"
+  assert_contains "$(review --blocking)" 'shared' 'a live pane reused an absence'
+  primary codex preserve shared g1 >/dev/null 2>&1 && fail 'preserved a live pane'
+  printf '%s\n' '{"error":"offline"}' > "$dir/panes"
+  assert_contains "$(review --blocking)" 'shared' 'an unavailable server proved absence'
+  printf '%s\n' '{"result":{"panes":[]}}' > "$dir/panes"
+  primary claude preserve shared g0 >/dev/null 2>&1 && fail 'stale generation authorized preservation'
+  printf 'park_phase=stopping\n' > "$state/shared.parked"
+  assert_contains "$(review --blocking)" 'parking is incomplete' 'preservation certified a partial park'
+  primary claude preserve shared g1 >/dev/null 2>&1 && fail 'preserved an incomplete park'
+  rm "$state/shared.parked"
+  printf '%s\tg1\tlab:p-shared\tcwd-mismatch\tworking\t-\n' "$now" > "$state/worker-inventory/shared"
+  assert_contains "$(review --blocking)" 'foreground directory differs' 'a live mismatch was hidden'
+  printf '%s\tg1\tlab:p-shared\tdead\tpaused\tterm-one\n' "$now" > "$state/worker-inventory/shared"
+  printf '{"sessions":{"review":{"file":"%s/data/shared/draft","status":"open"}}}\n' "$dir" > "$dir/boards/state.json"
+  assert_contains "$(review --blocking)" 'shared' 'a new board did not reopen review'
+  primary claude preserve shared g1 >/dev/null 2>&1 && fail 'preserved an open review board'
+  rm "$dir/boards/state.json"
+  printf "# Task\n## Captain's intent\nVerify the draft.\n\n## Captain's requirements\n1. Verify the draft.\n" > "$dir/data/shared/brief.md"
+  assert_contains "$(review --blocking)" 'shared' 'a new requirement did not reopen review'
+  primary claude preserve shared g1 >/dev/null 2>&1 && fail 'preserved missing acceptance'
+  printf '%s\n' '{"requirements":[{"text":"Verify the draft.","status":"open","evidence":"Partial"}]}' > "$dir/data/shared/acceptance.json"
+  primary codex preserve shared g1 >/dev/null 2>&1 && fail 'preserved unfinished acceptance'
+  printf '%s\n' '{"requirements":[{"text":"Verify the draft.","status":"fulfilled","evidence":"Checked"}]}' > "$dir/data/shared/acceptance.json"
+  primary claude preserve shared g1 || fail 'a completed requirement could not be verified'
+  [ -z "$(review --blocking)" ] || fail 'the reviewed registration did not clear after acceptance'
+  printf 'new status\n' >> "$state/shared.status"
+  rc=0; out=$(primary claude stop 2>&1) || rc=$?
+  expect_code 2 "$rc" 'changed status must reopen Stop'
+  assert_contains "$out" 'shared' 'the changed worker was not rechecked'
+  assert_not_contains "$out" 'unknown' 'an unrelated preserved worker was blocked again'
+  cp "$state/worker-dispositions/unknown.json" "$dir/kept"
+  printf 'bad\n' > "$state/worker-dispositions/unknown.json"
+  assert_contains "$(review --blocking)" 'unknown' 'a malformed disposition hid a worker'
+  mv "$dir/kept" "$state/worker-dispositions/unknown.json"
+  sed -i.bak 's/g1/g2/' "$state/unknown.meta" "$state/worker-inventory/unknown"
+  assert_contains "$(review --blocking)" 'unknown' 'a new launch reused a prior disposition'
+  pass 'verified absent registrations remain visible without repeating Stop or granting endpoint control'
+)
+
 test_primary_owned_work_continues_on_both_harnesses() (
   local dir="$TMP_ROOT/primary-backlog" harness output rc gaps now scoped
   make_primary_dir "$dir" >/dev/null
@@ -2633,6 +2756,10 @@ test_unchecked_external_holds_reach_the_primary() (
   pass 'undated external holds are released an hour after they are first seen'
 )
 
+if [ "${FM_TEST_ONLY:-}" = test_preserved_worker_review ]; then
+  test_preserved_worker_review
+  exit $?
+fi
 if [ "${FM_TEST_ONLY:-}" = test_unchecked_external_holds_reach_the_primary ]; then
   test_unchecked_external_holds_reach_the_primary
   exit $?
@@ -2662,6 +2789,7 @@ case "${FM_TEST_POST_INSTALL_STOP_ONLY:-0}" in
 esac
 test_post_install_stop_continues_once publication-cut || exit $?
 test_post_install_stop_continues_once overlapping-installs || exit $?
+test_preserved_worker_review || exit $?
 test_primary_owned_work_continues_on_both_harnesses || exit $?
 test_unchecked_external_holds_reach_the_primary || exit $?
 test_many_plan_reviews_are_delegated_to_one_scout || exit $?

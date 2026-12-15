@@ -22,6 +22,7 @@ Do not infer this guard's scope, loop safety, or compatibility tradeoffs for tho
 | Question | Start here |
 | --- | --- |
 | What the guard enforces | [Current invariant](#current-invariant) |
+| How to keep a stale worker registration for review | [Preserving an absent worker](#preserving-an-absent-worker) |
 | Which sessions are in scope and what counts as supervision need | [Primary scope](#primary-scope) and [supervision need](#supervision-need) |
 | How the turn-end check and the mid-turn pull warning judge watcher health | [Strict watcher check at the turn boundary](#strict-watcher-check-at-the-turn-boundary) and [pull-warning verdict by supervision model](#pull-warning-verdict-by-supervision-model) |
 | Away and quiet mode | [Away and quiet mode daemon ownership](#away-and-quiet-mode-daemon-ownership) |
@@ -55,6 +56,21 @@ A live identity-matched daemon with a fresh beacon then satisfies that boundary 
 
 The guard remains a backstop.
 [`watcher-continuity.md`](watcher-continuity.md) owns normal continuity.
+
+## Preserving an absent worker
+
+When Stop flags a missing Herdr pane, inspect the launch record, worktree, handoff, holds and pending work before deciding how to proceed.
+If the pane is gone and the registration must stay intact, the lock-owning primary can record why with `worker-preserve` in [the worker review tool](../bin/fm-overseer-observations.py).
+Use the task's recorded `spawn_gen` and a short reason that identifies the outstanding dependency.
+The command checks the current pane list independently, including when a missing worktree prevents endpoint control.
+It leaves shared checkout claims, edits, registrations, handoffs and holds untouched.
+It never grants endpoint control, creates a park receipt or completes the task.
+
+The full `worker-review` inventory keeps the preserved entry and its reason visible.
+Stop rechecks pane absence and the reviewed state each time.
+A changed launch, status, hold, slot assignment or task evidence requires another review.
+An unavailable pane list, an open review board, unmet acceptance requirements, an incomplete park or a live pane in a different checkout still requires action.
+The usual watcher and backlog checks continue to apply.
 
 ## Guard predicates
 

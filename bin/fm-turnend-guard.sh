@@ -269,12 +269,13 @@ if { compgen -G "$STATE/*.meta" >/dev/null || [ -f "$FM_HOME/.tasks.toml" ] || [
       if [ "${FM_DIAGNOSTICS:-1}" != 0 ] && declare -F fm_diag_step >/dev/null; then
         fm_diag_step stop-guard worker-review
       fi
-      review=$(python3 -B "$SCRIPT_DIR/fm-overseer-observations.py" worker-review "$STATE" 900 --defer-to-pass) || review='inventory unavailable'
+      review=$(python3 -B "$SCRIPT_DIR/fm-overseer-observations.py" worker-review "$STATE" 900 --defer-to-pass --blocking) || review='inventory unavailable'
       if [ -n "$review" ]; then
         printf 'Reconcile the current home worker inventory before ending this turn:\n%s\n' "$review" >&2
         case "$review" in
           *'pane is absent'*|*'missing worktree identity'*)
-            printf '%s\n' 'Preserve the worktree, edits, handoff and holds. Verify the checkout against the launch record and the saved park note. For an authorized active task with a verified checkout and no live worker, use bin/fm-control.sh TASK relaunch --if-dead --note-file HANDOFF. Keep unresolved or held tasks intact.' >&2 ;;
+            printf '%s\n' 'Preserve the worktree, edits, handoff and holds. Verify the checkout against the launch record and the saved park note. For an authorized active task with a verified checkout and no live worker, use bin/fm-control.sh TASK relaunch --if-dead --note-file HANDOFF. Keep unresolved or held tasks intact.' \
+              'After reviewing a stale registration, use python3 -B bin/fm-overseer-observations.py worker-preserve state TASK SPAWN_GEN --reason "why it must be kept". Inspect all cases with worker-review state 900.' >&2 ;;
         esac
         case "$review" in
           *'foreground directory differs'*)
