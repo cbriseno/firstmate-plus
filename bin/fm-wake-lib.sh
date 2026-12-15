@@ -959,6 +959,108 @@ fm_watcher_supervision_verdict() {
   return 0
 }
 
+# Generic link locks keep pid numeric for older readers. A separate birth
+# record follows each PID, so an atomic pid rename also selects the successor's
+# already published identity. Never use a command line here: exec can change
+# it while a lock remains owned. The watcher has its own pid-identity contract.
+# Return 0 with a birth, 1 for a proven exit and 2 for uncertain evidence.
+fm_lock_process_birth() {  # <pid> -> FM_LOCK_PROCESS_BIRTH
+  local pid=$1 root=${FM_PROC_ROOT_OVERRIDE:-/proc} raw boot observed state weekday month day clock year extra
+  local -a fields
+  FM_LOCK_PROCESS_BIRTH=
+  [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] || return 2
+  if [ -r "$root/$pid/stat" ]; then
+    # Field 22 is stable across exec and clock changes. The command name
+    # can itself contain spaces and closing parentheses.
+    IFS= read -r raw 2>/dev/null < "$root/$pid/stat" || return 2
+    [[ "$raw" = "$pid ("*") "* ]] || return 2
+    IFS=' ' read -r -a fields <<< "${raw##*) }"
+    [ "${#fields[@]}" -ge 20 ] || return 2
+    case "${fields[0]}" in Z|X) return 1 ;; esac
+    IFS= read -r boot 2>/dev/null < "$root/sys/kernel/random/boot_id" || return 2
+    FM_LOCK_PROCESS_BIRTH=linux:$boot:${fields[19]}
+  else
+    # Stock macOS ps supplies the absolute start time to one second. A
+    # same-second collision is indistinguishable and stays held.
+    raw=$(LC_ALL=C TZ=UTC0 COLUMNS=256 ps -p "$pid" -o pid= -o stat= -o lstart= 2>/dev/null) || return 2
+    [[ "$raw" != *$'\n'* ]] || return 2
+    IFS=$' \t' read -r observed state weekday month day clock year extra <<< "$raw"
+    [ "$observed" = "$pid" ] && [ -z "$extra" ] || return 2
+    case "$state" in Z*|X*) return 1 ;; esac
+    FM_LOCK_PROCESS_BIRTH="ps:$weekday $month $day $clock $year"
+  fi
+  fm_lock_birth_valid "$FM_LOCK_PROCESS_BIRTH" || return 2
+}
+
+fm_lock_birth_valid() {
+  local linux='^linux:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,20}$'
+  local civil='^ps:(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] [0-9]{4}$'
+  [[ "$1" =~ $linux || "$1" =~ $civil ]]
+}
+
+fm_lock_publish_birth() {  # <owner-directory> <pid>
+  local file="$1/pid-birth.$2" birth=unknown
+  [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || return 1
+  if fm_lock_process_birth "$2"; then birth=$FM_LOCK_PROCESS_BIRTH; fi
+  printf '%s\n' "$birth" > "$file"
+}
+
+# The PID check alone must not let a late release, role assignment or
+# handoff act for a different process. Legacy records have no companion.
+fm_lock_birth_matches() {  # <owner-directory> <pid>
+  local file="$1/pid-birth.$2" stored
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  fm_lock_read_value stored "$file"
+  [ "$stored" != unknown ] || return 0
+  fm_lock_process_birth "$2" && [ "$stored" = "$FM_LOCK_PROCESS_BIRTH" ]
+}
+
+# PID-only locks predate the birth record. Only a start clearly later than
+# publication proves reuse. Allow for whole-second clocks and rounded uptime.
+# This slower conversion is never needed for a new lock.
+fm_lock_legacy_reused() {  # <pid-file> <pid> <current birth>
+  LC_ALL=C python3 -B - "$1" "$2" "$3" "${FM_PROC_ROOT_OVERRIDE:-/proc}" 2>/dev/null <<'PY'
+import calendar, os, stat, sys, time
+path, pid, birth, root = sys.argv[1:]
+info = os.lstat(path)
+if not stat.S_ISREG(info.st_mode) or info.st_mtime <= 0:
+    sys.exit(1)
+if birth.startswith("linux:"):
+    with open(root + "/stat") as source:
+        boot = int(next(line for line in source if line.startswith("btime ")).split()[1])
+    started = boot + int(birth.rsplit(":", 1)[1]) / os.sysconf("SC_CLK_TCK")
+else:
+    started = calendar.timegm(time.strptime(birth[3:], "%a %b %d %H:%M:%S %Y"))
+with open(path) as source:
+    sys.exit(0 if info.st_mtime + 2 < started <= time.time() and
+             os.path.samestat(info, os.fstat(source.fileno())) and source.read().strip() == pid else 1)
+PY
+}
+
+fm_lock_owner_gone() {  # <lock-directory> <recorded pid>
+  local dir=$1 pid=$2 file="$1/pid-birth.$2" stored rc=0 diagnostic
+  [ -n "$pid" ] || return 0  # mid-acquire grace is checked by the caller
+  [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+  # A different user's service can deny a zero-signal probe. Only ESRCH
+  # proves absence. No signal is sent to the occupant of a reused PID.
+  if ! kill -0 "$pid" 2>/dev/null; then
+    diagnostic=$(LC_ALL=C kill -0 "$pid" 2>&1) || :
+    case "$diagnostic" in *'No such process'*) return 0 ;; esac
+  fi
+  fm_lock_process_birth "$pid" || rc=$?
+  case "$rc" in 1) return 0 ;; 0) ;; *) return 1 ;; esac
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    fm_lock_legacy_reused "$dir/pid" "$pid" "$FM_LOCK_PROCESS_BIRTH"
+    return
+  fi
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  fm_lock_read_value stored "$file"
+  fm_lock_birth_valid "$stored" &&
+    [ "${stored%%:*}" = "${FM_LOCK_PROCESS_BIRTH%%:*}" ] &&
+    [ "$stored" != "$FM_LOCK_PROCESS_BIRTH" ]
+}
+
 # Unlink the recorded files and any selected stray links, then try to remove
 # the empty directory in the same process.
 fm_lock_remove_known_dir() {  # <lockdir> [<stray-link> ...]
@@ -966,6 +1068,10 @@ fm_lock_remove_known_dir() {  # <lockdir> [<stray-link> ...]
   shift
   perl -e '
     my $directory = shift;
+    if (opendir(my $dh, $directory)) {
+      unlink map { "$directory/$_" } grep { /^pid-birth\.[0-9]+\z/ } readdir($dh);
+      closedir($dh);
+    }
     unlink @ARGV;
     exit(rmdir($directory) ? 0 : 1);
   ' -- "$lockdir" \
@@ -988,6 +1094,7 @@ fm_lock_set_role() {
   fm_current_pid current || return 1
   pid=$(cat "$lockdir/pid" 2>/dev/null || true)
   [ "$pid" = "$current" ] || return 1
+  fm_lock_birth_matches "$lockdir" "$current" || return 1
   printf '%s\n' "$role" > "$lockdir/role" 2>/dev/null || return 1
   back=$(cat "$lockdir/role" 2>/dev/null || true)
   [ "$back" = "$role" ]
@@ -1042,6 +1149,7 @@ fm_lock_read_value() {  # <output-variable> <path>
 fm_lock_prepare_owner() {
   local ownerdir=$1 mypid back
   fm_current_pid mypid || return 1
+  fm_lock_publish_birth "$ownerdir" "$mypid" || return 1
   printf '%s\n' "$mypid" > "$ownerdir/pid" 2>/dev/null || return 1
   fm_lock_read_value back "$ownerdir/pid"
   [ "$back" = "$mypid" ]
@@ -1116,10 +1224,9 @@ fm_lock_claim_blocked_by_steal() {
 fm_lock_claim() {
   local lockdir=$1 ownerdir=$2 allowed_steal_owner=${3:-} mypid back
   fm_current_pid mypid || return 1
-  if ! { printf '%s\n' "$mypid" > "$ownerdir/pid"; } 2>/dev/null; then
-    fm_lock_discard_owner "$ownerdir"
-    return 1
-  fi
+  # The complete owner record was published before linking. Never truncate
+  # the visible PID while another process is checking the claim.
+  [ -e "$ownerdir/pid" ] || fm_lock_prepare_owner "$ownerdir" || return 1
   fm_lock_read_value back "$ownerdir/pid"
   if [ "$back" != "$mypid" ]; then
     fm_lock_discard_owner "$ownerdir"
@@ -1166,11 +1273,7 @@ fm_lock_reap_abandoned_owners() {
       *)
         pid=
         if [ -f "$candidate/pid" ]; then read -r pid 2>/dev/null < "$candidate/pid" || true; fi
-        # A live pid counts only while it still names the process that wrote it.
-        if fm_pid_alive "$pid"; then
-          _fm_wake_require_timeout
-          fm_scratch_owner_gone "$pid" "$candidate/pid" || continue
-        fi
+        fm_lock_owner_gone "$candidate" "$pid" || continue
         fm_lock_mid_acquire_is_fresh "$candidate" "$pid" && continue
         ;;
     esac
@@ -1207,13 +1310,23 @@ fm_lock_try_create() {
   return 1
 }
 
-fm_lock_remove_path() {
-  local lockdir=$1 ownerdir
+fm_lock_remove_path() {  # <lockdir> [<expected-owner> <expected-pid>]
+  local lockdir=$1 ownerdir pid
   if [ -L "$lockdir" ]; then
     fm_lock_link_owner_to ownerdir "$lockdir" 2>/dev/null || ownerdir=
+    if [ "$#" -ge 3 ]; then
+      [ -n "$ownerdir" ] && [ "$ownerdir" = "$2" ] || return 1
+      fm_lock_read_value pid "$ownerdir/pid"
+      [ "$pid" = "$3" ] && fm_lock_points_to_owner "$lockdir" "$ownerdir" || return 1
+    fi
     rm -f "$lockdir" 2>/dev/null || return 1
     [ -n "$ownerdir" ] && fm_lock_discard_owner "$ownerdir"
     return 0
+  fi
+  if [ "$#" -ge 3 ]; then
+    [ -z "$2" ] || return 1
+    fm_lock_read_value pid "$lockdir/pid"
+    [ "$pid" = "$3" ] && [ ! -L "$lockdir" ] || return 1
   fi
   fm_lock_remove_known_dir "$lockdir"
 }
@@ -1240,9 +1353,10 @@ fm_lock_recheck_stale_owner() {
   fi
   fm_lock_read_value actual_pid "$lockdir/pid"
   [ "$actual_pid" = "$expected_pid" ] || return 1
-  if fm_pid_alive "$actual_pid"; then
-    return 1
-  fi
+  fm_lock_owner_gone "$lockdir" "$actual_pid" || return 1
+  [ -z "$expected_owner" ] || fm_lock_points_to_owner "$lockdir" "$expected_owner" || return 1
+  fm_lock_read_value actual_pid "$lockdir/pid"
+  [ "$actual_pid" = "$expected_pid" ] || return 1
   if fm_lock_mid_acquire_is_fresh "$lockdir" "$actual_pid"; then
     return 1
   fi
@@ -1821,7 +1935,8 @@ fm_lock_try_acquire_steal_mutex() {  # <steal-lock>
   fm_lock_try_create "$lockdir" && return 0
   fm_current_pid current || return 1
   fm_lock_reap_dead_link "$lockdir.steal" || true
-  if [ "$(cat "$lockdir/pid" 2>/dev/null || true)" = "$current" ]; then
+  if [ "$(cat "$lockdir/pid" 2>/dev/null || true)" = "$current" ] &&
+    fm_lock_birth_matches "$lockdir" "$current"; then
     fm_lock_remove_path "$lockdir" || true
   elif [ -e "$lockdir" ] || [ -L "$lockdir" ]; then
     fm_lock_reap_dead_link "$lockdir" || return 1
@@ -1839,9 +1954,17 @@ fm_lock_try_acquire() {
     return 0
   fi
 
-  fm_current_pid current || return 1
   fm_lock_read_value pid "$lockdir/pid"
-  if [ -n "$pid" ] && [ "$pid" = "$current" ]; then
+  # A wait may reuse only a refusal, for less than one second. Do not
+  # fork ps or a Bash 3.2 PID helper on every retry. A release still
+  # wakes the next poll through try_create above.
+  if [ -n "$pid" ] && [ "${fm_lock_wait_pid:-}" = "$pid" ] &&
+    [ "$SECONDS" -lt "${fm_lock_wait_after:-0}" ]; then
+    FM_LOCK_HELD_PID=$pid
+    return 1
+  fi
+  fm_current_pid current || return 1
+  if [ -n "$pid" ] && [ "$pid" = "$current" ] && fm_lock_birth_matches "$lockdir" "$pid"; then
     # The recorded holder is THIS very process. Single-threaded bash can only
     # observe that when an interrupting trap abandoned the frame that held the
     # lock mid-critical-section (e.g. TERM inside a recovery-marker section,
@@ -1857,9 +1980,16 @@ fm_lock_try_acquire() {
     fm_lock_read_value FM_LOCK_HELD_PID "$lockdir/pid"
     return 1
   fi
-  if fm_pid_alive "$pid"; then
+  if ! fm_lock_owner_gone "$lockdir" "$pid"; then
+    if [ -n "${fm_lock_wait_pid+x}" ]; then
+      fm_lock_wait_pid=$pid fm_lock_wait_after=$((SECONDS + 1))
+    fi
     FM_LOCK_HELD_PID=$pid
     return 1
+  fi
+  primary_owner=
+  if [ -L "$lockdir" ]; then
+    fm_lock_link_owner_to primary_owner "$lockdir" 2>/dev/null || return 1
   fi
   if fm_lock_mid_acquire_is_fresh "$lockdir" "$pid"; then
     FM_LOCK_HELD_PID=$pid
@@ -1875,7 +2005,7 @@ fm_lock_try_acquire() {
   steal_owner=${FM_LOCK_OWNER_DIR:-}
 
   fm_lock_read_value cur "$lockdir/pid"
-  if fm_pid_alive "$cur"; then
+  if [ "$cur" != "$pid" ]; then
     fm_lock_release "$steal"
     FM_LOCK_HELD_PID=$cur
     FM_LOCK_OWNER_DIR=
@@ -1894,11 +2024,6 @@ fm_lock_try_acquire() {
     return 1
   fi
 
-  primary_owner=
-  if [ -L "$lockdir" ]; then
-    fm_lock_link_owner_to primary_owner "$lockdir" 2>/dev/null || primary_owner=
-  fi
-  fm_lock_read_value cur "$lockdir/pid"
   if ! fm_lock_recheck_stale_owner "$lockdir" "$primary_owner" "$cur"; then
     fm_lock_release "$steal"
     fm_lock_read_value FM_LOCK_HELD_PID "$lockdir/pid"
@@ -1913,7 +2038,7 @@ fm_lock_try_acquire() {
     FM_LOCK_OWNER_DIR=
     return 1
   fi
-  fm_lock_remove_path "$lockdir" || true
+  fm_lock_remove_path "$lockdir" "$primary_owner" "$cur" || true
   rc=1
   if fm_lock_try_create "$lockdir" "$steal_owner"; then
     rc=0
@@ -1964,6 +2089,7 @@ _fm_lock_wait_backoff() {
 }
 
 fm_lock_acquire_wait() {
+  local fm_lock_wait_pid='' fm_lock_wait_after=0
   local lockdir=$1 fm_lock_pause=0.1
   while ! fm_lock_try_acquire "$lockdir"; do
     ! fm_lock_parent_gone "$lockdir" || return 1
@@ -1977,6 +2103,7 @@ fm_lock_acquire_wait() {
 # its trap, so the wait gives up after <seconds> and leaves the ordinary
 # stale-owner evidence for the next acquirer to reclaim.
 fm_lock_acquire_wait_max() {  # <lockdir> <max-seconds>
+  local fm_lock_wait_pid='' fm_lock_wait_after=0
   local lockdir=$1 seconds=$2 deadline fm_lock_pause=0.1
   deadline=$((SECONDS + seconds))
   while ! fm_lock_try_acquire "$lockdir"; do
@@ -1999,6 +2126,10 @@ fm_lock_handoff() {  # <lockdir> <owner-pid> <successor-pid>
   fi
   fm_lock_read_value observed "$ownerdir/pid"
   [ "$observed" = "$owner_pid" ] || return 1
+  fm_lock_birth_matches "$ownerdir" "$owner_pid" || return 1
+  fm_lock_publish_birth "$ownerdir" "$successor_pid" || return 1
+  fm_lock_read_value observed "$ownerdir/pid"
+  [ "$observed" = "$owner_pid" ] && [ "$lockdir" -ef "$ownerdir" ] || return 1
   # Keep a complete live owner record visible throughout the transfer.
   printf '%s\n' "$successor_pid" > "$ownerdir/pid.next" 2>/dev/null &&
     mv -f -- "$ownerdir/pid.next" "$ownerdir/pid" 2>/dev/null
@@ -2049,7 +2180,7 @@ fm_lock_acquire_wait_bounded() {
   fi
 
   fm_lock_read_value owner_pid "$lockdir/pid"
-  if [ "$owner_pid" = "$caller_pid" ]; then
+  if [ "$owner_pid" = "$caller_pid" ] && fm_lock_birth_matches "$lockdir" "$caller_pid"; then
     return 0
   fi
   [ "$rc" -ne 0 ] || rc=1
@@ -2090,6 +2221,7 @@ fm_lock_release() {
     [ -n "$ownerdir" ] || return 0
     fm_lock_read_value pid "$ownerdir/pid"
     [ "$pid" = "$current" ] || return 0
+    fm_lock_birth_matches "$ownerdir" "$current" || return 0
     fm_lock_points_to_owner "$lockdir" "$ownerdir" || return 0
     rm -f "$lockdir" 2>/dev/null || return 0
     fm_lock_discard_owner "$ownerdir"
@@ -2097,6 +2229,7 @@ fm_lock_release() {
   fi
   fm_lock_read_value pid "$lockdir/pid"
   [ "$pid" = "$current" ] || return 0
+  fm_lock_birth_matches "$lockdir" "$current" || return 0
   fm_lock_remove_known_dir "$lockdir" || true
 }
 
