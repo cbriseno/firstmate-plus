@@ -10,6 +10,13 @@ set -u
 # shellcheck source=tests/fixtures.sh
 . "$(dirname "${BASH_SOURCE[0]}")/fixtures.sh"
 
+# This mode exercises the installed native runner with a private, credential-free
+# profile and a loopback provider. Never fall through to the billed guard.
+if [ "${FM_CODEX_HOOK_EVENTS_LIVE:-}" = 1 ]; then
+  fm_live_gate opt-in FM_CODEX_HOOK_EVENTS_LIVE codex python3 lsof
+  exec python3 -IB "$ROOT/tests/fixtures/codex-hook-events-live.py" "$ROOT"
+fi
+
 fm_live_gate opt-in FM_CODEX_HOOK_LAYER_LIVE codex tmux python3
 
 CODEX_VERSION=$(codex --version 2>/dev/null) || fail 'cannot read installed Codex version'

@@ -24,9 +24,13 @@ codex_home.mkdir()
 codex = shutil.which("codex")
 version = subprocess.check_output([codex, "--version"], text=True, stderr=subprocess.DEVNULL).strip()
 env = {key: os.environ[key] for key in ("PATH", "TMUX_TMPDIR", "TERM", "LANG") if key in os.environ}
+# The interactive worker runs inside a real tmux terminal even when its
+# test runner has no terminal. Do not copy a headless parent's TERM there.
+if env.get("TERM", "") in ("", "dumb"):
+    env["TERM"] = "screen-256color"
 env.update(HOME=str(home), CODEX_HOME=str(codex_home), FM_HOME=str(home), FM_STATE_OVERRIDE=str(state),
            FM_DATA_OVERRIDE=str(data), FM_CONFIG_OVERRIDE=str(config), FM_DIAGNOSTICS="0", FM_BUDGETS="0",
-           TMPDIR=env["TMUX_TMPDIR"])
+           TMPDIR=env["TMUX_TMPDIR"], GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1")
 target = f"proof:fm-{task}"
 error_message = "The isolated provider rejected the request"
 request_seen = threading.Event()
@@ -122,6 +126,12 @@ def prove(provider):
     ''', "_", scripts)
     assert f"with {category}:" in notices and error_message in notices, notices
     assert not (state / f"{task}.status").exists(), "the worker invented a status"
+    # A fresh client can still be finishing startup helpers after its
+    # provider fails. Require the same positive proof that parking uses.
+    wait_for(lambda: subprocess.run([sys.executable, scripts / "fm-worker-processes.py",
+                                    "park-safe", state / f"{task}.meta"],
+                                   cwd=workspace, env=env, timeout=10).returncode == 0,
+             "worker scope did not become safe to park")
     try:
         parked = run("bash", scripts / "fm-control.sh", task, "park", timeout=180)
     except subprocess.CalledProcessError as error:

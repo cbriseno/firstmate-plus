@@ -1426,9 +1426,10 @@ families_for_changed_path() {
     bin/fm-busy-render-lib.sh)
       printf '%s\n' __script__:fm-busy-state.test.sh __script__:fm-busy-adapter-wiring.test.sh
       ;;
-    bin/fm-codex-activity.py|bin/fm_codex_process.py)
+    bin/fm-codex-activity.py|bin/fm_codex_process.py|bin/fm_codex_hooks.py|tests/fixtures/codex-hook-events-live.py)
       # Launch and activity subjects, without widening through shared consumers.
       printf '%s\n' \
+        __script__:fm-diag.test.sh \
         __script__:fm-codex-session-bind.test.sh \
         __script__:fm-busy-state.test.sh \
         __script__:fm-busy-adapter-wiring.test.sh \

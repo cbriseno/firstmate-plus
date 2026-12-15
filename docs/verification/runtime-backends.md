@@ -313,6 +313,16 @@ The portable `tests/fm-startup-dialogs.test.sh` also checks both cursor choices 
 Herdr's Down key and both dialogs remain unverified for this change.
 Run `FM_HERDR_STARTUP_DIALOGS_LIVE=1 bash bin/fm-test-run.sh tests/fm-herdr-startup-dialogs-live-e2e.test.sh` where the lab helper's fleet-session tripwire is satisfied.
 
+## Codex worker hook deadlines
+
+On 2026-12-15, Linux with Codex CLI 0.177.3 ran an isolated native worker server with a loopback response fixture and no account credentials.
+The session binder joined the active worker without requesting turn history.
+The native client timed out a five-second synchronous Bash guard.
+The local log and export each retained one matching script basename, event, tool, configured timeout, measured duration and outcome without the tool input or prompt.
+The command `FM_LIVE=0 FM_CODEX_HOOK_EVENTS_LIVE=1 bash bin/fm-test-run.sh tests/fm-codex-hook-layer-live-e2e.test.sh` reported `ok - codex-cli 0.177.3: a five-second Bash hook timeout survives child exit and redacted export`.
+This check covers newly launched private servers with an attributable, open worker transcript.
+It does not cover shared or resumed sessions, hooks that finish before binding, asynchronous handlers or a missing native completion.
+
 ## Codex worker editing and native repository skills
 
 Verified 2026-11-11 on Linux with `codex-cli 0.166.0`.

@@ -52,6 +52,95 @@ SH
   pass "hook timing records each run and keeps its exit status"
 }
 
+test_codex_native_hook_diagnostics() {
+  : > "$LOG"
+  python3 -IB - "$ROOT/bin" "$LOG" "$TMP_ROOT/hooks.zip" <<'PY' || fail "native hook diagnostics"
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+scripts, log, archive = sys.argv[1:]
+sys.path.insert(0, scripts)
+from fm_codex_hooks import completed, emit, inventory, observe, script_name, tool_name
+
+private = 'REDACTED_FIXTURE'
+workspace = '/project/' + private
+source = workspace + '/.codex/hooks.json'
+definition = dict(handlerType='command', source='project', sourcePath=source, eventName='preToolUse',
+                  timeoutSec=5, displayOrder=3, matcher='^Bash$', enabled=True, trustStatus='trusted',
+                  command=f'bash "{workspace}/review-input.sh" --arg {private}', statusMessage=private)
+def slots(*hooks):
+    return inventory({'data': [dict(cwd=workspace, hooks=hooks, errors=[])]}, workspace)
+active = slots(definition)
+run = dict(handlerType='command', source='project', sourcePath=source, eventName='preToolUse',
+           displayOrder=3, executionMode='sync', durationMs=5027, status='failed',
+           entries=[{'kind': 'error', 'text': 'hook timed out after 5s'}], id=private)
+def finish(**values):
+    message = dict(method='hook/completed', params=dict(threadId=private, run=dict(run, **values)))
+    assert completed(message, 'other-thread', active) is None
+    return completed(message, private, active)
+event = finish()
+assert event == dict(hook='review-input.sh', tool='Bash', event='PreToolUse', timeout_s=5, ms=5027, outcome='timeout')
+assert not slots(definition, definition)
+for changes in (dict(enabled=False), dict(trustStatus='modified'), {'async': True}, dict(timeoutSec=True)):
+    assert not slots(dict(definition, **changes))
+for changes in (dict(sourcePath='/other'), dict(displayOrder=2), dict(executionMode='async'),
+                dict(eventName='stop'), dict(durationMs=None), dict(handlerType='agent')):
+    assert finish(**changes) is None
+assert finish(entries=[dict(kind='error', text=private)])['outcome'] == 'failed'
+assert finish(entries=[dict(kind='error', text='hook timed out after 8s')])['outcome'] == 'failed'
+assert finish(status='blocked')['outcome'] == 'blocked'
+assert finish(status='completed', durationMs=9)['outcome'] == 'completed'
+assert script_name("bash -lc 'exec python3 -B /path/guard.py --arg input.sh'") == "guard.py"
+assert script_name('echo input.sh') is None and script_name('bash -c "echo input.sh"') is None
+assert tool_name('^(Bash|apply_patch)$') == 'unknown'
+assert tool_name('apply_patch') == 'apply_patch'
+assert tool_name(private) == 'unknown'
+
+class Ineligible:
+    sequence = 0
+
+    def upgrade(self):
+        pass
+
+    def request(self, method, params, **kwargs):
+        if method == 'initialize':
+            return {}
+        if method == 'thread/loaded/list':
+            return {'data': [private]}
+        assert method == 'thread/read' and params == {'threadId': private, 'includeTurns': False}
+        return dict(cwd=workspace, parent=None, ephemeral=False, status='active') | self.change
+
+    def send(self, message):
+        assert message['method'] in ('initialized', 'hooks/list'), 'attempted to join an ineligible worker'
+
+    def line(self):
+        return {'id': self.sequence, 'result': {'data': [dict(cwd=workspace, hooks=[definition])]}}
+
+for change in [dict(parent='other'), dict(cwd='/different'), dict(ephemeral=True), dict(status='notLoaded'), {}]:
+    stub = Ineligible()
+    stub.change = change
+    checks = iter([True, False])
+    observe(stub, private, workspace, os.getpid(), lambda: next(checks))
+
+emit(event, os.getpid())
+os.environ['FM_DIAGNOSTICS'] = '0'
+emit(event, os.getpid())
+subprocess.run(['bash', str(Path(scripts) / 'fm-diag.sh'), 'export', archive], check=True, stdout=subprocess.DEVNULL)
+with zipfile.ZipFile(archive) as saved:
+    for raw in (Path(log).read_text(), saved.read('events.jsonl').decode()):
+        assert private not in raw
+        row = json.loads(raw)
+        assert row['e'] == 'hook.run' and row['role'] == 'worker' and row['harness'] == 'codex'
+        assert all(row[k] == value for k, value in event.items())
+        assert not set(row).intersection({'command','prompt','text','entries','sourcePath','rc'})
+PY
+  pass "Codex worker hook summaries retain a named native timeout without commands, prompts or output"
+}
+
 test_operation_stages() {
   local home="$TMP_ROOT/operation-home" archive="$TMP_ROOT/stages.zip" rc
   mkdir -p "$home/state" "$home/config"
@@ -221,6 +310,7 @@ PYTEST
 
 test_emit_keeps_only_schema_tokens
 test_hook_timing_keeps_exit_status
+test_codex_native_hook_diagnostics
 test_operation_stages
 test_macos_stage_clock
 test_worker_sample_counts_unreaped_zombies

@@ -16,6 +16,8 @@ separately from verified idleness.
 closing-usage STATE ID asks only the verified private worker server for its
 bound thread's credit estimate at shutdown. No meter runs on activity polls.
 The client may consult its usage service. An unavailable reading is a no-op.
+On a new, private server launch the session binder also collects the native
+worker's synchronous hook results. FM_DIAGNOSTICS=0 disables this observation.
 The generation-specific ID.codex-owner.GEN.json binding is immutable after launch;
 busy-gen selects it, so an old launcher cannot overwrite a replacement. The
 first validated session is pinned in ID.codex-session.GEN.json; an in-process
@@ -297,6 +299,7 @@ def launch_with_server(state, task, gen, workspace, command, root=None, observe=
                 if shutil.which("lsof"):
                     threading.Thread(target=bind_open_session,
                                      args=(state, task, gen, workspace, server.pid, lambda: server.poll() is None, "vscode"),
+                                     kwargs={"hook_server": server if observe else None},
                                      daemon=True).start()
                 return subprocess.call([command[0], "--remote", remote, *command[1:]])
         finally:
@@ -524,7 +527,7 @@ def open_rollout(pid, codex_home, workspace, source="cli"):
         return None
 
 
-def bind_open_session(state, task, gen, workspace, pid, alive=None, source="cli"):
+def bind_open_session(state, task, gen, workspace, pid, alive=None, source="cli", *, hook_server=None):
     # The exec helper follows its parent; the server launch supplies its owned
     # Popen's poll instead, so both paths stop when their exact engine exits.
     alive = alive or (lambda: os.getppid() == pid)
@@ -543,6 +546,9 @@ def bind_open_session(state, task, gen, workspace, pid, alive=None, source="cli"
             break
         if session:
             bind(state, task, gen, session)
+            if (hook_server is not None and hook_server.pid == pid and hook_server.poll() is None
+                    and source == "vscode" and os.environ.get("FM_DIAGNOSTICS") != "0"):
+                observe_hooks(state, task, gen, pid, session, alive)
             return True
         time.sleep(BIND_POLL_SECONDS)
     try:
@@ -845,6 +851,42 @@ def private_rollout(binding, state, task, gen):
             or not header_version_ok(first.get("cli_version"), binding, session) or meta.get("busy_gen") != gen):
         raise ValueError("unrelated worker thread")
     return meta, path, session, snapshot
+
+
+def observe_hooks(state, task, gen, pid, transcript, alive):
+    """Best-effort diagnostics on the binder thread, outside the hook deadline."""
+    try:
+        from fm_codex_hooks import observe
+        binding = decode(owner_path(state, task, gen).read_text())
+        if (binding.get("schema") != 1 or binding.get("gen") != gen or binding.get("pid") != pid
+                or not binding.get("endpoint") or binding.get("source") != "vscode"):
+            return
+        meta, path, session, _ = private_rollout(binding, state, task, gen)
+        if (path != Path(transcript) or meta.get("harness") != "codex"
+                or str(Path(meta["worktree"]).resolve()) != binding["workspace"]):
+            return
+
+        def current():
+            if not alive() or generation(state, task) != gen:
+                return False
+            latest = metadata(state, task)
+            return (all(latest.get(k) == meta[k] for k in ("spawn_gen", "busy_gen", "worktree", "harness"))
+                    and launch_transcript(latest) == path
+                    and decode(owner_path(state, task, gen).read_text()) == binding)
+
+        rpc = runpy.run_path(str(Path(__file__).with_name("fm-codex-native-rpc.py")))
+        args = SimpleNamespace(remote="unix://" + binding["endpoint"], executable=binding["executable"],
+                               owner_pid=pid, wait_for_idle=0)
+        args.socket_owner = rpc["owner_proof"](args)
+        client = rpc["Client"](args, {})
+        try:
+            observe(client, session, binding["workspace"], pid, current)
+        finally:
+            client.close()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError,
+            IndexError, EOFError, subprocess.SubprocessError):
+        # A disappearing worker or unsupported response cannot affect control.
+        return
 
 
 def closing_usage(state, task):

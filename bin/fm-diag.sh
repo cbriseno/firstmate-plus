@@ -21,9 +21,13 @@
 # LINE: {"t":"<UTC ISO-8601 ms>","c":"firstmate","e":EVENT,"v":"unknown","r":"unknown",...fields}
 # EVENTS AND FIELDS (the single owner of this schema; unknown events and
 # fields are dropped):
-#   hook.run        hook harness role session run ms rc
+#   hook.run        hook harness role session run ms rc event tool timeout_s outcome
 #                   one blocking PreToolUse or Stop hook; session is the
 #                   harness pid, role primary|worker
+#                   A native Codex worker reports its server pid, command
+#                   basename or slot, hook event, unambiguous tool or unknown,
+#                   configured seconds and terminal outcome instead of a
+#                   shell return code. A timeout needs the runner's verdict.
 #   pretool.wake    run result rev ms obs_us belts relay relay_rc checker
 #                   owner_ms relay_ms lib_ms elig_ms snapshot qbytes grant
 #                   filter_ms class_ms
@@ -90,7 +94,7 @@ fm_diag_now_ms() {  # sets FM_DIAG_MS
 
 fm_diag_schema() {  # <event> -> FM_DIAG_FIELDS
   case "$1" in
-    hook.run) FM_DIAG_FIELDS='hook harness role session run ms rc' ;;
+    hook.run) FM_DIAG_FIELDS='hook harness role session run ms rc event tool timeout_s outcome' ;;
     pretool.wake) FM_DIAG_FIELDS='run result rev ms obs_us belts relay relay_rc checker owner_ms relay_ms lib_ms elig_ms snapshot qbytes grant filter_ms class_ms reval_ms visited held slow_ms slow_kind memo_fast memo_sum memo_hit memo_miss' ;;
     operation.stage) FM_DIAG_FIELDS='operation stage run ms rc' ;;
     session.stage) FM_DIAG_FIELDS='stage ms' ;;
