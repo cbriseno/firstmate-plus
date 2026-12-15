@@ -625,7 +625,8 @@ clear_resume_wait() {
 
 pause_operation_running() {  # <lock>
   local owner
-  { IFS= read -r owner < "$1/pid"; } 2>/dev/null && fm_pid_alive "$owner"
+  fm_lock_read_value owner "$1/pid"
+  [ -n "$owner" ] && ! fm_lock_owner_gone "$1" "$owner"
 }
 
 pause_write_wake() {  # <task> <fault|reminder> <reason>
@@ -5157,6 +5158,7 @@ worker_completion_rested() {
 }
 
 WORKER_COMPLETION_PID=
+WORKER_COMPLETION_BIRTH=
 worker_completion_health() {
   local file="$STATE/.watch-worker-close.interrupted" detail owner progress holder prior reason
   local marker="$STATE/.watch-worker-completion.stalled" guard="$STATE/.watch-worker-close.guard"
@@ -5185,7 +5187,7 @@ worker_completion_health() {
     FM_STATE_OVERRIDE="$STATE" python3 -B "$SCRIPT_DIR/fm-watch-close.py" --available && return 0
     detail="automatic close guard still held or unverifiable"
   else
-    fm_pid_alive "$owner" || return 0
+    fm_lock_owner_gone "$STATE/.watch-worker-completion.lock" "$owner" && return 0
     detail="owner $owner"
   fi
   fm_lock_read_value prior "$marker"
@@ -5206,9 +5208,17 @@ worker_completion_start() {
   fi
   worker_completion_health
   if [ -n "$WORKER_COMPLETION_PID" ]; then
-    fm_pid_alive "$WORKER_COMPLETION_PID" && return 0
-    wait "$WORKER_COMPLETION_PID" 2>/dev/null || true
-    WORKER_COMPLETION_PID=
+    # A reused PID in the watcher's fast path must not prevent the lock
+    # owner from checking its receipt. Never wait for the new occupant.
+    if fm_lock_process_birth "$WORKER_COMPLETION_PID"; then
+      if [ -z "$WORKER_COMPLETION_BIRTH" ] || [ "$WORKER_COMPLETION_BIRTH" = "$FM_LOCK_PROCESS_BIRTH" ]; then
+        return 0
+      fi
+    else
+      fm_pid_alive "$WORKER_COMPLETION_PID" && return 0
+      wait "$WORKER_COMPLETION_PID" 2>/dev/null || true
+    fi
+    WORKER_COMPLETION_PID= WORKER_COMPLETION_BIRTH=
   fi
   pause_operation_running "$STATE/.watch-worker-completion.lock" && return 0
   worker_completion_rested || return 0
@@ -5219,6 +5229,9 @@ worker_completion_start() {
     worker_completion_run
   ) </dev/null >/dev/null 2>&1 &
   WORKER_COMPLETION_PID=$!
+  if fm_lock_process_birth "$WORKER_COMPLETION_PID"; then
+    WORKER_COMPLETION_BIRTH=$FM_LOCK_PROCESS_BIRTH
+  fi
 }
 
 # A resume removes its park receipt only after the replacement is confirmed,

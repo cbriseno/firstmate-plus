@@ -3,6 +3,41 @@
 set -eu
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+home=$(fm_test_tmproot fm-completion-birth)
+mkdir -p "$home/state" "$home/data" "$home/config"
+FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" bash -s -- "$ROOT/bin/fm-watch.sh" <<'SH'
+. "$1"
+set -eu
+watcher_stage_start() { :; }
+worker_completion_health() { :; }
+worker_completion_rested() { return 0; }
+worker_completion_run() { printf 'visited\n' >> "$STATE/visits"; }
+sleep 120 &
+occupant=$!
+trap 'kill "$occupant" 2>/dev/null || :; wait "$occupant" 2>/dev/null || :' EXIT
+lock="$STATE/.watch-worker-completion.lock"
+mkdir "$lock"
+printf '%s\n' "$occupant" > "$lock/pid"
+fm_lock_process_birth "$occupant"
+WORKER_COMPLETION_PID=$occupant
+WORKER_COMPLETION_BIRTH=$FM_LOCK_PROCESS_BIRTH
+printf '%s\n' "$WORKER_COMPLETION_BIRTH" > "$lock/pid-birth.$occupant"
+pause_operation_running "$lock" || exit 1
+worker_completion_start
+[ ! -e "$STATE/visits" ]
+case "$WORKER_COMPLETION_BIRTH" in
+  linux:*) WORKER_COMPLETION_BIRTH="${WORKER_COMPLETION_BIRTH%:*}:0" ;;
+  ps:*) WORKER_COMPLETION_BIRTH='ps:Mon Jan 1 00:00:00 2001' ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "$WORKER_COMPLETION_BIRTH" > "$lock/pid-birth.$occupant"
+if pause_operation_running "$lock"; then exit 1; fi
+worker_completion_start
+[ "$WORKER_COMPLETION_PID" != "$occupant" ]
+wait "$WORKER_COMPLETION_PID"
+[ "$(cat "$STATE/visits")" = visited ] && kill -0 "$occupant"
+SH
+pass 'a reused PID cannot block the watcher before the normal exclusive close acquisition'
 python3 -IB - "$ROOT/bin" <<'PY'
 from pathlib import Path
 from unittest.mock import patch
