@@ -11,6 +11,53 @@ fm_archive_git() {
   python3 "$SCRIPT_DIR/fm-worktree-custody.py" "$@"
 }
 
+# Only done and failed jobs permit custody of an idle checkout. A long
+# history used to start a new JSON reader for every entry under the lock.
+# Recheck the inventory before returning and never cache an earlier pass.
+fm_archive_jobs_settled() { # <task jobs directory>
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  python3 -IS - "$1" <<'PY'
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+def identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+def snapshot(directory):
+    before = directory.lstat()
+    if not stat.S_ISDIR(before.st_mode):
+        raise ValueError()
+    files = {}
+    for path in directory.iterdir():
+        if path.name.endswith(".json"):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError()
+            files[path] = identity(info)
+    return identity(before), files
+
+def finished(directory):
+    initial = snapshot(directory)
+    for path, expected in initial[1].items():
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if identity(os.fstat(fd)) != expected:
+                return False
+            item = json.load(stream)
+        if not isinstance(item, dict) or item.get("state") not in ("done", "failed"):
+            return False
+    return snapshot(directory) == initial
+
+try:
+    sys.exit(0 if finished(Path(sys.argv[1])) else 1)
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+PY
+}
+
 fm_archive_update_meta() { # <meta> <updated key=value>...
   python3 - "$@" <<'PY'
 import os

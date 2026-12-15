@@ -2561,7 +2561,7 @@ preserve_task_worktree() {
 # Revalidate the candidate under teardown's project, control and metadata
 # locks. The scheduler's ordering snapshot alone cannot authorize a return.
 validate_automatic_preserving_close() {
-  local parked="$STATE/$ID.parked" status="$STATE/$ID.status" row='' attached endpoint job line branch head dirty inventory slot hidden
+  local parked="$STATE/$ID.parked" status="$STATE/$ID.status" row='' attached endpoint line branch head dirty inventory slot hidden
   case "$KIND" in ship|scout) ;; *) return 1 ;; esac
   [ "$PROJ" -ef "$PRESERVE_PROJECT" ] &&
     [ -z "$(fm_meta_get "$META" remote_host)" ] &&
@@ -2579,10 +2579,7 @@ validate_automatic_preserving_close() {
     endpoint=$(fm_backend_agent_state "$BACKEND" "$T")
     case "$endpoint" in missing|dead) ;; *) return 1 ;; esac
   fi
-  for job in "$STATE/$ID.jobs"/*.json; do
-    [ -e "$job" ] || [ -L "$job" ] || continue
-    [ ! -L "$job" ] && jq -e '.state == "done" or .state == "failed"' "$job" >/dev/null || return 1
-  done
+  fm_archive_jobs_settled "$STATE/$ID.jobs" || return 1
 
   if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
     if FM_TASKS_AXI_TIMEOUT=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10} fm_backlog_row_probe "$DATA" "$ID"; then

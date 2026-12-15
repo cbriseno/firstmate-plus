@@ -295,10 +295,7 @@ archive_try_task() ( # <task> <idle epoch> <project restriction> [parked]
   for mark in "$STATE/$task.inbox"/*.msg; do
     [ ! -e "$mark" ] && [ ! -L "$mark" ] || return 1
   done
-  for mark in "$STATE/$task.jobs"/*.json; do
-    [ -e "$mark" ] || continue
-    [ ! -L "$mark" ] && jq -e '.state == "done" or .state == "failed"' "$mark" >/dev/null || return 1
-  done
+  fm_archive_jobs_settled "$STATE/$task.jobs" || return 1
   archive_delivery_clear "$meta" "$task" "$project" "$path" || return 1
   python3 "$SCRIPT_DIR/fm-worker-processes.py" archive-gone "$meta" || return 1
   fm_treehouse_pool_slot "$project" "$path" || return 1

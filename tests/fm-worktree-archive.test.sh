@@ -61,13 +61,13 @@ SH
 
 exercise_archive_close_guard() (
   local home=$1 project=$2 copy=$3
-  local actor supervisor='' owner='' rc i pid file mode STATE="$FM_STATE_OVERRIDE"
+  local actor supervisor='' owner='' rc i pid file mode guard_state="$FM_STATE_OVERRIDE"
   # shellcheck source=/dev/null
   . "$ROOT/bin/fm-wake-lib.sh"
   fm_current_pid actor || fail 'cannot identify the test owner'
-  mkdir "$STATE/.watch.lock" "$STATE/.watch-worker-completion.lock"
-  printf '%s\n' "$actor" > "$STATE/.watch.lock/pid"
-  printf '%s\n' "$actor" > "$STATE/.watch-worker-completion.lock/pid"
+  mkdir "$guard_state/.watch.lock" "$guard_state/.watch-worker-completion.lock"
+  printf '%s\n' "$actor" > "$guard_state/.watch.lock/pid"
+  printf '%s\n' "$actor" > "$guard_state/.watch-worker-completion.lock/pid"
   trap 'touch "$home/release"; if [ -n "$supervisor" ]; then wait "$supervisor" 2>/dev/null || :; fi' EXIT
   python3 -B "$ROOT/bin/fm-watch-close.py" "$actor" "$actor" 90 1 busy --watcher-close "$actor" unused g1 &
   supervisor=$!
@@ -77,7 +77,7 @@ exercise_archive_close_guard() (
   rc=0
   "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain > "$home/out" 2>&1 || rc=$?
   if [ "$rc" != 75 ] || [ -e "$home/attempts" ] || [ -e "$home/fallback" ] ||
-    [ -e "$STATE/worktree-archive-refused-reconcile/held" ] || ! kill -0 "$supervisor"; then
+    [ -e "$guard_state/worktree-archive-refused-reconcile/held" ] || ! kill -0 "$supervisor"; then
     fail "maintenance competed with an active close or treated contention as a refusal: $rc $(cat "$home/out")"
   fi
   touch "$home/release"
@@ -88,7 +88,7 @@ exercise_archive_close_guard() (
   [ "$rc" = 75 ] && [ ! -e "$home/attempts" ] || fail 'a replaced watcher started another preserving close'
   rm "$home/succeed"
   for mode in maintain reclaim; do
-    rm -f "$home/leaf" "$home/closing" "$STATE/.watch-worker-close.interrupted"
+    rm -f "$home/leaf" "$home/closing" "$guard_state/.watch-worker-close.interrupted"
     if [ "$mode" = maintain ]; then
       FM_WORKER_CLOSE_TIMEOUT_SECS=60 "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain > "$home/out" 2>&1 &
     else
@@ -110,9 +110,9 @@ exercise_archive_close_guard() (
       rc=0; wait "$owner" || rc=$?
       [ "$rc" = 75 ] || fail "interrupted reclaim did not defer: $rc"
     fi
-    [ -s "$STATE/.watch-worker-close.interrupted" ] && [ ! -e "$home/fallback" ] &&
-      [ ! -e "$STATE/worktree-archive-refused-reconcile/held" ] &&
-      cmp -s "$STATE/held.meta" "$home/expected" && [ "$(cat "$copy/local")" = 'unsaved work' ] ||
+    [ -s "$guard_state/.watch-worker-close.interrupted" ] && [ ! -e "$home/fallback" ] &&
+      [ ! -e "$guard_state/worktree-archive-refused-reconcile/held" ] &&
+      cmp -s "$guard_state/held.meta" "$home/expected" && [ "$(cat "$copy/local")" = 'unsaved work' ] ||
       fail "$mode lost evidence or continued after an interrupted close"
   done
   touch "$home/succeed"
@@ -121,9 +121,49 @@ exercise_archive_close_guard() (
   assert_equals $'reconcile\nparked\nparked' "$(cat "$home/attempts")" 'a preserving close was duplicated or skipped'
   pass 'archive closes share worker exclusion and stop on owner loss or timeout without handing work to a fallback'
 )
+
+test_archive_job_history() (
+  local jobs="$tmp/archive jobs" record i verdict
+  SCRIPT_DIR="$ROOT/bin"
+  # shellcheck source=bin/fm-worktree-archive-lib.sh
+  . "$SCRIPT_DIR/fm-worktree-archive-lib.sh"
+  fm_archive_jobs_settled "$jobs" || fail 'a task without jobs cannot close'
+  mkdir "$jobs" || exit 1
+  fm_archive_jobs_settled "$jobs" || fail 'empty job directory was treated as running'
+  for ((i=0; i<155; i++)); do
+    printf '{"state":"done"}\n' > "$jobs/$i.json"
+  done
+  printf '{"state":"failed"}\n' > "$jobs/failed.json"
+  printf '{"state":"pending"}\n' > "$jobs/.upload.tmp"
+  fm_archive_jobs_settled "$jobs" || fail 'a finished job history prevented release'
+  record="$jobs/last.json"
+  for verdict in pending starting running stopping stopped unknown; do
+    printf '{"state":"%s"}\n' "$verdict" > "$record"
+    if fm_archive_jobs_settled "$jobs"; then fail "released a job in $verdict"; fi
+  done
+  for verdict in '' '[]' '{}' '{"state":"done"' '{"state":"running"}{"state":"done"}'; do
+    printf '%s\n' "$verdict" > "$record"
+    if fm_archive_jobs_settled "$jobs"; then fail 'accepted a malformed job record'; fi
+  done
+  rm "$record"
+  ln -s "$jobs/1.json" "$record"
+  if fm_archive_jobs_settled "$jobs"; then fail 'followed a linked job'; fi
+  rm "$jobs/1.json"
+  if fm_archive_jobs_settled "$jobs"; then fail 'ignored a dangling job link'; fi
+  rm "$record"
+  mkdir "$record"
+  if fm_archive_jobs_settled "$jobs"; then fail 'ignored a non-file job record'; fi
+  rmdir "$record"
+  ln -s "$jobs" "$tmp/linked"
+  if fm_archive_jobs_settled "$tmp/linked"; then fail 'followed a linked job inventory'; fi
+  fm_archive_jobs_settled "$jobs" || fail 'a completed job history never recovered'
+  pass 'archive custody rechecks the complete job history and rejects nonterminal or unreadable entries'
+)
+
 case "${FM_TEST_ONLY:-}" in
   archive_close_guard) test_archive_close_guard; exit $? ;;
-  '') test_archive_close_guard || exit 1 ;;
+  archive_job_history) test_archive_job_history; exit $? ;;
+  '') test_archive_job_history && test_archive_close_guard || exit 1 ;;
 esac
 
 # A rejected copy must cost no Git operations until a retry is due.
