@@ -25,6 +25,8 @@ without repeating control. Only a matching transaction, one fresh active
 session and a live validated endpoint confirm a successor. A failed outcome
 hands its note and checkpoint to supervision. A deferred outcome can retry
 from the same generation. A parked worker uses the ordinary resume path.
+An attempt still holding the request after five minutes gets one review
+notice. This never signals the holder or authorizes a concurrent replacement.
 A relay parked by native plan alignment has its own checked primary action.
 A safe-point note with unavailable activity emits one actionable failure per
 verdict through the existing request marker; busy waits, idle recovers.
@@ -39,6 +41,7 @@ Replacement spawn retires only obsolete automatic relay inbox requests.
 sessions.jsonl owns history. Internal --request/--control
 PID modes continue after the native callback exits, without reevaluating usage.
 """
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -55,6 +58,7 @@ from fm_relay_config import local_config, read_config
 
 ROOT = Path(__file__).resolve().parent
 DEFERRED_RETRY_SECS = 30
+CONTROL_REVIEW_SECS = 300
 
 
 def deferred_retry_due(marker):
@@ -141,15 +145,18 @@ def meta(state, task):
     return dict(line.split('=', 1) for line in (state / (task + '.meta')).read_text().splitlines() if '=' in line)
 
 
-def eligible(state, task, gen):
-    record = meta(state, task)
-    if record.get('busy_gen') != gen or record.get('kind') not in ('ship', 'scout', 'host'):
-        return None
+def held_or_finished(state, task):
     if (state / (task + '.parked')).exists():
-        return None
+        return True
     status = state / (task + '.status')
     lines = status.read_text().splitlines() if status.exists() else []
-    if lines and re.match(r'^(done|failed|blocked|needs-decision|captain-held)\b', lines[-1]):
+    return bool(lines and re.match(r'^(done|failed|blocked|needs-decision|captain-held)\b', lines[-1]))
+
+
+def eligible(state, task, gen):
+    record = meta(state, task)
+    if (record.get('busy_gen') != gen or record.get('kind') not in ('ship', 'scout', 'host')
+            or held_or_finished(state, task)):
         return None
     return record
 
@@ -259,12 +266,34 @@ def confirmed_successor(env, state, task, data, attempt):
     return dict(spawn_gen=launch, busy_gen=new_gen, transaction=tx, endpoint=saved['window'])
 
 
-def retire_ready(ready, gen):
+@contextmanager
+def marker_guard(state):
+    # A generation's request lock cannot serialize its marker with the next
+    # generation. Hold this short lock only for local publication/retirement,
+    # never while calling control, a backend or diagnostics.
+    fd = os.open(state / '.worker-relay-markers.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+def publish_ready(ready, gen, checker, pid):
+    with marker_guard(ready.parent):
+        publish_marker(ready, json.dumps([gen, checker, pid]), only_missing=True)
+
+
+def retire_ready_locked(ready, gen):
     try:
-        if json.loads(ready.read_text())[0] == gen:
-            ready.unlink(missing_ok=True)
+        with ready.open() as source:
+            if json.load(source)[0] == gen and os.path.samestat(os.fstat(source.fileno()), ready.lstat()):
+                ready.unlink(missing_ok=True)
     except FileNotFoundError:
         pass
+
+
+def retire_ready(ready, gen):
+    with marker_guard(ready.parent):
+        retire_ready_locked(ready, gen)
 
 
 class RelayOutcome:
@@ -273,6 +302,7 @@ class RelayOutcome:
     def __init__(self, state, task, gen, data):
         self.task, self.gen = task, gen
         self.path = data / ('relay-outcome-' + gen + '.json')
+        self.request = data / ('relay-request-' + gen)
         self.ready = state / (task + '.relay-ready')
         self.result = state / (task + '.relay-result')
         self.log = data / ('relay-control-' + gen + '.log')
@@ -290,24 +320,55 @@ class RelayOutcome:
         publish_marker(self.path, json.dumps(self.record, sort_keys=True) + '\n')
 
     def finish(self, state, reason, message, **details):
+        self.record.pop('review_required', None)
         self.record.update(state=state, reason=reason, **details)
         if message:
             self.record['notice'] = message
-        self.write()
-        self.deliver()
+        with marker_guard(self.ready.parent):
+            self.write()
+            self.deliver_locked()
 
-    def deliver(self):
+    def deliver_locked(self):
         if 'notice' in self.record:
             message = self.record.pop('notice')
             publish_marker(self.result, message)
             self.write()
-        retire_ready(self.ready, self.gen)
+        retire_ready_locked(self.ready, self.gen)
+
+    def review_if_due(self):
+        if (self.record.get('state') != 'controlling' or self.record.get('review_required')
+                or time.time() - self.path.stat().st_mtime < CONTROL_REVIEW_SECS):
+            return
+        with marker_guard(self.ready.parent):
+            # A controller that finished during the check owns the verdict.
+            if json.loads(self.path.read_text()) != self.record:
+                return
+            message = (f'failed: worker context relay {self.task} needs review; generation={self.gen}; '
+                       f'control still pending; check the endpoint and controller before any retry; '
+                       f'note={self.note}; diagnostic={self.log}')
+            publish_marker(self.result, message)
+            self.record.update(review_required=True, reason='control-still-pending')
+            self.write()
+
+    def missing_source(self):
+        if not self.request.is_file() or not self.note.is_file() or held_or_finished(self.ready.parent, self.task):
+            return None
+        try:
+            if not meta(self.ready.parent, self.task).get('busy_gen'):
+                return 'source-generation-missing'
+        except FileNotFoundError:
+            return 'source-metadata-missing'
+        return None
 
     def fail(self, reason):
-        message = (f'failed: worker context relay {self.task} incomplete; diagnostic={self.log}; '
+        diagnostic = self.log if self.log.is_file() else self.path
+        message = (f'failed: worker context relay {self.task} incomplete; diagnostic={diagnostic}; '
                    f'generation={self.gen}; reason={reason}; verify the endpoint before retrying; note={self.note}')
-        if self.journal.is_file() and not self.journal.is_symlink():
-            message += '; checkpoint=' + str(self.journal)
+        try:
+            if fields(self.journal).get('relay_generation') == self.gen:
+                message += '; checkpoint=' + str(self.journal)
+        except (OSError, ValueError):
+            pass
         self.finish('failed', reason, message)
 
 
@@ -350,15 +411,26 @@ def run_control(home, state, task, gen, pid, env):
         outcome = RelayOutcome(state, task, gen, data)
         prior = outcome.record.get('state')
         if 'notice' in outcome.record or prior in ('failed', 'parked', 'launched'):
-            outcome.deliver()
+            with marker_guard(state):
+                outcome.deliver_locked()
             return
         if prior == 'controlling':
             # The adapter died after reserving this launch. Never repeat the
             # destructive command, even if the old generation is still visible.
             reconcile(outcome, state, data, env, interrupted=True)
             return
-        record = eligible(state, task, gen)
-        if not record or (not pid and not deferred_retry_due(outcome.deferred)):
+        try:
+            record = eligible(state, task, gen)
+        except FileNotFoundError:
+            record = None
+        if not record:
+            reason = outcome.missing_source()
+            if reason:
+                outcome.fail(reason)
+            else:
+                retire_ready(ready, gen)
+            return
+        if not pid and not deferred_retry_due(outcome.deferred):
             retire_ready(ready, gen)
             return
         try:
@@ -530,7 +602,7 @@ def main():
             if probe.returncode == 0 and probe.stdout.startswith('idle '):
                 ready = Path(state) / (task + '.relay-ready')
                 if not ready.exists():
-                    publish_marker(ready, json.dumps([gen, '', 0]), only_missing=True)
+                    publish_ready(ready, gen, '', 0)
             elif probe.returncode != 0 or not probe.stdout.startswith('busy '):
                 message = ('failed: worker context relay ' + task + ' incomplete; activity=' +
                            (probe.stdout.strip() or 'probe-failed') + '; note=' + str(note))
@@ -586,7 +658,8 @@ def main():
                 current = None  # The task record is gone with its launch.
             data = relay_data(Path(home), Path(state), task)
             outcome = RelayOutcome(Path(state), task, gen, data)
-            if not current and outcome.record.get('state') != 'controlling' and 'notice' not in outcome.record:
+            if (not current and outcome.record.get('state') != 'controlling' and 'notice' not in outcome.record
+                    and not outcome.missing_source()):
                 # A later launch, a park or a final status ended the chat this
                 # safe point belonged to. Left in place it would hold off
                 # parking and closing forever.
@@ -600,6 +673,7 @@ def main():
                     try:
                         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
+                        outcome.review_if_due()
                         continue
             env = dict(os.environ)
             env.pop('FM_WORKER_PROCESS_SCOPE', None)
@@ -633,7 +707,7 @@ def main():
     if mode in ([], ['--midturn']):
         midturn = bool(mode)
         if not midturn and (data / ('relay-request-' + gen)).exists() and note.exists() and note.read_text().strip():
-            publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]), only_missing=True)
+            publish_ready(state / (task + '.relay-ready'), gen, checker, os.getpid())
             return
         config = read_config(home)
         if config is None or config.get('enabled') is False:
@@ -653,7 +727,7 @@ def main():
             return
         if note.exists() and note.read_text().strip():
             if not midturn:
-                publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]), only_missing=True)
+                publish_ready(state / (task + '.relay-ready'), gen, checker, os.getpid())
             return
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:6],
                           '--request', str(0 if midturn else os.getpid())], env=env, start_new_session=True,

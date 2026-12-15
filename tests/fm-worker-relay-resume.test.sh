@@ -192,7 +192,8 @@ fm_backend_agent_state() {
 """)
 (scripts / 'fm-control.sh').write_text('exec python3 "$FM_HOME/control.py" "$@"\n')
 relay = [sys.executable, '-B', str(scripts / 'fm-worker-relay.py')]
-for case in ('no-launch', 'success', 'duplicate', 'foreign', 'dead', 'before', 'after', 'failure', 'defer'):
+for case in ('no-launch', 'success', 'duplicate', 'foreign', 'dead', 'before', 'after', 'failure', 'defer',
+             'lost-token', 'lost-meta', 'stuck', 'new-ready'):
     home = tmp / ('outcome-' + case)
     data, state = home / 'data/worker', home / 'state'
     data.mkdir(parents=True)
@@ -254,7 +255,7 @@ if case != 'before':
         (home / 'endpoint').write_text('alive')
     if case != 'after':
         write('complete')
-if case in ('before', 'after'):
+if case in ('before', 'after', 'stuck', 'new-ready'):
     (home / 'entered').touch()
     for i in range(400):
         if (home / 'release').exists():
@@ -272,23 +273,47 @@ if case in ('before', 'after'):
                 return
             time.sleep(.05)
         raise AssertionError((case, reason))
-    if case in ('before', 'after'):
+    if case in ('lost-token', 'lost-meta'):
+        if case == 'lost-token':
+            meta.write_text(meta.read_text().replace('busy_gen=old\n', ''))
+        else:
+            meta.unlink()
+        run(dispatch)
+        wait_for(lambda: notice.exists() and not ready.exists(), 'missing source failure')
+        assert not calls.exists()
+    elif case in ('before', 'after', 'stuck', 'new-ready'):
         with subprocess.Popen(control, env=env) as adapter:
             try:
                 wait_for((home / 'entered').exists, 'control did not reach interruption point')
-                adapter.kill()
-                adapter.wait()
+                if case in ('before', 'after'):
+                    adapter.kill()
+                    adapter.wait()
+                elif case == 'stuck':
+                    os.utime(receipt, (1,1))
+                    run(dispatch)
+                    assert 'relay worker needs review' in notice.read_text()
+                    assert json.loads(receipt.read_text())['review_required'] and ready.exists()
+                    notice.unlink()
+                    os.utime(receipt, (1,1))
                 run(dispatch)
                 assert calls.read_text() == 'attempt\n'
                 assert not notice.exists(), 'an orphaned controller still owns the handoff'
+                if case == 'new-ready':
+                    newer = state / 'next-marker'
+                    newer.write_text('["new", "", 0]')
+                    newer.replace(ready)
             finally:
                 (home / 'release').touch()
         wait_for((home / 'returned').exists, 'control did not finish')
-        for _ in range(25):
-            run(dispatch)
-            if notice.exists():
-                break
-            time.sleep(.05)
+        if case == 'new-ready':
+            assert json.loads(ready.read_text())[0] == 'new', 'a late completion erased the new relay'
+            ready.unlink()
+        elif case != 'stuck':
+            for _ in range(25):
+                run(dispatch)
+                if notice.exists():
+                    break
+                time.sleep(.05)
     else:
         run(control)
     assert receipt.is_file(), (case, 'no durable outcome', notice.read_text() if notice.exists() else 'no notice')
@@ -304,7 +329,9 @@ if case in ('before', 'after'):
     result = json.loads(receipt.read_text())
     assert result['generation'] == 'old' and result['task'] == 'worker'
     assert 'PRIVATE_HANDOFF' not in receipt.read_text() + notice.read_text() and note.read_text() == 'PRIVATE_HANDOFF_DATA'
-    if case in ('success', 'after', 'defer'):
+    assert (data / 'relay-request-old').read_text() == 'requested\n'
+    assert not result.get('review_required')
+    if case in ('success', 'after', 'defer', 'stuck', 'new-ready'):
         assert result['state'] == 'launched' and result['successor']['spawn_gen'] == 'fresh', result
         assert 'replacement launched' in notice.read_text()
     else:
@@ -316,7 +343,10 @@ if case in ('before', 'after'):
     ready.write_text('["old", "", 0]')
     run(control)
     run(dispatch)
-    assert calls.read_text().splitlines() == ['attempt'] * (2 if case == 'defer' else 1), case
+    if case in ('lost-token', 'lost-meta'):
+        assert result['reason'].startswith('source-') and not calls.exists()
+    else:
+        assert calls.read_text().splitlines() == ['attempt'] * (2 if case == 'defer' else 1), case
     assert not ready.exists() and not notice.exists() and receipt.read_bytes() == saved, case
     print('ok - durable worker relay outcome:', case)
 PY
