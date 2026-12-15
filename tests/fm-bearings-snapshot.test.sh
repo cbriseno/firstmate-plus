@@ -1119,6 +1119,8 @@ SH
   printf '\n## Queued\n\n## Done\n' >> "$home/data/backlog.md"
   record_claude_state "$state" checks idle
   printf 'paused: [wait-job=tests] running tests and lint\n' > "$state/checks.status"
+  printf 'done: handed back by this task\n' > "$state/absent.status"
+  printf 'blocked [key=access]: display unavailable\n' > "$state/offline.status"
   scope=0123456789abcdef0123456789abcdef
   FM_TASK_JOB_SCOPE="$scope" sleep 120 >/dev/null 2>&1 &
   pid=$!
@@ -1139,6 +1141,9 @@ SH
     (.in_flight | map({key:.id,value:.}) | from_entries) as $t
     | $t.active.agent_state == "active_turn" and $t.active.native_activity.verified
       and $t.checks.agent_state == "idle" and $t.checks.state == "paused"
+      and $t.checks.declared_state == "paused"
+      and $t.absent.declared_state == "done" and $t.absent.state == "unknown"
+      and $t.offline.declared_state == "blocked" and $t.offline.state == "unknown"
       and ($t.checks.doing | contains("tests running") and contains("lint passed"))
       and ($t.checks.background_jobs.items | any(.name == "tests" and .state == "running" and .waited))
       and ($t.checks.background_jobs.items | any(.name == "lint" and .state == "passed" and (.waited | not)))
@@ -1152,6 +1157,8 @@ SH
   assert_contains "$out" 'lint passed' 'fleet view shows the recorded pass'
   assert_contains "$out" 'agent: active turn' 'fleet view identifies a real active turn'
   assert_contains "$out" 'pane absent' 'fleet view identifies a missing pane'
+  assert_contains "$out" 'declared: done' 'the delivery declaration survives a missing pane'
+  assert_contains "$out" 'declared: blocked' 'an unreadable pane never clears its declared blocker'
   kill "$pid"; wait "$pid" 2>/dev/null || true
   trap - EXIT
   out=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$ROOT/bin/fm-crew-state.sh" checks --json)

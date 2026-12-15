@@ -2879,10 +2879,12 @@ test_no_run_herdr_husk_dead_still_reads_gone() {
   FM_FAKE_HERDR_READ_FAIL=1
   FM_FAKE_HERDR_HUSK=1
   FM_FAKE_HERDR_PROCESS=shell
+  printf 'done: completed report\n' > "$d/state/feat-herdr-husk.status"
   local out; out=$(run_crew_state "$d" feat-herdr-husk)
   assert_contains "$out" "state: unknown" "a husk pane has no live current state"
   assert_contains "$out" "backend target gone" "a husk pane keeps its gone-class death evidence"
   assert_contains "$out" "agent gone, pane shell remains" "the husk verdict names what actually died"
+  assert_contains "$out" "declared: done" "the shell did not erase the terminal declaration"
   assert_not_contains "$out" "backend unreachable" "a husk pane is not an unreachable backend"
   # Missing registration alone is not death: the same fixture with a live
   # process must refuse the gone classification even when scrollback fails.

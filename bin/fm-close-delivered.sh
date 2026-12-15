@@ -5,10 +5,11 @@
 #        fm-close-delivered.sh close <task-id>... | --all-safe
 #
 # list prints one row per ship, scout and host task: whether its result was
-# delivered, whether its pane is still open, which open review board it owns
+# delivered, the pane observation, which open review board it owns
 # (bin/fm-lavish-watch.sh owned) and a verdict, `safe` or `keep: <reason>`.
 # A task is safe to close when its last declaration is done and it is not
-# working again, it owns no open board, has no open decision and no unread steer.
+# working again, owns no open board and has no open decision, pending job
+# or unread steer. A delivery still subject to a blocked gate is kept.
 # close re-reads those facts for each named task (or every safe one with
 # --all-safe) and closes it the way the watcher does, printing one progress
 # line per task: fm-teardown.sh, which refuses work that has not landed, then,
@@ -29,40 +30,66 @@ command -v jq >/dev/null 2>&1 || { echo "fm-close-delivered: jq not found" >&2; 
 snapshot=$("$SCRIPT_DIR/fm-fleet-snapshot.sh" --json) || exit $?
 boards=$(FM_STATE_OVERRIDE="$STATE" bash "$SCRIPT_DIR/fm-lavish-watch.sh" owned 2>/dev/null) && boards_ok=1 || boards_ok=0
 
+# Decode the full snapshot once. Keep unknown columns explicit so that
+# Bash does not shift a missing declaration into the current state.
+rows=$(jq -r '
+    if ([.tasks[].id] | unique | length) != (.tasks | length) then error("duplicate task in fleet snapshot") else . end |
+    .tasks[] | select(.kind != "secondmate") |
+    [.id, .kind, (.current_state.declared_state // .declaration.state // "unknown"),
+     (.current_state.state // "unknown"), (.endpoint.status // "unknown"),
+     ((.hints.open_decisions // []) | length), (.current_state.agent_state // "unknown"),
+     any(.current_state.background_jobs.items[]?; .state != "passed" and .state != "failed")]
+    | map(if . == "" then "unknown" else . end) | @tsv' <<< "$snapshot") || exit 1
+unset snapshot
+
 # <id> -> "<kind>\t<delivery>\t<pane>\t<board>\t<verdict>"
 facts() {
-  local id=$1 row kind decl cur ep decisions delivery pane board verdict
-  row=$(printf '%s\n' "$snapshot" | jq -r --arg id "$id" '
-    .tasks[] | select(.id == $id) |
-    [.kind, (.declaration.state // ""), .current_state.state, .endpoint.status, ((.hints.open_decisions // []) | length)] | @tsv')
+  local id=$1 task row=${2:-} fields kind decl cur ep decisions delivery pane board='' verdict agent busy file path
+  if [ -z "$row" ]; then
+    while IFS=$'\t' read -r task fields; do
+      [ "$task" = "$id" ] || continue
+      row=$fields
+      break
+    done <<< "$rows"
+  fi
   [ -n "$row" ] || return 1
-  IFS=$'\t' read -r kind decl cur ep decisions <<EOF
-$row
-EOF
-  case "$ep" in present) pane=open ;; absent) pane=closed ;; *) pane=unknown ;; esac
+  IFS=$'\t' read -r kind decl cur ep decisions agent busy <<< "$row"
+  case "$ep" in present|alive) pane=open ;; absent) pane=closed ;; dead) pane=shell ;; *) pane=unknown ;; esac
+  case "$agent" in idle) pane=idle ;; no_agent) pane=shell ;; active_turn) pane=active ;; absent) pane=closed ;; esac
   [ "$cur" != parked ] || pane=closed
   delivery=$cur
-  [ "$decl" != "done" ] || [ "$cur" = working ] || delivery=delivered
-  board=$(printf '%s\n' "$boards" | awk -F'\t' -v t="$id" '$1 == t { print $2; exit }')
+  if [ "$decl" = "done" ] && [ "$agent" != active_turn ]; then
+    case "$cur:$pane" in
+      done:*|parked:*|unknown:closed|unknown:shell) delivery=delivered ;;
+    esac
+  fi
+  while IFS=$'\t' read -r task path _; do
+    [ "$task" = "$id" ] || continue
+    board=$path
+    break
+  done <<< "$boards"
   if [ "$kind" = secondmate ]; then return 1
   elif [ "$delivery" != delivered ]; then verdict="keep: no result delivered yet ($cur)"
   elif [ "$boards_ok" = 0 ]; then verdict='keep: board ownership could not be read'
   elif [ -n "$board" ]; then verdict="keep: owns open board ${board##*/}"
   elif [ "$decisions" != 0 ]; then verdict='keep: open decision'
-  elif [ -n "$(find "$STATE/$id.inbox" -maxdepth 1 -name '*.msg' -print -quit 2>/dev/null)" ]; then verdict='keep: unread steering'
-  else verdict=safe
+  elif [ "$busy" != false ]; then verdict='keep: unfinished or unverified background job'
+  else
+    verdict=safe
+    for file in "$STATE/$id.inbox"/*.msg "$STATE/$id.inbox"/.*.msg "$STATE/$id.inbox/.msg"; do
+      if [ -e "$file" ] || [ -L "$file" ]; then verdict='keep: unread steering'; break; fi
+    done
   fi
-  printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "$delivery" "$pane" "${board:--}" "$verdict"
+  printf -v f '%s\t%s\t%s\t%s\t%s' "$kind" "$delivery" "$pane" "${board:--}" "$verdict"
 }
-
-ids=$(printf '%s\n' "$snapshot" | jq -r '.tasks[] | select(.kind != "secondmate") | .id')
 
 if [ "$cmd" = list ]; then
   printf '%s\n' 'task | kind | result | pane | board | verdict'
-  for id in $ids; do
-    f=$(facts "$id") || continue
-    printf '%s | %s\n' "$id" "$(printf '%s' "$f" | sed 's/\t/ | /g')"
-  done
+  while IFS=$'\t' read -r id record; do
+    [ -n "$id" ] || continue
+    facts "$id" "$record" || continue
+    printf '%s | %s\n' "$id" "${f//$'\t'/ | }"
+  done <<< "$rows"
   exit 0
 fi
 
@@ -70,10 +97,11 @@ fi
 if [ "$1" = --all-safe ]; then
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   targets=''
-  for id in $ids; do
-    f=$(facts "$id") || continue
+  while IFS=$'\t' read -r id record; do
+    [ -n "$id" ] || continue
+    facts "$id" "$record" || continue
     [ "${f##*$'\t'}" != safe ] || targets="$targets $id"
-  done
+  done <<< "$rows"
 else
   targets="$*"
 fi
@@ -86,7 +114,7 @@ n=0 closed=0 parked=0 kept=0 refused=0
 for id in "$@"; do
   n=$((n + 1))
   printf '[%d/%d] %s: ' "$n" "$total" "$id"
-  f=$(facts "$id") || { echo 'kept: not a closable task'; kept=$((kept + 1)); continue; }
+  facts "$id" || { echo 'kept: not a closable task'; kept=$((kept + 1)); continue; }
   verdict=${f##*$'\t'}
   if [ "$verdict" != safe ]; then echo "$verdict"; kept=$((kept + 1)); continue; fi
   kind=${f%%$'\t'*}

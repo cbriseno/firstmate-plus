@@ -49,6 +49,13 @@ task() {  # <id> <kind> <declaration> <current> <endpoint> <open-decisions>
   task steered ship "done" unknown absent 0
   task no-result ship working working present 0
   task a-secondmate secondmate "done" unknown absent 0
+  task paused scout paused paused alive 0 | jq '.current_state.agent_state="idle"'
+  task gate scout done blocked alive 0 | jq '.current_state.agent_state="idle"'
+  task prompt scout done unknown dead 0 | jq '.current_state.agent_state="no_agent"'
+  task stale scout done unknown unknown 0
+  task answered scout done unknown absent 0 | jq '.current_state.declared_state="blocked"'
+  task no-declaration ship '' paused alive 0
+  task active-job scout done done alive 0 | jq '.current_state.background_jobs.items=[{state:"running"}]'
 } | jq -s '{tasks: .}' > "$HOME_DIR/snapshot.json"
 printf 'owns-board\t/x/data/owns-board/report.html\topen\t0\n-\t/x/.lavish/home.html\topen\t0\n' > "$HOME_DIR/boards.tsv"
 mkdir -p "$HOME_DIR/state/steered.inbox"
@@ -63,8 +70,22 @@ assert_contains "$OUT" 'still-working | ship | working | open | - | keep: no res
 assert_contains "$OUT" 'asking | ship | delivered | closed | - | keep: open decision' 'an open decision is kept'
 assert_contains "$OUT" 'steered | ship | delivered | closed | - | keep: unread steering' 'unread steering is kept'
 assert_contains "$OUT" 'no-result | ship | working | open | - | keep: no result delivered yet (working)' 'an unfinished worker is kept'
+assert_contains "$OUT" 'paused | scout | paused | idle | - | keep:' 'idle is not completed'
+assert_contains "$OUT" 'gate | scout | blocked | idle | - | keep:' 'a blocked delivery remains blocked'
+assert_contains "$OUT" 'prompt | scout | delivered | shell | - | safe' 'a remaining shell has no active agent'
+assert_contains "$OUT" 'stale | scout | unknown | unknown | - | keep:' 'unreadable activity cannot authorize close'
+assert_contains "$OUT" 'answered | scout | unknown | closed | - | keep:' 'an unresolved blocker outranks a stale done event'
+assert_contains "$OUT" 'no-declaration | ship | paused | open | - | keep:' 'missing declarations must not shift columns'
+assert_contains "$OUT" 'active-job | scout | delivered | open | - | keep: unfinished' 'an unfinished job retains the copy'
 case "$OUT" in *a-secondmate*) fail 'a persistent secondmate was listed as closable' ;; esac
 pass 'list shows result, pane, board owner and a verdict for every worker'
+
+cp "$HOME_DIR/snapshot.json" "$HOME_DIR/snapshot.saved"
+jq '.tasks += [.tasks[0]]' "$HOME_DIR/snapshot.saved" > "$HOME_DIR/snapshot.json"
+if run close --all-safe >/dev/null 2>&1; then fail 'two snapshots of the same worker were accepted'; fi
+[ ! -s "$HOME_DIR/calls.log" ] || fail 'a duplicate worker projection triggered a close'
+mv "$HOME_DIR/snapshot.saved" "$HOME_DIR/snapshot.json"
+pass 'an ambiguous worker never authorizes batch close'
 
 touch "$HOME_DIR/boards.fail"
 OUT=$(run list)
@@ -91,6 +112,8 @@ OUT=$(run close --all-safe) || true
 CALLS=$(cat "$HOME_DIR/calls.log")
 case "$CALLS" in *'owns-board'*|*'no-result'*|*'still-working'*|*asking*|*steered*|*a-secondmate*) fail "all-safe touched a worker the view keeps: $CALLS" ;; esac
 assert_contains "$CALLS" 'teardown landed-ship' 'all-safe closed the landed worker'
+assert_contains "$CALLS" 'teardown prompt' 'all-safe checks a delivered result with a remaining shell'
+case "$CALLS" in *paused*|*gate*|*stale*|*answered*|*no-declaration*|*active-job*) fail "all-safe touched an unresolved worker: $CALLS" ;; esac
 pass '--all-safe closes only the workers the view calls safe'
 
 # The real board list: a task-hosted open board is reported with its owner,

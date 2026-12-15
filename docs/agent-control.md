@@ -83,6 +83,10 @@ Every failed stop, including one inside `relaunch` or `park`, also prints the en
 `exit` stops an agent and preserves everything else.
 Removing a worktree or discarding work stays with [`bin/fm-teardown.sh`](../bin/fm-teardown.sh), which owns the landed-work test.
 Parking closes only the task endpoint and preserves its work and records.
+Use `bin/fm-crew-state.sh <id> --json` to compare `declared_state`, the worker's resolved status declaration, with `state`, the reconciled result, and `agent_state`, the observed turn or pane.
+A worker can declare `done` and still be blocked by a delivery check.
+A shell without an agent and a missing pane are distinct from an idle agent.
+Use `background_jobs` for tests that continue after a turn.
 
 **Park and resume preserve a waiting task.**
 The [control command header](../bin/fm-control.sh) owns the saved record and resume mechanics.

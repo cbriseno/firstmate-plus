@@ -51,7 +51,9 @@ printf '%s\n' "$SNAPSHOT" | jq -r '
     if $t.kind == "secondmate" then "\($t.actions.send) - \($t.actions.watch)"
     else $t.actions.watch end;
   def task_row($t):
-    "| \($t.id) | \($t.current_state.state) / \($t.current_state.source) | \($t.kind) | \(dash($t.backlog.repo // $t.project)) | \($t.backend) | \(endpoint_of($t)) | \(artifact($t)) | \(path_of($t)) | \(action_of($t)) | \(dash($t.current_state.activity_summary)) |";
+    ($t.current_state.declared_state // "unknown") as $declared
+    | (if $declared != "unknown" and $declared != $t.current_state.state then " (declared: " + $declared + ")" else "" end) as $claim
+    | "| \($t.id) | \($t.current_state.state) / \($t.current_state.source)\($claim) | \($t.kind) | \(dash($t.backlog.repo // $t.project)) | \($t.backend) | \(endpoint_of($t)) | \(artifact($t)) | \(path_of($t)) | \(action_of($t)) | \(dash($t.current_state.activity_summary)) |";
   def blocker($r):
     if ($r.blocked_by // "") == "" then "-"
     elif ($r.blocked_reason // "") == "" then $r.blocked_by

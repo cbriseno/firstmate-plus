@@ -330,6 +330,10 @@ No turn ends blind while work is under way, including turns described as holding
 - After handling all emitted wakes and reconciling the OPEN DECISIONS and UNREAD STATUS sections, acknowledge each notice using its sequence and the generation in `WAKE_ACK_REQUIRED`; interruption before that acknowledgement deliberately leaves the work durable for idempotent re-handling.
 - After any supervision-branch acknowledgement succeeds or reports that a sequence is already processed, never acknowledge that sequence again or retry the refusal.
 - A status line is a wake event, not current state; use `bin/fm-crew-state.sh` when current state matters, especially before re-escalating an old decision, blocker, or pause.
+- Report the task declaration, observed agent and background jobs separately when they differ.
+  A remaining shell or idle pane does not confirm delivery. The watcher normally closes delivered workers automatically.
+  When the captain accepts skipping a check, record the scope and decision on the exact check, resolve its blocker, and reconcile the dependent wait before reporting completion.
+  Keep the skipped check distinct from a successful test. Do not infer a waiver from a quiet pane.
 - `bin/fm-classify-lib.sh` owns the distinction between declared `paused:` waits and `blocked:` events needing firstmate action; `bin/fm-brief.sh` owns worker declaration instructions.
 
 Handle actionable wakes as follows:

@@ -33,6 +33,8 @@
 # run event), and a 60-second observation TTL.
 # Consumers expire it rather than treating a cached read as continuing activity.
 # A run-step or status declaration alone establishes no native activity.
+# declared_state is the resolved worker declaration. It is independent
+# of both the gated current state and live process evidence.
 # agent_state separates active_turn, idle, absent (no live pane), no_agent
 # (shell remains) and unknown from task state. background_jobs is the bounded
 # observation from fm-task-job.py --observe, independent of the turn. The
@@ -173,7 +175,7 @@
 #      capture as gone. The fallback's own comment owns the per-verdict rules.
 #
 # Read-only and side-effect free. Always exits 0 on a successful read regardless
-# of state; exit 2 only on a usage error (no id).
+# of state. A usage error exits 2 and a failed formatter exits nonzero.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -205,6 +207,7 @@ OUTPUT_FORMAT=${2:-text}
 RUN_STEP_JSON=null
 NATIVE_ACTIVITY_JSON=null
 OBSERVED_AGENT=unknown
+DECLARED_STATE=unknown
 
 # Fleet snapshot composition supplies its captured metadata path here so every
 # state read resolves the same task generation selected by that snapshot.
@@ -251,9 +254,12 @@ emit() {  # <state> <source> [detail]
     fi
   fi
   [ -z "$agent" ] || line="$line${SEP}$agent"
+  if [ "$DECLARED_STATE" != unknown ] && [ "$DECLARED_STATE" != "$1" ]; then
+    line="$line${SEP}declared: $DECLARED_STATE"
+  fi
   if [ "$OUTPUT_FORMAT" = --json ] || [ "$jobs" != null ]; then
     jq -cnr --arg state "$1" --arg source "$2" --arg detail "${3:-}" --arg raw "$line" \
-      --argjson jobs "$jobs" --arg agent "$agent" --arg agent_state "$OBSERVED_AGENT" \
+      --argjson jobs "$jobs" --arg agent "$agent" --arg agent_state "$OBSERVED_AGENT" --arg declared "$DECLARED_STATE" \
       --arg format "$OUTPUT_FORMAT" --arg prefix "$prefix" \
       --argjson run_step "$RUN_STEP_JSON" --argjson native_activity "$NATIVE_ACTIVITY_JSON" \
       '($jobs.items // []) as $items
@@ -269,8 +275,8 @@ emit() {  # <state> <source> [detail]
           else $raw end) as $display
        | if $format == "text" then $display else
            {state:$state,source:$source,detail:(if $job_wait then $summary else $detail end),raw:$display,run_step:$run_step,
-            native_activity:$native_activity,agent_state:$agent_state,background_jobs:$jobs,activity_summary:$summary}
-         end'
+            native_activity:$native_activity,declared_state:$declared,agent_state:$agent_state,background_jobs:$jobs,activity_summary:$summary}
+         end' || exit 1
   else
     printf '%s\n' "$line"
   fi
@@ -280,18 +286,28 @@ emit() {  # <state> <source> [detail]
 # --- meta resolution --------------------------------------------------------
 
 [ -f "$META" ] || emit unknown none "no metadata for $ID"
+meta_value() {  # <key>
+  fm_meta_get "$META" "$1"
+}
+
+fm_meta_get "$META" kind KIND
+[ -n "$KIND" ] || KIND=ship
+LOG_LINE='' LOG_VERB=''
+if [ -f "$LOG" ] && [ ! -L "$LOG" ]; then
+  status_current_line "$LOG" "$KIND" LOG_LINE
+  status_line_verb "$LOG_LINE" LOG_VERB
+  case "$LOG_VERB" in
+    "${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}") DECLARED_STATE=paused ;;
+    working|needs-decision|blocked|done|failed) DECLARED_STATE=$LOG_VERB ;;
+  esac
+fi
+# The status declaration survives parking and a lost endpoint. Neither
+# a shell prompt nor a done claim can bypass the normal delivery checks.
 if fm_task_parking_confirmed "${META%.meta}.parked"; then
   emit parked parking "$(fm_meta_get "${META%.meta}.parked" park_wait)"
 fi
-
-meta_value() {  # <key>
-  grep "^$1=" "$META" 2>/dev/null | tail -1 | cut -d= -f2- || true
-}
-
-WT=$(meta_value worktree)
-KIND=$(meta_value kind)
-REMOTE_HOST=$(meta_value remote_host)
-[ -n "$KIND" ] || KIND=ship
+fm_meta_get "$META" worktree WT
+fm_meta_get "$META" remote_host REMOTE_HOST
 
 # A torn-down (or never-created) worktree has no current state to read. A
 # remote secondmate's recorded worktree is a path on ITS host, so the local
@@ -318,23 +334,8 @@ emit_ship_status_done() {  # [extra-detail]
   emit blocked status-log "$reason"
 }
 
-map_log_state() {  # <line>
-  if status_is_paused "$1"; then
-    echo paused
-    return
-  fi
-  case "$(status_line_verb "$1")" in
-    working)        echo working ;;
-    needs-decision) echo parked ;;
-    blocked)        echo blocked ;;
-    done)           echo "done" ;;
-    failed)         echo failed ;;
-    *)              echo unknown ;;
-  esac
-}
-
-LOG_LINE=$(status_current_line "$LOG" "$KIND")
-LOG_VERB=$(status_line_verb "$LOG_LINE")
+LOG_STATE=$DECLARED_STATE
+if [ "$LOG_STATE" = needs-decision ]; then LOG_STATE=parked; fi
 
 # --- remote secondmate: the true source is the remote endpoint ---------------
 # A remote mate's recorded worktree and backend target live on its own host, so
@@ -356,7 +357,6 @@ if [ -n "$REMOTE_HOST" ]; then
   case "$REMOTE_STATE" in
     alive)
       if [ -n "$LOG_VERB" ]; then
-        LOG_STATE=$(map_log_state "$LOG_LINE")
         if [ "$LOG_STATE" != unknown ]; then
           emit "$LOG_STATE" status-log "$(status_line_note "$LOG_LINE")${SEP}remote endpoint alive on $REMOTE_HOST"
         fi
@@ -1334,7 +1334,7 @@ if [ "$HAVE_RUN" = 1 ]; then
       # its gate or its blocker first hand; a record the dead instrument left
       # behind is the weaker witness, so the log answers and the unverified
       # record is reported as the reason rather than replacing it.
-      LOG_TIP_STATE=$(map_log_state "$LOG_LINE")
+      LOG_TIP_STATE=$LOG_STATE
       if [ -n "$RUN_DEAD_DAEMON" ]; then
         emit "$LOG_TIP_STATE" status-log "$(status_line_note "$LOG_LINE")${SEP}${RUN_DEAD_DAEMON}${SELECTED_RUN_ID:+${SEP}run: $SELECTED_RUN_ID}"
       fi
@@ -1452,14 +1452,11 @@ fi
 # resolved: must never become the current state or leak its resolution prose as the
 # detail. Skipping it lets a just-resolved idle crew (typically a secondmate, which
 # has no busy check above) fall through to the idle default instead of rendering
-# `unknown` with the resolution note as `doing`. map_log_state is the single owner of
-# the verb->state mapping (including the configurable paused verb), so reusing its
-# `unknown` verdict as the "not a state" test needs no second verb list here.
+# `unknown` with the resolution note as the detail.
 if [ -n "$LOG_VERB" ]; then
   if [ "$LOG_VERB" = "done" ]; then
     emit_ship_status_done
   fi
-  LOG_STATE=$(map_log_state "$LOG_LINE")
   if [ "$LOG_STATE" != unknown ]; then
     emit "$LOG_STATE" status-log "$(status_line_note "$LOG_LINE")"
   fi
