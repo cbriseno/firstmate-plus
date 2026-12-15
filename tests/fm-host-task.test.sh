@@ -737,17 +737,29 @@ ready=state/'worker.relay-ready'
 assert ready.exists()
 subprocess.run([sys.executable,str(bin_dir/'fm-worker-relay.py'),'--dispatch',str(lab),str(state)],check=True)
 result=state/'worker.relay-result'
-wait(result, 'replacement launched')
-assert 'replacement launched' in result.read_text()
+# This fixture only echoes its arguments. A zero exit without any change
+# of generation, launch record or endpoint is not proof of a replacement.
+wait(result, 'incomplete')
+assert 'replacement launched' not in result.read_text()
+assert json.loads((data/'relay-outcome-launch1.json').read_text())['state']=='failed'
 control=(data/'relay-control-launch1.log').read_text()
 assert '--relay-generation\nlaunch1\n' in control
 assert note.read_text() == 'Finished ONCE. Continue pending inbox; never repeat ONCE.'
 assert '--harness\ncodex\n--model\nchosen\n--effort\nhigh' in control
 result.unlink()
+# A second attempt belongs to a fresh generation. Replaying the first
+# generation must not send another exit command after a terminal outcome.
+record.write_text(record.read_text().replace('busy_gen=launch1','busy_gen=launch2'))
+args[5]='launch2'
+(data/'relay-request-launch2').write_text('requested\n')
+(data/'relay-note-launch2.md').write_text('New handoff')
 run()
 subprocess.run([sys.executable,str(bin_dir/'fm-worker-relay.py'),'--dispatch',str(lab),str(state)],env=dict(os.environ,RELAY_FAIL='1'),check=True)
 wait(result, 'incomplete')
 assert result.read_text().startswith('failed: worker context relay worker incomplete; diagnostic=') and note.exists()
+assert json.loads((data/'relay-outcome-launch2.json').read_text())['state']=='failed'
+record.write_text(record.read_text().replace('busy_gen=launch2','busy_gen=launch1'))
+args[5]='launch1'
 result.unlink()
 (state/'worker.status').write_text('done [at=1]: complete\n')
 run()

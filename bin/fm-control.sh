@@ -1064,6 +1064,12 @@ journal_write() {  # <phase> [extra-line]...
     echo "to_harness=$TARGET_HARNESS"
     echo "to_model=$TARGET_MODEL"
     echo "to_effort=$TARGET_EFFORT"
+    # Keep the source generation and transaction across every journal rewrite.
+    # A relay recovering after publication must distinguish a manual relaunch.
+    if [ -n "$RELAY_GENERATION" ] || [ "$phase" = failed:launching ]; then
+      echo "relay_generation=${RELAY_GENERATION:-$RECOVERED_RELAY_GEN}"
+    fi
+    [ -z "$RELAUNCH_TX" ] || echo "relaunch_tx=$RELAUNCH_TX"
     local line
     for line in "$@"; do
       echo "$line"
@@ -1126,8 +1132,7 @@ relaunch_rollback() {
       else
         [ -z "$NOTE" ] || saved_note="note_file=$NOTE_FILE"
         journal_write "failed:$RELAUNCH_PHASE" ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} \
-          "rollback=prior-record-kept" "$saved_note" "relaunch_tx=$RELAUNCH_TX" \
-          "relay_generation=${RELAY_GENERATION:-$RECOVERED_RELAY_GEN}" \
+          "rollback=prior-record-kept" "$saved_note" \
           "recovery=verify the recorded endpoint and restore placement before retrying the saved handoff" || true
         echo "error: $ID's agent was stopped but the replacement did not launch; no agent is running, and its work plus the recorded progress note are preserved at $WT" >&2
       fi
@@ -1527,7 +1532,7 @@ do_relaunch() {
   # The launch owner (fm-spawn --relaunch) clears the previous incarnation's
   # per-task harness wiring before arming the new one, so nothing to do here.
   RELAUNCH_TX="${BASHPID:-$$}.$(date -u +%Y%m%dT%H%M%SZ).$RANDOM"
-  journal_write launching ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line" "relaunch_tx=$RELAUNCH_TX"
+  journal_write launching ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line"
   spawn_args=("$ID" --relaunch --harness "$TARGET_HARNESS" --model "$TARGET_MODEL" --effort "$TARGET_EFFORT")
   if FM_CONTROL_RESUME_SESSION="${RESUME_SESSION:-}" FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" FM_CONTROL_RELAUNCH_VERB="$VERB" \
       FM_CONTROL_QUOTA_RESUME="${FM_CONTROL_QUOTA_RESUME:-0}" \

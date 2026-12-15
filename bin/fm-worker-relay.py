@@ -18,8 +18,13 @@ At its next completed turn, a nonempty launch-specific note permits fm-control
 relaunch with the recorded profile. Never act on terminal/held/parked work or a
 retired generation. The hook publishes state/ID.relay-ready; the owning watcher
 uses --dispatch HOME STATE to start control outside the retiring worker scope.
-It waits for the hook to exit, then publishes ID.relay-result for the watcher's
-event classification. Success is informative; failure wakes supervision.
+The request lock spans the control command. ID.relay-ready survives until
+the generation's data/ID/relay-outcome-GEN.json and ID.relay-result are
+published. After interruption --dispatch reconciles the existing attempt,
+without repeating control. Only a matching transaction, one fresh active
+session and a live validated endpoint confirm a successor. A failed outcome
+hands its note and checkpoint to supervision. A deferred outcome can retry
+from the same generation. A parked worker uses the ordinary resume path.
 A relay parked by native plan alignment has its own checked primary action.
 A safe-point note with unavailable activity emits one actionable failure per
 verdict through the existing request marker; busy waits, idle recovers.
@@ -150,9 +155,12 @@ def eligible(state, task, gen):
 
 
 def event(env, task, result, reason):
-    subprocess.run(['bash', str(ROOT / 'fm-diag.sh'), 'emit', 'context.relay',
-                    'task=' + task, 'result=' + result, 'reason=' + reason],
-                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    try:
+        subprocess.run(['bash', str(ROOT / 'fm-diag.sh'), 'emit', 'context.relay',
+                        'task=' + task, 'result=' + result, 'reason=' + reason],
+                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass  # Diagnostics cannot overturn an already published result.
 
 
 def publish_marker(path, message, *, only_missing=False):
@@ -177,6 +185,265 @@ def publish_marker(path, message, *, only_missing=False):
 def status(state, task, message):
     # Session mechanics do not change the worker's declared intent or wait.
     publish_marker(state / (task + '.relay-result'), 'working: context relay ' + message)
+
+
+def relay_data(home, state, task):
+    try:
+        record = meta(state, task)
+    except FileNotFoundError:
+        record = {}
+    if record.get('sessions_file'):
+        return Path(record['sessions_file']).parent
+    return Path(os.environ.get('FM_DATA_OVERRIDE') or home / 'data') / task
+
+
+def fields(path):
+    """Reject ambiguous identities. Parking appends its final phase."""
+    if path.is_symlink():
+        raise ValueError('untrusted record')
+    result = {}
+    for line in path.read_text().splitlines():
+        name, sep, value = line.partition('=')
+        if sep:
+            if name in result and name in ('task', 'phase', 'spawn_gen', 'busy_gen', 'relay_generation',
+                                           'relaunch_tx', 'control_relaunch_tx', 'harness', 'window',
+                                           'sessions_file', 'worktree', 'backend', 'endpoint'):
+                raise ValueError('ambiguous record')
+            result[name] = value
+    return result
+
+
+def confirmed_successor(env, state, task, data, attempt):
+    """Require one new, current launch for this exact control transaction."""
+    journal = state / (task + '.control-relaunch')
+    checkpoint = fields(journal)
+    previous = fields(state / (task + '.control-relaunch.meta-prior'))
+    path = state / (task + '.meta')
+    saved = fields(path)
+    token = state / (task + '.busy-gen')
+    gen = attempt['generation']
+    new_gen, launch = saved.get('busy_gen'), saved.get('spawn_gen')
+    tx = checkpoint.get('relaunch_tx')
+    history = data / 'sessions.jsonl'
+    if (checkpoint.get('task') != task or checkpoint.get('relay_generation') != gen
+            or checkpoint.get('phase') not in ('complete', 'launching', 'failed:launching')
+            or not tx or saved.get('control_relaunch_tx') != tx
+            or previous.get('busy_gen') != gen or previous.get('spawn_gen') != attempt.get('source_launch')
+            or not new_gen or new_gen == gen or token.read_text().strip() != new_gen
+            or not launch or launch == previous.get('spawn_gen')
+            or saved.get('harness') != previous.get('harness')
+            or saved.get('worktree') != previous.get('worktree')
+            or saved.get('worktree') != checkpoint.get('worktree')
+            or saved.get('backend', 'tmux') != checkpoint.get('backend')
+            or checkpoint.get('phase') == 'complete' and checkpoint.get('endpoint') != saved.get('window')
+            or saved.get('sessions_file') != str(history) or history.is_symlink()
+            or (state / (task + '.parked')).exists()):
+        return None
+
+    def one_launch():
+        rows = [json.loads(line) for line in history.read_text().splitlines()]
+        return (len(rows) == attempt['session_count'] + 1
+                and rows[-1].get('launch') == launch and rows[-1].get('harness') == saved['harness']
+                and rows[-1].get('status') == 'active'
+                and not any(row.get('status') == 'active' or row.get('launch') == launch for row in rows[:-1]))
+
+    if not one_launch():
+        return None
+    probe = subprocess.run(['bash', '-c',
+        'source "$1/fm-backend.sh" && fm_backend_validate_task_endpoint "$2" "$3" >/dev/null && '
+        'fm_backend_agent_state "$FM_BACKEND_VALIDATED_BACKEND" "$FM_BACKEND_VALIDATED_TARGET"',
+        '_', str(ROOT), str(path), task], env=env, text=True, capture_output=True, timeout=15)
+    if (probe.returncode or probe.stdout.strip() != 'alive' or not one_launch()
+            or fields(path) != saved or fields(journal) != checkpoint or token.read_text().strip() != new_gen):
+        return None
+    return dict(spawn_gen=launch, busy_gen=new_gen, transaction=tx, endpoint=saved['window'])
+
+
+def retire_ready(ready, gen):
+    try:
+        if json.loads(ready.read_text())[0] == gen:
+            ready.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+
+
+class RelayOutcome:
+    """One durable generation outcome. The ready marker covers interrupted publication."""
+
+    def __init__(self, state, task, gen, data):
+        self.task, self.gen = task, gen
+        self.path = data / ('relay-outcome-' + gen + '.json')
+        self.ready = state / (task + '.relay-ready')
+        self.result = state / (task + '.relay-result')
+        self.log = data / ('relay-control-' + gen + '.log')
+        self.note = data / ('relay-note-' + gen + '.md')
+        self.deferred = data / ('relay-deferred-' + gen)
+        self.journal = state / (task + '.control-relaunch')
+        self.record = dict(schema='fm-worker-relay.v1', task=task, generation=gen)
+        if self.path.exists():
+            value = json.loads(self.path.read_text())
+            if not isinstance(value, dict) or any(value.get(k) != v for k, v in self.record.items()):
+                raise ValueError('unrelated relay record')
+            self.record = value
+
+    def write(self):
+        publish_marker(self.path, json.dumps(self.record, sort_keys=True) + '\n')
+
+    def finish(self, state, reason, message, **details):
+        self.record.update(state=state, reason=reason, **details)
+        if message:
+            self.record['notice'] = message
+        self.write()
+        self.deliver()
+
+    def deliver(self):
+        if 'notice' in self.record:
+            message = self.record.pop('notice')
+            publish_marker(self.result, message)
+            self.write()
+        retire_ready(self.ready, self.gen)
+
+    def fail(self, reason):
+        message = (f'failed: worker context relay {self.task} incomplete; diagnostic={self.log}; '
+                   f'generation={self.gen}; reason={reason}; verify the endpoint before retrying; note={self.note}')
+        if self.journal.is_file() and not self.journal.is_symlink():
+            message += '; checkpoint=' + str(self.journal)
+        self.finish('failed', reason, message)
+
+
+def reconcile(outcome, state, data, env, interrupted=False):
+    try:
+        successor = confirmed_successor(env, state, outcome.task, data, outcome.record)
+    except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, subprocess.SubprocessError):
+        successor = None
+    if successor:
+        outcome.deferred.unlink(missing_ok=True)
+        outcome.finish('launched', 'verified-successor',
+                       f'working: worker context relay {outcome.task} replacement launched; session history={data / "sessions.jsonl"}',
+                       successor=successor)
+        event(env, outcome.task, 'launched', 'safe-point')
+    else:
+        reason = 'control-interrupted' if interrupted else (
+            'control-relaunch-failed' if outcome.record.get('exit_code') else 'successor-unverified')
+        outcome.fail(reason)
+        event(env, outcome.task, 'incomplete', reason)
+
+
+def run_control(home, state, task, gen, pid, env):
+    data = relay_data(home, state, task)
+    env['FM_DATA_OVERRIDE'] = str(data.parent)
+    ready = state / (task + '.relay-ready')
+    request_path = data / ('relay-request-' + gen)
+    if not ready.is_file() or json.loads(ready.read_text())[0] != gen:
+        return
+    if not request_path.is_file() or request_path.is_symlink():
+        if data.is_dir():
+            RelayOutcome(state, task, gen, data).fail('request-unavailable')
+        return
+    with request_path.open('r') as request:
+        try:
+            fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if not ready.is_file() or json.loads(ready.read_text())[0] != gen:
+            return
+        outcome = RelayOutcome(state, task, gen, data)
+        prior = outcome.record.get('state')
+        if 'notice' in outcome.record or prior in ('failed', 'parked', 'launched'):
+            outcome.deliver()
+            return
+        if prior == 'controlling':
+            # The adapter died after reserving this launch. Never repeat the
+            # destructive command, even if the old generation is still visible.
+            reconcile(outcome, state, data, env, interrupted=True)
+            return
+        record = eligible(state, task, gen)
+        if not record or (not pid and not deferred_retry_due(outcome.deferred)):
+            retire_ready(ready, gen)
+            return
+        try:
+            if not outcome.note.is_file() or outcome.note.is_symlink() or not outcome.note.read_text().strip():
+                outcome.fail('handoff-unavailable')
+                return
+            rows = [json.loads(line) for line in Path(record['sessions_file']).read_text().splitlines()]
+            current = [r for r in rows if r.get('status') == 'active']
+            if (len(current) != 1 or not current[0].get('session')
+                    or current[0].get('launch', record.get('spawn_gen')) != record.get('spawn_gen')):
+                outcome.fail('session-unavailable')
+                return
+            if not wait_hook(pid):
+                outcome.fail('hook-still-running')
+                return
+            if eligible(state, task, gen) != record:
+                outcome.fail('launch-changed')
+                return
+            previous_wait = outcome.deferred.read_text().strip() if outcome.deferred.exists() else ''
+            outcome.record.pop('exit_code', None)
+            outcome.record.update(state='controlling', reason='safe-point', source_launch=record.get('spawn_gen'),
+                                  session_count=len(rows))
+            outcome.write()
+            publish_marker(outcome.log, f'worker relay generation={gen} control started\n')
+            # The foreground shell holds the same lease until control exits
+            # even if this adapter dies. Close it before the worker launch so
+            # no terminal server or long-lived successor can inherit it.
+            fd = request.fileno()
+            control = subprocess.run(['bash', '-c', f'bash "$@" {fd}>&-; exit $?', '_',
+                str(ROOT / 'fm-control.sh'), task, 'relaunch', '--harness', record['harness'],
+                '--model', record['model'], '--effort', record['effort'], '--relay-generation', gen],
+                env=env, text=True, errors='replace', capture_output=True, pass_fds=(fd,))
+            outcome.record['exit_code'] = control.returncode
+            try:
+                safe = subprocess.run([sys.executable, str(ROOT / 'fm-redact-log.py')],
+                    input=control.stdout + control.stderr, text=True, capture_output=True, check=True).stdout
+                publish_marker(outcome.log, f'worker relay generation={gen} control exit={control.returncode}\n' + safe)
+            except (OSError, subprocess.SubprocessError):
+                pass  # A log failure cannot replace the independently verified verdict.
+            if control.returncode == 75 and eligible(state, task, gen):
+                route = re.search(r'^deferred: Herdr relaunch cannot verify (presentation (?:parent|binding)) for ',
+                                  control.stderr, re.MULTILINE)
+                if route:
+                    reason = route.group(1)
+                    message = (f'failed: worker context relay {task} deferred; verify Herdr {reason}; '
+                               f'worker still running; automatic retry pending; diagnostic={outcome.log}')
+                    code = 'herdr-' + reason.replace(' ', '-')
+                else:
+                    reason = 'deferred'
+                    contended = any(line.startswith('deferred: ') for line in control.stderr.splitlines())
+                    code = 'relaunch-contended' if contended else 'background-work'
+                    detail = ('relaunch deferred while another relaunch finishes' if contended else
+                              'waiting for background work to finish')
+                    message = f'working: context relay {detail}; diagnostic={outcome.log}'
+                publish_marker(outcome.deferred, reason + '\n')
+                outcome.finish('deferred', code, message if reason != previous_wait else None)
+                event(env, task, 'deferred', code)
+                return
+            if control.returncode == 0 and control.stdout.strip() in (
+                    'relay-parked ' + task, 'relay-parked ' + task + ' backlog-blocked'):
+                parked = fields(state / (task + '.parked'))
+                if parked.get('park_phase') == 'parked' and parked.get('spawn_gen') == record.get('spawn_gen'):
+                    blocked = control.stdout.strip().endswith(' backlog-blocked')
+                    code = 'backlog-blocked' if blocked else 'plan-alignment'
+                    detail = 'until its backlog blockers clear' if blocked else 'for plan alignment'
+                    outcome.deferred.unlink(missing_ok=True)
+                    outcome.finish('parked', code, f'working: worker context relay {task} parked {detail}')
+                    event(env, task, 'parked', code)
+                    return
+            reconcile(outcome, state, data, env)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+            if outcome.record.get('state') not in ('failed', 'parked', 'launched', 'deferred'):
+                outcome.fail(type(error).__name__)
+
+
+def wait_hook(pid):
+    for _ in range(100):
+        if pid == 0:
+            return True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(.1)
+    return False
 
 
 def main():
@@ -249,7 +516,12 @@ def main():
             note = data / ('relay-note-' + gen + '.md')
             if not gen or not (data / ('relay-request-' + gen)).exists() or not note.exists() or not note.read_text().strip():
                 continue
+            if (Path(state) / (task + '.relay-ready')).exists():
+                continue
             if not eligible(Path(state), task, gen) or not deferred_retry_due(data / ('relay-deferred-' + gen)):
+                continue
+            outcome = RelayOutcome(Path(state), task, gen, data)
+            if outcome.record.get('state') in ('failed', 'launched', 'parked'):
                 continue
             probe = subprocess.run(['bash', '-c',
                 'source "$1/fm-backend.sh"; source "$1/fm-busy-lib.sh"; fm_busy_classify_meta "$2" "$3" "$4"',
@@ -274,7 +546,10 @@ def main():
                         request.seek(0)
                         request.truncate()
                         request.write(message + '\n')
-                        publish_marker(Path(state) / (task + '.relay-result'), message)
+                        # No claim on a native safe point that may arrive during this probe.
+                        outcome.record.update(state='deferred', reason='activity-unavailable')
+                        outcome.write()
+                        publish_marker(outcome.result, message)
                         event(dict(os.environ, FM_HOME=home), task, 'incomplete', 'activity-unavailable')
         checker = checker_path(home)
         for path in Path(state).glob('*.meta'):
@@ -309,13 +584,23 @@ def main():
                 current = eligible(Path(state), task, gen)
             except OSError:
                 current = None  # The task record is gone with its launch.
-            if not current:
+            data = relay_data(Path(home), Path(state), task)
+            outcome = RelayOutcome(Path(state), task, gen, data)
+            if not current and outcome.record.get('state') != 'controlling' and 'notice' not in outcome.record:
                 # A later launch, a park or a final status ended the chat this
                 # safe point belonged to. Left in place it would hold off
                 # parking and closing forever.
-                ready.unlink(missing_ok=True)
+                retire_ready(ready, gen)
                 event(dict(os.environ, FM_HOME=home), task, 'dropped', 'stale-safe-point')
                 continue
+            # Skip an owned attempt instead of spawning a waiting helper on every pass.
+            request = data / ('relay-request-' + gen)
+            if request.is_file() and not request.is_symlink():
+                with request.open('r') as lease:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
             env = dict(os.environ)
             env.pop('FM_WORKER_PROCESS_SCOPE', None)
             subprocess.Popen([sys.executable, str(Path(__file__).resolve()), home, state, task,
@@ -328,6 +613,12 @@ def main():
         return
     env = dict(os.environ, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state), FM_TASK_ID=task,
                FM_RELAY_CHECK=checker)
+    if not re.fullmatch(r'[a-zA-Z0-9._-]+', gen):
+        return
+    mode = sys.argv[6:7]
+    if mode == ['--control']:
+        run_control(home, state, task, gen, int(sys.argv[7]), env)
+        return
     record = eligible(state, task, gen)
     if not record:
         return
@@ -339,12 +630,10 @@ def main():
     data = Path(record['sessions_file']).parent
     env['FM_DATA_OVERRIDE'] = str(data.parent)
     note = data / ('relay-note-' + gen + '.md')
-    deferred = data / ('relay-deferred-' + gen)
-    mode = sys.argv[6:7]
     if mode in ([], ['--midturn']):
         midturn = bool(mode)
         if not midturn and (data / ('relay-request-' + gen)).exists() and note.exists() and note.read_text().strip():
-            publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]))
+            publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]), only_missing=True)
             return
         config = read_config(home)
         if config is None or config.get('enabled') is False:
@@ -364,22 +653,13 @@ def main():
             return
         if note.exists() and note.read_text().strip():
             if not midturn:
-                publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]))
+                publish_marker(state / (task + '.relay-ready'), json.dumps([gen, checker, os.getpid()]), only_missing=True)
             return
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:6],
                           '--request', str(0 if midturn else os.getpid())], env=env, start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
-    # Release the native hook before sending the inbox doorbell or exit command.
-    for _ in range(100):
-        if int(sys.argv[7]) == 0:
-            break
-        try:
-            os.kill(int(sys.argv[7]), 0)
-        except ProcessLookupError:
-            break
-        time.sleep(.1)
-    else:
+    if not wait_hook(int(sys.argv[7])):
         event(env, task, 'incomplete', 'hook-still-running')
         return
     # Serialize replayed callbacks and retain a successfully sent request for
@@ -389,13 +669,6 @@ def main():
         fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return
-    if mode == ['--control']:
-        ready = state / (task + '.relay-ready')
-        if not ready.exists():
-            return
-        ready.unlink()
-        if int(sys.argv[7]) == 0 and not deferred_retry_due(deferred):
-            return
     record = eligible(state, task, gen)
     if not record:
         return
@@ -419,72 +692,6 @@ def main():
             request.flush()
         status(state, task, 'handoff requested' if sent.returncode == 0 else 'incomplete: inbox delivery failed')
         return
-    if mode != ['--control'] or not note.exists() or not note.read_text().strip():
-        return
-    try:
-        previous_wait = deferred.read_text().strip()
-    except FileNotFoundError:
-        previous_wait = ''
-    if not previous_wait:
-        status(state, task, 'relaunching from session ' + current['session'] + '; note=' + str(note))
-    # Keep command output in memory; logs and transcript content stay out of notices.
-    control = subprocess.run(['bash', str(ROOT / 'fm-control.sh'), task, 'relaunch',
-                              '--harness', record['harness'], '--model', record['model'],
-                              '--effort', record['effort'], '--relay-generation', gen],
-                             env=env, text=True, capture_output=True)
-    log = data / ('relay-control-' + gen + '.log')
-    with log.open('w') as stream:
-        subprocess.run([sys.executable, str(ROOT / 'fm-redact-log.py')],
-                       input=control.stdout + control.stderr, text=True, stdout=stream, check=True)
-    if control.returncode == 75:
-        # Keep the safe point, even when completion produces no Stop callback.
-        route = re.search(r'^deferred: Herdr relaunch cannot verify (presentation (?:parent|binding)) for ',
-                          control.stderr, re.MULTILINE)
-        if route:
-            reason = route.group(1)
-            if previous_wait != reason:
-                publish_marker(state / (task + '.relay-result'),
-                               f'failed: worker context relay {task} deferred; verify Herdr {reason}; '
-                               f'worker still running; automatic retry pending; diagnostic={log}')
-                event(env, task, 'deferred', 'herdr-' + reason.replace(' ', '-'))
-            publish_marker(deferred, reason + '\n')
-            return
-        deferred.write_text('deferred\n')
-        # A contended lock names itself on a `deferred:` line; the exit picker
-        # of background work does not.
-        if any(line.startswith('deferred: ') for line in control.stderr.splitlines()):
-            status(state, task, 'relaunch deferred while another relaunch finishes; diagnostic=' + str(log))
-            event(env, task, 'deferred', 'relaunch-contended')
-        else:
-            status(state, task, 'waiting for background work to finish; diagnostic=' + str(log))
-            event(env, task, 'deferred', 'background-work')
-        return
-    if control.returncode:
-        recovery = ''
-        journal = state / (task + '.control-relaunch')
-        if journal.is_file() and not journal.is_symlink():
-            checkpoint = dict(line.split('=', 1) for line in journal.read_text().splitlines() if '=' in line)
-            if (checkpoint.get('task') == task and checkpoint.get('relay_generation') == gen
-                    and checkpoint.get('phase') == 'failed:launching' and checkpoint.get('recovery')):
-                recovery = '; verify the endpoint before relaunching; checkpoint=' + str(journal)
-        publish_marker(state / (task + '.relay-result'),
-                       'failed: worker context relay ' + task + ' incomplete; diagnostic=' + str(log) + recovery)
-        event(env, task, 'incomplete', 'control-relaunch-failed')
-        return
-    deferred.unlink(missing_ok=True)
-    if control.stdout.strip() == 'relay-parked ' + task + ' backlog-blocked':
-        publish_marker(state / (task + '.relay-result'),
-                       'working: worker context relay ' + task + ' parked until its backlog blockers clear')
-        event(env, task, 'parked', 'backlog-blocked')
-        return
-    if control.stdout.strip() == 'relay-parked ' + task:
-        publish_marker(state / (task + '.relay-result'),
-                       'working: worker context relay ' + task + ' parked for plan alignment')
-        event(env, task, 'parked', 'plan-alignment')
-        return
-    publish_marker(state / (task + '.relay-result'),
-                   'working: worker context relay ' + task + ' replacement launched; session history=' + record['sessions_file'])
-    event(env, task, 'launched', 'safe-point')
 
 
 if __name__ == '__main__':

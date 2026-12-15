@@ -160,3 +160,163 @@ checker.with_suffix('.unavailable').rename(checker)
 assert 'ready for requested model' in status()
 PY
 pass 'factory relays are ready without installation and preserve local configuration and checker choices'
+
+# A control exit status cannot prove a replacement. Interrupt the real adapter
+# either side of publication and replay the watcher against the saved records.
+python3 -B - "$ROOT" "$TMP_ROOT" <<'PY' || fail 'worker relay outcome recovery failed'
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+root, tmp = map(Path, sys.argv[1:])
+scripts = tmp / 'isolated-bin'
+scripts.mkdir()
+for name in ('fm-worker-relay.py', 'fm_relay_config.py', 'fm_config_defaults.py', 'fm-redact-log.py'):
+    shutil.copy(root / 'bin' / name, scripts / name)
+(scripts / 'fm-diag.sh').write_text('exit 0\n')
+(scripts / 'fm-busy-lib.sh').write_text('fm_busy_classify_meta() { echo "idle claude-hook"; }\n')
+(scripts / 'fm-backend.sh').write_text("""
+fm_backend_validate_task_endpoint() {
+  [ "$2" = worker ] || return 1
+  FM_BACKEND_VALIDATED_BACKEND=tmux
+  FM_BACKEND_VALIDATED_TARGET=sample:fm-worker
+}
+fm_backend_agent_state() {
+  [ "$1" = tmux ] && [ "$2" = sample:fm-worker ] || exit 1
+  cat "$FM_HOME/endpoint"
+}
+""")
+(scripts / 'fm-control.sh').write_text('exec python3 "$FM_HOME/control.py" "$@"\n')
+relay = [sys.executable, '-B', str(scripts / 'fm-worker-relay.py')]
+for case in ('no-launch', 'success', 'duplicate', 'foreign', 'dead', 'before', 'after', 'failure', 'defer'):
+    home = tmp / ('outcome-' + case)
+    data, state = home / 'data/worker', home / 'state'
+    data.mkdir(parents=True)
+    state.mkdir()
+    env = dict(os.environ, FM_HOME=str(home), FM_DATA_OVERRIDE=str(home / 'data'), FM_DIAGNOSTICS='0', CASE=case)
+    note = data / 'relay-note-old.md'
+    note.write_text('PRIVATE_HANDOFF_DATA')
+    (data / 'relay-request-old').write_text('requested\n')
+    sessions = data / 'sessions.jsonl'
+    sessions.write_text(json.dumps(dict(status='active', session='original-session',
+                                        harness='claude', launch='original')) + '\n')
+    meta = state / 'worker.meta'
+    meta.write_text(f'kind=ship\nworktree={home}\nproject={home}\nwindow=sample:fm-worker\n'
+                    f'busy_gen=old\nspawn_gen=original\nsessions_file={sessions}\nharness=claude\nmodel=m\neffort=high\n')
+    (state / 'worker.busy-gen').write_text('old\n')
+    (home / 'endpoint').write_text('alive')
+    ready = state / 'worker.relay-ready'
+    ready.write_text('["old", "", 0]')
+    notice = state / 'worker.relay-result'
+    receipt = data / 'relay-outcome-old.json'
+    calls = home / 'calls'
+    (home / 'control.py').write_text(r"""
+import json, os, sys, time
+from pathlib import Path
+home = Path(os.environ['FM_HOME'])
+state = home / 'state'
+case = os.environ['CASE']
+assert sys.argv[-2:] == ['--relay-generation', 'old']
+with (home / 'calls').open('a') as calls:
+    calls.write('attempt\n')
+if case == 'no-launch':
+    sys.exit(0)
+if case == 'defer' and not (home / 'retry').exists():
+    sys.exit(75)
+meta = state / 'worker.meta'
+old = meta.read_text()
+prior = state / 'worker.control-relaunch.meta-prior'
+prior.write_text(old)
+journal = state / 'worker.control-relaunch'
+def write(phase):
+    journal.write_text('v1\ntask=worker\nphase=' + phase + '\nrelay_generation=old\nrelaunch_tx=tx\n'
+        'backend=tmux\nendpoint=sample:fm-worker\nworktree=' + str(home) + '\n')
+write('launching')
+meta.write_text(old.replace('busy_gen=old\n',''))
+(state / 'worker.busy-gen').unlink()
+(home / 'endpoint').write_text('dead')
+if case == 'failure':
+    sys.exit(1)
+if case != 'before':
+    tx = 'different' if case == 'foreign' else 'tx'
+    meta.write_text(old.replace('busy_gen=old','busy_gen=new').replace('spawn_gen=original','spawn_gen=fresh')
+                    + 'control_relaunch_tx=' + tx + '\n')
+    (state / 'worker.busy-gen').write_text('new\n')
+    sessions = home / 'data/worker/sessions.jsonl'
+    first = dict(json.loads(sessions.read_text()), status='archived')
+    second = dict(status='active', session=None, harness='claude', launch='fresh')
+    sessions.write_text(json.dumps(first) + '\n' + (json.dumps(second) + '\n') * (2 if case == 'duplicate' else 1))
+    if case != 'dead':
+        (home / 'endpoint').write_text('alive')
+    if case != 'after':
+        write('complete')
+if case in ('before', 'after'):
+    (home / 'entered').touch()
+    for i in range(400):
+        if (home / 'release').exists():
+            break
+        time.sleep(.05)
+    (home / 'returned').touch()
+""")
+    control = [*relay, str(home), str(state), 'worker', 'old', '', '--control', '0']
+    dispatch = [*relay, '--dispatch', str(home), str(state)]
+    def run(args):
+        subprocess.run(args, check=True, env=env, timeout=25)
+    def wait_for(predicate, reason):
+        for _ in range(200):
+            if predicate():
+                return
+            time.sleep(.05)
+        raise AssertionError((case, reason))
+    if case in ('before', 'after'):
+        with subprocess.Popen(control, env=env) as adapter:
+            try:
+                wait_for((home / 'entered').exists, 'control did not reach interruption point')
+                adapter.kill()
+                adapter.wait()
+                run(dispatch)
+                assert calls.read_text() == 'attempt\n'
+                assert not notice.exists(), 'an orphaned controller still owns the handoff'
+            finally:
+                (home / 'release').touch()
+        wait_for((home / 'returned').exists, 'control did not finish')
+        for _ in range(25):
+            run(dispatch)
+            if notice.exists():
+                break
+            time.sleep(.05)
+    else:
+        run(control)
+    assert receipt.is_file(), (case, 'no durable outcome', notice.read_text() if notice.exists() else 'no notice')
+    if case == 'defer':
+        assert json.loads(receipt.read_text())['state'] == 'deferred'
+        notice.unlink()
+        run(dispatch)
+        assert not ready.exists() and calls.read_text() == 'attempt\n'
+        (home / 'retry').touch()
+        os.utime(data / 'relay-deferred-old', (1,1))
+        run(dispatch)
+    wait_for(lambda: notice.exists() and not ready.exists(), 'missing watcher outcome')
+    result = json.loads(receipt.read_text())
+    assert result['generation'] == 'old' and result['task'] == 'worker'
+    assert 'PRIVATE_HANDOFF' not in receipt.read_text() + notice.read_text() and note.read_text() == 'PRIVATE_HANDOFF_DATA'
+    if case in ('success', 'after', 'defer'):
+        assert result['state'] == 'launched' and result['successor']['spawn_gen'] == 'fresh', result
+        assert 'replacement launched' in notice.read_text()
+    else:
+        assert result['state'] == 'failed' and result['reason'], result
+        assert notice.read_text().startswith('failed: worker context relay worker incomplete') and str(note) in notice.read_text()
+    assert not ready.exists(), case
+    saved = receipt.read_bytes()
+    notice.unlink()
+    ready.write_text('["old", "", 0]')
+    run(control)
+    run(dispatch)
+    assert calls.read_text().splitlines() == ['attempt'] * (2 if case == 'defer' else 1), case
+    assert not ready.exists() and not notice.exists() and receipt.read_bytes() == saved, case
+    print('ok - durable worker relay outcome:', case)
+PY
