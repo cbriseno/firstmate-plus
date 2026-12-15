@@ -28,6 +28,20 @@ fm_prefilter_decoder_marker() {  # <command>
 # breaks joined ($2 = join text; "" for the arm and cd classifiers).
 fm_prefilter_strip() {  # <command> [newline-replacement]
   local text=$1 join=${2-}
+  # Repeated substitutions over a quoted multiline action are quadratic
+  # on the stock shell. The two projections remove the same ASCII bytes.
+  # A failed projection means the caller must run its full check.
+  if [ "${#text}" -gt 1024 ]; then
+    case "$join" in
+      '')
+        FM_PREFILTER_TEXT=$(LC_ALL=C tr -d '\134\042\047\012\015' <<< "$text") || return 1
+        return 0 ;;
+      ' ')
+        FM_PREFILTER_TEXT=$(set -o pipefail
+          printf '%s' "$text" | LC_ALL=C tr -d '\134\042\047' | LC_ALL=C tr '\012\015' '  ') || return 1
+        return 0 ;;
+    esac
+  fi
   text=${text//\\/}
   text=${text//\"/}
   text=${text//\'/}
@@ -39,7 +53,7 @@ fm_prefilter_strip() {  # <command> [newline-replacement]
 # Watcher-arm seatbelt: only an fm-watch byte sequence can be deniable.
 fm_prefilter_arm_may_match() {  # <command>
   fm_prefilter_decoder_marker "$1" && return 0
-  fm_prefilter_strip "$1"
+  fm_prefilter_strip "$1" || return 0
   case "$FM_PREFILTER_TEXT" in *fm-watch*) return 0 ;; esac
   return 1
 }
@@ -47,7 +61,7 @@ fm_prefilter_arm_may_match() {  # <command>
 # cd-guard seatbelt: only cd, pushd or popd can be a deniable cwd change.
 fm_prefilter_cd_may_match() {  # <command>
   fm_prefilter_decoder_marker "$1" && return 0
-  fm_prefilter_strip "$1"
+  fm_prefilter_strip "$1" || return 0
   case "$FM_PREFILTER_TEXT" in *cd*|*pushd*|*popd*) return 0 ;; esac
   return 1
 }
@@ -60,6 +74,6 @@ fm_prefilter_write_may_match() {  # <command>
   local stems='sudo|doas|su|pkexec|cat|head|tail|less|more|awk|grep|rg|bat|base64|strings|tee|cp|mv|install|ln|rsync|rm|rmdir|unlink|shred|touch|mkdir|truncate|chmod|chown|chgrp|sed|dd|curl|wget|git|apply_patch|eval|xargs|find|bash|sh|zsh|dash|ksh|python[0-9.]*|node|nodejs|bun|deno|perl|ruby'
   fm_prefilter_decoder_marker "$1" && return 0
   case "$1" in *'>'*) return 0 ;; esac
-  fm_prefilter_strip "$1" ' '
+  fm_prefilter_strip "$1" ' ' || return 0
   [[ " $FM_PREFILTER_TEXT " =~ (^|[^A-Za-z0-9_.-])($stems)([^A-Za-z0-9_-]|$) ]]
 }

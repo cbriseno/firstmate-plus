@@ -13,7 +13,7 @@ The measured per-hook `hook.run` p50 before this change was 465 ms (arm), 341 ms
 ## Flow
 
 1. Read the payload once with shell builtins.
-2. Decode `tool_name` and, for Bash, `command` with the shell only. A payload with a unicode escape, an unknown shape or more than 64 KiB is never skipped: it runs every seatbelt that applies to its tool, exactly as the three hooks did.
+2. Decode `tool_name` and, for Bash, `command`. The shell handles short inputs. Above 1,024 characters an isolated Python reader decodes the whole event once. The shared prefilters remove quotes and join lines in a single pass for long commands. The checks still receive the original payload. If the reader is unavailable or the event is ambiguous, run all applicable checks. This also preserves the fallback for Unicode escapes and oversized commands.
 3. Decide the home scope without starting git: a plain `.git` file naming a `/worktrees/` gitdir, with no `.fm-secondmate-home` marker, is a linked task worktree, where the cd and write seatbelts are inert by their own contract. The arm seatbelt has no home scope.
 4. Apply the strict-superset prefilters in `bin/fm-pretool-prefilter-lib.sh` (the same ones the three scripts use, now shared) and run only the seatbelts whose prefilter matches, in the order arm, cd, write.
 5. The first seatbelt that denies (exit 2) ends the hook with its own stderr and stdout unchanged.

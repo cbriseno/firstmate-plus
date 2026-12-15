@@ -642,6 +642,43 @@ test_registrations_use_the_single_entry() {
   pass "Claude and Codex register one review per Bash action instead of three"
 }
 
+test_multiline_action() {
+  local home="$TMP_ROOT/primary-long" wt="$TMP_ROOT/worker-long" command data quotes
+  make_primary "$home"
+  make_worker "$home" "$wt"
+  # Exercise the normal JSON envelope and real decision order without
+  # executing anything from the input. Repeated quotes used to stall the
+  # shell before a worker could reach its first check.
+  quotes=$(python3 -c 'import json; print(json.dumps("echo \"example\"\n" * 840)[1:-1])')
+  command="${quotes}cd project && echo text > file && bin/$WATCH.sh"
+  data=$(bash_payload "$command")
+  run "$home" "$data"; expect 'multiline action' 'arm,cd,primary-write'
+  run "$wt" "$data"; expect 'multiline worker' 'arm'
+  run "$home" "$data" STUB_DENY=cd
+  [ "$RC" -eq 2 ] || fail 'large action lost the first refusal'
+  [ "$RAN" = 'arm,cd' ] || fail 'large action reached another guard after refusal'
+  run "$home" "$(bash_payload "$quotes")"; expect 'quoted read' ''
+  run "$home" "$(bash_payload "${quotes}git status")"; expect 'write-shaped action after newline' 'primary-write'
+  run "$home" "$(bash_payload "${quotes}fm-wat\\\\\\nch")"; expect 'joined watcher name' 'arm'
+  run "$wt" "$(bash_payload "${quotes}\\u0077")"; expect 'large undecodable command in a worker' 'arm'
+  run "$home" "${data%?}"; expect 'incomplete action' 'arm,cd,primary-write'
+  run "$home" "{\"tool_name\":\"Bash\",${data#?}"; expect 'repeated tool key' 'arm,cd,primary-write'
+  run "$home" "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"command\":\"$command\"}}"
+  expect 'large patch' 'primary-write'
+  pass 'multiline payloads keep the original guard order, worker scope and first refusal'
+}
+
+if [ "${FM_TEST_ONLY:-}" = large-actions ]; then
+  test_multiline_action
+  test_primary_runs_only_what_the_action_can_touch
+  test_worker_worktree_skips_home_scoped_seatbelts
+  test_undecodable_payload_runs_everything
+  test_first_deny_passes_through
+  test_real_seatbelts_deny_end_to_end
+  exit $?
+fi
+
+test_multiline_action
 test_primary_runs_only_what_the_action_can_touch
 test_due_relay_comes_before_pending_notices
 test_failed_codex_relay_uses_the_wake_path

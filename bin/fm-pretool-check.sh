@@ -7,7 +7,7 @@
 # bin/fm-cd-pretool-check.sh and bin/fm-primary-write-pretool-check.sh as three
 # separate hooks, each starting a shell and most starting jq, git and Node, for
 # every tool action (~0.9 s p50 per action on a loaded host). This entry reads
-# the payload once with shell builtins only and runs a seatbelt only when the
+# the payload once and runs a seatbelt only when the
 # action can touch what it protects; the three scripts stay the sole owners of
 # every decision and of the deny output. See docs/pretool-check.md.
 #
@@ -16,7 +16,7 @@
 # Exit/output contract: exactly that of the seatbelt that denied (exit 2 with
 # its stderr object, and its stdout object unless --claude). Otherwise exit 0,
 # with context if the owning primary has unclaimed wakes. A payload this entry
-# cannot decode with builtins (unicode escapes, an unknown shape, an oversized command) is never skipped:
+# cannot decode (unicode escapes, an unknown shape, an oversized command) is never skipped:
 # it runs every seatbelt that applies to its tool, as the three hooks did.
 set -u
 SCRIPT_DIR=${BASH_SOURCE[0]%/*}
@@ -161,8 +161,44 @@ run_seatbelt() {  # <script>
   [ "$rc" -ne 2 ] || exit 2
 }
 
-TOOL=''
-[ "${#PAYLOAD}" -le 65536 ] && json_string_after tool_name && TOOL=$DECODED
+# Removing a prefix per escape repeatedly copies the rest of the action.
+# Keep small actions in the shell and decode larger ones in one pass. Read
+# both complete fields before trusting either. No payload goes into argv
+# or diagnostics. The checks always receive the original bytes.
+large_action() {
+  local name command LC_ALL=C
+  {
+    IFS= read -r -d '' name || return 1
+    IFS= read -r -d '' command || return 1
+  } < <(python3 -I -S -c '
+import json, sys
+def unique(items):
+    value = dict(items)
+    if len(items) != len(value):
+        raise ValueError()
+    return value
+raw = sys.stdin.buffer.read()
+event = json.loads(raw, object_pairs_hook=unique)
+name = event["tool_name"]
+command = ""
+if name == "Bash":
+    data, = [event[k] for k in ("tool_input", "toolInput") if k in event]
+    command = "@undecodable" if b"\\u" in raw else data["command"]
+if (not isinstance(name, str) or not isinstance(command, str)
+        or "\0" in name or "\0" in command):
+    raise ValueError()
+sys.stdout.buffer.write(name.encode() + b"\0" + command.encode() + b"\0")
+' 2>/dev/null <<< "$PAYLOAD")
+  TOOL=$name
+  CMD=$command
+}
+
+TOOL='' CMD=''
+if [ "${#PAYLOAD}" -le 1024 ]; then
+  json_string_after tool_name && TOOL=$DECODED
+elif [ "${#PAYLOAD}" -le 65536 ]; then
+  large_action || TOOL=''
+fi
 case "$TOOL" in
   Bash|apply_patch|Read|Edit|MultiEdit|Write|NotebookEdit) ;;
   '') # undecodable: run every seatbelt, as the three separate hooks did
@@ -283,13 +319,9 @@ if [ -f "$ROOT/.git" ] && [ ! -e "$ROOT/.fm-secondmate-home" ]; then
   case "$gitdir" in gitdir:*/worktrees/*) PRIMARY=0 ;; esac
 fi
 
-CMD=''
-case "$TOOL" in
-  Bash|apply_patch)
-    json_string_after command || { DECODED=''; CMD='@undecodable'; }
-    [ "$CMD" = '@undecodable' ] || CMD=$DECODED
-    ;;
-esac
+if [ "$TOOL" = Bash ] && [ "${#PAYLOAD}" -le 1024 ]; then
+  if json_string_after command; then CMD=$DECODED; else CMD='@undecodable'; fi
+fi
 
 case "$TOOL" in
   Bash)
