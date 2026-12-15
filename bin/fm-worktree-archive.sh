@@ -19,6 +19,9 @@
 # skips that task until one of its records or its copy changes, or for
 # FM_WORKTREE_ARCHIVE_REFUSED_RECHECK seconds (default 3600). A busy lock is
 # not a refusal. oldest always rechecks, because a launch is waiting for it.
+# Automatic preserving closes use the same home guard and deadline as
+# completion (fm-watch-close.py). An interrupted or contended guard defers
+# this request with status 75 before any alternative return is attempted.
 set -u
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -168,7 +171,7 @@ PY
 }
 
 archive_try_preserving_close() { # <task> <parked|reconcile> <project>
-  local task=$1 selection=$2 project=$3 meta="$STATE/$1.meta" worktree generation rc=0
+  local task=$1 selection=$2 project=$3 meta="$STATE/$1.meta" worktree generation parent rc=0
   [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
   worktree=$(fm_meta_get "$meta" worktree)
   [ "$(fm_meta_get "$meta" project)" -ef "$project" ] || return 1
@@ -179,10 +182,15 @@ archive_try_preserving_close() { # <task> <parked|reconcile> <project>
   fi
   generation=$(fm_meta_get "$meta" spawn_gen)
   archive_delivery_clear "$meta" "$task" "$project" "$worktree" branch-ready || return 1
+  fm_current_pid parent || return 76
+  _fm_wake_require_timeout || return 76
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
-    bash "$SCRIPT_DIR/fm-teardown.sh" "$task" --preserve --legacy-record \
+    python3 -B "$SCRIPT_DIR/fm-watch-close.py" --archive "$$" "$parent" "${FM_ARCHIVE_WATCH_PID:-0}" \
+      "${FM_WORKER_CLOSE_TIMEOUT_SECS:-}" "$(fm_timeout_grace)" "$task" --preserve --legacy-record \
       --preserve-if "$selection" "$generation" "$project" || rc=$?
-  case "$rc" in 0|4) return 0 ;; *) return "$rc" ;; esac
+  # Keep the ordinary refusal and custody paths. An unknown outcome cannot
+  # authorize another attempt against the same copy in this operation.
+  case "$rc" in 0|4) return 0 ;; 1|75) return "$rc" ;; *) return 76 ;; esac
 }
 
 archive_reconcile() ( # [project] [excluded task], bounded to one successful close
@@ -215,7 +223,8 @@ archive_reconcile() ( # [project] [excluded task], bounded to one successful clo
     rc=0
     archive_try_preserving_close "$task" reconcile "$project" || rc=$?
     [ "$rc" != 0 ] || return 0
-    if [ -z "$restriction" ]; then archive_refusal_record "$task" reconcile; fi
+    [ "$rc" != 76 ] || return 76
+    if [ -z "$restriction" ] && [ "$rc" != 75 ]; then archive_refusal_record "$task" reconcile; fi
   done <<< "$candidates"
   return 75
 )
@@ -333,7 +342,7 @@ archive_maintenance() {
   local -a resume_args
   # shellcheck source=bin/fm-dispatch-wait-lib.sh
   . "$SCRIPT_DIR/fm-dispatch-wait-lib.sh"
-  archive_reconcile || :
+  archive_reconcile || { [ "$?" != 76 ] || return 75; }
   bash "$SCRIPT_DIR/fm-worktree-archive.sh" sweep || :
   for wait_file in "$STATE"/*.dispatch-wait; do
     [ -f "$wait_file" ] || continue
@@ -426,16 +435,16 @@ archive_refusal_marker() { # <task> [kind]
 # Only an unverified head for this task can protect its service delivery.
 # Remember the set, so removing the last receipt also triggers another look.
 archive_service_inputs() { # <task> <output variable>
-  local entry head inputs=services
+  local entry head service_snapshot=services
   for entry in "$STATE/.post-install-continuations/$1-"*.unverified; do
     [ -f "$entry" ] && [ ! -L "$entry" ] || continue
     head=${entry##*/}
     head=${head#"$1-"}
     head=${head%.unverified}
     [[ "$head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || continue
-    inputs+=" $head"
+    service_snapshot+=" $head"
   done
-  printf -v "$2" '%s' "$inputs"
+  printf -v "$2" '%s' "$service_snapshot"
 }
 
 archive_refusal_stands() { # <task> [marker]
@@ -483,10 +492,14 @@ case "${1:-}" in
     candidates=$(archive_candidates "$project" "$excluded" '' parked) || exit 1
     while IFS=$'\t' read -r epoch task; do
       [ -n "$task" ] || continue
-      if archive_try_preserving_close "$task" parked "$project"; then exit 0; fi
+      rc=0
+      archive_try_preserving_close "$task" parked "$project" || rc=$?
+      case "$rc" in 0) exit 0 ;; 76) exit 75 ;; esac
       if archive_try_task "$task" "$epoch" "$project" parked; then exit 0; fi
     done <<< "$candidates"
-    if archive_reconcile "$project" "$excluded"; then exit 0; fi
+    rc=0
+    archive_reconcile "$project" "$excluded" || rc=$?
+    case "$rc" in 0) exit 0 ;; 76) exit 75 ;; esac
     exec bash "$0" oldest "$project" "$excluded"
     ;;
   sweep)

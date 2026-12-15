@@ -209,8 +209,7 @@ HEARTBEAT=${FM_HEARTBEAT:-600}        # base seconds between heartbeat scans
 HEARTBEAT_MAX=${FM_HEARTBEAT_MAX:-7200}  # heartbeat backoff cap
 CHECK_INTERVAL=${FM_CHECK_INTERVAL:-300}  # seconds between *.check.sh sweeps
 CHECK_TIMEOUT=${FM_CHECK_TIMEOUT:-30}     # seconds allowed per *.check.sh
-WORKER_CLOSE_TIMEOUT=${FM_WORKER_CLOSE_TIMEOUT_SECS:-300}
-[[ "$WORKER_CLOSE_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] || WORKER_CLOSE_TIMEOUT=300
+WORKER_CLOSE_TIMEOUT=${FM_WORKER_CLOSE_TIMEOUT_SECS:-}
 # Longest the process-event and Lavish coverage scan may wait while none of its
 # inputs changed (watcher_events_due); a change in them starts it sooner.
 EVENTS_INTERVAL=${FM_EVENTS_INTERVAL:-60}
@@ -6656,7 +6655,8 @@ worktree_archive_tick() {
     [ -f "$meta" ] || continue
     touch "$marker" || return 1
     (
-      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      FM_ARCHIVE_WATCH_PID="${WATCHER_STAGE_OWNER:-${WATCHER_PID:-}}" \
+        FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
         bash "$SCRIPT_DIR/fm-worktree-archive.sh" maintain 2>&1 |
         python3 "$SCRIPT_DIR/fm-redact-log.py" > "$STATE/worktree-archive-last.log"
     ) </dev/null &

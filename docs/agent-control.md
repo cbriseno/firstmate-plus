@@ -92,6 +92,8 @@ Maintenance can archive the worktree of a parked or finished task after more tha
 The task keeps its branch, Git checkpoint, progress and inbox, and `resume` restores its commit, index and local edits before starting the replacement.
 Firstmate retains a copy when it cannot verify custody, when it finds ignored or nested local data, or while delivery still needs the copy.
 When the pool is full, dispatch first attempts to return the oldest eligible copy.
+Automatic branch-preserving closes during maintenance and pool recovery share the [worker completion guard](../bin/fm-watch-close.py) and its five-minute default deadline.
+If another close owns the guard or the archiver loses its owner, Firstmate defers the request and checks the task again before returning the copy.
 If no copy can be safely returned, the task waits for capacity with the recorded reason and original request.
 The watcher can park an idle worker waiting on a declared dependency, blocker, decision or deadline, including one allowed to work during a general pause.
 Its wait and inbox remain available for a response while its endpoint is closed.

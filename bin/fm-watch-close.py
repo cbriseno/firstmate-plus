@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Keep one automatic teardown under supervision across completion handoffs.
+"""Supervise one automatic teardown per home for completion and archive jobs.
 
 The pass's ordinary PID lock cannot cover its own sudden death. A kernel
 lock follows the close until its private process group has been stopped.
 Only the process that created that group can signal it. The next pass can
 probe the lock and defer, including while an orphan is being reaped.
+
+The archive caller supplies --archive ARCHIVER_PID before the direct parent,
+optional watcher (0 when unbound), timeout, grace, and exact preserve request.
+Exit 76 tells the archiver its guarded attempt could not start, distinct from
+the teardown's own exit 75 when a branch save cannot preserve the full state.
 """
 
 import fcntl
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -25,9 +31,21 @@ def owns(path, pid):
         return False
 
 
-def run(state, guard, parent, watcher, limit, grace, args):
-    if (min(parent, watcher, limit, grace) < 1 or args[-4:-2] != ["--watcher-close", str(watcher)]
-            or len(args) not in (5, 6) or args[1:-4] not in ([], ["--landed"])):
+def run(state, guard, parent, watcher, limit, grace, args, archive):
+    if min(parent, limit, grace) < 1 or watcher < 0:
+        return 125
+    if archive is not None:
+        if (archive < 1 or len(args) != 7 or args[1:4] != ["--preserve", "--legacy-record", "--preserve-if"]
+                or args[4] not in ("parked", "reconcile") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args[0])):
+            return 125
+        # Reconciliation runs in a subshell. Its immediate PID can outlive
+        # the archiver, so pin both and the kernel birth identity of the owner.
+        from fm_codex_process import process_info
+        if parent != archive and process_info(parent)[0] != archive:
+            return 76
+        identity = process_info(archive)
+    elif (not watcher or args[-4:-2] != ["--watcher-close", str(watcher)]
+          or len(args) not in (5, 6) or args[1:-4] not in ([], ["--landed"])):
         return 125
     interrupted = False
 
@@ -45,9 +63,9 @@ def run(state, guard, parent, watcher, limit, grace, args):
     # sees the guard or has already displaced this pass before it launches.
     os.write(guard, f"{os.getpid()}\n".encode())
     watch = state / ".watch.lock/pid"
-    if (os.getppid() != parent or not owns(state / ".watch-worker-completion.lock/pid", parent)
-            or not owns(watch, watcher) or interrupted):
-        return 75
+    if (os.getppid() != parent or interrupted or (watcher and not owns(watch, watcher))
+            or (archive is None and not owns(state / ".watch-worker-completion.lock/pid", parent))):
+        return 75 if archive is None else 76
 
     # A descendant inheriting stdout must never keep Bash's capture pipe open.
     with tempfile.TemporaryFile() as output:
@@ -66,9 +84,17 @@ def run(state, guard, parent, watcher, limit, grace, args):
                 except subprocess.TimeoutExpired:
                     now = time.monotonic()
                 if os.getppid() != parent or interrupted:
-                    reason = "completion owner exited"
+                    reason = "close owner exited"
                     break
-                if lost is None:
+                if archive is not None:
+                    try:
+                        current = process_info(archive)
+                    except (ValueError, OSError):
+                        current = None
+                    if current != identity:
+                        reason = "archive owner exited"
+                        break
+                if watcher and lost is None:
                     try:
                         os.kill(watcher, 0)
                     except ProcessLookupError:
@@ -108,6 +134,13 @@ def run(state, guard, parent, watcher, limit, grace, args):
 
 def main():
     state = Path(os.environ["FM_STATE_OVERRIDE"])
+    command = sys.argv[1:]
+    archive = None
+    if command[:1] == ["--archive"]:
+        if len(command) != 13:
+            return 125
+        archive = int(command[1])
+        command = command[2:]
     guard = os.open(state / ".watch-worker-close.guard", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(guard)
@@ -116,11 +149,15 @@ def main():
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return 75
+            # Teardown itself uses 75 for a failed preservation check, which
+            # may permit an archive fallback. Guard contention never does.
+            return 75 if archive is None else 76
         os.ftruncate(guard, 0)
-        if sys.argv[1:] == ["--available"]:
+        if command == ["--available"]:
             return 0
-        status = run(state, guard, *map(int, sys.argv[1:5]), sys.argv[5:])
+        parent, watcher, bound, grace, *args = command
+        limit = int(bound) if re.fullmatch(r"[1-9][0-9]{0,4}", bound) else 300
+        status = run(state, guard, int(parent), int(watcher), limit, int(grace), args, archive)
         if status != 124:
             os.ftruncate(guard, 0)
             fcntl.flock(guard, fcntl.LOCK_UN)
@@ -134,5 +171,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError):
+    except (ImportError, OSError, ValueError):
         sys.exit(125)

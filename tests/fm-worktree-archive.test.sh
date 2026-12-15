@@ -9,6 +9,123 @@ for tool in treehouse tmux jq; do
 done
 
 tmp=$(fm_test_tmproot fm-worktree-archive)
+
+test_archive_close_guard() {
+  local home="$tmp/guard-home" project="$tmp/guard project" copy="$tmp/pool/slot/checkout"
+  local -x HOME="$tmp/user" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data"
+  local -x FM_CONFIG_OVERRIDE="$home/config" FM_TIMEOUT_GRACE=1
+  mkdir -p "$home/state" "$home/config" "$home/data" "$home/tools" "$HOME" "$tmp/pool/slot"
+  fm_git_worktree "$project" "$copy" fixture
+  printf '{}\n' > "$tmp/pool/treehouse-state.json"
+  printf 'unsaved work\n' > "$copy/local"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  printf '# Backlog\n' > "$home/data/backlog.md"
+  printf 'kind=ship\nproject=%s\nworktree=%s\nmode=local-only\nspawn_gen=g1\n' "$project" "$copy" > "$home/state/held.meta"
+  printf 'park_phase=parked\nspawn_gen=g1\n' > "$home/state/held.parked"
+  cp "$home/state/held.meta" "$home/expected"
+  local -x FM_ARCHIVE_REAL_BASH FM_ARCHIVE_PROJECT="$project"
+  FM_ARCHIVE_REAL_BASH=$(command -v bash)
+  cat > "$home/tools/bash" <<'SH'
+#!/bin/bash
+case "$1:$2" in
+  */fm-teardown.sh:busy)
+    exec python3 - "$FM_HOME" <<'PY'
+from pathlib import Path
+import sys, time
+home = Path(sys.argv[1])
+(home / "held").touch()
+while not (home / "release").exists():
+    time.sleep(.1)
+PY
+    ;;
+  */fm-teardown.sh:held)
+    [ "$#:$3:$4:$5:$7" = "8:--preserve:--legacy-record:--preserve-if:g1" ] &&
+      [ "$8" = "$FM_ARCHIVE_PROJECT" ] || exit 2
+    echo "$6" >> "$FM_HOME/attempts"
+    [ ! -e "$FM_HOME/succeed" ] || exit 4
+    trap '' TERM HUP
+    echo "$$" > "$FM_HOME/closing"
+    /bin/sleep 25 & echo "$!" > "$FM_HOME/leaf"
+    wait
+    exit 1 ;;
+  */fm-worktree-archive.sh:sweep)
+    touch "$FM_HOME/fallback"
+    exit 75 ;;
+esac
+exec "$FM_ARCHIVE_REAL_BASH" "$@"
+SH
+  chmod +x "$home/tools/bash"
+  local -x PATH="$home/tools:$PATH"
+  exercise_archive_close_guard "$home" "$project" "$copy"
+}
+
+exercise_archive_close_guard() (
+  local home=$1 project=$2 copy=$3
+  local actor supervisor='' owner='' rc i pid file mode STATE="$FM_STATE_OVERRIDE"
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-wake-lib.sh"
+  fm_current_pid actor || fail 'cannot identify the test owner'
+  mkdir "$STATE/.watch.lock" "$STATE/.watch-worker-completion.lock"
+  printf '%s\n' "$actor" > "$STATE/.watch.lock/pid"
+  printf '%s\n' "$actor" > "$STATE/.watch-worker-completion.lock/pid"
+  trap 'touch "$home/release"; if [ -n "$supervisor" ]; then wait "$supervisor" 2>/dev/null || :; fi' EXIT
+  python3 -B "$ROOT/bin/fm-watch-close.py" "$actor" "$actor" 90 1 busy --watcher-close "$actor" unused g1 &
+  supervisor=$!
+  for ((i=0; i<160; i++)); do [ ! -e "$home/held" ] || break; sleep .05; done
+  [ -e "$home/held" ] || fail 'worker close did not acquire the guard'
+  : > "$home/succeed"
+  rc=0
+  "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain > "$home/out" 2>&1 || rc=$?
+  if [ "$rc" != 75 ] || [ -e "$home/attempts" ] || [ -e "$home/fallback" ] ||
+    [ -e "$STATE/worktree-archive-refused-reconcile/held" ] || ! kill -0 "$supervisor"; then
+    fail "maintenance competed with an active close or treated contention as a refusal: $rc $(cat "$home/out")"
+  fi
+  touch "$home/release"
+  wait "$supervisor" || fail 'the live worker close was interrupted'
+  supervisor=
+  rc=0
+  FM_ARCHIVE_WATCH_PID=99999999 "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" reclaim "$project" incoming || rc=$?
+  [ "$rc" = 75 ] && [ ! -e "$home/attempts" ] || fail 'a replaced watcher started another preserving close'
+  rm "$home/succeed"
+  for mode in maintain reclaim; do
+    rm -f "$home/leaf" "$home/closing" "$STATE/.watch-worker-close.interrupted"
+    if [ "$mode" = maintain ]; then
+      FM_WORKER_CLOSE_TIMEOUT_SECS=60 "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain > "$home/out" 2>&1 &
+    else
+      FM_WORKER_CLOSE_TIMEOUT_SECS=2 "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" reclaim "$project" incoming > "$home/out" 2>&1 &
+    fi
+    owner=$!
+    for ((i=0; i<450; i++)); do [ ! -s "$home/leaf" ] || break; sleep .1; done
+    [ -s "$home/leaf" ] || fail "$mode never entered teardown: $(cat "$home/out")"
+    rc=0
+    python3 -B "$ROOT/bin/fm-watch-close.py" --available || rc=$?
+    [ "$rc" = 75 ] || fail 'worker completion could overlap the archive close'
+    if [ "$mode" = maintain ]; then kill -KILL "$owner"; wait "$owner" 2>/dev/null || :; fi
+    for file in leaf closing; do
+      read -r pid < "$home/$file"
+      for ((i=0; i<180; i++)); do fm_pid_alive "$pid" || break; sleep .05; done
+      ! fm_pid_alive "$pid" || fail "$mode left a close process running"
+    done
+    if [ "$mode" = reclaim ]; then
+      rc=0; wait "$owner" || rc=$?
+      [ "$rc" = 75 ] || fail "interrupted reclaim did not defer: $rc"
+    fi
+    [ -s "$STATE/.watch-worker-close.interrupted" ] && [ ! -e "$home/fallback" ] &&
+      [ ! -e "$STATE/worktree-archive-refused-reconcile/held" ] &&
+      cmp -s "$STATE/held.meta" "$home/expected" && [ "$(cat "$copy/local")" = 'unsaved work' ] ||
+      fail "$mode lost evidence or continued after an interrupted close"
+  done
+  touch "$home/succeed"
+  "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" reclaim "$project" incoming ||
+    fail 'a later preserving close did not accept exit 4'
+  assert_equals $'reconcile\nparked\nparked' "$(cat "$home/attempts")" 'a preserving close was duplicated or skipped'
+  pass 'archive closes share worker exclusion and stop on owner loss or timeout without handing work to a fallback'
+)
+case "${FM_TEST_ONLY:-}" in
+  archive_close_guard) test_archive_close_guard; exit $? ;;
+  '') test_archive_close_guard || exit 1 ;;
+esac
+
 # A rejected copy must cost no Git operations until a retry is due.
 test_refused_copy_scan() (
   local home=$tmp/scan copy=$tmp/scan/copy trace=$tmp/scan/trace rc
