@@ -1015,13 +1015,12 @@ task_json_lines() {
 # which took a minute on a loaded host and outran fm_work.py's 30-second bound.
 # Each field matches its task_json_lines value.
 task_observation_json() {
-  local meta id kind current_json state status_log declaration_line wait_until status_start_bytes index=0
+  local meta id observed_kind current_json state status_log declaration_line wait_until status_start_bytes index=0
   while [ "$index" -lt "$SNAPSHOT_TASK_META_COUNT" ]; do
     meta=${SNAPSHOT_TASK_METAS[index]}
     index=$((index + 1))
     id=${meta##*/}; id=${id%.meta}
-    fm_meta_get "$meta" kind kind
-    [ -n "$kind" ] || kind=ship
+    fm_meta_get "$meta" kind observed_kind
     current_json=$(<"$SNAPSHOT_TASK_DIR/$id.json") || return 1
     state=$(jq -r '.state // ""' <<< "$current_json") || return 1
     wait_until=
@@ -1031,7 +1030,7 @@ task_observation_json() {
       declaration_line=$(fm_card_time_latest_declaration "$status_log" "$status_log.ranges" "$status_start_bytes")
       wait_until=$(status_paused_until "$declaration_line") || wait_until=
     fi
-    jq -cn --arg id "$id" --arg kind "$kind" --arg wait_until "$wait_until" \
+    jq -cn --arg id "$id" --arg kind "${observed_kind:-ship}" --arg wait_until "$wait_until" \
       --argjson current_state "$current_json" '{id:$id,kind:$kind,
         wait_until:(if $current_state.state == "paused" and $wait_until != ""
                     then ($wait_until | tonumber | todate) else null end),
