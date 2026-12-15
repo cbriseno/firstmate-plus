@@ -164,6 +164,22 @@ Any row left for main then becomes a recoverable downtime episode, including one
 The successor closes once with the recovery wake only while that row is still queued and actionable; this is how a captain inbox note reaches main during handling-successor startup or while the host is parked on the handled wake's successor.
 When the host instead hands the accepted close back to main and leaves that successor running, it republishes the episode as announced downtime, because the close it hands back is that episode's delivery; the successor therefore does not announce it again, while a later durable append still opens a pending episode it recovers.
 
+### Worker completion and cleanup pressure
+
+Worker observations can stay current while an automatic close is stuck.
+The watcher reports a stalled completion pass independently and bounds each automatic close to five minutes by default.
+The [watcher](../bin/fm-watch.sh) delegates each close to `fm-watch-close.py`, which keeps exclusive access through watcher turnover and retirement of its own cleanup group.
+An interrupted close leaves the next owner responsible for rechecking the task, its checkout and pending input.
+
+The maintenance pass also checks for older cleanup shells that predate this protection.
+The [pressure check](../bin/fm-cleanup-pressure.py) uses repeated CPU samples, the operating system's process identity, the installed script and the working directory.
+It ignores idle, young, changing and already stopped processes.
+It can interrupt an identified cleanup owner or orphan, and can suspend a confirmed spinning shell when safe retirement is uncertain.
+It never clears a lock or removes a working copy.
+The latest intervention is recorded in `state/.cleanup-pressure.json` with process IDs, outcome and the last known stage.
+An unknown stage can occur with a shell that predates progress reporting.
+The ordinary watcher can retry only after ownership is available.
+
 ### Manual recovery and other harnesses
 
 - The model no longer re-arms after ordinary wakes.

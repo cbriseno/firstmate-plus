@@ -6585,11 +6585,25 @@ ready_work_tick() {
 # FM_CLEANUP_LOW_DISK_RECHECK: on 8 Dec the hourly run measured 1,800
 # directories to remove 780 KiB, because what fills the disk is not disposable.
 cleanup_tick() {
-  local now total free floor reason last marker pid log=$STATE/cleanup-last.log settled_at settled_free
+  local now total free floor reason last marker pid log=$STATE/cleanup-last.log settled_at settled_free pressure
   [ -f "${FM_DATA_OVERRIDE:-$FM_HOME/data}/backlog.md" ] || return 0
   now=$(date +%s)
   [ "$(age_of "$STATE/.cleanup-probed")" -ge 60 ] || return 0
   touch "$STATE/.cleanup-probed" || return 1
+  # A newer watcher can inherit an older pass whose teardown is still
+  # burning CPU. Keep the check off the poll and inventory critical paths.
+  if [ -n "${WATCHER_STAGE_OWNER:-}" ] && [ "$STATE" = "$FM_HOME/state" ] &&
+    [ -f "$SCRIPT_DIR/fm-cleanup-pressure.py" ] && watcher_stage_owner_current; then
+    if pressure=$(python3 -IB "$SCRIPT_DIR/fm-cleanup-pressure.py" recover "$FM_HOME"); then
+      if [ -n "$pressure" ]; then
+        triage_log "worker cleanup pressure: $pressure"
+        watch_event_append check cleanup-pressure \
+          "check: worker cleanup used sustained CPU. Review state/.cleanup-pressure.json before retrying affected closes. Keep the checkout and queue." || return 1
+      fi
+    else
+      triage_log "worker cleanup CPU observation unavailable"
+    fi
+  fi
   [ -f "$STATE/.cleanup-weekly" ] || printf '%s\n' "$now" > "$STATE/.cleanup-weekly" || return 1
   read -r total free < <(df -Pk "$FM_HOME" 2>/dev/null | awk 'NR==2{print $2, $4}')
   [[ "$total" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || return 0

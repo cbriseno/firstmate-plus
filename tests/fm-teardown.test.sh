@@ -6942,12 +6942,92 @@ PY
   pass 'native close, candidate verification and independent reproduction without tasktmp'
 )
 
+test_teardown_cpu_pressure() {
+  python3 -IB - "$ROOT/bin/fm-cleanup-pressure.py" "$BASH" <<'PY' || fail 'teardown resource recovery'
+from pathlib import Path
+import os, runpy, shutil, signal, subprocess, sys, tempfile, time
+from unittest.mock import patch
+
+with tempfile.TemporaryDirectory(prefix='cleanup-check-') as folder:
+    home = Path(folder).resolve()
+    script = home / 'bin/fm-teardown.sh'
+    state = home / 'state'
+    state.mkdir()
+    script.parent.mkdir()
+    tool = Path(shutil.copy(sys.argv[1], script.parent))
+    check = runpy.run_path(str(tool))
+    row = check['Process'](13, 12, os.geteuid(), 'R', 55000, 101.25, 'Mon Dec 14 02:03:04 2026', 'bash')
+    later = row._replace(age=55003, cpu=103.75)
+    assert check['stalled'](row, later, 3)
+    for other in (None, row, later._replace(uid=row.uid + 1), later._replace(born='later'),
+                  later._replace(state='T'), later._replace(command='other'), later._replace(parent=11)):
+        assert not check['stalled'](row, other, 3)
+    assert check['duration']('1-01:00:07') == 90007 and check['duration']('12:36.15') == 756.15
+    sample = {12: row._replace(pid=12, parent=1), 13: row}
+    assert check['scope'](13, sample, {12, 13}) == (12, 13)
+    sample[14] = row._replace(pid=14)
+    assert not check['scope'](13, sample, {12, 13})
+    assert not check['scope'](12, sample, {12, 13})
+    if not shutil.which('lsof'):
+        print('skip - real process descriptor check needs lsof')
+        sys.exit(0)
+    script.write_text('trap "exit 143" TERM\nprintf "ready\\n"\nread -r _\n')
+    lock = state / '.control-ship.lock'
+    lock.mkdir()
+    for name in ('ship.meta', '.wake-queue', 'ship.parked'):
+        (state / name).write_text('unchanged\n')
+    with subprocess.Popen([sys.argv[2], script, 'ship'], cwd=home, stdout=subprocess.PIPE,
+                          stdin=subprocess.PIPE, text=True) as child:
+        try:
+            assert child.stdout.readline().strip() == 'ready'
+            (lock / 'pid').write_text(str(child.pid) + '\n')
+            (state / f'.teardown-step.{child.pid}.test').write_text('validate\n')
+            original = {p: p.read_bytes() for p in state.iterdir() if p.is_file()}
+            rows = check['inventory']()
+            assert child.pid in check['descriptors'](home, script, rows)
+            # No user-wide search is permitted by the fixture. Keep the real
+            # process, parent, uid, open script and outcome, advancing only
+            # the sample clocks for this one otherwise sleeping test child.
+            before = rows[child.pid]._replace(age=36000, cpu=12000)
+            after = before._replace(age=36003, cpu=12002.5)
+            def sample(r):
+                return {child.pid:r}
+            def snapshots():
+                return [sample(before), sample(after), sample(after), sample(after), {}]
+            sweep = check['sweep']
+            assert sweep(home, False) == []
+            with patch.dict(sweep.__globals__, inventory=lambda: next(reads)), \
+                 patch.object(time, 'monotonic', side_effect=[10, 13]), \
+                 patch.object(time, 'sleep'):
+                # Use descriptor evidence just obtained for this exact PID.
+                with patch.dict(sweep.__globals__, descriptors=lambda *_: {child.pid}):
+                    reads = iter(snapshots())
+                    result = sweep(home, False)
+                    assert result[0]['outcome'] == 'observed' and child.poll() is None
+            reads = iter(snapshots())
+            with patch.dict(sweep.__globals__, inventory=lambda: next(reads), descriptors=lambda *_: {child.pid}), \
+                 patch.object(time, 'monotonic', side_effect=[10, 13]), patch.object(time, 'sleep'):
+                result = sweep(home, True)
+            assert child.wait(timeout=4) == 143
+            assert result[0]['outcome'] == 'exited' and result[0]['stage'] == 'validate'
+            assert all(p.read_bytes() == expected for p, expected in original.items())
+            assert (lock / 'pid').read_text().strip() == str(child.pid)
+        finally:
+            if child.poll() is None:
+                child.send_signal(signal.SIGCONT)
+                child.kill()
+                child.wait()
+PY
+  pass 'teardown CPU recovery checks birth, activity, script and owner without removing locks or work'
+}
+
 if [ -n "${FM_TEST_ONLY:-}" ]; then
   "$FM_TEST_ONLY"
   exit $?
 fi
 
 test_close_retains_steering
+test_teardown_cpu_pressure
 test_closed_task_recovers_and_cleans_only_proven_copies
 test_preserving_close_hands_installation_to_the_existing_continuation
 test_preserving_close_skips_reassigned_pool_slot

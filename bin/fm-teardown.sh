@@ -723,6 +723,12 @@ DESCENDANT_TASK_IDS=()
 DESCENDANT_TASK_KINDS=()
 DESCENDANT_TASK_HOMES=()
 DESCENDANT_TREEHOUSE_LOCK_PATHS=()
+TEARDOWN_PROGRESS=
+teardown_progress() {  # <stage>
+  if [ -n "$TEARDOWN_PROGRESS" ] && [ ! -L "$TEARDOWN_PROGRESS" ]; then
+    printf '%s\n' "$1" > "$TEARDOWN_PROGRESS" || :
+  fi
+}
 teardown_release_locks() {
   local status=${1:-$?} i
   if declare -F teardown_release_herdr_locks >/dev/null 2>&1; then
@@ -765,7 +771,9 @@ teardown_release_locks() {
 }
 teardown_diag_and_release() {
   local rc=$?
+  teardown_progress release
   teardown_release_locks "$rc" || true
+  [ -z "$TEARDOWN_PROGRESS" ] || rm -f -- "$TEARDOWN_PROGRESS" || :
   fm_diag_stage_end "$rc"
   return "$rc"
 }
@@ -777,6 +785,10 @@ fm_lock_try_acquire "$CONTROL_LOCK" || {
   exit 1
 }
 CONTROL_LOCK_HELD=1
+# A completion stamp cannot identify an operation that never returns.
+# Leave only a fixed stage name, without arguments or worker content.
+TEARDOWN_PROGRESS=$(mktemp "$STATE/.teardown-step.$$.XXXXXX" 2>/dev/null) || TEARDOWN_PROGRESS=
+teardown_progress validate
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never tear
 # down a worktree (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
@@ -840,8 +852,10 @@ if [ "$(fm_meta_get "$META" archive_source_released)" = 0 ] ||
   exit 75
 fi
 if [ -n "$WATCHER_CLOSE_PID" ]; then
+  teardown_progress owner
   fm_control_watch_owns_retirement "$ID" "$WATCHER_CLOSE_PID" "$WATCHER_CLOSE_IDENTITY" "$WATCHER_CLOSE_GEN" || exit 75
 fi
+teardown_progress eligibility
 TEARDOWN_META_KIND=$(fm_meta_get "$META" kind)
 [ -n "$TEARDOWN_META_KIND" ] || TEARDOWN_META_KIND=ship
 # Retiring a persistent secondmate is main's alone in both postures; the kind
@@ -955,6 +969,7 @@ fi
 # destructive step, so "cannot tell" can refuse while everything is intact.
 TEARDOWN_BACKLOG_TRANSITION=close
 if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
+  teardown_progress backlog
   TEARDOWN_CAPTAIN_OPEN_STATUS=0
   TEARDOWN_CAPTAIN_OPEN_OUT=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
     FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
@@ -3977,8 +3992,10 @@ if [ "$PRESERVE" = 1 ] && [ "$KIND" != host ]; then
 fi
 
 if [ "$LANDED" = 1 ]; then
+  teardown_progress delivery
   teardown_verify_landed_close || exit 1
 elif [ "$INSTALLATION" != 1 ] && teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
+  teardown_progress delivery
   if validate_worktree_teardown_safety; then
     :
   else
@@ -4013,6 +4030,7 @@ if [ "$BACKEND" = herdr ] && [ "$KEEP_RUNNING" != 1 ]; then
   TEARDOWN_HERDR_PANE=$FM_BACKEND_HERDR_PANE
 fi
 
+teardown_progress quiesce
 fm_diag_stage_next quiesce
 
 # Every refusal has passed and nothing is destroyed yet, so a residual that
@@ -4141,6 +4159,7 @@ fi
 # pruned code root. Best effort - a sweep failure never blocks this teardown.
 "$SCRIPT_DIR/fm-remote-job-reap-orphans.sh" >&2 || true
 
+teardown_progress worktree
 fm_diag_stage_next worktree
 
 # Publish the saved tip before returning the copy, under the task's meta lock.
@@ -4231,6 +4250,7 @@ elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
   fm_treehouse_slot_owner_release "$WT" "$ID"
 fi
 
+teardown_progress endpoint
 fm_diag_stage_next endpoint
 HERDR_PRESENTATION_JOURNAL="$STATE/$ID.herdr-presentation"
 # teardown_herdr_journal_orphaned: true when the task's own journal names
@@ -4396,6 +4416,7 @@ retire_busy_state "$STATE" "$ID" "$BUSY_GEN" || exit 1
 # Opt-in fleet activity ledger (docs/fleet-ledger.md), before the status log is
 # retired so its last lines are captured; off costs one file test.
 [ ! -e "$CONFIG/fleet-ledger" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" cleaned_up "$ID" || true
+teardown_progress records
 fm_diag_stage_next records
 if [ "$BACKLOG_CLOSED" = 1 ]; then
   BACKLOG_CLOSE_MARKER=$(fm_backlog_close_marker_path "$STATE" "$ID") || exit 1
