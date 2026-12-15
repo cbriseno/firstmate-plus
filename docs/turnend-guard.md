@@ -23,6 +23,7 @@ Do not infer this guard's scope, loop safety, or compatibility tradeoffs for tho
 | --- | --- |
 | What the guard enforces | [Current invariant](#current-invariant) |
 | How to keep a stale worker registration for review | [Preserving an absent worker](#preserving-an-absent-worker) |
+| How to review unfinished work without repeating a Stop | [Recording a worker wait](#recording-a-worker-wait) |
 | Which sessions are in scope and what counts as supervision need | [Primary scope](#primary-scope) and [supervision need](#supervision-need) |
 | How the turn-end check and the mid-turn pull warning judge watcher health | [Strict watcher check at the turn boundary](#strict-watcher-check-at-the-turn-boundary) and [pull-warning verdict by supervision model](#pull-warning-verdict-by-supervision-model) |
 | Away and quiet mode | [Away and quiet mode daemon ownership](#away-and-quiet-mode-daemon-ownership) |
@@ -71,6 +72,29 @@ Stop rechecks pane absence and the reviewed state each time.
 A changed launch, status, hold, slot assignment or task evidence requires another review.
 An unavailable pane list, an open review board, unmet acceptance requirements, an incomplete park or a live pane in a different checkout still requires action.
 The usual watcher and backlog checks continue to apply.
+
+## Recording a worker wait
+
+Use `worker-wait` in [the worker review tool](../bin/fm-overseer-observations.py) when the primary has reviewed a specific blocker and cannot safely resolve it yet.
+Record the remaining requirement, an owner (or `none` if unassigned), the event that would allow progress and the time in seconds before the next review.
+The full inventory shows the wait, its condition and its deadline.
+The next ordinary Stop checks the evidence again and requests attention if it changed, verification failed or the review is due.
+A dated hold on the task or a linked follow-up can bring the deadline forward.
+Describe external changes in the condition and choose a review interval that allows the primary to check them.
+The tool cannot observe an external event until it affects local evidence.
+
+- For an absent pane, keep unmet requirements open even if the follow-up list is verified.
+- For an interrupted park, verify the absent pane, matching launch and worktree, saved note and parked hold.
+  Keep the journal and board intact.
+  Inspect any recorded refusal and retry ordinary parking only after the cause clears and the existing lifecycle checks permit it.
+  An owned board can be open without a confirmed live listener.
+- For a live directory mismatch, verify the exact terminal and foreground operation.
+  When authorized, use the [task steering inbox](../bin/fm-send.sh) to ask the worker to preserve edits and return to its registered checkout at a safe point.
+  A wait never sends input, transfers ownership, closes a board, finishes a park or approves work.
+
+If a sample expires, compare its publication and read times with the signed age and cursor age in the warning.
+A negative age means the sample was still in the future on a second read.
+An advancing cursor allows the existing longer rotation window, while a stalled cursor restores the normal freshness limit.
 
 ## Guard predicates
 

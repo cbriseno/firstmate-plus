@@ -2208,6 +2208,179 @@ MD
   pass 'watcher and Stop share one successful projection and recheck changed or missing inputs'
 )
 
+test_worker_review_waits() (
+  local dir="$TMP_ROOT/worker-waits" state task kind tree now out pid rc harness key
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  state=$dir/state
+  mkdir -p "$state/worker-inventory" "$dir/boards" "$dir/config" "$dir/tools"
+  fixture() {
+    # shellcheck disable=SC2031 # Each fixture has its own PATH in a separate subshell.
+    env FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      FM_BACKEND_HERDR_BIN="$dir/tools/herdr" FM_BACKEND_HERDR_CLIENT_SESSION=lab LAVISH_AXI_STATE_DIR="$dir/boards" PATH="$dir/tools:$PATH" "$@"
+  }
+  cat > "$dir/tools/herdr" <<'SH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "pane list")
+    if [ -f "$FM_HOME/rotate" ]; then
+      # Publish a new sample for a later worker across a second boundary.
+      sleep 1
+      now=$(date +%s)
+      for t in early late; do
+        path=$FM_HOME/state/worker-inventory/$t
+        printf '%s\t%s\n' "$now" "$(cut -f2- "$path")" > "$path.new"
+        mv "$path.new" "$path"
+      done
+      touch "$FM_HOME/state/.watch-worker-inventory.cursor"
+    fi
+    cat "$FM_HOME/panes" ;;
+  "pane get") [ "$3" = p-live ] || exit 3; cat "$FM_HOME/foreground" ;;
+  *) exit 2 ;;
+esac
+SH
+  cat > "$dir/tools/curl" <<'SH'
+#!/usr/bin/env bash
+cat "$FM_HOME/health"
+SH
+  chmod +x "$dir/tools/herdr" "$dir/tools/curl"
+  printf '%s\n' '{"result":{"panes":[{"pane_id":"p-live"}]}}' > "$dir/panes"
+  printf '%s\n' '{"result":{"pane":{"pane_id":"p-live","terminal_id":"term-live","foreground_cwd":"/elsewhere"}}}' > "$dir/foreground"
+  now=$(date +%s)
+  for task in early late; do
+    printf 'backend=herdr\nkind=ship\nendpoint_task_id=%s\nspawn_gen=g\nwindow=lab:p-%s\nherdr_session=lab\nherdr_pane_id=p-%s\n' \
+      "$task" "$task" "$task" > "$state/$task.meta"
+  done
+  printf '%s\tg\t\tunknown\tpaused\t-\n' "$now" > "$state/worker-inventory/early"
+  printf '%s\tg\tlab:p-late\tpresent\tworking\tt-late\n' "$now" > "$state/worker-inventory/late"
+  review() { fixture python3 -B "$dir/bin/fm-overseer-observations.py" worker-review "$state" 900 --defer-to-pass "$@"; }
+  touch "$dir/rotate"
+  out=$(review) || fail 'could not read a rotating inventory'
+  assert_contains "$out" 'early' 'the early lookup was not exercised'
+  assert_not_contains "$out" 'late' 'a sample newer than scan start was considered expired'
+  rm "$dir/rotate"
+  printf '%s\tg\tlab:p-late\tpresent\tworking\tt-late\n' "$((now + 600))" > "$state/worker-inventory/late"
+  assert_contains "$(review --blocking)" 'age=-' 'a future sample lost its signed age'
+  printf '%s\tg\tlab:p-late\tpresent\tworking\tt-late\n' "$((now - 3300))" > "$state/worker-inventory/late"
+  assert_contains "$(review --blocking)" 'cursor_age=' 'an expired sample lost cursor evidence'
+  rm "$state/early.meta" "$state/late.meta" "$state/.watch-worker-inventory.cursor"
+  pass 'a rotating inventory admits new samples and reports signed ages for genuine expiry'
+
+  for task in left right parked board live; do
+    tree=$dir/$task-copy
+    mkdir -p "$tree" "$dir/data/$task"
+    kind=ship
+    case "$task" in left|right) kind=scout ;; esac
+    {
+      printf 'backend=herdr\nkind=%s\nendpoint_task_id=%s\nspawn_gen=g\nwindow=lab:p-%s\nherdr_session=lab\nherdr_pane_id=p-%s\n' "$kind" "$task" "$task" "$task"
+      printf 'worktree=%s\nproject=project\nherdr_tab_id=tab\nherdr_workspace_id=workspace\n' "$tree"
+    } > "$state/$task.meta"
+    printf '%s\tg\tlab:p-%s\tdead\tpaused\tt-%s\n' "$now" "$task" "$task" > "$state/worker-inventory/$task"
+  done
+  printf '%s\tg\tlab:p-live\tcwd-mismatch\tworking\tterm-live\n' "$now" > "$state/worker-inventory/live"
+  printf 'uncommitted work\n' > "$dir/live-copy/edit"
+  for task in left right; do
+    printf "# Task\n## Captain's intent\nVerify the capture.\n\n## Captain's requirements\n1. Verify the capture.\n" > "$dir/data/$task/brief.md"
+    printf 'followups_reviewed=1\nfollowup_keys=next\n' >> "$state/$task.meta"
+  done
+  cat > "$dir/data/backlog.md" <<'MD'
+# Backlog
+
+## In flight
+
+- [ ] left - Capture (kind: scout) (hold: Waiting)
+- [ ] right - Capture (kind: scout) (hold: Waiting)
+- [ ] parked - Keep (kind: ship) (hold: Review) (hold-kind: parked)
+
+## Queued
+
+- [ ] next - Capture (kind: ship) (hold: Scheduled) (hold-until: 2099-04-01)
+
+## Done
+MD
+  cp "$state/parked.meta" "$state/parked.parked"
+  echo park_phase=stopping >> "$state/parked.parked"
+  printf 'Resume here.\n' > "$dir/data/parked/park-note.md"
+  printf '1\n1\ng:1:error: task metadata is busy\n5\n' > "$state/.obligation-park-parked"
+  printf '{"sessions":{"review":{"file":"%s/data/board/draft","url":"http://localhost:8123/session/abcdef","status":"open"},"hold":{"file":"%s/data/parked/draft","status":"open"},"editing":{"file":"%s/data/live/draft","status":"open"}}}\n' \
+    "$dir" "$dir" "$dir" > "$dir/boards/state.json"
+  printf '{"app":"lavish-axi","state_dir":"%s/boards","listeners":[]}\n' "$dir" > "$dir/health"
+  ln -s "$BASH" "$dir/claude"
+  ln -s "$BASH" "$dir/codex"
+  sleep 150 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+  record_watcher_lock "$dir" "$pid" "$(watcher_identity "$dir" "$pid")"
+  touch "$state/.last-watcher-beat"
+  primary() {
+    # shellcheck disable=SC2016 # The disposable harness owns the lock.
+    fixture "$dir/$1" -c '
+      cd "$FM_HOME" || exit 1
+      echo "$$" > state/.lock
+      if [ "$2" = stop ]; then
+        case "$1" in
+          claude) set -- bin/fm-turnend-guard.sh --claude ;;
+          codex) set -- bin/fm-codex-stop-autoarm.sh --guard ;;
+        esac
+        echo "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":false}" | bash "$@"
+        exit $?
+      fi
+      shift
+      python3 -B bin/fm-overseer-observations.py "$@"
+      exit $?
+    ' _ "$@"
+  }
+  record_wait() {
+    primary claude worker-wait state "$1" g --requirement "Check $1 evidence" --owner "$2" --condition "New evidence for $1" --review-in "$3"
+  }
+  snapshot() {
+    cksum "$state"/*.meta "$state/parked.parked" "$dir/data/parked/park-note.md" "$dir/data/backlog.md" "$dir/live-copy/edit" "$dir/boards/state.json"
+  }
+  snapshot > "$dir/before"
+  rc=0; out=$(primary claude stop 2>&1) || rc=$?
+  expect_code 2 "$rc" 'new waits must reach the primary'
+  assert_contains "$out" 'task metadata is busy' 'the actual park refusal was omitted'
+  assert_contains "$out" 'worker-wait' 'the guard did not explain how to record a wait'
+  primary claude worker-preserve state left g --reason 'Pending' >/dev/null 2>&1 && fail 'unfinished evidence passed preservation'
+  record_wait left none 0 >/dev/null 2>&1 && fail 'a wait without a future review was accepted'
+  record_wait left none 3600 || fail 'could not record an unowned requirement'
+  for task in right board parked live; do
+    record_wait "$task" next 3600 || fail "could not record a verified wait for $task"
+  done
+  out=$(review) || fail 'could not inspect waits'
+  [ "$(grep -c 'waiting' <<< "$out")" = 5 ] || fail "lost waiting cases: $out"
+  assert_contains "$out" 'owner=none' 'lost explicit absence of an owner'
+  assert_contains "$out" 'Check parked evidence' 'lost requirement'
+  assert_contains "$out" 'New evidence for live' 'lost condition'
+  assert_contains "$out" 'review_at=' 'lost review time'
+  for harness in codex claude; do
+    out=$(primary "$harness" stop 2>&1) || fail "$harness repeated an unchanged review: $out"
+  done
+  snapshot | cmp -s - "$dir/before" || fail 'a wait changed task state or local work'
+  primary claude worker-preserve state left g --reason 'Pending' >/dev/null 2>&1 && fail 'a wait authorized completion'
+  key=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$dir/data/board/draft")
+  printf '{"app":"lavish-axi","state_dir":"%s/boards","listeners":[{"key":"%s"}]}\n' "$dir" "$key" > "$dir/health"
+  assert_contains "$(review --blocking)" 'board' 'listener use did not reopen the board'
+  sed -i.bak 's/elsewhere/another/' "$dir/foreground"
+  assert_contains "$(review --blocking)" 'live' 'a different foreground directory did not reopen review'
+  sed -i.bak 's/term-live/other-terminal/' "$dir/foreground"
+  record_wait live next 3600 >/dev/null 2>&1 && fail 'a different terminal reused the launch'
+  printf 'park_phase=parked\n' >> "$state/parked.parked"
+  assert_not_contains "$(review)" 'Check parked evidence' 'a completed checkpoint retained its wait'
+  printf 'park_phase=stopping\n' >> "$state/parked.parked"
+  assert_contains "$(review --blocking)" 'parking is incomplete' 'a changed park did not surface'
+  mv "$dir/data/parked/park-note.md" "$dir/note"
+  record_wait parked next 3600 >/dev/null 2>&1 && fail 'a missing checkpoint could be deferred'
+  printf '{}\n' > "$dir/data/left/acceptance.json"
+  assert_contains "$(review --blocking)" 'left' 'changed acceptance did not reopen review'
+  sed -i.bak 's/2099-04-01/2099-03-20/' "$dir/data/backlog.md"
+  assert_contains "$(review --blocking)" 'right' 'a changed follow-up hold was ignored'
+  record_wait right next 1 || fail 'an updated wait was refused'
+  sleep 1
+  assert_contains "$(review --blocking)" 'review due' 'the elapsed review deadline did not resurface'
+  pass 'reviewed waits spare ordinary Stop while preserving acceptance, holds, checkpoints, live panes and boards'
+)
+
 test_preserved_worker_review() (
   local dir="$TMP_ROOT/review" state task tree now out rc pid harness
   make_primary_dir "$dir" >/dev/null
@@ -2756,6 +2929,10 @@ test_unchecked_external_holds_reach_the_primary() (
   pass 'undated external holds are released an hour after they are first seen'
 )
 
+if [ "${FM_TEST_ONLY:-}" = test_worker_review_waits ]; then
+  test_worker_review_waits
+  exit $?
+fi
 if [ "${FM_TEST_ONLY:-}" = test_preserved_worker_review ]; then
   test_preserved_worker_review
   exit $?
@@ -2789,6 +2966,7 @@ case "${FM_TEST_POST_INSTALL_STOP_ONLY:-0}" in
 esac
 test_post_install_stop_continues_once publication-cut || exit $?
 test_post_install_stop_continues_once overlapping-installs || exit $?
+test_worker_review_waits || exit $?
 test_preserved_worker_review || exit $?
 test_primary_owned_work_continues_on_both_harnesses || exit $?
 test_unchecked_external_holds_reach_the_primary || exit $?

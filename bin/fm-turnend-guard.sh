@@ -278,8 +278,16 @@ if { compgen -G "$STATE/*.meta" >/dev/null || [ -f "$FM_HOME/.tasks.toml" ] || [
               'After reviewing a stale registration, use python3 -B bin/fm-overseer-observations.py worker-preserve state TASK SPAWN_GEN --reason "why it must be kept". Inspect all cases with worker-review state 900.' >&2 ;;
         esac
         case "$review" in
+          *'parking is incomplete'*)
+            printf '%s\n' 'Keep the checkpoint, park note, board and hold intact. Check the reported refusal and bin/fm-lavish-watch.sh in-use TASK. With verified ownership and no active listener, retry bin/fm-control.sh TASK park --when-idle only after the blocker clears. Never mark the park complete by hand.' >&2 ;;
+        esac
+        case "$review" in
           *'foreground directory differs'*)
-            printf '%s\n' 'Check the foreground command and directory in that pane. Recheck after the worker returns to its registered checkout. Do not rebind or close it based on this observation.' >&2 ;;
+            printf '%s\n' 'Verify the exact worker and foreground operation. When authorized, use bin/fm-send.sh TASK to ask it to preserve local edits and return to its registered checkout at a safe point. Recheck its directory. Do not rebind, restart or close it based on this observation.' >&2 ;;
+        esac
+        case "$review" in
+          *'[spawn_gen='*)
+            printf '%s\n' 'For an outstanding requirement, use python3 -B bin/fm-overseer-observations.py worker-wait state TASK SPAWN_GEN --requirement "what remains" --owner NAME --condition "what changes next" --review-in SECONDS. Use --owner none if unassigned. This records a wait without accepting or closing work.' >&2 ;;
         esac
         continuation_status=2
       fi
