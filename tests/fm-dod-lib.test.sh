@@ -800,6 +800,10 @@ JSON
   cmp -s "$data/owner/open.json" "$data/owner/acceptance.json" || fail 'acknowledgement rewrote the owner acceptance'
   jq '.requirements[0] |= (.status = "fulfilled" | .evidence = "Nivel real: control verificado en ambos equipos")' \
     "$data/owner/open.json" > "$data/owner/acceptance.json"
+  bash "$ROOT/bin/fm-tasks-axi.sh" done owner >/dev/null 2>&1 \
+    && fail 'a fulfilled owner closed with an unresolved study gap'
+  bash "$ROOT/bin/fm-resolve-study-gap.sh" owner study 1 --evidence 'Process control verified on both hosts' \
+    || fail 'could not resolve the verified gap after the scout closed'
   bash "$ROOT/bin/fm-tasks-axi.sh" "done" owner >/dev/null \
     || fail 'ordinary close refused the owner verification'
   fm_backlog_row_probe "$data" owner && [ "${FM_BACKLOG_ROW_STATE%% *}" = "done" ] \

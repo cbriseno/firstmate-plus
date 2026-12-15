@@ -37,7 +37,7 @@ When several decisions gate one work item, create one captain-held decision task
 Register or re-hold through `bin/fm-captain-hold.sh hold`, which is idempotent per task id.
 Pass the question and choices again when re-holding after a release.
 After inventorying the whole report and review surface, run `bin/fm-captain-hold.sh complete` with every captain-held task id, or with `--none` only when the reviewed surface leaves nothing waiting on the captain.
-For a partial study, verify the open owner link under the acceptance contract in [`fm-dod-lib.sh`](../../../bin/fm-dod-lib.sh).
+For a partial study, verify the owner link under the [acceptance contract](../../../bin/fm-dod-lib.sh) and use [`fm-resolve-study-gap.sh`](../../../bin/fm-resolve-study-gap.sh) to record evidence once that specific gap is verified.
 A completed investigation and an ended visual review use this same owner and completion command; a visual tool, including Lavish, never owns a parallel completion policy.
 Run the command in the originating work's authoritative `FM_HOME`; secondmate-owned work registers in that secondmate home's backlog, and a question already held anywhere is never re-registered as a second row.
 Do not close a captain-held task merely because the originating investigation completed, its report was archived, its visual review ended, or its task was torn down.

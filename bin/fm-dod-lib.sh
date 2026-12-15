@@ -143,15 +143,18 @@
 # "fulfilled" records verification. An unfinished row stays "open"; legacy
 # "deferred" rows also remain open regardless of any notice or receipt.
 # A scout may use "open-in-owner" with "owner": <task id> and evidence of the
-# partial study. In the same authoritative backlog, that task must be open,
-# and one of its numbered requirements must have an "open" acceptance row
-# with "study_gaps": [{"task": <scout id>, "text": <scout requirement text>}].
+# partial study. Exactly one original owner requirement must carry the exact
+# pair in "study_gaps": [{"task": <scout id>, "text": <scout requirement text>}].
+# An open requirement in a queued or in-flight task accepts the partial link.
+# A fulfilled owner requirement must also carry its own verification and the
+# gap's "status": "resolved" and nonempty "evidence". Record that evidence
+# with fm-resolve-study-gap.sh. The link survives completion of the owner.
 # An owner can record just the open rows while working; the close gate still
 # requires evidence for every numbered requirement when the owner finishes.
 # A reassigned row has "target": <task id>; fm-reassign-requirement.sh marks
 # the source brief and the gate verifies the destination brief carries the same
 # scope; for a partial assignment, fulfilled evidence must cover the remainder.
-# A scout with reassigned scope uses the same open owner link for its study gap.
+# A scout with reassigned scope uses the same owner link for its study gap.
 # Missing definitions on legacy briefs warn and continue; a defined list fails
 # closed if it differs from the original, or its acceptance is missing/stale.
 fm_brief_requirements() {  # <brief>
@@ -163,8 +166,13 @@ fm_brief_requirements() {  # <brief>
 }
 
 fm_dod_accept_requirements() {  # <brief> <acceptance.json> [kind]
+  _fm_dod_requirements "$1" "$2" "${3:-}"
+}
+
+_fm_dod_requirements() {  # <brief> <acceptance> <kind> [owner scout-requirement evidence]
   local brief=$1 acceptance=$2 kind=${3:-} original listed reassigned home=${FM_HOME:-.}
   if ! fm_brief_task_heading_present "$brief" "## Captain's requirements"; then
+    [ "$#" = 3 ] || { echo "cannot resolve a gap without numbered requirements" >&2; return 1; }
     printf '%s\n' "warning: requirements list undefined in $brief; continuing legacy task" >&2
     return 0
   fi
@@ -174,14 +182,15 @@ fm_dod_accept_requirements() {  # <brief> <acceptance.json> [kind]
   FM_HOME="$home" FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-${DATA:-$home/data}}" \
     FM_STATE_OVERRIDE="${FM_STATE_OVERRIDE:-${STATE:-$home/state}}" \
     FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$home/config}" \
-    python3 - "$original" "$listed" "$acceptance" "${BASH_SOURCE[0]%/*}" "$brief" "$reassigned" "$kind" <<'PYREQ'
+    python3 - "$original" "$listed" "$acceptance" "${BASH_SOURCE[0]%/*}" "$brief" "$reassigned" "$kind" "${@:4}" <<'PYREQ'
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-original, listed, path, scripts, brief, reassigned, kind = sys.argv[1:]
+import tempfile
+original, listed, path, scripts, brief, reassigned, kind, *resolution = sys.argv[1:]
 task = Path(brief).parent.name
 data = Path(os.environ["FM_DATA_OVERRIDE"])
 
@@ -194,23 +203,59 @@ def numbered_requirements(original, listed):
     return [line.split(". ", 1)[1] for line in expected]
 
 
-def acceptance_rows(path):
-    with open(path, encoding="utf-8") as stream:
-        rows = json.load(stream)["requirements"]
+def unique(fields):
+    record = dict(fields)
+    if len(fields) != len(record):
+        raise ValueError("duplicate acceptance field")
+    return record
+
+
+def acceptance(raw):
+    document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    rows = document["requirements"]
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError("acceptance requirements must be an array of objects")
-    return rows
+    return document
 
 
-def check_study_owner(number, row):
-    owner = row.get("owner")
-    if (kind != "scout" or not isinstance(owner, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", owner) or owner == task):
-        raise ValueError(f"requirement {number}: an open study gap needs a separate owner task")
-    folder = data / owner
-    if (folder.is_symlink() or (folder / "brief.md").is_symlink()
-            or (folder / "acceptance.json").is_symlink()):
-        raise ValueError(f"requirement {number}: study owner records must belong to this backlog")
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def task_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+
+
+def study_links(rows, owner):
+    links = {}
+    for entry in rows:
+        gaps = entry.get("study_gaps", [])
+        if not isinstance(gaps, list):
+            raise ValueError("study_gaps must be an array")
+        for gap in gaps:
+            if (not isinstance(gap, dict) or not task_id(gap.get("task")) or gap["task"] == owner
+                    or not nonempty(gap.get("text")) or len(gap["text"].splitlines()) != 1):
+                raise ValueError("invalid study gap identity")
+            key = gap["task"], gap["text"]
+            if key in links:
+                raise ValueError("ambiguous study gap")
+            if set(gap) != {"task", "text"} and not (
+                    set(gap) == {"task", "text", "status", "evidence"}
+                    and gap["status"] == "resolved" and nonempty(gap["evidence"])):
+                raise ValueError("invalid study gap resolution")
+            links[key] = entry, gap
+    return links
+
+
+def linked_record(linked):
+    if linked in records:
+        return records[linked]
+    folder = data / linked
+    for name in ("brief.md", "acceptance.json"):
+        if folder.is_symlink() or (folder / name).is_symlink() or not (folder / name).is_file():
+            raise ValueError("study records must belong to this backlog")
+    raw = (folder / "acceptance.json").read_bytes()
+    document = acceptance(raw)
     result = subprocess.run(
         ["bash", "-c", r'''
 . "$1/fm-tasks-axi-lib.sh"
@@ -218,29 +263,70 @@ def check_study_owner(number, row):
 . "$1/fm-dod-lib.sh"
 fm_backlog_row_probe "$FM_DATA_OVERRIDE" "$2" || exit 1
 case "${FM_BACKLOG_ROW_STATE%% *}" in
-  queued|in_flight) ;;
+  queued|in_flight|done) ;;
   *) exit 1 ;;
 esac
+printf '%s\0%s\0' "${FM_BACKLOG_ROW_STATE%% *}" "$FM_BACKLOG_ROW_KIND"
 fm_brief_requirements "$3" || exit 1
 printf '\0'
 fm_brief_task_heading_body "$3" "## Captain's requirements"
-''', "_", scripts, owner, str(folder / "brief.md")],
+''', "_", scripts, linked, str(folder / "brief.md")],
         capture_output=True, text=True, timeout=30,
     )
     if result.returncode:
-        raise ValueError(f"requirement {number}: cannot verify open owner task {owner}")
-    owner_original, owner_listed = result.stdout.split("\0", 1)
-    texts = numbered_requirements(owner_original, owner_listed)
-    rows = acceptance_rows(folder / "acceptance.json")
-    gap = {"task": task, "text": row["text"]}
-    linked = [entry for entry in rows if gap in (entry.get("study_gaps") or [])]
-    if (len(linked) != 1 or linked[0].get("status") != "open"
-            or texts.count(linked[0].get("text")) != 1
-            or sum(entry.get("text") == linked[0]["text"] for entry in rows) != 1):
-        raise ValueError(f"requirement {number}: owner {owner} must record this study gap on one open requirement")
+        raise ValueError(f"cannot verify linked task {linked} in this backlog")
+    state, role, source, requirements = result.stdout.split("\0", 3)
+    records[linked] = state, role, numbered_requirements(source, requirements), document, raw
+    return records[linked]
+
+
+def save_proof(owner, document, raw):
+    target = data / owner / "acceptance.json"
+    with tempfile.NamedTemporaryFile("w", dir=target.parent, encoding="utf-8", delete=False) as pending:
+        temporary = Path(pending.name)
+        try:
+            json.dump(document, pending, ensure_ascii=False, indent=2, allow_nan=False)
+            pending.write("\n")
+            pending.flush()
+            os.fsync(pending.fileno())
+            if (target.parent.is_symlink() or target.is_symlink() or target.read_bytes() != raw
+                    or Path(path).parent.is_symlink() or Path(path).is_symlink()
+                    or Path(path).read_bytes() != child_raw):
+                raise ValueError("study records changed during resolution")
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def check_study_owner(number, row):
+    owner = row.get("owner")
+    if kind != "scout" or not task_id(owner) or owner == task or expected.count(row["text"]) != 1:
+        raise ValueError(f"requirement {number}: a study gap needs a separate owner and unique scout text")
+    if resolution and (owner != resolution[0] or not nonempty(resolution[2])):
+        raise ValueError("resolution needs the recorded owner and nonempty gap evidence")
+    state, _, texts, document, raw = linked_record(owner)
+    owner_rows = document["requirements"]
+    match = study_links(owner_rows, owner).get((task, row["text"]))
+    if (not match or texts.count(match[0].get("text")) != 1 or
+            sum(entry.get("text") == match[0]["text"] for entry in owner_rows) != 1):
+        raise ValueError(f"requirement {number}: owner {owner} must record this study gap on one original requirement")
+    entry, gap = match
+    if entry.get("status") == "open" and state != "done" and "status" not in gap and not resolution:
+        return
+    if entry.get("status") != "fulfilled" or not nonempty(entry.get("evidence")):
+        raise ValueError(f"requirement {number}: the study owner requirement needs verification")
+    if gap.get("status") == "resolved":
+        if resolution and gap["evidence"] != resolution[2]:
+            raise ValueError("study gap already resolved with different evidence")
+        return
+    if not resolution:
+        raise ValueError(f"requirement {number}: unresolved study gap; use fm-resolve-study-gap.sh {owner} {task} {number} --evidence TEXT")
+    gap.update(status="resolved", evidence=resolution[2])
+    save_proof(owner, document, raw)
 
 
 try:
+    records = {}
     expected = numbered_requirements(original, listed)
     assignments = {}
     for entry in reassigned.splitlines():
@@ -262,16 +348,26 @@ try:
         if item in assignments.get(number, []):
             raise ValueError(f"requirement {number}: duplicate reassignment")
         assignments.setdefault(number, []).append(item)
-    rows = acceptance_rows(path)
+    child_raw = Path(path).read_bytes()
+    rows = acceptance(child_raw)["requirements"]
     if len(rows) != len(expected):
         raise ValueError("acceptance must cover every numbered requirement")
+    links = study_links(rows, task)
+    if resolution:
+        selected = int(resolution[1])
+        if not 1 <= selected <= len(expected) or rows[selected - 1].get("status") != "open-in-owner":
+            raise ValueError("select an original scout requirement marked open-in-owner")
+        if any(row.get("text") != text for row, text in zip(rows, expected)):
+            raise ValueError("scout acceptance text differs from original")
     for number, (text, row) in enumerate(zip(expected, rows), 1):
+        if resolution and number != selected:
+            continue
         if row.get("text") != text:
             raise ValueError(f"requirement {number}: acceptance text differs from original")
         status = row.get("status")
         if status not in ("fulfilled", "reassigned", "open-in-owner"):
             raise ValueError(f"requirement {number}: still open; record verification at the requested level")
-        if not isinstance(row.get("evidence"), str) or not row["evidence"].strip():
+        if not nonempty(row.get("evidence")):
             raise ValueError(f"requirement {number}: verification evidence missing")
         if status == "open-in-owner":
             check_study_owner(number, row)
@@ -282,6 +378,20 @@ try:
                 raise ValueError(f"requirement {number}: reassignment missing or differs from brief")
         elif number in assignments and any(item[1] for item in assignments[number]):
             raise ValueError(f"requirement {number}: acceptance does not match reassignment")
+    if resolution:
+        print(f"resolved study gap: {task} requirement {selected} in {resolution[0]}")
+    else:
+        for (scout, text), (entry, gap) in links.items():
+            if (entry.get("status") != "fulfilled" or gap.get("status") != "resolved"
+                    or expected.count(entry["text"]) != 1):
+                raise ValueError(f"unresolved study gap for {scout}")
+            _, role, texts, child, _ = linked_record(scout)
+            linked = [item for item in child["requirements"] if item.get("text") == text]
+            if (role != "scout" or texts.count(text) != 1 or len(linked) != 1
+                    or [item.get("text") for item in child["requirements"]] != texts
+                    or linked[0].get("status") != "open-in-owner" or linked[0].get("owner") != task
+                    or not nonempty(linked[0].get("evidence"))):
+                raise ValueError(f"cannot verify study gap for {scout} in its original acceptance")
 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
     print(f"requirements acceptance refused: {error}")
     sys.exit(1)
