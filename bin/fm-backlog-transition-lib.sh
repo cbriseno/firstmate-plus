@@ -488,10 +488,15 @@ fm_backlog_row_probe() {  # <data-dir> <id> [--full]
   blocked=$(printf '%s\n' "$out" | sed -n 's/^  blocked: *//p' | head -1)
   hold_kind=$(printf '%s\n' "$out" | sed -n 's/^  hold_kind: *//p' | head -1)
   FM_BACKLOG_ROW_KIND=$(printf '%s\n' "$out" | sed -n 's/^  kind: *//p' | head -1)
-  case "$out" in
-    *$'\n  created: '*) FM_BACKLOG_ROW_CREATED=${out#*$'\n  created: '}
-                         FM_BACKLOG_ROW_CREATED=${FM_BACKLOG_ROW_CREATED%%$'\n'*} ;;
-  esac
+  # Removing a shortest glob prefix tries every prefix of a long hold reason
+  # after the backend deadline has ended. Read the first creation field
+  # after the header in one pass, consuming the whole pipe even under pipefail.
+  FM_BACKLOG_ROW_CREATED=$(printf '%s\n' "$out" | LC_ALL=C awk '
+    NR > 1 && !seen && sub(/^  created: /, "") { print; seen = 1 }
+  ') || {
+    FM_BACKLOG_ROW_ERROR="tasks-axi show $id: cannot read creation date"
+    return 1
+  }
   if [ -z "$state" ]; then
     FM_BACKLOG_ROW_ERROR="tasks-axi show $id returned no state"
     return 1

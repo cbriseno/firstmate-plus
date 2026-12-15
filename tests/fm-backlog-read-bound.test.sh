@@ -8,14 +8,15 @@
 # truncated before the wake queue, supervision instructions, fleet state, and
 # context sections printed, leaving a whole fleet unsupervised.
 #
-# Both halves are proved here:
+# The read and its local parsing are both bounded:
+#   - a long field before the creation date cannot monopolize the calling shell
 #   - a deliberately hanging `tasks-axi show` cannot exceed the per-item bound,
 #     and the failure names the item it could not read
 #   - a session start against that same wedged backend still completes end to
 #     end, with every digest section present and a loud partial reconcile
 #
 # The bound must hold on its own, independent of any particular tasks-axi
-# install, so the fake here simply never returns.
+# install, so the fake serves the parsing controls and wedges the timeout cases.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -51,6 +52,16 @@ case "${1:-}" in
     exit 0
     ;;
   show)
+    case "${2:-}" in
+      large-row)
+        printf 'task:\n  id: large-row\n  state: in_flight\n  held: yes\n  hold_reason: '
+        awk 'BEGIN { for (i=0; i<8192; i++) printf "review step [input] "; print "pending" }'
+        printf '  hold_kind: external\n  kind: scout\n  created: 2024-01-02\n  body: keep this text\n'
+        exit 0 ;;
+      undated-row)
+        printf 'task:\n  id: undated-row\n  state: queued\n  title: created: not a field\n'
+        exit 0 ;;
+    esac
     # A real backend rejects an unusable id promptly instead of wedging, which
     # is what makes a dropped 124 surface as "absent" rather than as a bound.
     if [ -z "${2:-}" ]; then
@@ -101,6 +112,24 @@ UNIT_FAKEBIN=$(fm_fakebin "$UNIT")
 mkdir -p "$UNIT/data"
 make_hanging_tasks_axi "$UNIT_FAKEBIN"
 printf '# Backlog\n' > "$UNIT/data/backlog.md"
+
+# The backend can answer immediately while extracting a late field still
+# burns a core. Bound CPU in the reader alone so scheduler load is irrelevant.
+LARGE_ROW=$(PATH="$UNIT_FAKEBIN:$BASE_PATH" bash -c '
+  set -u
+  ulimit -t 4 || exit 1
+  . "$1/bin/fm-tasks-axi-lib.sh"
+  . "$1/bin/fm-backlog-transition-lib.sh"
+  fm_backlog_row_probe "$2" large-row --full || exit 1
+  printf "%s|%s|%s|%s|%s|%s\n" "$FM_BACKLOG_ROW_STATE" "$FM_BACKLOG_ROW_HOLD_KIND" \
+    "$FM_BACKLOG_ROW_KIND" "$FM_BACKLOG_ROW_CREATED" "$FM_BACKLOG_ROW_SHOWN_ID" "$FM_BACKLOG_ROW_SHOWN_BODY"
+  fm_backlog_row_probe "$2" undated-row || exit 1
+  printf "%s|%s|%s|%s\n" "$FM_BACKLOG_ROW_STATE" "$FM_BACKLOG_ROW_CREATED" "$FM_BACKLOG_ROW_SHOWN_ID" "$FM_BACKLOG_ROW_SHOWN_BODY"
+' _ "$ROOT" "$UNIT/data" 2>&1) || fail "a long hold exceeded the row reader CPU budget or failed: $LARGE_ROW"
+assert_equals 'in_flight yes no|external|scout|2024-01-02|large-row|keep this text
+queued no no|||' "$LARGE_ROW" 'the row reader lost or reused a field'
+pass 'a long hold still returns the creation date and full row within the CPU bound'
+if [ "${FM_TEST_ONLY:-}" = large-row ]; then exit 0; fi
 
 # Three items, so "every skipped item is still named" is actually exercised
 # rather than inferred from a single skip.
