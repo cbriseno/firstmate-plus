@@ -1461,7 +1461,7 @@ families_for_changed_path() {
       # through run_script_bounded, so it cannot regress fixture Git isolation.
       printf '%s\n' pure-contract-unit
       ;;
-    bin/backends/herdr*|bin/fm-herdr-lab.sh|tests/herdr-test-safety.sh|tests/herdr-client-pair-fixture.sh)
+    bin/backends/herdr*|bin/fm-herdr-lab.sh|bin/fm_herdr_lab_observer.py|tests/herdr-test-safety.sh|tests/herdr-client-pair-fixture.sh)
       printf '%s\n' real-herdr-gated
       printf '%s\n' backend-dispatch
       printf '%s\n' pure-contract-unit
@@ -2947,12 +2947,29 @@ run_script_bounded() (  # <script> <out> <stream> <ready-file> <begin-suffix>
   # remote transport have read their own host configuration.
   local suite_root
   suite_root=$(mktemp -d "${out}.suite.XXXXXX") || return
+  unset FM_TEST_HERDR_OBSERVER FM_TEST_HERDR_FLEET
   # shellcheck disable=SC2016 # Expanded under the suite's CPU grant.
   command=(bash -c '
     . "$1/tests/fm-test-home.sh" && fm_test_home_init "$1" "$2" || exit 1
     shift 2
+    if [ -n "${FM_TEST_HERDR_OBSERVER:-}" ]; then
+      # Named Herdr sockets include the whole config path and lab name.
+      # Use the private short-lived directory owned by this run.
+      [ -S "$FM_TEST_HERDR_OBSERVER" ] || exit 1
+      export XDG_CONFIG_HOME="${FM_TEST_HERDR_OBSERVER%/*}/config"
+    fi
     exec "$@"
   ' fm-test-home "$ROOT" "$suite_root" "${command[@]}")
+  # Only explicitly scoped Herdr labs get a read-only fleet comparison.
+  # This process remains outside the test home. The actual suite and all
+  # lab mutations stay inside the disposable profile.
+  case "${script##*/}" in
+    fm-herdr-lab-live.test.sh|fm-control-herdr-projection-e2e.test.sh|fm-backend-herdr-presentation-e2e.test.sh)
+      if [ -n "${FM_HERDR_LAB_LIVE_FLEET_SESSION:-}" ] && [ -z "${FM_TEST_HOME_SCOPE:-}" ] &&
+        [ ! -L "$script" ] && remote_suite_path "$script" >/dev/null; then
+        command=(python3 -IB "$ROOT/bin/fm_herdr_lab_observer.py" protect "${command[@]}")
+      fi ;;
+  esac
   # Record the suite's pid beside its output for stop_live_suites. Expansion is
   # intentionally deferred to the child bash passed to -c.
   # shellcheck disable=SC2016

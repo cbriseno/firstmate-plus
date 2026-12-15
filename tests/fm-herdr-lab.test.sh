@@ -688,6 +688,64 @@ test_explicit_recovery_of_lost_tripwire() {
   pass 'explicit lost-tripwire recovery preserves existing evidence, refuses default/absent and permits guarded teardown'
 }
 
+test_isolated_observer() {
+  python3 -IB - "$ROOT/bin/fm_herdr_lab_observer.py" <<'PY' || fail 'isolated fleet identity comparison'
+import copy, json, os, pathlib, runpy, subprocess, sys, tempfile, time, uuid
+module = runpy.run_path(sys.argv[1])
+def refused(action, *args):
+    try:
+        action(*args)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return
+    raise AssertionError('unverified identity accepted')
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    cli = root / 'herdr'
+    lab = 'fm-lab-safe-check'
+    fleet = 'named'
+    log = root/'calls'
+    cli.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$IDENTITY_ROOT/calls"\ncat "$IDENTITY_ROOT/observed"\n')
+    cli.chmod(0o700)
+    os.environ['IDENTITY_ROOT'] = tmp
+    default = dict(name='default', default=True, running=False, socket_path='/tmp/stopped')
+    active = dict(name=fleet, default=False, running=True, socket_path='/tmp/active')
+    isolated = dict(sessions=[default,dict(name=lab,default=False,running=True,socket_path='/tmp/separate')])
+    host = dict(sessions=[default,active])
+    (root/'observed').write_text(json.dumps(host))
+    observer = module['Observer'](fleet, str(cli))
+    validate = module['validate']
+    req = dict(id=uuid.uuid4().hex, lab=lab, fleet=fleet)
+    started = time.monotonic_ns()
+    reply = observer.answer(req)
+    identity = validate(reply, req, started, isolated)
+    assert identity['default_running'] is False and identity['name'] == fleet
+    assert log.read_text().splitlines() == [f'session list --json --session {lab}']
+    refused(observer.answer, req)
+    for changed in (dict(lab='default'), dict(lab='fm-lab-unrelated'), dict(fleet='other'), dict(command='other')):
+        bad = dict(req, id=uuid.uuid4().hex, **changed)
+        refused(observer.answer, bad)
+        refused(validate, reply, bad, started, isolated)
+    assert len(log.read_text().splitlines()) == 1
+    refused(validate, dict(reply, observed_ns=started-1), req, started, isolated)
+    refused(validate, dict(reply, state={}), req, started, isolated)
+    refused(validate, dict(reply, observed_ns=time.monotonic_ns()+10**10), req, started, isolated)
+    refused(validate, reply, req, started, dict(sessions=[dict(isolated['sessions'][1],socket_path='/tmp/active')]))
+    for invalid in ([],[default], [active,active], [dict(active,running=False)],
+                    [active,dict(default,socket_path='/tmp/active')], [active,dict(active,name=lab)],
+                    [active,dict(default,name='foreign')], [dict(active,socket_path='')]):
+        refused(module['snapshot'],dict(sessions=invalid),fleet,lab)
+    (root/'observed').write_text(json.dumps(dict(sessions=[default,dict(active,socket_path='/tmp/moved')])))
+    changed = observer.answer(dict(req, id=uuid.uuid4().hex))
+    assert changed['state'] != identity
+    (root/'observed').write_text('not a session list')
+    refused(observer.answer, dict(req, id=uuid.uuid4().hex))
+    assert len(log.read_text().splitlines()) == 3
+    assert module['snapshot'](dict(sessions=[dict(default,running=True)]),'default',lab)['default_running']
+PY
+  pass 'the isolated observer binds fresh reads to one lab and refuses missing, repeated or changing evidence'
+}
+
+test_isolated_observer
 test_refuses_unsafe_names
 test_named_fleet
 test_fleet_identity_changes_refuse_destruction

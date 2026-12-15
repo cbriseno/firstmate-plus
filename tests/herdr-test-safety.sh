@@ -20,7 +20,7 @@ HERDR_TEST_SAFETY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Tests change HERDR_SESSION so the backend under test operates in the lab.
 # Invoke the isolation helper with the original fleet context. Its own
 # explicit --session option still selects the lab for every Herdr call.
-export HERDR_TEST_FLEET_SESSION=${HERDR_SESSION:-}
+export HERDR_TEST_FLEET_SESSION=${FM_TEST_HERDR_FLEET:-${HERDR_SESSION:-}}
 
 herdr_test_fleet() { # <helper-or-function> <arguments...>
   HERDR_SESSION="$HERDR_TEST_FLEET_SESSION" "$@"

@@ -949,6 +949,13 @@ Immediately before every destructive call it re-queries the named session and re
 The tripwire preserves the fleet identity recorded at provisioning and verifies the caller's current fleet when it differs.
 Both identities must stay unchanged through teardown.
 
+For a guarded lab in the test runner, identify the caller's verified fleet before the runner isolates the profile.
+The [lab helper](../bin/fm-herdr-lab.sh) obtains a fresh identity comparison from the caller for each check.
+The observer can only list sessions for one generated lab name.
+It checks that the name is unused on the caller's side and returns a socket fingerprint, without exposing the caller's configuration to the test.
+Lab operations use a separate short configuration path so the complete named socket fits the platform limit.
+Missing, stale or ambiguous evidence prevents the lifecycle operation.
+
 The helper's header and `--help` own exact commands.
 Tests use thin compatibility wrappers in `tests/herdr-test-safety.sh` and never duplicate the destructive policy.
 

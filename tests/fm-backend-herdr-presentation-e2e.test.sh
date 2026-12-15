@@ -31,6 +31,9 @@ REAL_HERDR=$(command -v herdr)
 REAL_TREEHOUSE=$(command -v treehouse)
 HERDR_ORIGINAL_PATH=$PATH
 TMP_ROOT=$(mktemp -d "$(cd "${TMPDIR:-/tmp}" && pwd -P)/fm-herdr-presentation.XXXXXX") || exit 1
+# Keep the helper outside the code checkout even before the first task home exists.
+export FM_HOME="$TMP_ROOT/lab-home"
+mkdir -p "$FM_HOME"/{config,data,state} || exit 1
 unset TREEHOUSE_ROOT TREEHOUSE_WORKTREE_PATH TREEHOUSE_UNIQUE_LEAF TREEHOUSE_APFS_SHARING
 FAKEBIN="$TMP_ROOT/fakebin"
 HERDR_CALL_LOG="$TMP_ROOT/herdr-calls.log"

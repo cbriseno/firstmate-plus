@@ -31,6 +31,11 @@
 # An existing lab keeps that identity even if the calling home now resolves
 # another fleet. The helper also checks the current fleet and requires both
 # identities to stay unchanged through teardown.
+# For explicitly enabled test-runner labs, the caller-side observer performs
+# only a fresh Herdr session list. All lab operations use the isolated profile.
+# FM_HERDR_LAB_LIVE_FLEET_SESSION selects the verified caller fleet and
+# FM_HERDR_LAB_LIVE_EXPECT_DEFAULT sets the expected default state for the
+# lifecycle test (true, false or absent).
 # recover is explicit operator recovery of an exact owned nondefault lab whose
 # tripwire was lost: it records the CURRENT fleet session before subsequent teardown,
 # reports that the original snapshot is unavailable, and never replaces an
@@ -101,6 +106,10 @@ fm_herdr_lab_session_list() { # <session>
 fm_herdr_lab_fleet_state() { # <lab-session> <session-list-json> <fleet-session>
   local name=$1 sessions=$2 fleet=$3 snapshot
   [ "$name" != "$fleet" ] || { fm_herdr_lab_error "refusing fleet session as lab"; return 1; }
+  if [ -n "${FM_TEST_HERDR_OBSERVER:-}${FM_TEST_HERDR_FLEET:-}" ]; then
+    python3 -IB "$(dirname "${BASH_SOURCE[0]}")/fm_herdr_lab_observer.py" observe "$name" "$fleet" <<< "$sessions"
+    return $?
+  fi
   snapshot=$(printf '%s' "$sessions" | jq -ces --arg fleet "$fleet" '
     select(length == 1) | .[0].sessions | select(type == "array") as $sessions
     | [$sessions[] | select(.default == true)] as $defaults
