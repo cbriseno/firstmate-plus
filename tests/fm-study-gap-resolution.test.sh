@@ -52,6 +52,11 @@ resolve() {
 refuse() {
   if "$@" > "$home/refusal" 2>&1; then fail "unexpected acceptance: $*"; fi
 }
+refusal_stands() (
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-watch.sh"
+  worker_close_refusal_stands "$1" "$FM_STATE_OVERRIDE/.worker-close-$1" 301
+)
 
 # The same words in two studies must never credit the wrong child.
 jq '.requirements[0].study_gaps[0] += {status:"resolved",evidence:"Device report A"}' \
@@ -61,19 +66,30 @@ refuse gate other
 refuse gate owner ship
 pass 'a fulfilled owner accepts only the individually proven study gap'
 
+for task in study other; do
+  touch -t 202001010000 "$data/$task"
+  printf 'refused\n' > "$FM_STATE_OVERRIDE/.worker-close-$task"
+  touch -t 202001020000 "$FM_STATE_OVERRIDE/.worker-close-$task"
+done
 cp "$home/unresolved" "$owner"
+refusal_stands study || fail 'the owner row alone invalidated the scout refusal'
 refuse gate study
 refuse resolve study '   '
 refuse bash "$ROOT/bin/fm-resolve-study-gap.sh" other study 1 --evidence 'Wrong owner'
 refuse bash "$ROOT/bin/fm-resolve-study-gap.sh" owner study 2 --evidence 'Wrong requirement'
 cmp -s "$owner" "$home/unresolved" || fail 'invalid evidence changed the owner'
 resolve study 'Device report A' || fail 'could not resolve the exact study gap'
+refusal_stands study && fail 'a new proof did not invalidate the scout refusal'
+refusal_stands other || fail 'the new proof invalidated an unrelated refusal'
+assert_grep 'refused' "$FM_STATE_OVERRIDE/.worker-close-study" 'resolution removed a refusal directly'
 jq -e --slurpfile before "$home/unresolved" '
   . == ($before[0] | .requirements[0].study_gaps[0] += {status:"resolved",evidence:"Device report A"})' "$owner" >/dev/null ||
   fail 'resolution changed unrelated owner evidence'
 cmp -s "$home/child" "$data/study/acceptance.json" || fail 'resolution rewrote the child'
 cp "$owner" "$home/resolved"
+touch -t 202001010000 "$data/study"
 resolve study 'Device report A' || fail 'identical resolution did not converge'
+refusal_stands study || fail 'an identical proof invalidated another review'
 refuse resolve study 'conflicting evidence'
 cmp -s "$owner" "$home/resolved" || fail 'an existing resolution was overwritten'
 pass 'explicit resolution preserves the child, siblings and existing proof'

@@ -294,6 +294,10 @@ def save_proof(owner, document, raw):
                     or Path(path).read_bytes() != child_raw):
                 raise ValueError("study records changed during resolution")
             os.replace(temporary, target)
+            # The watcher tests the scout's data directory when deciding
+            # whether a refused close needs another review. Only a newly
+            # published proof changes that input. Leave all holds intact.
+            os.utime(Path(path).parent, follow_symlinks=False)
         finally:
             temporary.unlink(missing_ok=True)
 
