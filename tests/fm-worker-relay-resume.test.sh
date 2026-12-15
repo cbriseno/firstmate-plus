@@ -349,4 +349,53 @@ if case in ('before', 'after', 'stuck', 'new-ready'):
         assert calls.read_text().splitlines() == ['attempt'] * (2 if case == 'defer' else 1), case
     assert not ready.exists() and not notice.exists() and receipt.read_bytes() == saved, case
     print('ok - durable worker relay outcome:', case)
+
+# One bad activity probe, launch record or marker cannot hold up another
+# worker. Inject only the OS timeout so this check needs no long-running tool.
+import runpy
+from unittest.mock import patch
+home = tmp / 'mixed'
+state = home / 'state'
+state.mkdir(parents=True)
+sys.path.insert(0, str(scripts))
+(scripts / 'fm-control.sh').write_text('touch "$FM_HOME/$1.entered"\nexit 1\n')
+for task in ('slow', 'corrupt', 'ambiguous', 'bad-token', 'broken-result', 'good'):
+    data = home / 'data' / task
+    data.mkdir(parents=True)
+    session = data / 'sessions.jsonl'
+    session.write_text('{"status":"active","session":"previous","launch":"initial"}\n')
+    (state / (task + '.meta')).write_text(
+        f'kind=ship\nspawn_gen=initial\nbusy_gen=old\nsessions_file={session}\nharness=claude\nmodel=m\neffort=high\n'
+        + ('busy_gen=old\n' if task == 'ambiguous' else ''))
+    (data / 'relay-request-old').write_text('requested\n')
+    (data / 'relay-note-old.md').write_text('Private handoff')
+    if task == 'broken-result':
+        (data / 'relay-outcome-old.json').write_text('{bad')
+    if task != 'slow':
+        (state / (task + '.relay-ready')).write_text(
+            '{bad' if task == 'corrupt' else '["old/other","",0]' if task == 'bad-token' else '["old","",0]')
+real_run = subprocess.run
+def timeout(command, **options):
+    if command[-2] == 'slow':
+        assert options['timeout'] > 0
+        raise subprocess.TimeoutExpired(command, options['timeout'], output='PRIVATE_FAILURE')
+    return real_run(command, **options)
+def sweep():
+    with patch.object(sys, 'argv', [relay[-1], '--dispatch', str(home), str(state)]), \
+         patch.object(subprocess, 'run', side_effect=timeout), \
+         patch.dict(os.environ, FM_HOME=str(home), FM_DATA_OVERRIDE=str(home / 'data'), FM_DIAGNOSTICS='0'):
+        runpy.run_path(relay[-1], run_name='__main__')
+sweep()
+wait_for(lambda: (state / 'good.relay-result').is_file() and not (state / 'good.relay-ready').exists(),
+         'other workers were lost')
+assert sorted(p.name for p in home.glob('*.entered')) == ['good.entered']
+assert (state / 'corrupt.relay-ready').read_text() == '{bad'
+warning = state / 'slow.relay-result'
+assert 'worker context relay slow incomplete; activity=probe-timeout' in warning.read_text()
+assert 'PRIVATE_FAILURE' not in warning.read_text()
+assert json.loads((home / 'data/slow/relay-outcome-old.json').read_text())['state'] == 'deferred'
+warning.unlink()
+sweep()
+assert not warning.exists(), 'the same unavailable probe was announced again'
+print('ok - bad markers and timed-out probes leave other generations runnable')
 PY

@@ -30,6 +30,8 @@ notice. This never signals the holder or authorizes a concurrent replacement.
 A relay parked by native plan alignment has its own checked primary action.
 A safe-point note with unavailable activity emits one actionable failure per
 verdict through the existing request marker; busy waits, idle recovers.
+Dispatch isolates malformed task records and markers. A timed-out activity
+probe never authorizes control or interrupts another task's handoff.
 fm-control exit 75 is retryable. A native Stop can retry immediately while
 the watcher revisits a deferred relay from verified idle after a cooldown.
 A blocked Herdr route reports once per change of reason in this generation.
@@ -142,7 +144,7 @@ def relay_status(home, harness, model):
 
 
 def meta(state, task):
-    return dict(line.split('=', 1) for line in (state / (task + '.meta')).read_text().splitlines() if '=' in line)
+    return fields(state / (task + '.meta'))
 
 
 def held_or_finished(state, task):
@@ -206,7 +208,7 @@ def relay_data(home, state, task):
 
 def fields(path):
     """Reject ambiguous identities. Parking appends its final phase."""
-    if path.is_symlink():
+    if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError('untrusted record')
     result = {}
     for line in path.read_text().splitlines():
@@ -277,6 +279,21 @@ def marker_guard(state):
         yield
 
 
+def valid_generation(gen):
+    return isinstance(gen, str) and bool(re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9._-]*', gen))
+
+
+def read_ready(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError('invalid ready marker')
+    row = json.loads(path.read_text())
+    if (not isinstance(row, list) or len(row) != 3 or not valid_generation(row[0])
+            or not isinstance(row[1], str) or '\0' in row[1]
+            or type(row[2]) is not int or not 0 <= row[2] < 2**31):
+        raise ValueError('invalid ready marker')
+    return row
+
+
 def publish_ready(ready, gen, checker, pid):
     with marker_guard(ready.parent):
         publish_marker(ready, json.dumps([gen, checker, pid]), only_missing=True)
@@ -310,9 +327,13 @@ class RelayOutcome:
         self.deferred = data / ('relay-deferred-' + gen)
         self.journal = state / (task + '.control-relaunch')
         self.record = dict(schema='fm-worker-relay.v1', task=task, generation=gen)
+        if self.path.is_symlink() or (self.path.exists() and not self.path.is_file()):
+            raise ValueError('invalid relay record')
         if self.path.exists():
             value = json.loads(self.path.read_text())
-            if not isinstance(value, dict) or any(value.get(k) != v for k, v in self.record.items()):
+            if (not isinstance(value, dict) or any(value.get(k) != v for k, v in self.record.items())
+                    or value.get('state') not in ('controlling', 'deferred', 'launched', 'parked', 'failed')
+                    or 'notice' in value and not isinstance(value['notice'], str)):
                 raise ValueError('unrelated relay record')
             self.record = value
 
@@ -395,7 +416,7 @@ def run_control(home, state, task, gen, pid, env):
     env['FM_DATA_OVERRIDE'] = str(data.parent)
     ready = state / (task + '.relay-ready')
     request_path = data / ('relay-request-' + gen)
-    if not ready.is_file() or json.loads(ready.read_text())[0] != gen:
+    if not ready.is_file() or read_ready(ready)[0] != gen:
         return
     if not request_path.is_file() or request_path.is_symlink():
         if data.is_dir():
@@ -406,7 +427,7 @@ def run_control(home, state, task, gen, pid, env):
             fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        if not ready.is_file() or json.loads(ready.read_text())[0] != gen:
+        if not ready.is_file() or read_ready(ready)[0] != gen:
             return
         outcome = RelayOutcome(state, task, gen, data)
         prior = outcome.record.get('state')
@@ -451,6 +472,7 @@ def run_control(home, state, task, gen, pid, env):
                 return
             previous_wait = outcome.deferred.read_text().strip() if outcome.deferred.exists() else ''
             outcome.record.pop('exit_code', None)
+            outcome.record.pop('activity', None)
             outcome.record.update(state='controlling', reason='safe-point', source_launch=record.get('spawn_gen'),
                                   session_count=len(rows))
             outcome.write()
@@ -518,6 +540,127 @@ def wait_hook(pid):
     return False
 
 
+def recover_handoff(home, state, task, record, outcome):
+    # Only the recorded request and note for this exact generation can
+    # recover a missing native callback. A probe cannot grant a new identity.
+    if (outcome.ready.exists() or outcome.note.is_symlink() or not outcome.note.is_file()
+            or not outcome.note.read_text().strip() or not deferred_retry_due(outcome.deferred)
+            or outcome.record.get('state') in ('failed', 'launched', 'parked')):
+        return
+    env = dict(os.environ, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state))
+    try:
+        probe = subprocess.run(['bash', '-c',
+            'source "$1/fm-backend.sh" && source "$1/fm-busy-lib.sh" && fm_busy_classify_meta "$2" "$3" "$4"',
+            '_', str(ROOT), str(state / (task + '.meta')), task, str(state)],
+            text=True, capture_output=True, env=env, timeout=15)
+        verdict = probe.stdout.strip()
+        if probe.returncode or not re.fullmatch(r'(?:idle|busy|unknown) [a-zA-Z0-9._-]{1,64}', verdict):
+            verdict = 'probe-failed'
+    except subprocess.TimeoutExpired:
+        verdict = 'probe-timeout'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        verdict = 'probe-failed'
+    if verdict.startswith('busy ') or eligible(state, task, outcome.gen) != record:
+        return
+    if verdict.startswith('idle '):
+        publish_ready(outcome.ready, outcome.gen, '', 0)
+        return
+    message = (f'failed: worker context relay {task} incomplete; activity={verdict}; '
+               f'generation={outcome.gen}; note={outcome.note}')
+    with outcome.request.open('r+') as request:
+        try:
+            fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with marker_guard(state):
+            if (outcome.ready.exists() or meta(state, task) != record
+                    or request.read().strip() == message):
+                return
+            # Keep the request's existing one-notice-per-verdict contract.
+            outcome.record.update(state='deferred', reason='activity-unavailable', activity=verdict)
+            outcome.write()
+            publish_marker(outcome.result, message)
+            request.seek(0)
+            request.truncate()
+            request.write(message + '\n')
+    event(env, task, 'incomplete', 'activity-unavailable')
+
+
+def dispatch_task(home, state, task, checker):
+    record = meta(state, task)
+    gen = record.get('busy_gen')
+    if not valid_generation(gen) or not record.get('sessions_file'):
+        return
+    data = Path(record['sessions_file']).parent
+    request = data / ('relay-request-' + gen)
+    if request.exists():
+        if request.is_file() and not request.is_symlink() and eligible(state, task, gen):
+            recover_handoff(home, state, task, record, RelayOutcome(state, task, gen, data))
+        return
+    busy = state / (task + '.busy-state')
+    if record.get('harness') not in ('claude', 'codex') or not busy.is_file():
+        return
+    # Codex reports only completed turns. The checker reads its transcript
+    # even during long turns, while Claude has a positive busy signal.
+    if record.get('harness') == 'claude' and ' state=busy ' not in busy.read_text():
+        return
+    stamp = data / ('relay-midturn-' + gen)
+    if not eligible(state, task, gen) or stamp.exists() and time.time() - stamp.stat().st_mtime < 60:
+        return
+    stamp.touch()
+    env = dict(os.environ)
+    env.pop('FM_WORKER_PROCESS_SCOPE', None)
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), home, state, task, gen, checker,
+                      '--midturn'], env=env, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def dispatch_ready(home, state, task, ready):
+    gen, checker, pid = read_ready(ready)
+    try:
+        current = eligible(state, task, gen)
+    except FileNotFoundError:
+        current = None
+    data = relay_data(home, state, task)
+    outcome = RelayOutcome(state, task, gen, data)
+    if (not current and outcome.record.get('state') != 'controlling' and 'notice' not in outcome.record
+            and not outcome.missing_source()):
+        retire_ready(ready, gen)
+        event(dict(os.environ, FM_HOME=str(home)), task, 'dropped', 'stale-safe-point')
+        return
+    if outcome.request.is_file() and not outcome.request.is_symlink():
+        with outcome.request.open('r') as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                outcome.review_if_due()
+                return
+    env = dict(os.environ)
+    env.pop('FM_WORKER_PROCESS_SCOPE', None)
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), home, state, task,
+                      gen, checker, '--control', str(pid)], env=env, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def dispatch(home, state):
+    checker = checker_path(home)
+    for suffix in ('.meta', '.relay-ready'):
+        for path in state.glob('*' + suffix):
+            task = path.name[:-len(suffix)]
+            if not re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9._-]*', task):
+                continue
+            try:
+                if suffix == '.meta':
+                    dispatch_task(home, state, task, checker)
+                else:
+                    dispatch_ready(home, state, task, path)
+            except FileNotFoundError:
+                continue  # A concurrent publication or teardown changed the inventory.
+            except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError, subprocess.SubprocessError) as error:
+                # Never trust an unreadable identity or abort unrelated relays.
+                print(f'worker context relay {task} unavailable: {type(error).__name__}', file=sys.stderr)
+
+
 def main():
     if sys.argv[1:2] == ['--inflight']:
         for path in Path(sys.argv[2]).glob('relay-request-*'):
@@ -578,108 +721,7 @@ def main():
                 message.rename(inbox / 'handled' / message.name)
         return
     if sys.argv[1:2] == ['--dispatch']:
-        home, state = sys.argv[2:4]
-        # Recover a completed safe point even when the native callback was lost.
-        for path in Path(state).glob('*.meta'):
-            task = path.stem
-            record = meta(Path(state), task)
-            gen = record.get('busy_gen', '')
-            data = Path(record.get('sessions_file', '/nonexistent')).parent
-            note = data / ('relay-note-' + gen + '.md')
-            if not gen or not (data / ('relay-request-' + gen)).exists() or not note.exists() or not note.read_text().strip():
-                continue
-            if (Path(state) / (task + '.relay-ready')).exists():
-                continue
-            if not eligible(Path(state), task, gen) or not deferred_retry_due(data / ('relay-deferred-' + gen)):
-                continue
-            outcome = RelayOutcome(Path(state), task, gen, data)
-            if outcome.record.get('state') in ('failed', 'launched', 'parked'):
-                continue
-            probe = subprocess.run(['bash', '-c',
-                'source "$1/fm-backend.sh"; source "$1/fm-busy-lib.sh"; fm_busy_classify_meta "$2" "$3" "$4"',
-                '_', str(ROOT), str(path), task, state], text=True, capture_output=True,
-                env=dict(os.environ, FM_HOME=home, FM_STATE_OVERRIDE=state), timeout=15)
-            if probe.returncode == 0 and probe.stdout.startswith('idle '):
-                ready = Path(state) / (task + '.relay-ready')
-                if not ready.exists():
-                    publish_ready(ready, gen, '', 0)
-            elif probe.returncode != 0 or not probe.stdout.startswith('busy '):
-                message = ('failed: worker context relay ' + task + ' incomplete; activity=' +
-                           (probe.stdout.strip() or 'probe-failed') + '; note=' + str(note))
-                # Reuse the request lock and marker to report this verdict once.
-                with (data / ('relay-request-' + gen)).open('r+') as request:
-                    try:
-                        fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        continue
-                    if (Path(state) / (task + '.relay-ready')).exists():
-                        continue  # A completed native callback already supplied the safe point.
-                    if request.read().strip() != message:
-                        request.seek(0)
-                        request.truncate()
-                        request.write(message + '\n')
-                        # No claim on a native safe point that may arrive during this probe.
-                        outcome.record.update(state='deferred', reason='activity-unavailable')
-                        outcome.write()
-                        publish_marker(outcome.result, message)
-                        event(dict(os.environ, FM_HOME=home), task, 'incomplete', 'activity-unavailable')
-        checker = checker_path(home)
-        for path in Path(state).glob('*.meta'):
-            task = path.stem
-            record = meta(Path(state), task)
-            gen = record.get('busy_gen', '')
-            busy = Path(state) / (task + '.busy-state')
-            if record.get('harness') not in ('claude', 'codex') or not gen or not record.get('sessions_file') \
-                    or not busy.exists():
-                continue
-            # Codex reports only completed turns, so its record never reads busy:
-            # every relay on 8-9 Dec was Claude's while one Codex turn ran 13 hours
-            # to 775K tokens. The checker's reading of the live transcript decides,
-            # and a doorbell reaches a running Codex turn.
-            if record.get('harness') == 'claude' and ' state=busy ' not in busy.read_text():
-                continue
-            data = Path(record.get('sessions_file', '/nonexistent')).parent
-            stamp = data / ('relay-midturn-' + gen)
-            if (data / ('relay-request-' + gen)).exists() or not eligible(Path(state), task, gen) \
-                    or stamp.exists() and time.time() - stamp.stat().st_mtime < 60:
-                continue
-            stamp.touch()
-            env = dict(os.environ)
-            env.pop('FM_WORKER_PROCESS_SCOPE', None)
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), home, state, task, gen, checker,
-                              '--midturn'], env=env, start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for ready in Path(state).glob('*.relay-ready'):
-            task = ready.name[:-len('.relay-ready')]
-            gen, checker, pid = json.loads(ready.read_text())
-            try:
-                current = eligible(Path(state), task, gen)
-            except OSError:
-                current = None  # The task record is gone with its launch.
-            data = relay_data(Path(home), Path(state), task)
-            outcome = RelayOutcome(Path(state), task, gen, data)
-            if (not current and outcome.record.get('state') != 'controlling' and 'notice' not in outcome.record
-                    and not outcome.missing_source()):
-                # A later launch, a park or a final status ended the chat this
-                # safe point belonged to. Left in place it would hold off
-                # parking and closing forever.
-                retire_ready(ready, gen)
-                event(dict(os.environ, FM_HOME=home), task, 'dropped', 'stale-safe-point')
-                continue
-            # Skip an owned attempt instead of spawning a waiting helper on every pass.
-            request = data / ('relay-request-' + gen)
-            if request.is_file() and not request.is_symlink():
-                with request.open('r') as lease:
-                    try:
-                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        outcome.review_if_due()
-                        continue
-            env = dict(os.environ)
-            env.pop('FM_WORKER_PROCESS_SCOPE', None)
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), home, state, task,
-                              gen, checker, '--control', str(pid)], env=env, start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        dispatch(Path(sys.argv[2]), Path(sys.argv[3]))
         return
     home, state, task, gen, checker = sys.argv[1:6]
     home, state = Path(home), Path(state)
@@ -687,7 +729,7 @@ def main():
         return
     env = dict(os.environ, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state), FM_TASK_ID=task,
                FM_RELAY_CHECK=checker)
-    if not re.fullmatch(r'[a-zA-Z0-9._-]+', gen):
+    if not valid_generation(gen):
         return
     mode = sys.argv[6:7]
     if mode == ['--control']:
