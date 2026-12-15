@@ -288,6 +288,128 @@ PY
   pass 'a confirmed local close dates its own landing and an unconfirmed close is skipped'
 }
 
+# Reuse the watcher's actual queued payload and the same aged request throughout.
+check_parked_integration_alarm() (
+  local receipt="$state/captain-request.parked" status="$state/captain-request.status"
+  local backlog="$dir/data/backlog.md" notice queue before result
+  # shellcheck source=bin/fm-wake-lib.sh
+  . "$ROOT/bin/fm-wake-lib.sh"
+  queue="$state/.wake-queue"
+  notice=$(awk -F '\t' '$4=="budget:operational-progress" {print $5; exit}' "$queue")
+  [ -n "$notice" ] || fail 'missing operational notice'
+  before=$(cat "$queue")
+
+  queued_state() {
+    local target=$1 label=$2
+    fm_wake_row_decide check budget:operational-progress "$notice"
+    [ "$FM_WAKE_ROW_STATE" = "$target" ] || fail "$label: queued notice is $FM_WAKE_ROW_STATE, expected $target"
+    if fm_wake_pause_held check budget:operational-progress "$notice"; then result=held; else result=due; fi
+    [ "$result" = "$target" ] || fail "$label: watcher treated the notice as $result"
+  }
+  check_clock() {
+    python3 "$BUDGETS" check >/dev/null || fail "$2: reconcile clocks"
+    if [ "$1" = held ]; then
+      jq -e '.integration.overdue == []' "$state/budgets.json" >/dev/null || fail "$2: request still overdue"
+      assert_absent "$alarm"
+    else
+      jq -e '.integration.overdue[0].tasks[0] == "captain-request"' "$state/budgets.json" >/dev/null ||
+        fail "$2: lost the overdue request"
+    fi
+    queued_state "$1" "$2"
+  }
+
+  queued_state due 'initial request'
+  printf 'park_phase=stopping\npark_wait=needs-decision [key=approval-a]\n' > "$receipt"
+  check_clock due 'incomplete park'
+  printf 'park_phase=parked\n' >> "$receipt"
+  check_clock held 'completed decision park before the backlog call'
+  printf 'needs-decision [key=approval-a]: approve this delivery\nresolved [key=another]: unrelated reply\n' > "$status"
+  check_clock held 'reply to a different key'
+  printf 'resolved [key=approval-a]: approved\n' >> "$status"
+  check_clock due 'matching answer with the receipt still present'
+  assert_present "$alarm"
+  printf 'resolved [key=approval-a]: approved\n' > "$status"
+  queued_state due 'answer retained after the original request rotated out'
+  printf 'needs-decision [key=approval-a]: renewed choice\n' >> "$status"
+  check_clock held 'reopened decision'
+  printf 'spawn_gen=old\n' >> "$receipt"
+  cp "$state/captain-request.meta" "$dir/before-decision.meta"
+  printf 'spawn_gen=current\n' >> "$state/captain-request.meta"
+  check_clock due 'park from an earlier launch'
+  rm -f "$receipt"
+  check_clock due 'unparked worker still needs review'
+  rm -f "$status"
+  printf 'spawn_gen=current\npark_phase=stopping\npark_wait=paused: check results\npark_phase=parked\n' > "$receipt"
+  check_clock due 'unrelated park'
+  printf 'spawn_gen=current\npark_phase=parked\npark_wait=needs-decision [key=approval-a]\npark_phase=stopping\n' > "$receipt"
+  queued_state due 'last phase is still stopping'
+  rm -f "$receipt"
+
+  tasks-axi hold captain-request --kind captain --reason 'Approve landing' --file "$backlog" >/dev/null || fail 'add late hold'
+  check_clock held 'approval hold added after queueing'
+  drained=$(bash "$ROOT/bin/fm-wake-drain.sh" 2>&1) || fail "drain held notice: $drained"
+  case "$drained" in *'integration overdue'*) fail 'held alarm was presented' ;; esac
+  [ "$(cat "$queue")" = "$before" ] || fail 'held alarm was consumed or replaced'
+  tasks-axi unhold captain-request --file "$backlog" >/dev/null || fail 'clear late hold'
+  check_clock due 'approval hold released'
+
+  tasks-axi add review-approval 'Approve the shared review' --kind captain --file "$backlog" >/dev/null || fail 'create approval'
+  tasks-axi hold review-approval --kind captain --reason 'Review pending' --file "$backlog" >/dev/null || fail 'open approval'
+  queued_state due 'unrelated approval'
+  printf 'spawn_gen=current\npark_phase=stopping\npark_wait=needs-decision [key=approval-a]: approve\npark_phase=parked\n' > "$receipt"
+  printf 'needs-decision [key=approval-a]: approve\ncaptain-held [key=approval-a]: tracked by review-approval\n' > "$status"
+  printf 'decisions_reviewed=1\ndecision_keys=review-approval\n' >> "$state/captain-request.meta"
+  check_clock held 'the reviewed captain call took over the key'
+  tasks-axi unhold review-approval --file "$backlog" >/dev/null || fail 'release transferred approval'
+  check_clock due 'transferred approval cleared while still parked'
+  rm -f "$status" "$receipt"
+  mv "$dir/before-decision.meta" "$state/captain-request.meta"
+  tasks-axi hold review-approval --kind captain --reason 'New review pending' --file "$backlog" >/dev/null || fail 'reopen approval'
+  tasks-axi hold captain-request --kind external --reason 'Preserve branch' --file "$backlog" >/dev/null || fail 'preserve branch'
+  tasks-axi block captain-request --by review-approval --file "$backlog" >/dev/null || fail 'link pending approval'
+  tasks-axi hold captain-request --kind external --reason 'Preserve branch' --until "$(date +%Y-%m-%d)" \
+    --file "$backlog" >/dev/null || fail 'date the external hold today'
+  check_clock held 'expired branch hold with open approval dependency'
+  tasks-axi unblock captain-request --by review-approval --file "$backlog" >/dev/null || fail 'unlink approval'
+  check_clock due 'last approval dependency cleared'
+  tasks-axi unhold captain-request --file "$backlog" >/dev/null || fail 'remove expired hold'
+  [ "$(cat "$queue")" = "$before" ] || fail 'checking the alarm changed the wake queue'
+
+  # A held notice shares its key with the next ship. A repeated check
+  # must preserve its original sequence without starving that ship.
+  tasks-axi add another 'Next delivery' --kind ship --repo alpha --file "$backlog" >/dev/null || fail 'add second ship'
+  tasks-axi hold captain-request --kind captain --reason 'Pending review' --file "$backlog" >/dev/null || fail 'hold first ship'
+  fm_wake_append check budget:operational-progress "$notice" || fail 'repeat held notice'
+  [ "$(cat "$queue")" = "$before" ] || fail 'a repeated check replaced the original sequence'
+  python3 -B - "$BUDGETS" <<'PY' || fail 'generate simultaneous alarms'
+from pathlib import Path
+import runpy, sys, time
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+alarm = runpy.run_path(sys.argv[1])['operational_alarm']
+overdue = [dict(project='alpha', request='second', since=1, tasks=['another'], next_step='review task continuation')]
+alarm(int(time.time()), {}, dict(overdue=overdue), dict(runs=3, slots=2))
+PY
+  local slot_alarm="$state/budget-operational-slots.budget-alarm" presented
+  assert_present "$slot_alarm"
+  fm_wake_append check budget:operational-progress "$(cat "$alarm")" || fail 'queue second ship'
+  fm_wake_append check budget:operational-slots "$(cat "$slot_alarm")" || fail 'queue slot pressure'
+  fm_wake_append check budget:operational-progress "$(cat "$slot_alarm")" || fail 'repeat slot pressure'
+  presented=$(fm_wake_print_presentable_notices "$queue") || fail 'read independent notices'
+  [ "$(printf '%s\n' "$presented" | wc -l | tr -d ' ')" = 2 ] || fail "unexpected notices: $presented"
+  case "$presented" in *'next task another;'*'3 test runs for 2 host test slots'*) ;; *) fail "missing companion: $presented" ;; esac
+  case "$presented" in *'next task captain-request;'*) fail 'held ship surfaced with its companion' ;; esac
+  tasks-axi unhold captain-request --file "$backlog" >/dev/null || fail 'clear first ship'
+  presented=$(fm_wake_print_presentable_notices "$queue") || fail 'read released notice'
+  printf '%s\n' "$presented" | grep -Fxq "$before" || fail 'original notice was not restored unchanged'
+  tasks-axi done another --note 'Delivered' --file "$backlog" >/dev/null || fail 'complete second ship'
+  fm_wake_row_decide check budget:operational-progress "$(cat "$alarm")"
+  [ "$FM_WAKE_ROW_STATE" = retired ] || fail 'completed ship still requests a turn'
+  fm_wake_result_retired budget:operational-progress "$(cat "$alarm")" || fail 'completed notice cannot retire'
+  fm_wake_result_retired budget:operational-progress "$(cat "$alarm")" ack && fail 'in-flight receipt lost its sequence'
+  pass 'a held ship does not block another delivery or independent test capacity'
+  pass 'pending approvals hold the integration clock and existing notice until the exact wait clears'
+)
+
 test_overdue_delivery_with_no_lanes() (
   command -v tasks-axi >/dev/null || { printf 'SKIP: tasks-axi required\n'; return 0; }
   local dir repo epoch state alarm pid task drained seqs generation
@@ -295,7 +417,8 @@ test_overdue_delivery_with_no_lanes() (
   state="$dir/state"
   repo="$dir/projects/alpha"
   mkdir -p "$dir/data" "$dir/config" "$repo" "$dir/slots"
-  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config"
+  ln -s "$ROOT/bin" "$dir/bin" || fail 'mount fixture commands'
+  export FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config"
   export FM_DATA_OVERRIDE="$dir/data" FM_DIAGNOSTICS_HOME="$dir/diag" FM_TEST_LOCK_DIR="$dir/slots"
   export FM_BUDGETS=1 FM_DIAGNOSTICS=1
   printf '{}\n' > "$state/home-summary.json"
@@ -391,17 +514,19 @@ PYTRUNCATED
   grep -q 'check: integration overdue .*request captain-request' "$dir/watch.out" \
     || fail "delivery wake names its own request: $(cat "$dir/watch.out")"
   assert_grep 'budget:operational-progress' "$state/.wake-queue" "wake is durable"
+  check_parked_integration_alarm || fail 'parked integration alarm regression'
   python3 "$BUDGETS" check >/dev/null || fail "recheck the open obligation"
   jq -e '.integration.overdue[0].request == "captain-request"' "$state/budgets.json" >/dev/null \
     || fail "waking the owner settled a request whose branch did not move"
 
   # A declared timed wait silences the alarm until its time, then it speaks again.
-  printf 'paused [at=%s]: real measurement until %s\n' "$epoch" "$(date -u -d "@$((epoch + 3600))" +%Y-%m-%dT%H:%MZ)" > "$state/captain-request.status"
+  wait_time() { python3 -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%MZ",time.gmtime(int(sys.argv[1]))))' "$1"; }
+  printf 'paused [at=%s]: real measurement until %s\n' "$epoch" "$(wait_time "$((epoch + 3600))")" > "$state/captain-request.status"
   python3 "$BUDGETS" check >/dev/null || fail "recheck during the declared wait"
   jq -e '.integration.overdue == []' "$state/budgets.json" >/dev/null \
     || fail "an overdue alarm ignored the declared wait: $(cat "$state/budgets.json")"
   assert_absent "$alarm"
-  printf 'paused [at=%s]: real measurement until %s\n' "$epoch" "$(date -u -d "@$((epoch - 120))" +%Y-%m-%dT%H:%MZ)" > "$state/captain-request.status"
+  printf 'paused [at=%s]: real measurement until %s\n' "$epoch" "$(wait_time "$((epoch - 120))")" > "$state/captain-request.status"
   python3 "$BUDGETS" check >/dev/null || fail "recheck after the declared wait expired"
   jq -e '.integration.overdue[0].request == "captain-request"' "$state/budgets.json" >/dev/null \
     || fail "an expired wait without progress must alarm again"
@@ -427,6 +552,11 @@ PYTRUNCATED
     || fail "a rewritten reference was counted as a successful integration"
   pass "the watcher brings forward due delivery with no lane, retaining it until its ref actually advances"
 )
+
+if [ "${FM_TEST_ONLY:-}" = integration-clock ]; then
+  test_overdue_delivery_with_no_lanes
+  exit
+fi
 
 test_obligation_events_count_for_a_day() {
   new_home

@@ -1778,7 +1778,7 @@ families_for_changed_path() {
       printf '%s\n' __script__:fm-capacity.test.sh __script__:fm-budgets.test.sh \
         __script__:fm-home-summary-budget.test.sh __script__:fm-test-run.test.sh
       ;;
-    bin/fm_integration.py|bin/fm-budgets.py)
+    bin/fm_integration.py|bin/fm-integration-wait.sh|bin/fm-budgets.py)
       printf '%s\n' __script__:fm-budgets.test.sh __script__:fm-home-summary-budget.test.sh __script__:fm-test-run.test.sh
       ;;
     bin/fm_work_poll.py)

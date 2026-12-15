@@ -8,6 +8,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 
 from fm_delivery import completion_receipt, general_pause_applies, home_path, read_presentation, read_text_head, task_creation
 from fm_progress import probe
@@ -169,20 +170,64 @@ def captain_request(owner, request):
         return False
 
 
-def declared_wait_until(home, task):
-    """Epoch a task's current `paused ... until <UTC time>` wait clears, or None."""
-    state = Path(os.environ.get('FM_STATE_OVERRIDE') or home / 'state')
-    status = state / (task + '.status')
-    if not status.is_file():
-        return None
-    script = ('. "$1/fm-classify-lib.sh"; '
-              'line=$(status_declared_wait_line "$2") && status_paused_until "$line"')
+def worker_wait(owner, task, now):
+    """A live timer or an unresolved decision in the completed park receipt."""
+    state = Path(os.environ.get('FM_STATE_OVERRIDE') or owner.home / 'state')
+    if not any((state / (task + suffix)).is_file() for suffix in ('.parked', '.status')):
+        return False
     try:
-        out = subprocess.run(['bash', '-c', script, 'fm-integration', str(Path(__file__).parent), str(status)],
+        reader = Path(__file__).with_name('fm-integration-wait.sh')
+        out = subprocess.run(['bash', str(reader), str(state / task)], check=True,
                              capture_output=True, text=True, timeout=5)
-        return int(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+        for line in out.stdout.splitlines():
+            kind, _, value = line.partition(' ')
+            if kind == 'decision' or (kind == 'until' and int(value) > now):
+                return True
+            if kind == 'transferred':
+                # A verified transfer closes the status key. The attested
+                # inventory now names the calls that own the decision.
+                for call in value.split(','):
+                    if (call in owner.current_ids and owner.rows[call]['state'] != 'done'
+                            and (owner.current_hold(call) or {}).get('kind') == 'captain'):
+                        return True
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+        pass
+    return False
+
+
+def integration_state(owner, task, now, edges):
+    """Apply the same current controls at selection and before presentation."""
+    row = owner.rows[task]
+    if row['state'] == 'done' or owner.presentations[task]['presentation']['closure']:
+        return 'retired'
+    if (owner.progress_reporting_held(task) or general_pause_applies(owner.home, task)
+            or any(block['open'] for block in owner.blockers(task, edges))
+            or worker_wait(owner, task, now)):
+        return 'held'
+    return 'due'
+
+
+def wake_state(task):
+    """Read live controls only. A delivery check never rebuilds the Git clocks."""
+    from fm_work import Owner, Refusal
+
+    if not TASK_ID.fullmatch(task):
+        return 'due'
+    try:
+        owner = Owner().load(include_presentations=False, presentation_ids={task})
+        if task not in owner.rows:
+            return 'held'
+        edges = owner.edges()
+        # A request dependency needs all its members. A prerequisite that
+        # disappeared from the live backlog may have been archived as Done.
+        targets = set(owner.ancestors(task)) | {'task:' + task}
+        if any(a in targets and (b.startswith('req:') or b not in owner.keys()) for a, b, _ in edges):
+            owner = Owner().load(include_presentations=False, dispatch_only=True)
+            edges = owner.edges()
+        return integration_state(owner, task, int(time.time()), edges)
+    except (OSError, ValueError, KeyError, Refusal, subprocess.SubprocessError):
+        # Keep the original sequence for the next poll during a failed read.
+        return 'held'
 
 
 def snapshot(home, now):
@@ -204,18 +249,10 @@ def snapshot(home, now):
             continue
         project = row['repo']
         covered_projects.add(project)
-        if row['state'] == 'done' or owner.progress_reporting_held(task):
-            continue
-        if general_pause_applies(home, task):
-            continue
-        if any(block['open'] for block in owner.blockers(task, edges)):
-            continue
-        # A declared timed wait is the worker's own next opportunity: stay quiet
-        # until its time passes, then the overdue clock speaks again.
-        if (declared_wait_until(home, task) or 0) > now:
+        if integration_state(owner, task, now, edges) != 'due':
             continue
         request = owner.presentations[task]['presentation']['request']
-        if request and not owner.presentations[task]['presentation']['closure']:
+        if request:
             candidates.setdefault(project, {}).setdefault(request['id'], []).append(task)
     for project in sorted(covered_projects):
         requests = candidates.get(project, {})
@@ -260,5 +297,8 @@ def snapshot(home, now):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--wake-state':
+        print(wake_state(sys.argv[2]))
+        sys.exit(0)
     task, data = sys.argv[1:]
     print(marker(home_path(), data, task))

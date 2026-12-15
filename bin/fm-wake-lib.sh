@@ -37,6 +37,10 @@ fm_wake_result_retired() { # <check-key> [<payload> [ack [epoch sequence]]]
     return
   fi
   case "$1" in
+    budget:operational-progress)
+      [ "${3:-}" != ack ] || return 1
+      fm_wake_operational_state "${2:-}" current
+      [ "$current" = retired ]; return ;;
     worker-message:*)
       [ "${3:-}" != ack ] || return 1
       task=${1#worker-message:}
@@ -292,6 +296,35 @@ fm_primary_action_held() { # <task>
   fm_task_notice_paused "$1"
 }
 
+# A test-slot alarm has no ship target. Integration alarms name the exact
+# next task even when multiple ships belong to the same request.
+fm_wake_operational_task() { # <payload> <out-var>
+  local _target=''
+  case "$1" in *'next task '*'; owner primary:'*)
+    _target=${1#*next task }; _target=${_target%%;*} ;;
+  esac
+  case "$_target" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) _target='' ;; esac
+  printf -v "$2" '%s' "$_target"
+}
+
+fm_wake_operational_state() { # <payload> <out-var>
+  local _ship _result=due
+  fm_wake_operational_task "$1" _ship
+  if [ -n "$_ship" ]; then
+    if fm_task_notice_paused "$_ship"; then
+      _result=held
+    else
+      # A queue reader may be holding the append lock. On a slow or
+      # unavailable backlog, defer this one row and retry on the next poll.
+      _fm_wake_require_timeout
+      _result=$(fm_run_timed 5 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+        python3 -B "$FM_WAKE_LIB_DIR/fm_integration.py" --wake-state "$_ship" 2>/dev/null) || _result=held
+      case "$_result" in due|retired) ;; *) _result=held ;; esac
+    fi
+  fi
+  printf -v "$2" '%s' "$_result"
+}
+
 # Keep task notices in the queue during a general pause so they can be
 # presented after resume, and remote replies while local operation defers
 # fleet traffic (config/local-operation), so they are presented when it ends.
@@ -317,8 +350,8 @@ fm_wake_pause_held() { # <kind> <key> <payload>
     worker-close:*|worker-idle:*|idle-review:*) task=${key#*:} ;;
     ready-work:primary:result:*) rest=${key#ready-work:primary:result:}; task=${rest%%:*} ;;
     budget:operational-progress)
-      case "$payload" in *'next task '*'; owner primary:'*)
-        rest=${payload#*next task }; task=${rest%%;*} ;; *) return 1 ;; esac ;;
+      fm_wake_operational_state "$payload" rest
+      [ "$rest" != due ]; return ;;
     *) return 1 ;;
   esac
   case "$task" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
@@ -332,6 +365,11 @@ fm_wake_pause_held() { # <kind> <key> <payload>
 fm_wake_row_decide() { # <kind> <key> <payload> [ack [epoch sequence]]; sets FM_WAKE_ROW_STATE
   local kind=$1 key=$2 payload=$3 mode=${4:-} retired=0
   FM_WAKE_ROW_STATE=due
+  if [ "$kind:$key" = check:budget:operational-progress ]; then
+    fm_wake_operational_state "$payload" FM_WAKE_ROW_STATE
+    if [ "$mode:$FM_WAKE_ROW_STATE" = ack:retired ]; then FM_WAKE_ROW_STATE=due; fi
+    return 0
+  fi
   if fm_wake_pause_held "$kind" "$key" "$payload"; then
     FM_WAKE_ROW_STATE=held
   elif [ "$kind" = check ]; then
@@ -448,8 +486,7 @@ fm_wake_emit_presentations() { # <actor> <first-presentation-rows> <epoch> <proo
   done <<< "$2"
 }
 
-# Load the bounded-execution owner only for callers that use the presentation
-# lock deadline. Most wake-library consumers need no timeout machinery.
+# Load the bounded-execution owner only for callers that need a deadline.
 _fm_wake_require_timeout() {
   command -v fm_run_timed >/dev/null 2>&1 && return 0
   # shellcheck source=bin/fm-timeout-lib.sh
@@ -2825,7 +2862,7 @@ fm_wake_append_try() {
 # success from one that created a new row.
 fm_wake_append_locked() {
   local kind=$1 key=$2 payload=$3 bound=${4:-} clean_key clean_payload status_text='' status_offset epoch seq seq_file status
-  local recovery_marker destination replacement=''
+  local recovery_marker destination replacement='' ship
   FM_WAKE_APPENDED=0
   case "$kind" in
     signal|stale|check|heartbeat) ;;
@@ -2834,6 +2871,17 @@ fm_wake_append_locked() {
 
   clean_key=$(printf '%s' "$key" | fm_wake_clean_field)
   clean_payload=$(printf '%s' "$payload" | fm_wake_clean_field)
+  if [ "$kind" = check ] && { [ "$clean_key" = budget:operational-progress ] || [ "$clean_key" = budget:operational-slots ]; }; then
+    # Deduplicate under the same lock as append. A held ship retains its
+    # exact sequence while other deliveries and test pressure remain due.
+    fm_wake_operational_task "$clean_payload" ship
+    if [ -n "$ship" ]; then
+      fm_wake_queued_carries_locked check "$clean_key" "next task $ship; owner primary:" && return 0
+    elif awk -F '\t' '$3 == "check" && $4 ~ /^budget:operational-(progress|slots)$/ && !index($5, "next task ") { found=1 }
+                      END { exit !found }' "$FM_WAKE_QUEUE" 2>/dev/null; then
+      return 0
+    fi
+  fi
   if [ "$kind" = check ] && [[ "$clean_key" = procevent:* ]] &&
     fm_wake_queued_carries_locked check "$clean_key"; then
     return 0

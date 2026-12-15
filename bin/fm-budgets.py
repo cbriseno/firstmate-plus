@@ -534,6 +534,7 @@ def capture_operations(now):
 def operational_alarm(now, cache, delivery, slots):
     overdue = delivery['overdue']
     alarm = STATE / 'budget-operational-progress.budget-alarm'
+    companion = STATE / 'budget-operational-slots.budget-alarm'
     identity, reasons = [], []
     if overdue:
         first = overdue[0]
@@ -547,6 +548,8 @@ def operational_alarm(now, cache, delivery, slots):
         reasons.append(f'{slots["runs"]} test runs for {slots["slots"]} host test slots; '
                        'owner primary: use the existing test priority for the captain’s next delivery '
                        'and reuse its live run before starting more tests.')
+    if len(reasons) < 2:
+        companion.unlink(missing_ok=True)
     if not identity:
         cache.pop('operational', None)
         alarm.unlink(missing_ok=True)
@@ -557,10 +560,13 @@ def operational_alarm(now, cache, delivery, slots):
         return
     recheck = now + 1800
     until = time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(recheck))
-    tmp = alarm.with_suffix('.tmp')
-    tmp.write_text('check: ' + ' '.join(reasons)
-                   + f' Evidence: {STATE}/budgets.json. Recheck by {until}.\n', encoding='utf-8')
-    os.replace(tmp, alarm)
+    # Keep the original path for a single alarm. If both are due, host
+    # pressure needs its own row in case the ship is parked before delivery.
+    for path, reason in zip((alarm, companion), reasons):
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text('check: ' + reason
+                       + f' Evidence: {STATE}/budgets.json. Recheck by {until}.\n', encoding='utf-8')
+        os.replace(tmp, path)
     cache['operational'] = dict(identity=identity, next=recheck)
 
 

@@ -1466,13 +1466,23 @@ EOF
 # token), and the fold alone decides which of them really moves the set. A line
 # whose leading word is followed by neither whitespace, a colon, nor a bracket
 # tag cannot be a transition, because the fold's own declaration guard rejects it.
-status_key_closing_verb() {  # <status-file> <key>
+status_key_closing_verb() {  # <status-file> <key> [saved opening declaration]
   local f=$1 want=$2 line resolve held open='' was verb='' kind event candidates
-  [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 0
   [ -n "$want" ] || return 0
   kind=$(_fm_status_kind "$f")
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
+  # A completed park can outlive the opening line of a rotated status log.
+  # Seed the ordinary keyed fold so a retained answer can still close it.
+  if [ -n "${3:-}" ]; then
+    _fm_decision_fold_line open "$3" "$resolve" "$held" "$kind"
+    _fm_open_set_has "$open" "$want" || return 0
+    if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+      _fm_open_set_verb "$open" "$want"
+      return 0
+    fi
+  fi
+  [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 0
   candidates=$(grep -E \
     "^[[:space:]]*(needs-decision|blocked|done|failed|${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}|$resolve|$held)[[:space:]:[]" \
     "$f") || [ "$?" -eq 1 ] || candidates=$(cat "$f")

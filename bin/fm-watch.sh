@@ -8884,10 +8884,7 @@ while :; do
     reason=$(cat "$operational_alarm" 2>/dev/null) || reason=
     if [ -n "$reason" ] && ! fm_wake_pause_held check budget:operational-progress "$reason"; then
       append_rc=0
-      if ! awk -F '\t' '$4 == "budget:operational-progress" { found=1 } END { exit !found }' "$FM_WAKE_QUEUE" 2>/dev/null; then
-        append_rc=0
-        watch_event_append_try check budget:operational-progress "$reason" || append_rc=$?
-      fi
+      watch_event_append_try check budget:operational-progress "$reason" || append_rc=$?
       case "$append_rc" in
         0) rm -f -- "$operational_alarm"; wake "$reason" ;;
         75) ;;

@@ -310,6 +310,14 @@ Historical measurements taken from enqueue remain readable and are identified in
 Only that actor's claimed row with the exact sequence is removed; a row arriving after presentation is not claimed by acknowledgement.
 A consumer can guess or extract a sequence, and a legacy signal whose status file is unavailable cannot recover its missing text.
 
+The two-hour integration check verifies the next ship at selection and again before presenting a queued notice.
+A completed park with a pending `needs-decision` waits for that decision key, including after the opening line rotates out of the status log.
+A matching resolution or resumption clears that wait.
+If the decision transfers to reviewed captain calls, their active holds govern it.
+A stop in progress, a separate decision or a checkpoint from another launch cannot silence an actionable delivery.
+Use an explicit `blocked-by` dependency for a shared approval so that a temporary branch hold can expire without releasing the dependent delivery.
+The queue keeps a held notice under its original sequence and admits notices for other tasks and host test capacity independently.
+
 Every settled branch prompt releases any residual grant.
 An omitted or failed acknowledgement leaves the durable row available to a later main drain.
 A successful acknowledgement has already removed it.
