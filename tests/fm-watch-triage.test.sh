@@ -6033,6 +6033,55 @@ SH
   pass 'a parked wait without a current action gets one review without reusing or fabricating a receipt'
 )
 
+test_completion_rotation_survives_owner_turnover() {
+  local dir state
+  dir=$(make_case completion-owner-turnover); state="$dir/state"
+  cat > "$dir/round.sh" <<'SH'
+. "$1"
+WORKER_COMPLETION_OWNER=$$
+WORKER_COMPLETION_OWNER_IDENTITY=
+WORKER_COMPLETION_RUN_PID=$$
+WORKER_COMPLETION_PROGRESS_AT=$((SECONDS+300))
+WORKER_COMPLETION_LOCK="$STATE/.watch-worker-completion.lock"
+fm_lock_try_acquire "$WORKER_COMPLETION_LOCK" || exit 1
+trap 'fm_lock_release "$WORKER_COMPLETION_LOCK"' EXIT
+worker_completion_owner_current() { [ ! -f "$FM_HOME/yielded" ]; }
+worker_completion_visit_stamp() {
+  echo "$1" >> "$FM_HOME/visits"
+  if [ "$1" = "$FM_YIELD_AFTER" ]; then : > "$FM_HOME/yielded"; fi
+}
+fm_epoch_seconds_to() { printf -v "$1" '%s' "$FM_VISIT_TIME"; }
+worker_completion_tick
+SH
+  local task
+  for task in a b c; do
+    printf 'kind=scout\nbackend=tmux\nspawn_gen=g1\n' > "$state/$task.meta"
+    printf 'park_phase=parked\nspawn_gen=g1\n' > "$state/$task.parked"
+    printf 'paused: waiting for input\n' > "$state/$task.status"
+  done
+  completion_round() {
+    rm -f "$dir/yielded"
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
+      FM_YIELD_AFTER="$1" FM_VISIT_TIME="$2" bash "$dir/round.sh" "$WATCH" || fail 'completion rotation failed'
+  }
+  completion_round a 1900000000
+  [ ! -e "$state/.watch-worker-completion.done" ] || fail 'a partial pass was reported as complete'
+  completion_round b 1900000001
+  completion_round '' 1900000002
+  [ "$(cat "$dir/visits")" = $'a\nb\nc' ] || fail "turnover repeated a certified parked visit: $(tr '\n' ' ' < "$dir/visits")"
+  # Another change puts a worker back at the head. The still valid rows
+  # behind an interrupted pass must keep their original expiry.
+  mkdir -p "$state/a.inbox" "$state/b.inbox"
+  printf 'new\n' > "$state/a.inbox/001.msg"
+  printf 'next\n' > "$state/b.inbox/001.msg"
+  completion_round a 1900000003
+  completion_round '' 1900000004
+  [ "$(cat "$dir/visits")" = $'a\nb\nc\na\nb' ] || fail 'a new message was skipped or an unvisited cached row was lost'
+  completion_round '' 1900000602
+  [ "$(cat "$dir/visits")" = $'a\nb\nc\na\nb\nc' ] || fail 'an interrupted pass renewed another task past its deadline'
+  pass 'completion handoff keeps only verified visits and preserves expiry and changed inputs'
+}
+
 test_worker_completion_reuses_parked_visit() {
   local dir state out
   dir=$(make_case completion-parked-cache); state="$dir/state"
@@ -7526,6 +7575,7 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_worker_idle_episode_survives_reminders
     test_slow_pause_resume_dispatch || fail 'slow-pause dispatch regression'
     test_codex_provider_failure_wakes_without_an_idle_or_status_record
+    test_completion_rotation_survives_owner_turnover
     test_worker_completion_reuses_parked_visit
     test_parked_resolution_needs_an_owner
     test_parked_action_reused_after_resolution

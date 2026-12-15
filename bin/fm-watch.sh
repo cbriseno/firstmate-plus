@@ -4702,6 +4702,25 @@ worker_parked_step_review() {  # <task> <parked generation> <declaration> [actio
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" open "$task" "$key" "$reason" --require-check
 }
 
+# A watcher can retire before its completion pass gets through a large
+# roster. Only the pass holding the independent completion lock may save
+# these read-only results. Its successor rechecks every fingerprint and
+# deadline. Never extend a previous visit or publish a full-pass receipt.
+worker_completion_save_visits() {  # <first unvisited index>
+  local index item pending holder='' scan_prior scan_sig
+  [ -n "${WORKER_COMPLETION_RUN_PID:-}" ] && [ -n "${watch_scan_completed:-}" ] || return 0
+  [ "${WORKER_COMPLETION_LOCK:-}" = "$STATE/.watch-worker-completion.lock" ] || return 0
+  fm_lock_read_value holder "$WORKER_COMPLETION_LOCK/pid" || return 0
+  [ "$holder" = "$WORKER_COMPLETION_RUN_PID" ] || return 0
+  for ((index=$1; index<${#WORKER_COMPLETION_ORDER[@]}; index++)); do
+    item=${WORKER_COMPLETION_ORDER[index]}
+    pending=${item##*/}; pending=${pending%.meta}
+    watcher_scan_lookup "$pending"
+    [ -z "$scan_prior" ] || watch_scan_completed+="$pending"$'\t'"$scan_prior"$'\n'
+  done
+  watcher_scan_record completion
+}
+
 worker_completion_tick() {
   local meta task kind last declared activity pending project wt base overlay ref integrated output rc marker reason kept finished landed parked request generation data=${FM_DATA_OVERRIDE:-$FM_HOME/data} boards='' boards_state='' board report age
   local last_verb declared_verb park_phase wait_line own_open close_started
@@ -4743,7 +4762,10 @@ worker_completion_tick() {
       continue
     fi
     if [ -n "${WORKER_COMPLETION_OWNER:-}" ]; then
-      worker_completion_owner_current || return 0
+      if ! worker_completion_owner_current; then
+        worker_completion_save_visits "$offset"
+        return 0
+      fi
       if [ -n "${WORKER_COMPLETION_RUN_PID:-}" ] && [ "$SECONDS" -ge "$WORKER_COMPLETION_PROGRESS_AT" ]; then
         watcher_write_memo "$STATE/.watch-worker-completion.progress" "$WORKER_COMPLETION_RUN_PID"
         WORKER_COMPLETION_PROGRESS_AT=$((SECONDS + 15))
@@ -4787,7 +4809,9 @@ worker_completion_tick() {
       fi
     fi
     if [ "$finished" = 0 ]; then
-      rm -f -- "$STATE/.worker-close-refused-$task"
+      if [ -e "$STATE/.worker-close-refused-$task" ] || [ -L "$STATE/.worker-close-refused-$task" ]; then
+        rm -f -- "$STATE/.worker-close-refused-$task"
+      fi
       fm_obligation_clear "close-$task" || exit 1
     fi
     parked=0
