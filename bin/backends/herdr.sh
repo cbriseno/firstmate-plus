@@ -2862,6 +2862,15 @@ fm_backend_herdr_projection_live_binding_matches() {  # <session> <token> <works
   ' >/dev/null 2>&1
 }
 
+fm_backend_herdr_projection_parent_matches() {  # <session> <workspace> <label>
+  local response
+  response=$(fm_backend_herdr_cli "$1" workspace get "$2") || return 1
+  jq -es --arg id "$2" --arg label "$3" \
+    'length == 1 and (.[0] | .error == null and
+     (.result.workspace | .workspace_id == $id and .label == $label))' \
+    <<< "$response" >/dev/null
+}
+
 # Verify the same replacement route on both sides of a live exit while the
 # control transaction holds the presentation lock. Print its identity only
 # on success. A return of 2 distinguishes a parent refusal from a bad binding.
@@ -2886,15 +2895,19 @@ fm_backend_herdr_handoff_route() {  # <session> <journal> <task> <meta> <target>
     [ "$FM_BACKEND_HERDR_JOURNAL_PARENT_LABEL" = "$label" ] || return 2
     parent=$FM_BACKEND_HERDR_JOURNAL_PARENT_WORKSPACE_ID
   else
-    # An unfinished create has no recorded parent. Only a unique home
-    # workspace and an exact task endpoint can prove a non-mutating reuse.
-    parent=$(fm_backend_herdr_projection_parent_workspace_exact "$session" "$label") || return 2
+    # An attempt never bound a parent. Verify the exact live task pane on
+    # both sides of exit and inspect every other token match for duplicates.
+    response=$(fm_backend_herdr_cli "$session" pane list --workspace "$ws") || return 1
+    jq -es --arg tab "$tab" --arg pane "$pane" '
+      length == 1 and (.[0] | .error == null and
+        (.result.panes | type == "array" and
+          ([.[] | select(.pane_id == $pane)] | length == 1 and .[0].tab_id == $tab)))' \
+      <<< "$response" >/dev/null || return 1
+    fm_backend_herdr_projection_recovery_allows_flat "$session" "$journal" "$id" "$ws" "$pane" || return 1
+    printf '%s\n' 1 "$home" "$session" "$token" "$ws" "$tab" "$pane"
+    return 0
   fi
-  response=$(fm_backend_herdr_cli "$session" workspace get "$parent") || return 2
-  jq -es --arg id "$parent" --arg label "$label" \
-    'length == 1 and (.[0] | .error == null and
-     (.result.workspace | .workspace_id == $id and .label == $label))' \
-    <<< "$response" >/dev/null || return 2
+  fm_backend_herdr_projection_parent_matches "$session" "$parent" "$label" || return 2
   fm_backend_herdr_projection_live_binding_matches "$session" "$token" "$ws" "$tab" "$pane" \
     "$parent" "$label" "$(fm_backend_herdr_projection_workspace_label "$id" "$token")" "fm-$id" handoff || return 1
   printf '%s\n' "$FM_BACKEND_HERDR_JOURNAL_VERSION" "$home" "$session" "$token" "$parent" "$label" "$ws" "$tab" "$pane"
@@ -3067,9 +3080,12 @@ fm_backend_herdr_projection_reclaim_task() {  # <session> <journal> <task-id> <h
 # or deleting anything.
 # Missing matches safely degrade to the normal flat workspace.
 # One or more matches allow flat fallback only when every pane is positively
-# dead or agent-free; a live or unknown pane refuses a duplicate launch.
-fm_backend_herdr_projection_recovery_allows_flat() {  # <session> <journal> <task-id>
+# dead or agent-free. The live handoff may exclude its exact verified
+# endpoint from this duplicate search. The launch owner separately proves
+# the old agent has exited before the replacement can use that endpoint.
+fm_backend_herdr_projection_recovery_allows_flat() {  # <session> <journal> <task-id> [<owned-workspace> <owned-pane>]
   local session=$1 journal=$2 id=$3 token list wsids count wsid panes pane_ids pane state
+  local owned_ws=${4:-} owned_pane=${5:-}
   token=$(fm_backend_herdr_projection_journal_token "$journal" "$id") || {
     echo "error: malformed herdr presentation journal for $id; refusing duplicate launch" >&2
     return 1
@@ -3109,6 +3125,7 @@ fm_backend_herdr_projection_recovery_allows_flat() {  # <session> <journal> <tas
     pane_ids=$(printf '%s' "$panes" | jq -r '.result.panes[]? | .pane_id' 2>/dev/null)
     while IFS= read -r pane; do
       [ -n "$pane" ] || continue
+      if [ "$wsid" = "$owned_ws" ] && [ "$pane" = "$owned_pane" ]; then continue; fi
       state=$(fm_backend_herdr_pane_agent_state "$session" "$pane")
       case "$state" in
         dead|no-agent) : ;;
@@ -3123,7 +3140,7 @@ EOF
   done <<EOF
 $wsids
 EOF
-  echo "warning: quarantined herdr presentation for $id is dead or agent-free; replacement launch may proceed" >&2
+  [ -n "$owned_pane" ] || echo "warning: quarantined herdr presentation for $id is dead or agent-free; replacement launch may proceed" >&2
   return 0
 }
 

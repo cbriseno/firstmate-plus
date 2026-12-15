@@ -3081,8 +3081,8 @@ if [ "$RELAUNCH" -eq 1 ]; then
   # below may touch them.
   [ "$KIND" = secondmate ] || WT=$RELAUNCH_WT
   # Every replacement route (control, context relay and parked resume) comes
-  # here. Restore presentation before adopting/rebinding the endpoint, rather
-  # than sending a lost projected task through the ordinary flat container.
+  # here. Only a bound presentation records a parent to restore. An attempt
+  # journal still needs the duplicate check under the same session lock.
   if [ "$BACKEND" = herdr ] && [ "$KIND" != secondmate ] &&
     spawn_herdr_relaunch_uses_projection; then
     HERDR_PROJECTED=1
@@ -3104,6 +3104,8 @@ if [ "$RELAUNCH" -eq 1 ]; then
         exit 1
       }
       HERDR_PARENT_WORKSPACE_ID=$FM_BACKEND_HERDR_JOURNAL_PARENT_WORKSPACE_ID
+    else
+      HERDR_PROJECTED=0
     fi
     if [ "$SPAWN_CONTROL_PARENT" = 1 ] && [ -n "${FM_CONTROL_HERDR_ROUTE:-}" ]; then
       # Never downgrade a verified live handoff to a new workspace if the
@@ -3115,8 +3117,13 @@ if [ "$RELAUNCH" -eq 1 ]; then
         exit 1
       }
       unset FM_CONTROL_HERDR_ROUTE
-    elif [ "$FM_BACKEND_HERDR_JOURNAL_VERSION" = 2 ] &&
-      [ "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_ID" = "$HERDR_WORKSPACE_ID" ] &&
+    elif [ "$FM_BACKEND_HERDR_JOURNAL_VERSION" = 1 ]; then
+      # Endpoint validation already proved this task's pane agent-free or
+      # absent. Keep the journal intact and let ordinary recovery below
+      # adopt that pane or rebind it in the recorded session.
+      fm_backend_herdr_projection_recovery_allows_flat "$HERDR_SES" \
+        "$HERDR_PRESENTATION_JOURNAL" "$ID" || exit 1
+    elif [ "$FM_BACKEND_HERDR_JOURNAL_WORKSPACE_ID" = "$HERDR_WORKSPACE_ID" ] &&
       [ "$FM_BACKEND_HERDR_JOURNAL_TAB_ID" = "$HERDR_TAB_ID" ] &&
       [ "$FM_BACKEND_HERDR_JOURNAL_PANE_ID" = "$HERDR_PANE_ID" ] &&
       fm_backend_herdr_projection_live_binding_matches "$HERDR_SES" \
@@ -3139,8 +3146,7 @@ if [ "$RELAUNCH" -eq 1 ]; then
         HERDR_PARENT_WORKSPACE_ID=${HERDR_PARENT_WORKSPACE_ID%%$'\t'*}
         HERDR_PARENT_WORKSPACE_ID=${HERDR_PARENT_WORKSPACE_ID#*:}
       fi
-      fm_backend_herdr_cli "$HERDR_SES" workspace get "$HERDR_PARENT_WORKSPACE_ID" \
-        | jq -e --arg label "$HERDR_PARENT_LABEL" '.result.workspace.label == $label' >/dev/null || {
+      fm_backend_herdr_projection_parent_matches "$HERDR_SES" "$HERDR_PARENT_WORKSPACE_ID" "$HERDR_PARENT_LABEL" || {
         echo "error: herdr relaunch could not verify its original presentation parent" >&2
         exit 1
       }
@@ -4844,7 +4850,7 @@ else
   spawn_send_key "$T" Enter || exit 1
 fi
 sleep 0.3
-if [ "${HERDR_PROJECTED:-0}" -eq 1 ]; then
+if [ "${HERDR_PROJECTED:-0}" -eq 1 ] || [ "$HERDR_PRESENTATION_ORDER_LOCK_HELD" = 1 ]; then
   HERDR_PROJECTION_ABORT_CLEANUP=0
   spawn_herdr_presentation_order_lock_release
 fi

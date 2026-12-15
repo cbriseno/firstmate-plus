@@ -476,15 +476,17 @@ Any of these preserves the candidate and lets session startup continue with at m
 - Spaces have no cross-home cleanup path, and a secondmate child can clean up only from its exact home.
 - Every stale-looking space outside that narrow startup proof still requires manual cleanup in Herdr's UI after human inspection.
 - Control-plane relaunch, including context handoff and parked resume, preserves a correctly projected endpoint.
-  Before stopping a live worker, control verifies its home, session, exact parent, unique projection and task endpoint under the presentation lock.
+  Before stopping a live worker with a version 2 binding, control verifies its home, session, exact parent, unique projection and task endpoint under the presentation lock.
   A change in sidebar order alone does not move a live handoff.
   An unavailable route leaves the worker in place and the watcher retries an automatic handoff from verified idle.
   A different binding at launch prevents a replacement and leaves the checkpoint for recovery.
-  A missing or flattened endpoint with a presentation journal receives a newly created dedicated space in its recorded session after the recorded and token-matched endpoints are proven agent-free.
-  The original version 2 parent binding is retained; an unbound attempt journal resolves its parent through the ordinary launcher identity.
+  A missing or flattened endpoint with a version 2 binding receives a newly created dedicated space in its recorded session after the recorded and token-matched endpoints are proven agent-free.
   The journal receives a fresh attempt token before creation and advances to the new exact binding before metadata publication.
-  Only the old recorded agent-free pane is closed; other stale spaces remain untouched.
-  An unverifiable parent or projection fails the replacement rather than placing it in the primary workspace.
+  Only the old recorded agent-free pane is closed.
+  An unverifiable bound parent or projection prevents replacement.
+  A version 1 journal records only a creation attempt and has no parent to validate.
+  After duplicate checks, ordinary recovery keeps a surviving task pane or replaces a confirmed missing one in its recorded session without rewriting that journal.
+  A live version 1 handoff rechecks the recorded workspace, tab and pane on both sides of exit.
   An explicit presentation opt-out retains flat placement.
 - The visible token is only a restart-stable correlator and never substitutes for the exact binding.
 

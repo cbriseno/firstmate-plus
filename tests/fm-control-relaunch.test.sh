@@ -2852,6 +2852,9 @@ if [ -f "$D/herdr-stopped" ]; then
   exit 1
 fi
 case "${1:-} ${2:-}" in
+  'session list')
+    printf '{"sessions":[{"name":"fmlab","running":true,"socket_path":"%s/server.sock"}]}\n' "$D"
+    exit 0 ;;
   'pane get')
     if [ "${3:-}" = "$(cat "$D/herdr-pane")" ]; then
       printf '{"result":{"pane":{"pane_id":"%s","foreground_cwd":"%s"}}}\n' \
@@ -2902,7 +2905,17 @@ case "${1:-} ${2:-}" in
     esac
     exit 0 ;;
   'workspace list')
+    if [ -f "$D/linked-duplicate" ]; then
+      printf '{"result":{"workspaces":[{"workspace_id":"other","label":"other · p:AbCdEfGhIjKlMnOpQrStUv"}]}}\n'
+      exit 0
+    fi
     printf '{"result":{"workspaces":[]}}\n'
+    exit 0 ;;
+  'pane list')
+    [ ! -f "$D/linked-duplicate" ] || printf '{"result":{"panes":[{"pane_id":"%%duplicate","tab_id":"other-tab"}]}}\n'
+    exit 0 ;;
+  'workspace get')
+    printf '{"result":{"workspace":{"workspace_id":"%s","label":"custom launcher"}}}\n' "$3"
     exit 0 ;;
   'workspace create')
     if [ -f "$D/herdr-workspace-create-fails" ]; then
@@ -3014,6 +3027,74 @@ test_pause_confirms_already_absent_herdr_pane() {
   grep -Fxq 'park_pause_epoch=1' "$saved" || fail "pause epoch was not acknowledged"
   [ -s "$dir/home/data/rl-absent-park/park-note.md" ] || fail "missing checkpoint"
   pass "general pause completes for an already absent Herdr pane"
+}
+
+test_herdr_unbound_attempt_recovery() {
+  local mode id dir state journal saved log out rc pane before
+  for mode in missing surviving duplicate malformed bound; do
+    id="attempt-$mode"
+    pane='%none'
+    [ "$mode" != surviving ] || pane='%7'
+    [ "$mode" != duplicate ] || pane='%duplicate'
+    herdr_case_or_skip "$mode" "$id" fmlab "$pane" || fail 'legacy journal checks require jq'
+    dir=$HERDR_CASE_DIR
+    state=$dir/home/state
+    mkdir -p "$dir/home/config" "$state/$id.inbox"
+    echo on > "$dir/home/config/herdr-presentation-spaces"
+    journal=$state/$id.herdr-presentation
+    printf 'version=1\ntask_id=%s\nprojection_id=AbCdEfGhIjKlMnOpQrStUv\n' "$id" > "$journal"
+    case "$mode" in
+      duplicate)
+        : > "$dir/fake/linked-duplicate"
+        echo '{"result":{"agent":{"agent_status":"idle"}}}' > "$dir/fake/herdr-agent-registration" ;;
+      malformed) echo 'projection_id=duplicate' >> "$journal" ;;
+      bound)
+        FM_HOME=$dir/home bash -eu -c '
+          . "$1/bin/backends/herdr.sh"
+          label=$(fm_backend_herdr_projection_workspace_label "$2" AbCdEfGhIjKlMnOpQrStUv)
+          fm_backend_herdr_projection_journal_bind "$3" "$2" "$(cd "$FM_HOME" && pwd -P)" fmlab ws1 tab1 %7 ws-parent firstmate "$label" "fm-$2"
+        ' _ "$ROOT" "$id" "$journal" || fail 'could not bind the version 2 control' ;;
+    esac
+    cp "$journal" "$dir/original-journal"
+    before=$(git -C "$dir/wt" rev-parse HEAD)
+    printf 'retain this draft\n' > "$dir/wt/untracked"
+    printf 'queued instruction\n' > "$state/$id.inbox/001.msg"
+    printf 'worktree handoff\n' > "$dir/note"
+    rc=0
+    out=$(run_control "$dir" "$id" relaunch --if-dead --note-file "$dir/note") || rc=$?
+    log=$(cat "$dir/fake/herdr-log")
+    cmp "$dir/original-journal" "$journal" || fail "recovery rewrote $mode evidence"
+    [ "$(cat "$state/$id.inbox/001.msg")" = 'queued instruction' ] || fail 'lost steering'
+    [ "$(git -C "$dir/wt" rev-parse HEAD)" = "$before" ] && [ -s "$dir/wt/untracked" ] || fail 'lost the worktree'
+    case "$mode" in
+      missing|surviving)
+        expect_code 0 "$rc" "unbound journal prevented $mode recovery: $out"
+        assert_not_contains "$log" 'workspace get' 'an attempt has no original parent to verify'
+        assert_contains "$log" 'workspace list' 'the duplicate guard was skipped'
+        assert_grep 'worktree handoff' "$dir/home/data/$id/launch-brief.md" 'handoff missing'
+        [ "$(meta_field "$dir" "$id" worktree)" = "$dir/wt" ] || fail 'worktree changed'
+        [ "$(journal_field "$dir" "$id" phase)" = complete ] || fail 'nonterminal recovery'
+        if [ "$mode" = missing ]; then
+          [ "$(wc -l < "$dir/fake/herdr-created-tabs")" -eq 1 ] || fail 'expected one new pane'
+          saved='fmlab:%9'
+        else
+          assert_not_contains "$log" 'tab create' 'the surviving pane was duplicated'
+          saved='fmlab:%7'
+        fi
+        [ "$(meta_field "$dir" "$id" window)" = "$saved" ] || fail "wrong $mode endpoint"
+        rc=0
+        run_control "$dir" "$id" relaunch --if-dead --note 'do not repeat' >/dev/null || rc=$?
+        [ "$rc" != 0 ] || fail 'repeat recovery replaced a live worker' ;;
+      *)
+        [ "$rc" != 0 ] && [ ! -f "$dir/fake/launched-command" ] || fail "unsafe $mode recovery"
+        assert_not_contains "$log" 'tab create' 'a rejected recovery opened a new pane'
+        case "$mode" in
+          duplicate) assert_contains "$out" 'stale-agent' 'duplicate protection did not run' ;;
+          bound) assert_contains "$out" 'original presentation parent' 'bound parent check lost' ;;
+        esac ;;
+    esac
+  done
+  pass 'Herdr recovery: unbound attempts preserve surviving or missing endpoints while bound, ambiguous and stale routes refuse'
 }
 
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server() {
@@ -3726,6 +3807,7 @@ META
 token=$(fm_backend_herdr_projection_journal_create "$FM_HOME/state" worker)
 label=$(fm_backend_herdr_projection_workspace_label worker "$token")
 mode=normal
+fm_backend_herdr_server_ensure() { [ "$1" = one ]; }
 fm_backend_herdr_cli() {
   [ "$1" = one ] || return 1
   case "$2 $3 ${4:-}" in
@@ -3752,7 +3834,11 @@ refused() { if route >/dev/null; then echo "unexpected route for $1" >&2; exit 1
 parent_reply=w1 current_pane=w2:p1 child_label=$label
 unbound=$(route)
 mode=two
-refused ambiguous
+[ "$(route)" = "$unbound" ] || exit 1
+mode=unavailable
+[ "$(route)" = "$unbound" ] || exit 1
+current_pane=w2:p2 refused unbound-moved-pane
+mode=two
 fm_backend_herdr_projection_journal_bind "$journal" worker "$(fm_backend_herdr_projection_home_identity "$FM_HOME")" \
   one w2 w2:t1 w2:p1 w1 firstmate "$label" fm-worker
 bound=$(route)
@@ -3788,6 +3874,7 @@ fi
 test_automatic_relaunch_refuses_a_live_agent
 test_dead_recovery_matches_the_failed_handoff
 test_herdr_live_handoff_identity
+test_herdr_unbound_attempt_recovery
 test_parked_task_recovers_without_tasktmp
 test_automatic_relaunch_refuses_agent_recovered_after_gate
 test_relaunch_keeps_profile_without_revalidating_category

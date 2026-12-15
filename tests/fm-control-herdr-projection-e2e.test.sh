@@ -76,6 +76,7 @@ label=$(fm_backend_herdr_workspace_label)
 container=$(fm_backend_herdr_container_ensure "$TASK_TMP/wt")
 parent=${container%%$'\t'*}; parent=${parent#*:}
 token=$(fm_backend_herdr_projection_journal_create "$FM_HOME/state" repro)
+cp "$FM_HOME/state/repro.herdr-presentation" "$TASK_TMP/attempt"
 wslabel=$(fm_backend_herdr_projection_workspace_label repro "$token")
 fm_backend_herdr_projection_create_task "$TASK_TMP/wt" "$wslabel" fm-repro
 ws=$FM_BACKEND_HERDR_PROJECTION_WORKSPACE_ID
@@ -118,7 +119,8 @@ relaunch() {
   fail "inert fixture harness did not finish"
 }
 field() { sed -n "s/^$1=//p" "$FM_HOME/state/repro.meta"; }
-if [ "${FM_TEST_ONLY:-}" != relaunch_lock ] && [ "${FM_TEST_ONLY:-}" != relaunch_route ]; then
+if [ "${FM_TEST_ONLY:-}" != relaunch_lock ] && [ "${FM_TEST_ONLY:-}" != relaunch_route ] &&
+  [ "${FM_TEST_ONLY:-}" != legacy_recovery ]; then
 lab pane close "$pane"
 relaunch
 new_ws=$(field herdr_workspace_id)
@@ -204,7 +206,6 @@ cat > "$TASK_TMP/lab-bin/codex" <<EOF
 exec -a codex python3 $(printf '%q' "$TASK_TMP/agent.py") $(printf '%q' "$RELAY_LOG") "\$@"
 EOF
 pane=$(field herdr_pane_id)
-fm_backend_herdr_send_text_line "$HERDR_SESSION:$pane" "$(printf '%q' "$TASK_TMP/lab-bin/codex")"
 wait_starts() {
   local i
   for i in $(seq 1 100); do
@@ -215,6 +216,63 @@ wait_starts() {
   done
   fail "expected $1 stand-in starts: $(cat "$RELAY_LOG")"
 }
+if [ "${FM_TEST_ONLY:-}" = legacy_recovery ]; then
+  # The attempt predates an exact parent binding. Recover from another
+  # verified launcher whose workspace has a user-defined label.
+  state=$FM_HOME/state
+  data=$FM_HOME/data/repro
+  cp "$TASK_TMP/attempt" "$state/repro.herdr-presentation"
+  lab workspace rename "$parent" "Review team" >/dev/null
+  launcher=$(lab pane list --workspace "$parent" | jq -er '.result.panes[0].pane_id')
+  socket=$(fm_backend_herdr_presentation_session_socket_path "$HERDR_SESSION")
+  lab pane close "$pane" >/dev/null
+  [ "$(fm_backend_herdr_pane_presence_state "$HERDR_SESSION" "$pane")" = dead ] || fail 'fixture pane survived'
+  printf 'spawn_gen=carry\n' >> "$state/repro.meta"
+  cp "$state/repro.meta" "$state/repro.control-relaunch.meta-prior"
+  printf 'busy_gen=original\n' >> "$state/repro.control-relaunch.meta-prior"
+  printf 'v1\ntask=repro\nphase=failed:launching\nendpoint=%s\nworktree=%s\nrollback=prior-record-kept\n' \
+    "$HERDR_SESSION:$pane" "$TASK_TMP/wt" > "$state/repro.control-relaunch"
+  printf 'Prior progress\n\nContinue the saved review.\n\n' > "$state/repro.control-relaunch.note"
+  printf 'Continue the saved review.\n' > "$data/relay-note-original.md"
+  printf 'requested\n' > "$data/relay-request-original"
+  printf 'working: check the draft\n' > "$state/repro.status"
+  mkdir -p "$state/repro.inbox"
+  printf 'New instruction\n' > "$state/repro.inbox/001.msg"
+  printf 'untouched\n' > "$TASK_TMP/wt/local-note"
+  original_head=$(git -C "$TASK_TMP/wt" rev-parse HEAD)
+  recover_attempt() {
+    HERDR_PANE_ID="$launcher" HERDR_SOCKET_PATH="$socket" RELAUNCH_TEST_BIN="$TASK_TMP/lab-bin" \
+      FM_SPAWN_EXTENSION="$TASK_TMP/extension.sh" FM_SPAWN_NO_GUARD=1 FM_ROOT_OVERRIDE="$ROOT" \
+      FM_CONTROL_EXIT_WAIT=10 FM_CONTROL_LAUNCH_WAIT=20 \
+      "$ROOT/bin/fm-control.sh" repro relaunch "$@"
+  }
+  recover_attempt --if-dead --note 'Read the queued input.' > "$TASK_TMP/recover.log" 2>&1 ||
+    fail "unbound recovery failed: $(cat "$TASK_TMP/recover.log")"
+  wait_starts 1
+  replacement=$(field herdr_pane_id)
+  [ "$replacement" != "$pane" ] && [ "$(field herdr_session)" = "$HERDR_SESSION" ] || fail "wrong destination"
+  [ "$(field worktree)" = "$TASK_TMP/wt" ] && [ "$(git -C "$TASK_TMP/wt" rev-parse HEAD)" = "$original_head" ] ||
+    fail "the replacement abandoned the worktree"
+  [ "$(cat "$TASK_TMP/wt/local-note")" = untouched ] || fail "lost untracked work"
+  grep -Fxq 'Continue the saved review.' "$data/launch-brief.md" || fail 'lost original handoff'
+  grep -Fxq 'Read the queued input.' "$data/launch-brief.md" || fail 'lost recovery note'
+  if recover_attempt --if-dead --note 'No duplicate.' > "$TASK_TMP/repeat.log" 2>&1; then
+    fail "a second recovery replaced a live worker"
+  fi
+  grep -Fq 'no longer confirmed dead' "$TASK_TMP/repeat.log" || fail 'repeat did not verify the worker'
+  [ "$(grep -c '^start ' "$RELAY_LOG")" = 1 ] || fail "recovery launched twice"
+  pass "real Herdr recovery: one worker gets its original handoff after an unbound attempt"
+  lab pane report-agent "$replacement" --source projection-relaunch --agent codex --state idle >/dev/null
+  recover_attempt --note 'Next verified handoff.' > "$TASK_TMP/repeat.log" 2>&1 ||
+    fail "live unbound handoff failed: $(cat "$TASK_TMP/repeat.log")"
+  wait_starts 2
+  [ "$(field herdr_pane_id)" = "$replacement" ] || fail "live handoff moved the replacement"
+  [ "$(cat "$state/repro.inbox/001.msg")" = 'New instruction' ] || fail 'lost pending input'
+  cmp "$TASK_TMP/attempt" "$state/repro.herdr-presentation" || fail "an unbound attempt was rewritten"
+  pass "real Herdr recovery: a subsequent live handoff retains the exact endpoint and pending input"
+  exit 0
+fi
+fm_backend_herdr_send_text_line "$HERDR_SESSION:$pane" "$(printf '%q' "$TASK_TMP/lab-bin/codex")"
 wait_starts 1
 lab pane report-agent "$pane" --source projection-relaunch --agent codex --state idle >/dev/null
 target="$HERDR_SESSION:$pane"
