@@ -47,6 +47,7 @@
 #   task.state      task state - a published lifecycle edge without the note
 #   host.sample     level profile busy_milli pool_milli cores_milli available_mib load_milli
 #                   active queued paused - bounded governor measurements
+#   disk.sample     total_kib free_kib - existing home volume probe
 #   session.stage   stage ms - one completed bin/fm-session-start.sh stage
 #   session.start   ms rc last_stage budget_s source harness session - the
 #                   whole run; last_stage only when it was cut short
@@ -115,6 +116,7 @@ fm_diag_schema() {  # <event> -> FM_DIAG_FIELDS
     operation.flow) FM_DIAG_FIELDS='operation phase stage previous run task item ms step_ms rc outcome wait_ms exec_ms paused_ms cpu_ms peak_kib reason' ;;
     task.state) FM_DIAG_FIELDS='task state' ;;
     host.sample) FM_DIAG_FIELDS='level profile busy_milli pool_milli cores_milli available_mib load_milli active queued paused' ;;
+    disk.sample) FM_DIAG_FIELDS='total_kib free_kib' ;;
     session.stage) FM_DIAG_FIELDS='stage ms' ;;
     session.start) FM_DIAG_FIELDS='ms rc last_stage budget_s source harness session' ;;
     wake.present) FM_DIAG_FIELDS='home actor row kind age_s presented_at eligible_age_s proof held' ;;
@@ -185,7 +187,7 @@ fm_diag_emit() {  # <event> [key=value ...]
       operation.flow:outcome)
         case "$value" in ok|failed|timeout|deferred|interrupted) ;; *) continue ;; esac ;;
       operation.flow:reason)
-        case "$value" in checkout-timeout|capacity|remote-timeout|remote-unavailable|transport|pressure|cancelled) ;; *) continue ;; esac ;;
+        case "$value" in checkout-timeout|capacity|remote-timeout|remote-unavailable|transport|pressure|cancelled|control-busy|session-busy|memory|cpu|disk|quota|paused) ;; *) continue ;; esac ;;
       operation.flow:task) ;;
       host.sample:profile)
         case "$value" in dedicated|agents-first|occasional) ;; *) continue ;; esac ;;
@@ -195,7 +197,7 @@ fm_diag_emit() {  # <event> [key=value ...]
         [[ $value =~ ^live-[0-9a-f]{16}$ ]] || continue ;;
       operation.flow:run)
         [[ $value =~ ^f[0-9]+-[0-9]+-[0-9]+$ ]] || continue ;;
-      operation.flow:*|host.sample:*)
+      operation.flow:*|host.sample:*|disk.sample:*)
         [[ $value =~ ^[0-9]{1,15}$ ]] || continue ;;
       task.state:state)
         case "$value" in
@@ -286,6 +288,18 @@ fm_diag_flow_step() {  # <next stage>
     phase=step stage="$1" previous="$_FM_FLOW_STAGE" run="$_FM_FLOW_RUN" \
     ms="$((now - _FM_FLOW_START))" step_ms="$((now - _FM_FLOW_LAST))" || :
   _FM_FLOW_LAST=$now _FM_FLOW_STAGE=$1
+}
+
+fm_diag_resource_reason() {  # <admission diagnostic> -> category only
+  [ -n "${_FM_FLOW_RUN:-}" ] || return 0
+  case "$1" in
+    *"memory kept for the owner"*|*"critical memory contention"*|*"memory: "*) _FM_FLOW_REASON=memory ;;
+    *"CPU budget"*|*"cpu: "*) _FM_FLOW_REASON=cpu ;;
+    *"disk: "*) _FM_FLOW_REASON=disk ;;
+    *"quota"*|*"credits"*) _FM_FLOW_REASON=quota ;;
+    *"general pause"*) _FM_FLOW_REASON=paused ;;
+    *) _FM_FLOW_REASON=capacity ;;
+  esac
 }
 
 fm_diag_flow_end() {  # <actual status> [reason]

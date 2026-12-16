@@ -97,6 +97,92 @@ sys.path.insert(0, str(Path(cli).parent))
 import fm_governor as gov  # noqa: E402
 
 
+def desktop_reserve():
+    import shlex
+    import fm_background as background
+    from unittest.mock import patch
+    root, _, env = case("occasional", dict(cores=4, memory=8 * GIB, swap=0), calm(6))
+    config = root / "config"
+    flag = config / "desktop-reserve"
+    assert background.background_cpus({0, 1, 2, 3}, 4, "half") == {2, 3}
+    assert background.background_cpus({0, 1, 2, 3}, 4, "one") == {1, 2, 3}
+    assert background.background_cpus({2, 3}, 4, "half") == {2, 3}
+    assert background.background_cpus({5}, 1, "half") == {5}
+    with patch.dict(os.environ, FM_USAGE_PROFILE="occasional"):
+        assert background.setting(config) == ""
+        flag.write_text("half\n")
+        assert background.setting(config) == "half"
+    with patch.dict(os.environ, FM_USAGE_PROFILE="off"):
+        assert background.setting(config) == ""
+    with patch.object(sys, "platform", "darwin"), patch.object(os, "access", return_value=True):
+        assert background.apply("one", adjust_priority=False) == ["/usr/sbin/taskpolicy", "-b"]
+    with patch.object(sys, "platform", "darwin"), patch.object(os, "access", return_value=False):
+        assert background.apply("half", adjust_priority=False) == []
+    tools = Path(cli).parent
+    prefix = [sys.executable, "-IB", str(tools / "fm_background.py"), str(config)]
+    parent = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+    target = sorted(background.background_cpus(parent, os.cpu_count() or len(parent), "half"))
+    probe = [sys.executable, "-IB", "-c",
+             'import json,os;print(json.dumps(sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []))']
+    env.update(FM_HOME=str(root), FM_DIAGNOSTICS_HOME=str(root / "diagnostics"))
+    for command in [prefix + probe, prefix + prefix + probe,
+                    [sys.executable, "-B", cli, "run", "test", "--"] + probe]:
+        result = subprocess.run(command, env=env, timeout=30, capture_output=True, text=True)
+        assert result.returncode == 0 and json.loads(result.stdout) == target, result
+    if sys.platform == "linux":
+        state = root / "state"
+        state.mkdir()
+        scope = str(state.resolve() / "test") + ":watch"
+        launch = [sys.executable, "-B", str(tools / "fm-worker-processes.py"), "run", scope,
+                  shlex.join(probe), str(root), str(config)]
+        result = subprocess.run(launch, env=dict(env, FM_WORKER_PROCESS_SCOPE=scope,
+                                DBUS_SESSION_BUS_ADDRESS="disabled:"), timeout=30, capture_output=True, text=True)
+        assert result.returncode == 0 and json.loads(result.stdout) == target, result
+        assert parent == sorted(os.sched_getaffinity(0))
+    flag.write_text("invalid\n")
+    assert json.loads(subprocess.check_output(prefix + probe, env=env, timeout=20)) == parent
+    print("ok - watch, worker and heavy launchers leave the desktop outside their inherited CPU reserve")
+
+
+def publication_transport():
+    # Run the actual sender and receiver against a local SSH fixture. The
+    # receiver must prioritize the holder without opting a test into publish.
+    tools = Path(cli).parent
+    root, _, env = case("occasional", dict(cores=4, memory=8 * GIB, swap=0), calm(6))
+    host = root / "fm-test-remote" / "fixture"
+    (host / "bin").mkdir(parents=True)
+    (host / "tests").mkdir()
+    for script in ("git-config-helpers.sh", "fm-test-home.sh"):
+        shutil.copy2(tools.parent / "tests" / script, host / "tests" / script)
+    (host / "bin/fm-test-run.sh").write_text("#!/bin/bash\nprintf '2\\n'\n")
+    (host / "bin/fm_test_slots.py").write_text(
+        'import os, pathlib, sys, time\n'
+        'pathlib.Path("priority").write_text(os.environ["FM_TEST_PUBLISH"])\n'
+        'pathlib.Path(sys.argv[2]).touch()\ntime.sleep(25)\n')
+    (host / "tests/example.sh").write_text('printf "suite=%s\\n" "${FM_TEST_PUBLISH:-unset}"\n')
+    login = root / "ssh"
+    login.write_text('#!/bin/bash\nunset FM_TEST_PUBLISH BASH_ENV\nexec bash -c "${!#}"\n')
+    login.chmod(0o700)
+    config = root / "destination"
+    config.write_text("fixture\n")
+    env.update(HOME=str(root), PATH=str(root) + os.pathsep + env["PATH"])
+    env.pop("FM_TEST_REMOTE_PHASE_FILE", None)
+    for requested in ("1", "0"):
+        out = subprocess.run(["bash", str(tools / "fm-test-remote.sh"), "run", str(config), "fixture",
+                              "tests/example.sh"], env=dict(env, FM_TEST_PUBLISH=requested),
+                             input="", capture_output=True, text=True, timeout=35)
+        assert out.returncode == 0 and "suite=unset" in out.stdout, out
+        assert (host / "priority").read_text() == requested
+    print("ok - publication priority reaches only the remote test holder")
+
+
+desktop_reserve()
+publication_transport()
+if os.environ.get("FM_TEST_ONLY") == "desktop-reserve":
+    sys.exit(0)
+
+
+
 def account_short_children():
     from unittest.mock import patch
     root = os.getpid()

@@ -553,7 +553,11 @@ start_continuity() {
   fi
   case $- in *m*) monitor_was_on=1 ;; esac
   set -m
-  nohup "$ARM_SCRIPT" --maintain "$owner" "$identity" >/dev/null 2>&1 </dev/null &
+  local -a keeper=("$ARM_SCRIPT" --maintain "$owner" "$identity")
+  if [ -f "$CONFIG/desktop-reserve" ] && [ -f "$SCRIPT_DIR/fm_background.py" ]; then
+    keeper=(python3 -IB "$SCRIPT_DIR/fm_background.py" "$CONFIG" "${keeper[@]}")
+  fi
+  nohup "${keeper[@]}" >/dev/null 2>&1 </dev/null &
   [ "$monitor_was_on" -eq 1 ] || set +m
 }
 

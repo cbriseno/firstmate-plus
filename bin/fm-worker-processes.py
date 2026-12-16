@@ -333,7 +333,16 @@ def run(scope, command, home=None, config=None):
     started = None
     governed = None
     try:
-        child = subprocess.Popen(["/bin/sh", "-c", command])
+        prefix = []
+        # Terminal servers can start a new worker outside the watcher's
+        # process tree. Apply this home's reserve inside the owned wrapper.
+        if config and (Path(config) / "desktop-reserve").is_file():
+            try:
+                import fm_background
+                prefix = fm_background.apply(fm_background.setting(config), adjust_priority=False)
+            except ImportError:
+                pass
+        child = subprocess.Popen(prefix + ["/bin/sh", "-c", command])
         governed = govern_session(scope, child.pid, home)
         if liveness_enabled(scope, home, config):
             started = time.time_ns()

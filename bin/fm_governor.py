@@ -1566,6 +1566,20 @@ def governs_itself(command):
         return False
 
 
+def launch_priority(profile):
+    """Apply the desktop policy only to this admitted command's launcher."""
+    config = home_config()
+    if config and (config / "desktop-reserve").is_file():
+        try:
+            import fm_background
+            mode = fm_background.setting(config)
+            if mode:
+                return fm_background.apply(mode)
+        except ImportError:
+            pass
+    return priority_args(profile)
+
+
 def run(kind, command, owner=None):
     """Run COMMAND as one governed unit; return its exit status."""
     profile, _ = profile_source()
@@ -1584,7 +1598,7 @@ def run(kind, command, owner=None):
             os.nice(max(0, PROFILES[profile]["nice"] - os.nice(0)))
         except OSError:
             pass
-        argv = priority_args(profile) + list(command)
+        argv = launch_priority(profile) + list(command)
         os.execvpe(argv[0], argv, env)
     if parent and kind in HEAVY:
         mine = next((unit for unit in units(root) if unit["id"] == parent), None)
@@ -1628,7 +1642,7 @@ def run(kind, command, owner=None):
             except OSError:
                 pass
 
-        child = subprocess.Popen(priority_args(profile) + list(command), env=env, preexec_fn=lower_self)
+        child = subprocess.Popen(launch_priority(profile) + list(command), env=env, preexec_fn=lower_self)
         table = processes()
         unit.update(pid=child.pid, identity=table.get(child.pid, (0, "", 0, 0, None))[4])
         write_json(root / "units" / (unit["id"] + ".json"), unit)

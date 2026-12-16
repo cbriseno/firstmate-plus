@@ -6671,6 +6671,8 @@ cleanup_tick() {
   [ -f "$STATE/.cleanup-weekly" ] || printf '%s\n' "$now" > "$STATE/.cleanup-weekly" || return 1
   read -r total free < <(df -Pk "$FM_HOME" 2>/dev/null | awk 'NR==2{print $2, $4}')
   [[ "$total" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || return 0
+  # This is the existing bounded probe. No recursive scan or new timer.
+  fm_diag_emit disk.sample total_kib="$total" free_kib="$free" 2>/dev/null || :
   floor=$(awk '$1=="min-disk-gb" && $2+0>5 {print $2}' "$CONFIG/lane-capacity" 2>/dev/null)
   reason=$(awk -v t="$total" -v f="$free" -v g="${floor:-5}" 'BEGIN{if(f<t*.15 || f<g*3*1048576) print "low-disk"; else print "weekly"}')
   pid=$(cat "$STATE/.cleanup-run" 2>/dev/null || true)

@@ -85,6 +85,8 @@ fm_dispatch_wait_record() (  # <task> <capacity|dependency|permission|internal> 
     trigger=codex-weekly-quota
   elif [ "$kind" = capacity ] && [ "$fact" = treehouse-pool ]; then
     trigger=treehouse-slot-available
+  elif [ "$kind" = capacity ] && [ "$fact" = herdr-presentation ]; then
+    trigger=herdr-presentation-available
   fi
   if [ "$kind" = dependency ] && [[ "$fact" == intake-* ]]; then
     owner=primary

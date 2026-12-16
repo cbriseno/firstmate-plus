@@ -420,6 +420,20 @@ case "$VERB" in
     if [ "$(fm_meta_get "$STATE/$ID.meta" kind)" != secondmate ]; then
       fm_general_pause_admit "$STATE" "$ID" || exit $?
     fi
+    # A second resume can otherwise reserve memory, block for a minute,
+    # then report that the first resume already consumed the park record.
+    # A park still in progress retains its ordinary wait below.
+    if [ "$VERB" = resume ] && [ -z "$RESUME_RECORD_FOR" ] &&
+      [ -f "$STATE/.control-$ID.lock/pid" ] && fm_task_parking_confirmed "$STATE/$ID.parked"; then
+      fm_lock_read_value control_owner "$STATE/.control-$ID.lock/pid"
+      if [[ $control_owner =~ ^[1-9][0-9]*$ ]] && fm_pid_alive "$control_owner" &&
+        fm_lock_birth_matches "$STATE/.control-$ID.lock" "$control_owner"; then
+        fm_diag_flow_step control-lock 2>/dev/null || :
+        fm_diag_flow_end 75 control-busy 2>/dev/null || :
+        echo "deferred: another lifecycle action owns the parked worker $ID" >&2
+        exit 75
+      fi
+    fi
     if [ -z "$RESUME_RECORD_FOR" ] && [ "$(fm_meta_get "$STATE/$ID.meta" kind)" != secondmate ] && [ "${FM_USAGE_PROFILE:-}" != off ]; then
       # A resume or dead-agent relaunch adds an agent session to the machine;
       # a relay or live relaunch replaces one. Both ask the resource governor
@@ -430,6 +444,7 @@ case "$VERB" in
       governor_verdict=$(FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}" \
         python3 -B "$SCRIPT_DIR/fm-governor.py" admit "$governor_kind" --owner "$ID") || governor_rc=$?
       if [ "$governor_rc" -eq 75 ]; then
+        fm_diag_resource_reason "$governor_verdict" 2>/dev/null || :
         echo "deferred: machine: ${governor_verdict#defer }; task $ID stays parked and will be retried" >&2
         exit 75
       fi

@@ -24,6 +24,12 @@ assert_equals capacity "$FM_DISPATCH_WAIT_KIND" 'capacity classification'
 assert_equals admitted-under-reservation "$FM_DISPATCH_WAIT_TRIGGER" 'capacity trigger'
 fm_dispatch_wait_may_retry example || fail 'capacity cannot be rechecked by its owner'
 
+fm_dispatch_wait_record example capacity herdr-presentation 'Herdr presentation lock busy'
+fm_dispatch_wait_read example
+assert_equals herdr-presentation-available "$FM_DISPATCH_WAIT_TRIGGER" 'a busy session lost its retry condition'
+cmp "$marker" "$home/original" || fail 'presentation contention rewrote the saved request'
+fm_dispatch_wait_may_retry example || fail 'the live owner cannot recheck a saved presentation'
+
 fm_dispatch_wait_record example capacity codex-weekly-quota 'Codex weekly quota is at or below 6% remaining'
 fm_dispatch_wait_read example
 assert_equals codex-weekly-quota "$FM_DISPATCH_WAIT_TRIGGER" 'the weekly quota hold has a scheduled recheck'

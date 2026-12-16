@@ -821,6 +821,7 @@ SPAWN_CLEANUP_READY=1
 # holder that crashed mid-hold.
 spawn_herdr_presentation_order_lock_acquire() {
   local session=${1:-} mode=${2:-} attempt lock_path
+  HERDR_PRESENTATION_LOCK_BUSY=0
   [ -n "$session" ] || session=$(fm_backend_herdr_session)
   lock_path=$(fm_backend_herdr_presentation_session_lock_path "$session") || return 1
   HERDR_PRESENTATION_ORDER_LOCK="$lock_path"
@@ -835,9 +836,12 @@ spawn_herdr_presentation_order_lock_acquire() {
       HERDR_PRESENTATION_ORDER_LOCK_HELD=1
       return 0
     fi
-    sleep 0.1
     attempt=$((attempt + 1))
+    [ "$attempt" -ge 50 ] || sleep 0.1
   done
+  if [ -n "${FM_LOCK_HELD_PID:-}" ] && fm_pid_alive "$FM_LOCK_HELD_PID"; then
+    HERDR_PRESENTATION_LOCK_BUSY=1
+  fi
   return 1
 }
 
@@ -2080,6 +2084,7 @@ if [ "$RELAUNCH" -eq 0 ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
   [ -z "$spawn_capacity_err" ] || printf '%s\n' "$spawn_capacity_err" >&2
   if [ "$spawn_capacity_rc" -ne 0 ]; then
     if [ "$spawn_capacity_rc" -eq 75 ]; then
+      fm_diag_resource_reason "$spawn_capacity_err" 2>/dev/null || :
       spawn_defer_marker "$(printf '%s\n' "$spawn_capacity_err" | sed -n 's/^deferred: .* does not admit another lane: //p' | head -n 1)" null || exit 1
       if fm_general_pause_applies "$STATE" "$ID"; then
         echo "deferred: general pause covers $ID. For an order to work during this pause, dispatch this task with --during-pause." >&2
@@ -3366,6 +3371,14 @@ else
           }
         else
           spawn_herdr_presentation_order_lock_acquire "$HERDR_SES" || {
+            if [ "$spawn_replaying" = 1 ] && [ "${HERDR_PRESENTATION_LOCK_BUSY:-0}" = 1 ]; then
+              # The exact request is already durable. Keep the journal and
+              # endpoint untouched and retry after the live lock owner exits.
+              reason="Herdr presentation lock busy for $ID. Retry the saved launch when the session is available."
+              spawn_defer_marker "$reason" null capacity herdr-presentation || exit 1
+              fm_diag_flow_end "$FM_PROJECT_CAPACITY_DEFER_EXIT" session-busy 2>/dev/null || :
+              exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+            fi
             echo "error: herdr presentation recovery could not acquire its session lock; refusing a concurrent resume" >&2
             exit 1
           }

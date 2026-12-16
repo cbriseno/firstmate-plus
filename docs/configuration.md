@@ -779,6 +779,18 @@ For an authorized remote run, submit through the normal test runner even if the 
 The receiving host admits the remote suite and the local governor still admits any fallback here.
 The library header in `bin/fm_governor.py` owns the formula and the pool's runtime files.
 
+## Desktop CPU reserve
+
+Set `config/desktop-reserve` in a Firstmate home to `one` or `half` to give interactive work more room.
+On Linux, `one` keeps one logical CPU outside the normal background set and `half` limits it to half the host CPUs, rounded down with a minimum of one.
+The launcher never adds CPUs to an existing mask. A nested launcher keeps the same bound.
+On macOS the launcher requests background scheduling with `taskpolicy -b` when available. macOS decides core placement.
+
+The setting applies to new watcher keepers, worker process trees and governed commands. A receiving test host uses its own setting.
+It has no effect on existing sessions or unrelated applications. Removing the file restores the usual policy for future launches.
+An absent, invalid or symlinked file leaves the normal policy intact. The existing admission checks, queue limits and memory reserve still apply.
+Publication priority travels only to the receiving slot holder. Tests do not inherit it from the sender.
+
 ## Task and worker timings
 
 Run `bin/fm-diag.sh report` to see retained activity immediately. The default lookback is 24 hours.
@@ -792,6 +804,7 @@ A report reads the current and previous log once. It never starts a sampler or c
 - A queued operation stays labeled as waiting. An operation quiet past the threshold with no retained end is marked `completion-missing`. Check its last stage and the current task state before deciding it hung. A long command, an interrupted writer or log rotation can leave an incomplete history.
 - Suite timings include transport and host slot waits. The local governor measures admission wait, running wall time excluding measured pauses, child CPU time and peak memory in KiB. These measurements overlap with the enclosing job. Do not sum them. Process samples give the maximum observed worker memory and zombie count.
 - Each active resource controller reuses its existing measurements at most once a minute. CPU and one-minute load use thousandths of a core or runnable unit. Available memory uses MiB. Task filters omit machine-wide samples.
+- The watcher's existing volume check records free space for the current account. The report shows the minimum and change over retained samples of the same volume size. Other applications can also consume or release that space. No directory inventory is collected.
 - Startup, hook, lock and delivery measurements appear alongside the new records when present. Times are in milliseconds. Percentiles use nearest rank.
 
 `bin/fm-diag.sh path` prints the local directory. The log rotates near 10 MiB and keeps one previous generation.

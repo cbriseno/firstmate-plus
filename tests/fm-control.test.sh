@@ -541,6 +541,22 @@ test_verb_allowlist_is_closed() {
   pass "fm-control: the verb list is closed - no raw keys, arbitrary text, or clear verb"
 }
 
+test_busy_resume_defers_before_admission() {
+  local dir out rc lock
+  dir=$(new_case resume)
+  add_task "$dir" t1 claude
+  lock="$dir/home/state/.control-t1.lock"
+  mkdir "$lock"
+  printf '%s\n' "$$" >"$lock/pid"
+  printf 'park_phase=parked\n' >"$dir/home/state/t1.parked"
+  out=$(run_control "$dir" t1 resume); rc=$?
+  expect_code 75 "$rc" "a concurrent resume must defer before another admission: $out"
+  assert_contains "$out" 'another lifecycle action owns the parked worker' 'missing contention verdict'
+  [ "$(cat "$lock/pid")" = "$$" ] && [ -z "$(literals "$dir")" ] &&
+    grep -qx 'park_phase=parked' "$dir/home/state/t1.parked" || fail 'touched the active transaction'
+  pass 'resume recognizes a live lifecycle owner without waiting for or replacing its endpoint'
+}
+
 test_resume_requires_parking() {
   local dir out rc
   dir=$(new_case resume)
@@ -2159,6 +2175,7 @@ test_record_bound_to_another_task_is_refused
 test_remote_secondmate_is_refused_by_placement
 test_interrupt_and_exit_lock_before_task_state_resolution
 test_verb_allowlist_is_closed
+test_busy_resume_defers_before_admission
 test_resume_requires_parking
 test_relaunch_blocked_dispatch_keeps_owner_running
 test_park_declared_waits_preserves_work

@@ -456,6 +456,11 @@ data = d.report(root, now=base + 1000000)
 assert not data["open"] and data["recent"][0]["exec_ms"] == 3000
 assert data["timings"]["suite.wait"]["max_ms"] == 18000
 assert data["timings"]["suite.remote-run"]["count"] == 1
+samples = [event(n, "disk.sample", total_kib=size, free_kib=free) for n, (size, free) in
+           enumerate(((20, 15), (30, 17), (30, 4), (30, 9), (30, 32), (30, "private")))]
+log.write_text("".join(json.dumps(sample) + "\n" for sample in samples))
+disk = d.report(root, now=base + 1000000)["disk"]
+assert (disk["free_kib"], disk["min_free_kib"], disk["samples"], disk["change_kib"]) == (9, 4, 3, -8)
 PY
   FM_DIAGNOSTICS=0 FM_DIAGNOSTICS_HOME="$TMP_ROOT/disabled" bash -c \
     '. "$1"; fm_diag_flow_begin spawn sample; fm_diag_flow_step checkout; fm_diag_flow_end 1' _ "$DIAG" ||

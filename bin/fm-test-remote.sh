@@ -124,6 +124,13 @@ remote_attached() {  # <run-id> <run|lint> <command>...
     . tests/git-config-helpers.sh || exit 97
     scope=
     if [ "$2" = run ]; then
+      # Read only the receiver policy. Never forward a sender CPU mask or
+      # expose an operator directory to the suite.
+      FM_RECEIVER_RESERVE=
+      if [ -f bin/fm_background.py ] && [ -f bin/fm_governor.py ]; then
+        FM_RECEIVER_RESERVE=$(python3 -B bin/fm_background.py --receiver 2>/dev/null) || FM_RECEIVER_RESERVE=
+      fi
+      export FM_RECEIVER_RESERVE
       . tests/fm-test-home.sh || exit 97
       scope=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-suite.XXXXXX") || exit 97
       trap '"'"'rm -rf -- "$scope"'"'"' EXIT
@@ -157,7 +164,12 @@ remote_attached() {  # <run-id> <run|lint> <command>...
 # shellcheck disable=SC2016 # Python source, passed to the host as one argument.
 ADMIT='
 import os, signal, subprocess, sys, tempfile, time
-slots, monitored, local_room = sys.argv[1:4]
+slots, monitored, local_room, publication = sys.argv[1:5]
+reserve = os.environ.pop("FM_RECEIVER_RESERVE", "")
+prefix = []
+if reserve in ("one", "half"):
+    import runpy
+    prefix = runpy.run_path("bin/fm_background.py")["apply"](reserve)
 try:
     if local_room == "yes" and os.getloadavg()[0] > 2 * (os.cpu_count() or 1):
         sys.exit(98)
@@ -182,7 +194,8 @@ with tempfile.TemporaryDirectory(prefix="fm-remote-admit-") as tmp:
     parent = str(os.getpid())
     holder = subprocess.Popen([sys.executable, "-B", "bin/fm_test_slots.py", slots,
                                ready, os.path.join(tmp, "notice"), parent, parent, "0", ".."],
-                              env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+                              env=dict(env, FM_TEST_PUBLISH=publication),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     try:
         next_report = 0
         while not os.path.exists(ready):
@@ -195,7 +208,7 @@ with tempfile.TemporaryDirectory(prefix="fm-remote-admit-") as tmp:
         report("admitted")
         env["FM_TEST_HOST_LOCKED"] = "1"
         env["FM_TEST_SLOT_TOKEN"] = ready
-        child = subprocess.Popen(sys.argv[4:], env=env,
+        child = subprocess.Popen(prefix + sys.argv[5:], env=env,
                                  stderr=subprocess.STDOUT if monitored == "yes" else None)
         if monitored == "yes":
             signal.signal(signal.SIGALRM, pulse)
@@ -374,7 +387,7 @@ case "$action" in
     local_room=$(python3 -B "$helper_dir/fm_test_slots.py" --local-fallback-room "${FM_TEST_LOCAL_SLOTS:-0}") || local_room=no
     # shellcheck disable=SC2016 # Expanded on the test host.
     remote_attached "$run" run bash -c 'slots=$(bash bin/fm-test-run.sh --host-test-slots) || exit 97; exec python3 -c "$1" "$slots" "$2" "${@:3}"' fm-remote-admit "$ADMIT" "$monitored" "$local_room" \
-      env ${selectors[@]+"${selectors[@]}"} bash "$script"
+      "${FM_TEST_PUBLISH:-0}" env ${selectors[@]+"${selectors[@]}"} bash "$script"
     # Finish inside the already parsed case. An installed update while
     # waiting must not make Bash resume at a stale offset in the new file.
     exit "$?"
