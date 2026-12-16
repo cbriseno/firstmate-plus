@@ -503,7 +503,7 @@ control_endpoint_scope=
 # or process can be cancelled by the path of a subsequent occupant.
 if [ "$VERB" = park ] && [ -n "${FM_GENERAL_PAUSE_EPOCH:-}" ] &&
   [ -f "$STATE/.pause-general" ] && fm_general_pause_applies "$STATE" "$ID"; then
-  control_endpoint_scope=parked-archive
+  control_endpoint_scope='parked-archive'
 fi
 fm_backend_validate_task_endpoint "$META" "$ID" "$control_endpoint_scope" || exit 1
 BACKEND=$FM_BACKEND_VALIDATED_BACKEND

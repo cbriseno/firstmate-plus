@@ -179,10 +179,11 @@ do_park() {
   if [ -z "$WT" ]; then
     # An archived identity can certify absence only. Never stop a live
     # endpoint or touch the previous path, even with a matching journal.
-    [ -n "$emergency" ] && [ "$phase" = parked ] && [ "$state" = missing ] &&
-      [ "$(fm_backend_meta_exact_value "$META" archive_source_released)" = 1 ] &&
-      fm_archive_read_checkpoint "$META" "$(fm_backend_meta_exact_value "$META" project)" ||
+    if [ -z "$emergency" ] || [ "$phase" != parked ] || [ "$state" != missing ] ||
+      [ "$(fm_backend_meta_exact_value "$META" archive_source_released)" != 1 ] ||
+      ! fm_archive_read_checkpoint "$META" "$(fm_backend_meta_exact_value "$META" project)"; then
       die 'cannot confirm a released archive and an absent parked worker'
+    fi
   fi
   if [ "$BACKEND" = tmux ] && { [ "$phase" = stopping ] || { [ "$state" = missing ] && ! fm_task_parking_confirmed "$saved"; }; }; then
     fm_meta_get "$saved" park_tmux_socket socket

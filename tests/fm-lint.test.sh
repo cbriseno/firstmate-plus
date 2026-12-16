@@ -2471,8 +2471,8 @@ test_local_delivery_selects_only_its_own_delta() {
   cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
   printf '#!/usr/bin/env bash\n:\n' >"$repo/tests/fm-brief.test.sh"
   cp "$repo/tests/fm-brief.test.sh" "$repo/tests/fm-daemon.test.sh"
-  git -C "$repo" add . && git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm shared ||
-    fail 'commit shared fixture'
+  git -C "$repo" add . || fail 'stage shared fixture'
+  git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm shared || fail 'commit shared fixture'
   git -C "$repo" update-ref refs/remotes/origin/main HEAD
   printf '# private landing history\n' >>"$repo/tests/fm-daemon.test.sh"
   git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qam landing || fail 'commit landing fixture'

@@ -31,7 +31,7 @@ fm_local_content_in_ref() {  # <worktree> <integration-ref> [source, default HEA
 # developer checks. Callers retain their ordinary base when proof is absent.
 fm_task_local_check_base() {  # <checkout>
   local root=$1 task=${FM_TASK_ID:-${FM_LOAD_ROOT_TASK:-}} state meta key value
-  local kind= mode= wt= branch= project= base= remote= common= current=
+  local kind='' mode='' wt='' branch='' project='' base='' remote='' common='' current=''
   [ "${FM_TEST_PUBLISH:-0}" != 1 ] && [ "${CI:-}" != true ] &&
     [ "${GITHUB_ACTIONS:-}" != true ] || return 1
   case "$task" in ''|.*|*/*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
