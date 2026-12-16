@@ -580,6 +580,63 @@ if [ "${FM_CLEANUP_TEST_PART:-}" = history ]; then
   test_repository_relationships
   exit
 fi
+test_storage_inventory() (
+  local output result file
+  setup_world
+  export FM_DIAGNOSTICS_HOME="$WORLD/diag" FM_DIAGNOSTICS=1
+  export FM_DU_REAL FM_DU_RECORD="$WORLD/invocations"
+  FM_DU_REAL=$(command -v du)
+  mkdir -p "$WORLD/bin" "$WORLD/.treehouse" "$TEMPS/fm-stale" "$HOME_DIR/.git"
+  cat > "$WORLD/bin/du" <<'SH'
+#!/usr/bin/env bash
+printf 'call\n' >> "$FM_DU_RECORD"
+if [ "${FM_DU_FAIL:-0}" = 1 ]; then printf '0\t/\n'; exit 1; fi
+exec "$FM_DU_REAL" "$@"
+SH
+  chmod +x "$WORLD/bin/du"
+  export PATH="$WORLD/bin:$PATH"
+  python3 -IB - "$HOME_DIR/data" <<'PY'
+import os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for i in range(96):
+    (root / ("private folder " + str(i))).mkdir()
+file = root / "private folder 0/private-name"
+file.write_bytes(b"a" * 65536)
+os.link(file, root / "private folder 1/shared")
+PY
+  output=$(run_cleanup --inventory) || fail "inventory failed: $output"
+  assert_contains "$output" 'inventory_kib data ' 'task storage was not measured'
+  assert_not_contains "$output" 'private folder' 'inventory printed a task path'
+  [ "$(wc -l < "$FM_DU_RECORD")" -eq 4 ] || fail 'directory probes scaled with task count'
+  file="$HOME_DIR/data/private folder 3/growth"
+  python3 -IB -c 'import sys; open(sys.argv[1], "wb").write(b"x" * 131072)' "$file"
+  run_cleanup --inventory >/dev/null || fail 'second inventory failed'
+  assert_present "$TEMPS/fm-stale" 'inventory removed stale work'
+  assert_present "$file" 'inventory removed task evidence'
+  if FM_DU_FAIL=1 run_cleanup --inventory >/dev/null; then fail 'partial measurement succeeded'; fi
+  result=$(bash "$ROOT/bin/fm-diag.sh" report --json) || fail 'inventory report failed'
+  jq -e '(.storage|length)==4 and all(.storage[]; .samples==2)
+    and any(.storage[]; .area=="data" and .change_kib>0 and .roots==96)
+    and .timings["inventory.data"].count==2' <<< "$result" >/dev/null || fail 'growth, timing or sample count lost'
+  if grep -Eq 'private folder|private-name|fm-stale' "$FM_DIAGNOSTICS_HOME/firstmate/events.jsonl"; then
+    fail 'inventory exposed a path'
+  fi
+  FM_DIAGNOSTICS=0 run_cleanup --inventory >/dev/null || fail 'disabled diagnostics blocked inventory'
+  [ "$(wc -l < "$FM_DIAGNOSTICS_HOME/firstmate/events.jsonl")" -eq 8 ] || fail 'disabled or failed scan wrote sizes'
+  pass 'one task tree scan records per-area growth without publishing names or removing work'
+)
+
+case "${FM_TEST_ONLY:-}" in
+  storage-inventory) test_storage_inventory; exit $? ;;
+  storage-reclaim)
+    test_stale_scratch_goes_and_fresh_stays
+    test_shared_hard_links_do_not_keep_scratch_fresh
+    test_dry_run_deletes_nothing
+    test_held_and_linked_material_stays
+    exit $? ;;
+esac
+test_storage_inventory
 test_stale_scratch_goes_and_fresh_stays
 test_shared_hard_links_do_not_keep_scratch_fresh
 test_dry_run_deletes_nothing

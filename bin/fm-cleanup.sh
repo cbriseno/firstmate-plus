@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Usage: fm-cleanup.sh --dry-run|--apply [TASK]
+#        fm-cleanup.sh --inventory     measure disk use without selecting or retiring work
 #        fm-cleanup.sh --materialize TASK DURABLE_FILE
 #        fm-cleanup.sh --verify-recovery TASK
 # A task's temporary root is retained whole. fm_task_scratch.py owns recovery
@@ -20,9 +21,10 @@ export FM_DATA_OVERRIDE="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 export FM_STATE_OVERRIDE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 TOOL="$SCRIPT_DIR/fm_task_scratch.py"
 
-usage() { sed -n '2,14s/^# //p' "$0"; }
+usage() { sed -n '2,/^set -eu$/{ /^#/s/^# //p; }' "$0"; }
 case "${1:-}" in
   --help|-h) usage; exit 0 ;;
+  --inventory) [ "$#" = 1 ] || { usage >&2; exit 2; } ;;
   --dry-run|--apply) [ "$#" -le 2 ] ;;
   --verify-recovery) [ "$#" = 2 ] ;;
   --materialize) [ "$#" = 3 ] ;;
@@ -73,7 +75,7 @@ if [ "$#" -gt 1 ]; then
   exit
 fi
 
-python3 - "$1" "$SCRIPT_DIR" "$0" <<'PY'
+python3 -B - "$1" "$SCRIPT_DIR" "$0" <<'PY'
 import fcntl, fnmatch, json, os, pathlib, platform, re, shutil, stat, subprocess, sys, tarfile, tempfile, time
 P = pathlib.Path
 home, apply = P(os.environ['FM_HOME']).resolve(), sys.argv[1] == '--apply'
@@ -210,6 +212,62 @@ for base in bases:
             except OSError:
                 pass
 
+def snapshot(area, paths, detail=False):
+    # One depth-limited summary charges a shared inode once, even if a
+    # previous release shares it with hundreds of other task directories.
+    # Only the original single-path check is used to estimate a removal.
+    start = time.monotonic()
+    try:
+        options = ['du', '-k', '-x', '-d', '1'] if detail else ['du', '-k', '-x', '-s']
+        expected = set(paths + (roots if detail else []))
+        if any('\n' in str(p) or '\r' in str(p) for p in expected):
+            raise ValueError
+        rows = {}
+        if paths:
+            output = subprocess.check_output(options + paths, stderr=subprocess.DEVNULL,
+                                             timeout=60, env=dict(os.environ, LC_ALL='C'))
+            for line in output.splitlines():
+                count, name = line.split(None, 1)
+                path = P(os.fsdecode(name))
+                if not count.isdigit() or path not in expected or path in rows:
+                    raise ValueError
+                rows[path] = int(count)
+        if expected != rows.keys():
+            raise ValueError
+        size = sum(rows[path] for path in paths)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print('retain incomplete-inventory', area, flush=True)
+        return False
+    if sys.argv[1] != '--inventory':
+        for path in (roots if detail else paths):
+            print('du_kib', rows[path], str(path))
+    count = len(roots if detail else paths)
+    elapsed = int((time.monotonic() - start) * 1000)
+    print('inventory_kib', area, size, count, elapsed, flush=True)
+    if os.environ.get('FM_DIAGNOSTICS') != '0':
+        try:
+            sys.path.insert(0, sys.argv[2])
+            from fm_durations import directory, emit, identity
+            key = identity(directory(), 'inventory:' + str(data))
+            emit('disk.inventory', item=key, area=area, size_kib=size, roots=count, ms=elapsed)
+        except (ImportError, AttributeError, OSError, ValueError):
+            pass
+        finally:
+            sys.path.pop(0)
+    return True
+
+print(run(df + [home]).decode(), end='', flush=True)
+complete = snapshot('data', [data], detail=True)
+pool = P.home() / '.treehouse'
+if not lab and pool.is_dir() and not pool.is_symlink():
+    complete = snapshot('worktrees', [pool]) and complete
+if sys.argv[1] == '--inventory':
+    store = home / '.git'
+    if store.is_dir() and not store.is_symlink():
+        complete = snapshot('repository', [store]) and complete
+    complete = snapshot('temporary', temps) and complete
+    sys.exit(0 if complete else 1)
+
 def held_paths():
     """Paths processes hold as cwd, root or open file; None when unknowable."""
     held = set()
@@ -304,16 +362,21 @@ def drop(path, reason, root=None):
     print('apply' if apply else 'safe', reason, str(path), flush=True)
     if apply:
         if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                print('retain removal-incomplete', str(path), flush=True)
+                return
         else:
             try:
                 path.unlink()
             except OSError:
-                pass
+                print('retain removal-incomplete', str(path), flush=True)
+                return
+        if os.path.lexists(path):
+            print('retain removal-incomplete', str(path), flush=True)
+            return
     totals[0] += size
-print(run(df + [home]).decode(), end='', flush=True)
-for path in roots + ([] if lab else [P.home() / '.treehouse']):
-    measure(path)
 repos = []
 for repo in [home] + list((home / 'projects').glob('*')):
     if lab and (not (repo / '.git').is_dir() or (repo / '.git').is_symlink()

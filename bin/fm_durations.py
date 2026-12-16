@@ -24,6 +24,7 @@ ENUM = {
     "state": "created starting working paused blocked resolved needs-decision captain-held ready done failed",
     "level": "ok high critical",
     "profile": "dedicated agents-first occasional",
+    "area": "data repository worktrees temporary",
 }
 ENUM["previous"] = ENUM["stage"]
 FIELDS = {
@@ -32,6 +33,7 @@ FIELDS = {
     "task.state": "task state",
     "host.sample": "level profile busy_milli pool_milli cores_milli available_mib load_milli active queued paused",
     "disk.sample": "total_kib free_kib",
+    "disk.inventory": "item area roots size_kib ms",
 }
 ID = re.compile(r"live-[0-9a-f]{16}")
 RUN = re.compile(r"(?:f[0-9]{1,12}-[0-9]{1,16}-[0-9]{1,6}|r[0-9a-f]{16,32})")
@@ -254,6 +256,7 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
     failures, recent = deque(maxlen=limit), deque(maxlen=limit)
     results, levels = Counter(), Counter()
     host = disk = None
+    storage = {}
     first = None
     count = 0
 
@@ -288,7 +291,16 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
         if isinstance(owner, str) and ID.fullmatch(owner):
             worker = tasks.setdefault(owner, dict(task=owner, _first=at))
             worker.update(last_at=row["t"], observed_ms=max(0, at - worker["_first"]))
-        if event == "disk.sample":
+        if event == "disk.inventory":
+            item, area = row.get("item"), row.get("area")
+            if not item or not area or not all(number(row.get(k)) for k in ("size_kib", "roots", "ms")):
+                continue
+            sample = storage.setdefault((item, area), dict(item=item, area=area, first_at=row["t"],
+                                                          start_kib=row["size_kib"], samples=0))
+            sample.update(size_kib=row["size_kib"], change_kib=row["size_kib"] - sample["start_kib"],
+                          roots=row["roots"], last_at=row["t"], samples=sample["samples"] + 1)
+            timing("inventory." + area, row["ms"])
+        elif event == "disk.sample":
             free, size = row.get("free_kib"), row.get("total_kib")
             if number(free) and number(size) and 0 <= free <= size and size:
                 # Reset the comparison after a volume change. This is free
@@ -418,6 +430,7 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
     order = sorted(summaries, key=lambda k: (-summaries[k]["max_ms"], k))
     return dict(hours=hours, stalled_after_s=stalled_after, events=count, observed_since_ms=now-first if first is not None else None,
                 timings={k: summaries[k] for k in order}, outcomes=dict(results), host=host, disk=disk, pressure=dict(levels),
+                storage=sorted(storage.values(), key=lambda s: s["last_at"], reverse=True)[:limit],
                 tasks=sorted(tasks.values(), key=lambda r: r["last_at"], reverse=True)[:limit],
                 task_count=len(tasks), open_count=len(pending), open=sorted(pending, key=lambda r: -r["quiet_ms"])[:limit],
                 issues=list(reversed(failures)), recent=list(reversed(recent)))
@@ -459,6 +472,10 @@ def main():
     if disk:
         print(f"Volume | {disk['free_kib']/1048576:.2f} GiB free | {disk['min_free_kib']/1048576:.2f} GiB minimum "
               f"| change {disk['change_kib']/1048576:+.2f} GiB over {disk['samples']} samples")
+    for sample in data["storage"]:
+        growth = f"{sample['change_kib']/1024:+.1f} MiB" if sample["samples"] > 1 else "baseline"
+        print(f"Storage | {sample['item']} | {sample['area']} | {sample['size_kib']/1048576:.2f} GiB "
+              f"| {growth} | {sample['samples']} samples")
     if data["timings"]:
         print(f"{'Operation or stage':38} {'Count':>7} {'p50 ms':>11} {'p95 ms':>11} {'Max ms':>11}")
         for name, stats in list(data["timings"].items())[:args.limit]:
