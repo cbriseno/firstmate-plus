@@ -76,6 +76,11 @@ case "${1:-}" in
     fi
     exit 0 ;;
   capture-pane)
+    if [ "${FM_FAKE_SLOW_GET:-0}" = 1 ]; then
+      /bin/sleep 1
+      printf 'still preparing a checkout\r\n'
+      exit 0
+    fi
     if [ -n "${FM_FAKE_LOCK:-}" ] && { [ -e "$FM_FAKE_LOCK" ] || [ -L "$FM_FAKE_LOCK" ]; }; then
       : > "$countfile.lock-held"
     fi
@@ -353,6 +358,24 @@ test_acquisition_failure_is_reported_immediately() {
   pass "a completed acquisition exits $expected without the 60-poll wait"
 }
 
+test_bounded_checkout_wait() {
+  local rec id out status
+  id=settle-time-limit
+  rec=$(make_primary_case settle-time-limit "$id" 100000)
+  read_settle_record "$rec"
+  out=$(FM_SPAWN_TREEHOUSE_WAIT_SECONDS=1 FM_FAKE_SLOW_GET=1 run_settle_spawn "$id")
+  status=$?
+  expect_code 1 "$status" "a stalled acquisition did not refuse the launch: $out"
+  assert_contains "$out" "reached the 1s Treehouse wait limit" "a timed-out task lost its reason"
+  assert_contains "$out" "Check the pool before retrying." "missing next step"
+  assert_absent "$HOME_DIR/state/$id.meta" "the timed-out launch published an unverified copy"
+  assert_absent "$HOME_DIR/state/.task-set.lock" "timeout retained the task-set lock"
+  [ ! -s "$COUNTFILE.window" ] || fail "timeout left the newly created endpoint open"
+  pass "a stalled Treehouse wait ends without adopting a stale copy or retaining the launch lock"
+}
+
+test_bounded_checkout_wait
+if [ "${FM_TEST_ONLY:-}" = bounded-checkout ]; then exit 0; fi
 test_single_stale_first_read_is_not_accepted
 test_already_settled_pane_costs_one_confirm_read
 test_transient_primary_checkout_is_not_accepted

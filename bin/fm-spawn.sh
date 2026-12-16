@@ -291,9 +291,9 @@
 #   that never reaches an isolated worktree refuses at the end of that wait,
 #   naming the last path seen and why it was rejected.
 #   The initial 60 polls extend while Treehouse is in the task terminal's
-#   foreground process group, allowing large acquisitions to finish without a
-#   fixed copy deadline. Progress prints every 15 polls with an endpoint hint.
-#   A stalled Treehouse still needs operator inspection or interruption.
+#   foreground process group. Progress prints every 15 polls or 30 seconds.
+#   FM_SPAWN_TREEHOUSE_WAIT_SECONDS bounds each acquisition loop (default
+#   600). A timeout refuses the launch without adopting an unverified copy.
 #   That placement is proven only at launch. Every ship or scout pane therefore
 #   also receives `export FM_TASK_ID=<task-id>` before the launch command, on
 #   the same channel as GOTMPDIR, and bin/fm-test-run.sh refuses to execute the
@@ -3607,6 +3607,11 @@ spawn_treehouse_get() { # <attempt>, sets WT and treehouse_output
   local treehouse_marker="FM_TREEHOUSE_RESULT_${$}${1}:" treehouse_get='treehouse get'
   local candidate='' last_seen='' last_reason='the pane reported no path'
   local previous_candidate p p_real treehouse_result waited=0
+  local limit=${FM_SPAWN_TREEHOUSE_WAIT_SECONDS:-600} began=$SECONDS reported=$SECONDS
+  if ! [[ $limit =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo 'error: FM_SPAWN_TREEHOUSE_WAIT_SECONDS must be a positive integer of at most nine digits' >&2
+    return 1
+  fi
   if [ "$LOCAL_BASE_SET" -eq 1 ] || [ -n "$SAVED_BRANCH" ]; then
     treehouse_get='treehouse get --no-fetch'
   fi
@@ -3621,7 +3626,13 @@ spawn_treehouse_get() { # <attempt>, sets WT and treehouse_output
   # A running Treehouse foreground can legitimately outlast the first minute.
   while :; do
     treehouse_output=$(fm_backend_capture "$BACKEND" "$WT_TARGET" 200 2>/dev/null || true)
-    treehouse_result=$(printf '%s\n' "$treehouse_output" | tr -d '\r' | sed -n "s/^${treehouse_marker}\\([0-9][0-9]*\\)$/\\1/p" | tail -n 1)
+    # A live acquisition normally has no result line. Avoid a pipeline per
+    # poll, including when the terminal echoes the command containing the marker.
+    treehouse_result=''
+    case $'\n'${treehouse_output//$'\r'/} in
+      *$'\n'"$treehouse_marker"[0-9]*)
+        treehouse_result=$(printf '%s\n' "$treehouse_output" | tr -d '\r' | sed -n "s/^${treehouse_marker}\\([0-9][0-9]*\\)$/\\1/p" | tail -n 1) ;;
+    esac
     if [ -n "$treehouse_result" ]; then
       treehouse_output=$(awk -v current="$treehouse_marker" '
         index($0, current) == 1 { print block $0; exit }
@@ -3651,6 +3662,10 @@ spawn_treehouse_get() { # <attempt>, sets WT and treehouse_output
       [ -z "$p" ] || last_reason=$SPAWN_WT_REASON
     fi
     waited=$((waited + 1))
+    if [ $((SECONDS - began)) -ge "$limit" ]; then
+      echo "error: task $ID reached the ${limit}s Treehouse wait limit after $waited polls ($last_reason). No worker launched. Check the pool before retrying." >&2
+      return 1
+    fi
     if [ "$waited" -ge 60 ] && ! spawn_treehouse_running "$WT_TARGET"; then
       # The subshell can take the foreground just as its isolated cwd first
       # appears. Give that new candidate its existing second-read check.
@@ -3658,8 +3673,9 @@ spawn_treehouse_get() { # <attempt>, sets WT and treehouse_output
         break
       fi
     fi
-    if [ $((waited % 15)) -eq 0 ]; then
-      echo "task $ID: waiting for Treehouse to enter the isolated worktree ($waited polls); $(spawn_endpoint_hint)" >&2
+    if [ $((waited % 15)) -eq 0 ] || [ $((SECONDS - reported)) -ge 30 ]; then
+      reported=$SECONDS
+      echo "task $ID: waiting for Treehouse to enter the isolated worktree ($waited polls), $((reported - began))s of ${limit}s. $(spawn_endpoint_hint)" >&2
     fi
     sleep 1
   done
