@@ -620,11 +620,115 @@ test_native_snapshot_purges_after_relay_acknowledgement() (
   pass "native snapshots resume purging after acknowledgement while the successor and its retirement record remain"
 )
 
+test_status_signals_do_not_rewind() (
+  new_home
+  local STATE=$FM_STATE_OVERRIDE
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-wake-lib.sh"
+  local path="$STATE/item.status" manifest="$FM_HOME/manifest" before="$FM_HOME/before" seen
+  # shellcheck disable=SC2329 # Verifier callback for the native receipt transition.
+  verified_replay() { [ "$1" = main ]; }
+  python3 - "$path" <<'PY'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text('working: OLD-PROGRESS ' + 'a' * 89000 + '\nresolved [key=closed]: finished\n')
+PY
+  fm_wake_status_mark_current "$STATE" "$path"
+  fm_wake_append signal item.status 'already classified'
+  [ "$(wc -c < "$queue")" -lt 512 ] || fail "classified history was captured again"
+  printf '100\t2\tsignal\titem.status\tlegacy row\n' >> "$queue"
+  fm_wake_delivery_snapshot main > "$manifest"
+  if grep -Fq OLD-PROGRESS "$manifest"; then fail 'native receipt replayed classified history'; fi
+  "$DRAIN" > "$OUT" 2> "$ERR" || fail 'drain failed'
+  if grep -Fq OLD-PROGRESS "$OUT"; then fail 'drain replayed classified history'; fi
+  fm_wake_delivery_retire main "$manifest" "$manifest" verified_replay
+  [ ! -s "$queue" ] || fail 'caught-up signals did not settle'
+
+  printf 'needs-decision [key=format]: choose a format\n' >> "$path"
+  fm_wake_status_mark_current "$STATE" "$path"
+  printf 'working: CURRENT-UPDATE\n' >> "$path"
+  fm_wake_append signal item.status 'fresh signal'
+  fm_wake_status_mark_current "$STATE" "$path"
+  fm_wake_delivery_snapshot main > "$manifest"
+  jq -es 'length==1 and (.[0].body|contains("CURRENT-UPDATE") and contains("[key=format]") and (contains("OLD-PROGRESS")|not))' "$manifest" >/dev/null ||
+    fail 'fresh update or open decision lost after classification'
+  fm_wake_delivery_retire main "$manifest" "$manifest" verified_replay
+
+  seen=$(fm_wake_signal_seen_path "$STATE" "$path")
+  mv "$seen" "$FM_HOME/saved-marker"
+  cp "$path" "$FM_HOME/old-file"
+  for mode in missing invalid rotated truncated; do
+    case "$mode" in
+      invalid) printf 'invalid\n' > "$seen" ;;
+      rotated) cp "$FM_HOME/saved-marker" "$seen"; mv "$path" "$FM_HOME/rotated"; cp "$FM_HOME/old-file" "$path" ;;
+      truncated) fm_wake_status_mark_current "$STATE" "$path"; printf 'working: OLD-PROGRESS\n' > "$path" ;;
+    esac
+    printf 'working: NEW-%s ✅\n' "$mode" >> "$path"
+    fm_wake_append signal item.status "signal $mode"
+    fm_wake_delivery_snapshot main > "$manifest"
+    jq -es --arg event "NEW-$mode" 'length==1 and (.[0].body|contains($event) and (contains("OLD-PROGRESS")|not) and utf8bytelength < 4096)' "$manifest" >/dev/null ||
+      fail "$mode marker did not preserve just the current update"
+    fm_wake_delivery_retire main "$manifest" "$manifest" verified_replay
+  done
+
+  # A pre-upgrade snapshot remains authoritative for its byte-exact identity.
+  python3 - "$queue" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text("123\t98\tsignal\titem.status\told snapshot\t" + "old🙂" * 15000 + "\n")
+PY
+  cp "$queue" "$before"
+  fm_wake_delivery_snapshot main > "$manifest"
+  cmp -s "$before" "$queue" || fail 'snapshot rewrote a pending row'
+  jq -es 'length==1 and (.[0].body | utf8bytelength < 4096 and contains("state/item.status"))' "$manifest" >/dev/null ||
+    fail 'pre-upgrade snapshot flooded a native message'
+  # A partial pre-upgrade attempt must not pin another 48 KiB of history.
+  # Its complete authentic receipt can still arrive after an upgrade.
+  python3 - "$ROOT/bin/fm-claude-wake-ack.py" "$manifest" "$queue" "$FM_HOME" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+helper, current, queue, root = map(Path, sys.argv[1:])
+row = queue.read_bytes()
+digest = hashlib.sha256(b"fm-wake-delivery-v1\0main\0" + bytes(queue.resolve()) + b"\0" + row).hexdigest()
+prior = dict(sequence="98", row_sha256=digest, body=row.decode())
+(root / "old-offer").write_text(json.dumps(prior) + "\n")
+assert json.loads(current.read_text())["row_sha256"] != digest
+stream = root / "upgrade.jsonl"
+stream.touch()
+st = stream.stat()
+progress = dict(row=["98", digest, hashlib.sha256(row).hexdigest()], offset=48000)
+header = dict(session="upgrade", cursor=[st.st_dev, st.st_ino, 0], progress=progress)
+(root / "previous").write_text(json.dumps(header) + "\n" + json.dumps(prior) + "\n")
+hook = dict(hook_event_name="Stop", session_id="upgrade", transcript_path=str(stream))
+output = subprocess.check_output([sys.executable, "-B", helper, "prepare", "upgrade", "7",
+                                  root / "attempt", current, "--previous", root / "previous"],
+                                 input=json.dumps(hook).encode())
+assert b"state/item.status" in output and len(output) < 4096
+PY
+  fm_wake_delivery_retire main "$FM_HOME/old-offer" "$FM_HOME/old-offer" verified_replay
+  [ ! -s "$queue" ] || fail 'an outstanding complete receipt stopped working across the upgrade'
+  cp "$before" "$queue"
+  printf '123\t98\tsignal\titem.status\told snapshot\tother\n' > "$queue"
+  fm_wake_delivery_retire main "$manifest" "$manifest" verified_replay
+  [ -s "$queue" ] || fail 'a receipt retired a replacement with the same sequence'
+  cp "$before" "$queue"
+  fm_wake_delivery_retire main "$manifest" "$manifest" verified_replay
+  [ ! -s "$queue" ] || fail 'a verified bounded snapshot was not acknowledged'
+  pass 'native and manual status wakes keep history out while preserving current work and receipt identity'
+)
+
 case "${FM_TEST_ONLY:-}" in
+  status-replay) test_status_signals_do_not_rewind; exit ;;
+  native-receipt) test_native_delivery_receipt; exit ;;
   wake-clock) test_shared_eligibility_and_clocks_after_upgrade; exit ;;
   relay-purge) test_native_snapshot_purges_after_relay_acknowledgement; exit ;;
 esac
 
+test_status_signals_do_not_rewind
 test_shared_eligibility_and_clocks_after_upgrade
 
 test_mixed_baseline

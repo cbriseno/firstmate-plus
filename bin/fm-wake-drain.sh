@@ -957,10 +957,11 @@ print_status_sections() {
 }
 
 # Include the status behind a signal on the same line as its sequence.
-# Read the complete current file on every replay: the status cursor can advance
-# before a durable wake is acknowledged.
+# Keep original snapshots in the queue. Legacy rows get the same bounded
+# preview as native delivery and cannot rewind a classified log.
 print_wake_rows() { # <actor-view>
   local rows=$1 epoch seq kind key payload status_text task meta branch project head
+  local LC_ALL=C
   while IFS="$(printf '\t')" read -r epoch seq kind key payload status_text; do
     printf 'WAKE_ACK_REQUIRED: after handling all notices and reconciling sections run bin/fm-wake-drain.sh --ack %s --recovery-generation %s\n' "$seq" "${RECOVERY_MARKER_TOKEN##*:}" >&2 || return 1
     if [[ "$kind:$key" =~ ^check:(ready-work:primary:result:([A-Za-z0-9._-]+)):([a-f0-9]{40}|[a-f0-9]{64})$ ]]; then
@@ -978,12 +979,13 @@ print_wake_rows() { # <actor-view>
         payload="$payload. Current branch head unavailable. Verify the task branch before acting."
       fi
     fi
-    if [ -n "$status_text" ]; then
+    if [ "$kind" = signal ] && [ "${#status_text}" -gt 2048 ] && fm_wake_status_key_map "$key"; then
+      status_text="Prior status snapshot omitted. Inspect state/$FM_WAKE_STATUS_KEY."
+    elif [ -n "$status_text" ]; then
       status_text="status at enqueue: $status_text"
     elif [ "$kind" = signal ] && fm_wake_status_key_map "$key"; then
-      if fm_wake_unread_events "$STATE/$FM_WAKE_STATUS_KEY" 0 0; then
-        status_text=$(printf '%s' "$FM_WAKE_UNREAD_LINES" | tr '\t\r\n' '   ')
-        status_text="status history (not necessarily the triggering event): $status_text"
+      if status_text=$(fm_wake_status_preview "$STATE/$FM_WAKE_STATUS_KEY") && [ -n "$status_text" ]; then
+        status_text="unclassified status (not necessarily the triggering event): $status_text"
       else
         status_text="status unavailable or empty"
       fi

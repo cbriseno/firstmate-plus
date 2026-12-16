@@ -3114,7 +3114,7 @@ fm_wake_append_try() {
 # their own write, then release. FM_WAKE_APPENDED distinguishes an idempotent
 # success from one that created a new row.
 fm_wake_append_locked() {
-  local kind=$1 key=$2 payload=$3 bound=${4:-} clean_key clean_payload status_text='' status_offset epoch seq seq_file status
+  local kind=$1 key=$2 payload=$3 bound=${4:-} clean_key clean_payload status_text='' epoch seq seq_file status
   local recovery_marker destination replacement='' ship
   FM_WAKE_APPENDED=0
   case "$kind" in
@@ -3140,11 +3140,7 @@ fm_wake_append_locked() {
     return 0
   fi
   if [ "$kind" = signal ] && fm_wake_status_key_map "$clean_key"; then
-    status_offset=$(fm_wake_signal_seen_size "$STATE" "$STATE/$FM_WAKE_STATUS_KEY")
-    if fm_wake_unread_events "$STATE/$FM_WAKE_STATUS_KEY" 0 "$status_offset" \
-      || fm_wake_unread_events "$STATE/$FM_WAKE_STATUS_KEY" 0 0; then
-      status_text=$(printf '%s' "$FM_WAKE_UNREAD_LINES" | fm_wake_clean_field)
-    fi
+    status_text=$(fm_wake_status_preview "$STATE/$FM_WAKE_STATUS_KEY") || status_text=''
   fi
   epoch=$(date +%s)
   seq_file="$STATE/.wake-queue.seq"
@@ -3645,16 +3641,18 @@ _fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>] [<quot
 }
 
 _fm_wake_delivery_context() {  # <eligible rows>
-  local row kind key context decisions path
+  local row kind key context decisions path seen=' ' preview
   while IFS= read -r row; do
     printf '%s\n' "$row" || return 1
     IFS=$'\t' read -r _ _ kind key _ <<< "$row"
     context=''
     if [ "$kind" = signal ] && fm_wake_status_key_map "$key"; then
       path="$STATE/$FM_WAKE_STATUS_KEY"
+      case "$seen" in *" $FM_WAKE_STATUS_KEY "*) printf '\n' || return 1; continue ;; esac
+      seen+="$FM_WAKE_STATUS_KEY "
       if [[ "$row" != *$'\t'*$'\t'*$'\t'*$'\t'*$'\t'* ]]; then
-        if fm_wake_unread_events "$path" 0 0; then
-          context="Legacy status available at delivery (original event not attested): $(printf '%s' "$FM_WAKE_UNREAD_LINES" | fm_wake_clean_field)"
+        if preview=$(fm_wake_status_preview "$path") && [ -n "$preview" ]; then
+          context="Legacy unclassified status at delivery (original event not attested): $preview"
         else
           context='Legacy status unavailable at delivery (no status captured at enqueue).'
         fi
@@ -4388,6 +4386,15 @@ EOF
 
 FM_WAKE_EVENT_LINE=
 FM_WAKE_UNREAD_LINES=
+fm_wake_status_preview() {  # <validated status path>, supplemental context only
+  local offset presented
+  offset=$(fm_wake_signal_seen_size "$STATE" "$1") || return 1
+  if [ "$offset" = 0 ] && [ -f "$STATE/.status-presentation-cursor" ]; then
+    if presented=$(fm_wake_status_cursor_offset "$1"); then offset=$presented; fi
+  fi
+  python3 -B "$FM_WAKE_LIB_DIR/fm-wake-scope.py" status-preview "$1" "$offset"
+}
+
 fm_wake_status_cursor_offset() {  # <validated-status-path> -> already-presented byte offset
   local path=$1 offset
   command -v status_presentation_cursor_offset >/dev/null 2>&1 || return 1
@@ -4497,6 +4504,9 @@ fm_wake_print_annotations() {  # <deduped-raw-rows> [<presentation-snapshot>]
       continue
     fi
     offset=$(fm_wake_status_cursor_offset "$path") || return 1
+    # A cold drain cursor must not turn a classified log into fresh context.
+    # The independent unread and decision folds still own their receipts.
+    if [ "$offset" = 0 ]; then offset=$(fm_wake_signal_seen_size "$STATE" "$path") || return 1; fi
     endpoint=
     if [ -n "$snapshot" ]; then
       task=${status_key%.status}
