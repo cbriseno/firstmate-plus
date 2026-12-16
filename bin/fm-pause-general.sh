@@ -55,7 +55,7 @@ recheck_parked_workers() {  # <first> <stride> <epoch>, parked_tasks from caller
 
 settle_workers() {
   local meta task epoch='' rc=0 pid remaining slots lane
-  local -a pids=() parked_tasks=()
+  local -a settle_pids=() parked_tasks=()
   [ -f "$RECORD" ] || return 0
   # The order lock must remain available for exemptions and cancellation.
   # Serialize only the verification pass. Never acknowledge a competing
@@ -95,7 +95,7 @@ settle_workers() {
     remaining=$((285 - SECONDS + pause_order_started))
     if [ "$remaining" -le 0 ]; then rc=1; break; fi
     FM_LAVISH_IN_USE_OK=1 FM_GENERAL_PAUSE_EPOCH="$epoch" fm_run_timed "$remaining" bash "$SCRIPT_DIR/fm-control.sh" "$task" park &
-    pids+=("$!")
+    settle_pids+=("$!")
   done
   if [ "${#parked_tasks[@]}" -gt 0 ]; then
     # Start live stops first. A previous controller may not know this probe.
@@ -103,10 +103,10 @@ settle_workers() {
     [[ "$slots" =~ ^[1-9][0-9]{0,5}$ ]] || slots=1
     for ((lane=0; lane<slots && lane<${#parked_tasks[@]}; lane++)); do
       recheck_parked_workers "$lane" "$slots" "$epoch" &
-      pids+=("$!")
+      settle_pids+=("$!")
     done
   fi
-  for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || rc=1; done
+  for pid in ${settle_pids[@]+"${settle_pids[@]}"}; do wait "$pid" || rc=1; done
   if [ "$rc" != 0 ] || [ "$((SECONDS - pause_order_started))" -ge 300 ]; then
     echo "$(uname -n): pause incomplete after $((SECONDS - pause_order_started))s" >&2
     return 1
