@@ -514,8 +514,33 @@ test_only_proven_writers_are_verified() {
   pass "only Claude and Cursor, the primaries with proven writers, have a verified dialog mirror"
 }
 
+test_decision_probe_only_for_possible_questions() {
+  local home fake
+  home=$(make_home encoded-question)
+  fake=$(fm_fakebin "$TMP_ROOT/decision-reads")
+  cat > "$fake/jq" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *'def option:'*) : > "$FM_HOME/decision-read" ;; esac
+exec "$REAL_JQ" "$@"
+SH
+  chmod +x "$fake/jq"
+  REAL_JQ=$(command -v jq) PATH="$fake:$PATH" FM_DIAGNOSTICS=0 as_session "$home" '
+    export FM_ROOT_OVERRIDE="$PRIMARY_ROOT"
+    guard="$PRIMARY_ROOT/bin/fm-turnend-guard.sh"
+    printf "%s" "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"Done.\",\"detail\":\"What?\"}" |
+      "$guard" --claude 2> "$FM_HOME/guard.err" || exit 1
+    [ ! -e "$FM_HOME/decision-read" ] && [ ! -e "$FM_HOME/state/.captain-decision-block" ] || exit 1
+    printf "%s" "{\"hook_event_name\":\"Stop\",\"last-assistant-message\":\"Which target\\u003F\"}" |
+      "$guard" --claude 2> "$FM_HOME/guard.err"
+    [ "$?" = 2 ] && [ -e "$FM_HOME/decision-read" ] && [ -s "$FM_HOME/state/.captain-decision-block" ]' ||
+    fail "a statement ran the decision classifier or an encoded question did not"
+  pass "only a possible question in the decoded final text triggers the decision classifier"
+}
+
+test_decision_probe_only_for_possible_questions
 test_stop_guard_checks_the_process_table_once
 test_stop_guard_blocks_an_unheld_closing_question
+if [ "${FM_TEST_ONLY:-}" = final-decision ]; then exit 0; fi
 test_every_harness_registration_writes_the_mirror
 test_writers_are_inert_on_a_home_that_opted_out
 test_only_proven_writers_are_verified

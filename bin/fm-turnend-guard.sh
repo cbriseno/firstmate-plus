@@ -200,10 +200,12 @@ stop_fields=$(jq -r '
     (.stopHookActive == true or .stop_hook_active == true),
     (if has("stopHookActive") then .stopHookActive
      elif has("stop_hook_active") then .stop_hook_active
-     else false end | if type == "boolean" then . else "invalid" end)
+     else false end | if type == "boolean" then . else "invalid" end),
+    ((.last_assistant_message // .["last-assistant-message"] // "")
+     | if type == "string" then contains("?") else false end)
   ] | @tsv end
 ' <<< "$PAYLOAD" 2>/dev/null) || exit 0
-IFS=$'\t' read -r is_stop native_stop continued STOP_HOOK_ACTIVE <<< "$stop_fields"
+IFS=$'\t' read -r is_stop native_stop continued STOP_HOOK_ACTIVE possible_question <<< "$stop_fields"
 primary_scope=0
 fm_primary_scope_matches "$FM_ROOT" "$STATE" && primary_scope=1
 
@@ -217,11 +219,9 @@ primary_owns_session_lock() {
 # A bare offer to continue is not a decision; options before a question may be
 # a report's numbered list and do not by themselves make it one.
 # Turn state is cleared at the next user prompt, not at an intermediate Stop.
-case "$PAYLOAD" in
-  *'"last_assistant_message"'*|*'"last-assistant-message"'*) has_primary_final=1 ;;
-  *) has_primary_final=0 ;;
-esac
-if [ "$has_primary_final" = 1 ] && [ "$primary_scope" = 1 ]; then
+# Use the decoded final message so escaped question marks still reach the
+# classifier. A statement needs no separate decision ownership check.
+if [ "$possible_question" = true ] && [ "$primary_scope" = 1 ]; then
   # shellcheck source=bin/fm-session-lock-lib.sh
   . "$SCRIPT_DIR/fm-session-lock-lib.sh"
   if primary_owns_session_lock; then
