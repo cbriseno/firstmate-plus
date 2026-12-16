@@ -58,6 +58,18 @@ q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 # obscure a lifecycle message. The local mtime avoids comparing host clocks.
 record_phase() {
   local phase_file=$1 line phase previous=connecting
+  # This reader runs on the sender. These identifiers stay here. Reuse the
+  # suite's clock only for actual transitions, never for the five-second pulse.
+  local timing=0 _FM_FLOW_OPERATION=suite _FM_FLOW_STAGE=remote-connect
+  local _FM_FLOW_TASK=${FM_LOAD_ROOT_TASK:-${FM_TASK_ID:-}}
+  local _FM_FLOW_RUN _FM_FLOW_START _FM_FLOW_LAST _FM_FLOW_ITEM _FM_FLOW_HASH
+  # shellcheck source=bin/fm-diag.sh
+  if [ -n "${FM_TEST_TRACE:-}" ] && IFS=' ' read -r _FM_FLOW_RUN _FM_FLOW_START _FM_FLOW_LAST _FM_FLOW_ITEM _FM_FLOW_HASH <<<"$FM_TEST_TRACE" &&
+    [[ $_FM_FLOW_RUN =~ ^f[0-9]+-[0-9]+-[0-9]+$ ]] &&
+    [[ $_FM_FLOW_START =~ ^[1-9][0-9]{0,14}$ && $_FM_FLOW_LAST =~ ^[1-9][0-9]{0,14}$ ]] &&
+    . "${BASH_SOURCE[0]%/*}/fm-diag.sh" 2>/dev/null; then
+    timing=1
+  fi
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       'FM_TEST_PHASE queued'|'FM_TEST_PHASE admitted'|'FM_TEST_PHASE finished')
@@ -65,6 +77,13 @@ record_phase() {
         if [ "$phase" != "$previous" ]; then
           printf '%s\n' "$phase" >"$phase_file.since"
           previous=$phase
+          if [ "$timing" = 1 ]; then
+            case "$phase" in
+              queued) fm_diag_flow_step remote-queue 2>/dev/null || : ;;
+              admitted) fm_diag_flow_step remote-run 2>/dev/null || : ;;
+              finished) fm_diag_flow_step remote-return 2>/dev/null || : ;;
+            esac
+          fi
         fi
         printf '%s\n' "$phase" >"$phase_file" ;;
       *) printf '%s\n' "$line" >&2 ;;
@@ -356,6 +375,9 @@ case "$action" in
     # shellcheck disable=SC2016 # Expanded on the test host.
     remote_attached "$run" run bash -c 'slots=$(bash bin/fm-test-run.sh --host-test-slots) || exit 97; exec python3 -c "$1" "$slots" "$2" "${@:3}"' fm-remote-admit "$ADMIT" "$monitored" "$local_room" \
       env ${selectors[@]+"${selectors[@]}"} bash "$script"
+    # Finish inside the already parsed case. An installed update while
+    # waiting must not make Bash resume at a stale offset in the new file.
+    exit "$?"
     ;;
   lint)
     [ "$#" -ge 1 ] || die 'usage: lint <config-file> <run-id> [fm-lint.sh argument]...'
@@ -367,7 +389,13 @@ case "$action" in
     done
     seconds=${FM_LINT_REMOTE_SECONDS:-1200}
     case "$seconds" in ''|0*|*[!0-9]*) seconds=1200 ;; esac
-    remote_attached "$run" lint "$seconds" env FM_LINT_REMOTE=0 bash bin/fm-lint.sh "$@"
+    lint_env=()
+    if [ -n "${FM_LINT_SEND_BASE:-}" ]; then
+      [[ $FM_LINT_SEND_BASE =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || die 'invalid local lint base'
+      lint_env+=("FM_LINT_RECEIVED_BASE=$FM_LINT_SEND_BASE")
+    fi
+    remote_attached "$run" lint "$seconds" env FM_LINT_REMOTE=0 ${lint_env[@]+"${lint_env[@]}"} bash bin/fm-lint.sh "$@"
+    exit "$?"
     ;;
   cleanup)
     [ "$#" -eq 1 ] || die 'usage: cleanup <config-file> <run-id>'

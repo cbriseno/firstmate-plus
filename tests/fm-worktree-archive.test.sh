@@ -530,6 +530,28 @@ assert_equals 'review local data' "$(cat "$review/review-local")" 'pending deliv
 assert_equals "$old_head" "$(git -C "$project" rev-parse fm/old)" 'archive moved the task branch'
 pass 'a full pool returns the oldest eligible copy and starts a new worker'
 
+# Rechecking a general pause must leave the new occupant of the returned
+# path alone. A missing or tampered archive still refuses the acknowledgement.
+epoch=$(date +%s)
+printf '%s\nfixture\n' "$epoch" > "$FM_HOME/state/.pause-general"
+before=$(git -C "$old" rev-parse HEAD) || fail 'new occupant HEAD'
+cp "$FM_HOME/state/old.meta" "$tmp/archive.expected"
+printf 'archive_gen=changed\n' >>"$FM_HOME/state/old.meta"
+if FM_GENERAL_PAUSE_EPOCH="$epoch" bash "$control" old park >"$tmp/unverified" 2>&1; then
+  fail 'an ambiguous archive generation confirmed a pause'
+fi
+cp "$tmp/archive.expected" "$FM_HOME/state/old.meta"
+out=$(FM_GENERAL_PAUSE_EPOCH="$epoch" bash "$control" old park 2>&1)
+rc=$?
+expect_code 0 "$rc" "a verified archived worker could not settle under pause: $out"
+assert_grep "park_pause_epoch=$epoch" "$FM_HOME/state/old.parked" 'missing pause receipt'
+cmp "$tmp/archive.expected" "$FM_HOME/state/old.meta" || fail 'pause rewrote the archive'
+assert_equals "$old" "$(meta new worktree)" 'pause touched the reclaimed slot'
+assert_equals "$before" "$(git -C "$old" rev-parse HEAD)" 'pause changed the new occupant'
+rm -f "$FM_HOME/state/.pause-general"
+pass 'pause confirms a verified archived worker without reclaiming its previous path'
+if [ "${FM_TEST_ONLY:-}" = archived-pause ]; then exit 0; fi
+
 touch "$FM_HOME/state/young.parked"
 out=$(bash "$control" old resume 2>&1)
 rc=$?

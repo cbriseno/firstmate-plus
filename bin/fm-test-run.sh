@@ -100,7 +100,9 @@
 #                   parallel hints, falling back to serial weights if missing.
 #                   Every other selection uses serial weights alone.
 #                   Equal weights are ordered by path under LC_ALL=C.
-#   --base <ref>    with --changed, compare against this ref (default: origin/main)
+#   --base <ref>    with --changed, compare against this ref. Defaults to
+#                   the local landing base for a verified local-only task,
+#                   otherwise origin/main. Publication keeps origin/main.
 #   --exclude-family <name>
 #                   drop scripts whose primary family matches <name> after selection
 #                   (repeatable; portable CI lanes exclude real-herdr-gated so the
@@ -260,6 +262,7 @@ AGGREGATE_OUT=
 FAMILY=
 LANE=
 BASE_REF=origin/main
+BASE_EXPLICIT=0
 JSON_PATH=
 SCRIPTS=()
 EXCLUDE_FAMILIES=()
@@ -2079,10 +2082,12 @@ while [ "$#" -gt 0 ]; do
     --base)
       [ "$#" -gt 1 ] || die "--base requires a git ref"
       BASE_REF=$2
+      BASE_EXPLICIT=1
       shift 2
       ;;
     --base=*)
       BASE_REF=${1#--base=}
+      BASE_EXPLICIT=1
       shift
       ;;
     --json)
@@ -2388,6 +2393,12 @@ case "${MODE:-}" in
     SELECTION_DESC="proven-isolated"
     ;;
   changed)
+    # shellcheck source=bin/fm-local-branch-lib.sh
+    if [ "$BASE_EXPLICIT" -eq 0 ] && [ -r "$ROOT/bin/fm-local-branch-lib.sh" ] &&
+      . "$ROOT/bin/fm-local-branch-lib.sh" && local_base=$(fm_task_local_check_base "$ROOT"); then
+      BASE_REF=$local_base
+      log "local task landing base $BASE_REF"
+    fi
     select_changed "$BASE_REF"
     SELECTION_DESC="changed:base=$BASE_REF"
     ;;
@@ -2904,6 +2915,7 @@ run_script_remote() {  # <suite path in the copy> <out> <stream> <ready-file> <b
   # shellcheck disable=SC2016 # Expanded by the child bash passed to -c.
   command=(bash -c 'printf "%s\n" "$$" > "$1" && shift && exec "$@"' fm-test-suite \
     "$2.pid" env FM_TEST_REMOTE_PHASE_FILE="$2.remote-phase" FM_TEST_LOCAL_SLOTS="$TEST_SLOTS" \
+    FM_TEST_TRACE="${_FM_FLOW_RUN:-} ${_FM_FLOW_START:-} ${_FM_FLOW_LAST:-} ${_FM_FLOW_ITEM:-} ${_FM_FLOW_HASH:-}" \
     bash "$ROOT/bin/fm-test-remote.sh" run "$REMOTE_CONFIG" "$REMOTE_RUN" "$1")
   if [ "$TEST_LOAD" -eq 1 ]; then
     touch "$4.running" || return 1

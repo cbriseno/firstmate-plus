@@ -498,6 +498,13 @@ fi
 
 control_endpoint_scope=
 [ "$VERB" != resume ] || control_endpoint_scope='parked-archive'
+# A general pause must also confirm workers whose copy was returned to the
+# pool. Validate the parked identity only. WT below stays empty so no test
+# or process can be cancelled by the path of a subsequent occupant.
+if [ "$VERB" = park ] && [ -n "${FM_GENERAL_PAUSE_EPOCH:-}" ] &&
+  [ -f "$STATE/.pause-general" ] && fm_general_pause_applies "$STATE" "$ID"; then
+  control_endpoint_scope=parked-archive
+fi
 fm_backend_validate_task_endpoint "$META" "$ID" "$control_endpoint_scope" || exit 1
 BACKEND=$FM_BACKEND_VALIDATED_BACKEND
 T=$FM_BACKEND_VALIDATED_TARGET

@@ -819,6 +819,14 @@ and uncommitted changes become one commit on top. Remote addresses arrive
 without credentials. A checkout whose history cannot be sent is copied as a
 one-commit repository.
 Every suite outside the live-harness and real-Herdr families runs there first without taking a sender-side slot.
+The sender timestamps admission messages with its own clock. In the diagnostic report,
+`suite.remote-queue` measures waiting for a slot and `suite.remote-run` measures
+admission to completion. The enclosing `suite.remote` also includes transport.
+Repeated heartbeats leave the stage clock untouched. Missing phases stay unmeasured.
+For a local-only ship task, default changed-test and lint selection use the local
+`main` merge base after verifying the task, branch and assigned checkout.
+The remote linter accepts that base only when its own history confirms the same commit.
+An explicit `--base`, a publication run and other delivery modes retain their usual scope.
 On the host, remote suites share the SSH account's test slots with local runners using that same OS account; runners under other host accounts have separate slots.
 An overloaded host can return a suite for local admission when the sending machine has spare capacity. When both are busy, the test stays in the receiving queue.
 On an existing test host each updated holder also reserves its place in the older remote pool. Older senders can finish without interruption.

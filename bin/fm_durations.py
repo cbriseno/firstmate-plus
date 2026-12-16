@@ -15,7 +15,8 @@ ENUM = {
     "stage": ("entry admission validate task-lock preflight capacity reservation checkout reclaim endpoint "
               "wiring publish launch confirm commit control-lock prepare checkpoint park-check stop-jobs "
               "stop-agent resume-check restore resolve quiesce worktree records queue remote host-slot "
-              "local requeue fallback executing pending starting running stopping stopped done failed"),
+              "remote-connect remote-queue remote-run remote-return local requeue fallback executing "
+              "pending starting running stopping stopped done failed"),
     "phase": "begin step end",
     "outcome": "ok failed timeout deferred interrupted",
     "reason": ("checkout-timeout capacity memory contention cpu queue paused launch transport "
@@ -248,6 +249,7 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
     now = round(time.time() * 1000) if now is None else now
     since = now - hours * 3600000
     metrics, tasks, flows = defaultdict(list), {}, {}
+    completed_suites = set()
     failures, recent = deque(maxlen=limit), deque(maxlen=limit)
     results, levels = Counter(), Counter()
     host = None
@@ -312,6 +314,10 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
                 continue
             op, phase, stage = row["operation"], row["phase"], row["stage"]
             key = (op, row["run"], owner)
+            # The SSH stderr reader can deliver the final phase after the
+            # parent has recorded its verdict. Never reopen that suite.
+            if op == "suite" and phase == "step" and key in completed_suites:
+                continue
             prior = flows.get(key) if phase != "begin" else None
             start = prior["_start"] if prior else at - row.get("ms", 0) if phase == "begin" or "ms" in row else None
             if op == "task-job" and prior:
@@ -321,9 +327,19 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
                     row["ms"] = max(0, at - start)
             if "step_ms" in row:
                 timing(op + "." + row.get("previous", stage), row["step_ms"])
+            if op == "suite" and stage in ("remote-queue", "remote-run", "remote-return", "remote"):
+                for field in ("wait_ms", "exec_ms"):
+                    if prior and field in prior:
+                        row[field] = prior[field]
+                if row.get("previous") == "remote-queue" and "step_ms" in row:
+                    row["wait_ms"] = row["step_ms"]
+                if row.get("previous") == "remote-run" and "step_ms" in row:
+                    row["exec_ms"] = row["step_ms"]
             if phase != "end":
                 flows[key] = dict(row, _start=start, _at=at)
                 continue
+            if op == "suite":
+                completed_suites.add(key)
             flows.pop(key, None)
             result = row.get("outcome", "unknown")
             results[result] += 1
@@ -369,7 +385,7 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
         flow.update(quiet_ms=age)
         if start is not None:
             flow["elapsed_ms"] = max(0, now - start)
-        if flow["stage"] in ("queue", "host-slot", "pending", "requeue"):
+        if flow["stage"] in ("queue", "host-slot", "remote-queue", "pending", "requeue"):
             flow["status"] = "waiting"
         elif age >= stalled_after * 1000:
             flow["status"] = "completion-missing"

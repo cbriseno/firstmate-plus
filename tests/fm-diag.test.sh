@@ -443,6 +443,19 @@ assert data["open_count"] == 3 and not data["issues"]
 assert [f["status"] for f in data["open"]] == ["completion-missing", "waiting", "open"]
 assert data["open"][0]["stage"] == "checkout" and data["open"][0]["quiet_ms"] == 983000
 assert d.report(root, hours=1, stalled_after=2000, now=base + 1000000)["open"][0]["status"] == "open"
+steps = [
+    flow(0, "suite", "begin", "queue", 8),
+    dict(flow(1, "suite", "step", "remote-queue", 8), previous="remote-connect", step_ms=1000),
+    dict(flow(19, "suite", "step", "remote-run", 8), previous="remote-queue", step_ms=18000),
+    dict(flow(22, "suite", "step", "remote-return", 8), previous="remote-run", step_ms=3000),
+    dict(flow(23, "suite", "end", "remote", 8), ms=23000, step_ms=23000)]
+log.write_text("".join(json.dumps(row) + "\n" for row in steps[:2]))
+assert d.report(root, now=base + 1000000)["open"][0]["status"] == "waiting"
+log.write_text("".join(json.dumps(row) + "\n" for row in steps + [steps[-2]]))
+data = d.report(root, now=base + 1000000)
+assert not data["open"] and data["recent"][0]["exec_ms"] == 3000
+assert data["timings"]["suite.wait"]["max_ms"] == 18000
+assert data["timings"]["suite.remote-run"]["count"] == 1
 PY
   FM_DIAGNOSTICS=0 FM_DIAGNOSTICS_HOME="$TMP_ROOT/disabled" bash -c \
     '. "$1"; fm_diag_flow_begin spawn sample; fm_diag_flow_step checkout; fm_diag_flow_end 1' _ "$DIAG" ||

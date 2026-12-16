@@ -27,6 +27,8 @@
 #     the full canonical set: bin/*.sh bin/backends/*.sh tests/*.sh, with
 #     --external-sources and full dataflow first. CI coverage never depends
 #     on a local diff; memory failures may take the narrower retry below.
+#   - On a verified local-only ship checkout, compare with the local landing
+#     branch. A public tracking ref may have diverged by thousands of commits.
 #   - Otherwise (an ordinary local branch with a real merge-base) it lints
 #     only the canonical-set files changed since that merge-base, including
 #     uncommitted local edits, via plain local `git diff` (no network, no
@@ -204,7 +206,8 @@ fm_lint_remote() {
   fi
   out=$(mktemp "${TMPDIR:-/tmp}/fm-lint-remote.XXXXXX") || return 1
   err=$(mktemp "${TMPDIR:-/tmp}/fm-lint-remote.XXXXXX") || { rm -f "$out"; return 1; }
-  FM_LINT_REMOTE_SECONDS=$seconds fm_run_timed "$seconds" bash "$SELF_DIR/fm-test-remote.sh" lint "$config" "$run" ${args[@]+"${args[@]}"} >"$out" 2>"$err" || rc=$?
+  FM_LINT_SEND_BASE=$local_check_base FM_LINT_REMOTE_SECONDS=$seconds \
+    fm_run_timed "$seconds" bash "$SELF_DIR/fm-test-remote.sh" lint "$config" "$run" ${args[@]+"${args[@]}"} >"$out" 2>"$err" || rc=$?
   fm_run_timed 10 bash "$SELF_DIR/fm-test-remote.sh" cleanup "$config" "$run" >/dev/null 2>&1 || :
   if [ "$rc" = 0 ] || { [ "$rc" = 1 ] &&
     grep -Fqx "fm-lint.sh: ShellCheck $REQUIRED_SHELLCHECK (pinned $REQUIRED_SHELLCHECK)" "$err"; }; then
@@ -946,10 +949,24 @@ if [ -n "$PARTITION" ] || [ "${CI:-}" = true ] || [ "${GITHUB_ACTIONS:-}" = true
 fi
 
 # fm_lint_changed_base_ref prints the ref to diff the working branch against:
-# the local origin/main tracking ref when present, else local main. Returns
+# the verified landing branch, otherwise origin/main or local main. Returns
 # nonzero when neither is resolvable, which the caller treats as "no
 # merge-base found" and falls back to a full lint.
 fm_lint_changed_base_ref() {
+  if [ "${FM_TEST_PUBLISH:-0}" != 1 ]; then
+    # A remote snapshot has no access to the sender's task records. Accept
+    # only the exact common ancestor in its own copy of both Git histories.
+    if [ "${FM_LINT_REMOTE:-1}" = 0 ] && [ -n "${FM_LINT_RECEIVED_BASE:-}" ] &&
+      [ "$FM_LINT_RECEIVED_BASE" = "$(git merge-base refs/heads/main HEAD 2>/dev/null)" ]; then
+      printf 'refs/heads/main\n'
+      return 0
+    fi
+    # shellcheck source=bin/fm-local-branch-lib.sh
+    if [ -r "$SELF_DIR/fm-local-branch-lib.sh" ] && . "$SELF_DIR/fm-local-branch-lib.sh" &&
+      fm_task_local_check_base "$ROOT"; then
+      return 0
+    fi
+  fi
   if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
     printf 'origin/main\n'
     return 0
@@ -981,6 +998,7 @@ fm_lint_is_canonical_root() {
 }
 
 CHANGED_MODE=0
+local_check_base=
 EXPLICIT_PATHS=0
 FOLLOW_SOURCES=1
 EXCLUDE_CODES=
@@ -1003,12 +1021,19 @@ else
     ROOTS=(bin/*.sh bin/backends/*.sh tests/*.sh)
   else
     CHANGED_MODE=1
+    if [ "$base_ref" = refs/heads/main ]; then
+      local_check_base=$merge_base
+      printf 'fm-lint.sh: local task landing base %s (%s)\n' "$base_ref" "$merge_base" >&2
+    fi
     ROOTS=()
     while IFS= read -r -d '' changed_path; do
       fm_lint_is_canonical_root "$changed_path" || continue
       [ -f "$changed_path" ] || continue
       ROOTS+=("$changed_path")
-    done < <(git diff --name-only --diff-filter=ACMR -z "$merge_base" -- 2>/dev/null | LC_ALL=C sort -z)
+    done < <({
+      git diff --name-only --diff-filter=ACMR -z "$merge_base" -- 2>/dev/null
+      if [ -n "$local_check_base" ]; then git ls-files -z --others --exclude-standard -- bin tests; fi
+    } | LC_ALL=C sort -z)
   fi
 fi
 if [ "$CHANGED_MODE" -eq 1 ] && [ "$FAST" -eq 0 ]; then

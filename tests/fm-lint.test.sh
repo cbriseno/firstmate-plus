@@ -2459,6 +2459,62 @@ SH
   pass "seeded dispatcher, adapter, production-owner, and test-local diagnostics preserve parity"
 }
 
+test_local_delivery_selects_only_its_own_delta() {
+  local tmp repo meta base selected remote
+  tmp=$(fm_test_tmproot fm-local-checks)
+  repo="$tmp/task copy"
+  meta="$tmp/state/fixture.meta"
+  mkdir -p "$tmp/state" "$tmp/main" "$repo/bin" "$repo/tests"
+  git init -q -b main --separate-git-dir="$tmp/main/.git" "$repo" || fail 'initialize landing history'
+  cp "$ROOT/bin/fm-lint.sh" "$ROOT/bin/fm-local-branch-lib.sh" "$ROOT/bin/fm-test-run.sh" \
+    "$ROOT/bin/fm_test_selection.py" "$ROOT/bin/fm_test_slots.py" "$ROOT/bin/fm-timeout-lib.sh" "$repo/bin/"
+  cp "$ROOT/tests/git-config-helpers.sh" "$ROOT/tests/fm-test-home.sh" "$repo/tests/"
+  printf '#!/usr/bin/env bash\n:\n' >"$repo/tests/fm-brief.test.sh"
+  cp "$repo/tests/fm-brief.test.sh" "$repo/tests/fm-daemon.test.sh"
+  git -C "$repo" add . && git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm shared ||
+    fail 'commit shared fixture'
+  git -C "$repo" update-ref refs/remotes/origin/main HEAD
+  printf '# private landing history\n' >>"$repo/tests/fm-daemon.test.sh"
+  git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qam landing || fail 'commit landing fixture'
+  base=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" checkout -qb fm/fixture || fail 'create task fixture'
+  printf '# task change\n' >>"$repo/tests/fm-brief.test.sh"
+  git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qam task || fail 'commit task fixture'
+  printf 'kind=ship\nmode=local-only\nworktree=%s\nproject=%s\nbranch=fm/fixture\n' "$repo" "$tmp/main" >"$meta"
+  local -x FM_STATE_OVERRIDE="$tmp/state" FM_LOAD_ROOT_TASK=fixture FM_TASK_ID='' FM_TEST_PUBLISH=0
+  local -x CI=false GITHUB_ACTIONS=false FM_LINT_REMOTE=0 FM_LINT_RECEIVED_BASE=''
+  selected=$(bash "$repo/bin/fm-lint.sh" --list-files) || fail 'list local lint'
+  [ "$selected" = tests/fm-brief.test.sh ] || fail "inherited unrelated local history: $selected"
+  remote=$(FM_LOAD_ROOT_TASK='' FM_LINT_RECEIVED_BASE="$base" bash "$repo/bin/fm-lint.sh" --list-files)
+  [ "$remote" = "$selected" ] || fail "remote pinned a different delta: $remote"
+  remote=$(FM_LOAD_ROOT_TASK='' FM_LINT_RECEIVED_BASE="$(git -C "$repo" rev-parse HEAD)" bash "$repo/bin/fm-lint.sh" --list-files)
+  assert_contains "$remote" tests/fm-daemon.test.sh 'remote trusted an unrelated pin'
+  printf '#!/usr/bin/env bash\n:\n' >"$repo/tests/fm-new.test.sh"
+  selected=$(bash "$repo/bin/fm-lint.sh" --list-files) || fail 'list new lint root'
+  assert_contains "$selected" tests/fm-new.test.sh 'new local root missing'
+  selected=$(bash "$repo/bin/fm-test-run.sh" --list --changed) || fail 'list task tests'
+  assert_contains "$selected" tests/fm-brief.test.sh 'task test missing'
+  assert_contains "$selected" tests/fm-new.test.sh 'new task test missing'
+  assert_not_contains "$selected" tests/fm-daemon.test.sh 'unrelated history selected tests'
+  selected=$(bash "$repo/bin/fm-test-run.sh" --list --changed --base origin/main) || fail 'explicit base'
+  assert_contains "$selected" tests/fm-daemon.test.sh 'explicit base was overwritten'
+  selected=$(bash "$repo/bin/fm-test-run.sh" --publish --list --changed) || fail 'publication selection'
+  assert_contains "$selected" tests/fm-daemon.test.sh 'publication used local landing base'
+  selected=$(FM_TEST_PUBLISH=1 bash "$repo/bin/fm-lint.sh" --list-files)
+  assert_contains "$selected" tests/fm-daemon.test.sh 'publication lint used local landing base'
+  selected=$(FM_TASK_ID=another bash "$repo/bin/fm-lint.sh" --list-files)
+  assert_contains "$selected" tests/fm-daemon.test.sh 'unrelated task changed the base'
+  printf 'worktree=%s\n' "$tmp/other" >>"$meta"
+  selected=$(bash "$repo/bin/fm-lint.sh" --list-files)
+  assert_contains "$selected" tests/fm-daemon.test.sh 'mismatched checkout changed the base'
+  pass "verified local tasks select their landing delta, including new files, while publication and explicit bases retain coverage"
+}
+
+case "${FM_TEST_ONLY:-}" in
+  local-task-base) test_local_delivery_selects_only_its_own_delta; exit $? ;;
+  remote-lint) test_remote_test_host_lints_and_falls_back; exit $? ;;
+esac
+test_local_delivery_selects_only_its_own_delta
 test_help_reports_the_complete_interface
 test_list_files_reports_the_shell_inventory
 test_canonical_partitions_preserve_full_lint

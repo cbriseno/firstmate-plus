@@ -179,7 +179,7 @@ fm_diag_emit() {  # <event> [key=value ...]
         case "$value" in
           entry|admission|validate|task-lock|preflight|capacity|reservation|checkout|reclaim|endpoint|wiring|publish|launch|confirm|commit) ;;
           control-lock|prepare|checkpoint|park-check|stop-jobs|stop-agent|resume-check|restore|resolve|quiesce|worktree|records) ;;
-          queue|remote|host-slot|local|requeue|fallback|executing) ;;
+          queue|remote|remote-connect|remote-queue|remote-run|remote-return|host-slot|local|requeue|fallback|executing) ;;
           *) continue ;;
         esac ;;
       operation.flow:outcome)
