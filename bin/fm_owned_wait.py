@@ -151,6 +151,19 @@ def snapshot(state, waits, now, *, previous_keys=None):
     return result
 
 
+def desktop_resume_notices(waits):
+    """One alert for one host constraint. Preserve each worker's own ledger and clock."""
+    group = [row for row in waits if row["kind"] == "resume" and row["overdue"]
+             and row["cause"] == ("deferred: machine: desktop CPU budget in use; task "
+                                  + row["id"] + " stays parked and will be retried")]
+    if len(group) < 2:
+        return waits
+    head = min(group, key=lambda row: (-row["age_s"], row["id"]))
+    others = {row["page_key"] for row in group if row is not head}
+    summary = dict(head, cause=f'{head["cause"]} ({len(others)} more parked workers share the desktop CPU limit)')
+    return [summary if row is head else row for row in waits if row["page_key"] not in others]
+
+
 def main():
     state = Path(sys.argv[1])
     action, *args = sys.argv[2:]
@@ -179,7 +192,7 @@ def main():
                     path.replace(path.with_name(upgraded[path.name]))
                 elif path.name not in current:
                     path.unlink(missing_ok=True)
-        for item in waits:
+        for item in desktop_resume_notices(waits):
             if item["overdue"] and not item["paged"]:
                 if item["kind"] == "dispatch":
                     reason = (f'ready work has not launched: {item["id"]} '

@@ -644,12 +644,27 @@ pause_write_wake() {  # <task> <fault|reminder> <reason>
 pause_operation_start() {  # <task> <series-lock-or-empty> <function> [<args>...]
   local task=$1 series=$2 operation=$3 lock="$STATE/.watch-pause-$1.lock"
   shift 3
+  # A desktop can have many expired waits after a long pause. Keep their
+  # clocks and messages, but choose just one parked controller before forking.
+  # Scans visit tasks in order, so wrap to the first one after the last turn.
+  if [ "${wait_paced:-0}" = 1 ] && [ "$operation" = pause_timed_delivery ] &&
+    [ -z "$series" ] && [ -f "$STATE/$task.parked" ]; then
+    if [ -z "${wait_selected[0]:-}" ] ||
+      { [[ "$task" > "$wait_cursor" ]] && [[ ! "${wait_selected[0]}" > "$wait_cursor" ]]; }; then
+      wait_selected=("$task" "$@")
+    fi
+    return 0
+  fi
   (
     local obligation_batch_reason=''
     trap '' HUP
     [ -z "$series" ] || fm_lock_try_acquire "$series" || exit 0
     trap 'fm_lock_release "$lock"; [ -z "$series" ] || fm_lock_release "$series"' EXIT
     fm_lock_try_acquire "$lock" || exit 0
+    if [ "$operation" = pause_timed_delivery ] && [ "$series" = "$STATE/.watch-general-resume.lock" ]; then
+      # The child owns both locks. A competing sweep cannot advance the cursor.
+      watcher_write_memo "$STATE/.watch-timed-resume.cursor" "$task" || exit 1
+    fi
     "$operation" "$task" "$@" || triage_log "pause operation could not record its outcome: $task ($operation)"
     if [ -n "$obligation_batch_reason" ] && [ ! -f "$STATE/.watch-pause-wake-$task" ]; then
       pause_write_wake "$task" reminder "$obligation_batch_reason"
@@ -5566,6 +5581,18 @@ drop_unreplayable_deferral() {  # <task-id> <why>
     "check: the saved launch of $1 cannot be replayed ($2); it was dropped, and the task launches from its brief when ready"
 }
 
+# Only the current negative verdict can avoid replay. A changed reason,
+# recovery, a missing receipt or a failed probe requires the full launcher.
+spawn_desktop_still_full() { # <task>
+  local prior='' verdict rc=0
+  [ -f "$CONFIG/desktop-reserve" ] && [ ! -L "$CONFIG/desktop-reserve" ] || return 1
+  fm_lock_read_value prior "$STATE/$1.spawn-deferred.reason"
+  [ "$prior" = 'machine: desktop CPU budget in use' ] || return 1
+  verdict=$(FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" FM_STATE_OVERRIDE="$STATE" \
+    python3 -B "$SCRIPT_DIR/fm-governor.py" admit session --owner "$1" --no-reserve 2>/dev/null) || rc=$?
+  [ "$rc" = 75 ] && [ "$verdict" = 'defer desktop CPU budget in use' ]
+}
+
 # The replayed launch runs beside the watcher, never inside its poll cycle:
 # under load fm-spawn.sh can take minutes, and the liveness beacon is touched
 # once per cycle. One replay at a time keeps launches serial, as before. The
@@ -5629,6 +5656,7 @@ retry_deferred_spawn() {  # <task-id> <task-brief> [order-revision]
   fi
   (
     local prior_wait rc detail outcome
+    spawn_desktop_still_full "$id" && exit 0
     prior_wait=$(cat "$STATE/$id.dispatch-wait" 2>/dev/null || :)
     rc=0
     out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
@@ -7274,6 +7302,17 @@ primary_action_tick() {
 
 task_waits_tick() {
   local meta task orphan w declared_wait wait_scan_now wait_recheck_at
+  local wait_paced=0 wait_cursor='' setting='' resume_lock="$STATE/.watch-general-resume.lock"
+  local -a wait_selected=()
+  if [ "${FM_USAGE_PROFILE:-}" != off ] && [ -f "$CONFIG/desktop-reserve" ] && [ ! -L "$CONFIG/desktop-reserve" ]; then
+    fm_lock_read_value setting "$CONFIG/desktop-reserve"
+    case "$setting" in
+      one|half)
+        wait_paced=1
+        fm_lock_read_value wait_cursor "$STATE/.watch-timed-resume.cursor"
+        ;;
+    esac
+  fi
   local verified_job_waits=''
   local watch_scan_rows watch_scan_completed='' scan_sig scan_prior
   fm_epoch_seconds_to wait_scan_now
@@ -7310,7 +7349,10 @@ task_waits_tick() {
       watch_scan_completed+="$task"$'\t'"$scan_sig"$'\t'"$wait_scan_now"$'\t'"$wait_recheck_at"$'\t0\t0\t0\n'
     fi
   done
-  watcher_scan_record waits
+  watcher_scan_record waits || return 1
+  if [ -n "${wait_selected[0]:-}" ] && ! pause_operation_running "$resume_lock"; then
+    pause_operation_start "${wait_selected[0]}" "$resume_lock" pause_timed_delivery "${wait_selected[@]:1}"
+  fi
 }
 
 # Collect rows from each due scan before wake() exits this watcher turn.

@@ -67,6 +67,84 @@ test_delegated_child_wait() {
   pass 'a declared child wait delivers once through the dependency watcher and retains the primary evidence'
 }
 
+test_desktop_resumes() (
+  local dir
+  dir=$(make_case desktop-resumes)
+  mkdir -p "$dir/config" "$dir/data"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data" \
+    FM_USAGE_PROFILE=occasional bash -s -- "$WATCH" <<'SH' || fail 'parked resume pacing or rotation failed'
+set -eu
+. "$1"
+TRIAGE_LOG="$FM_HOME/trace"
+printf 'half\n' > "$CONFIG/desktop-reserve"
+for name in alpha bravo charlie; do
+  : > "$STATE/$name.meta"
+  printf 'window=test:fm-%s\n' "$name" > "$STATE/$name.parked"
+done
+watcher_scan_inputs() { :; }
+watcher_scan_lookup() { scan_sig= scan_prior=; }
+watcher_poll_progress() { :; }
+watcher_scan_record() { :; }
+task_lifecycle_busy() { return 1; }
+status_declared_wait_line() { printf -v "$2" '%s' 'paused: fixture'; }
+status_parked_wait_line() { printf -v "$2" '%s' 'paused: fixture'; }
+paused_until_resume() {
+  pause_operation_start "$2" '' pause_timed_delivery "order $2" ''
+}
+pause_timed_delivery() {
+  [ "$2" = "order $1" ] && [ "$#" = 3 ] && [ -z "$3" ] || exit 2
+  printf '%s\n' "$1" >> "$FM_HOME/delivered"
+}
+cycle() { task_waits_tick; wait; }
+cycle
+[ "$(cat "$FM_HOME/delivered")" = alpha ] || { echo 'multiple simultaneous controller starts' >&2; exit 11; }
+fm_lock_try_acquire "$STATE/.watch-general-resume.lock"
+cycle
+fm_lock_release "$STATE/.watch-general-resume.lock"
+[ "$(wc -l < "$FM_HOME/delivered")" -eq 1 ] || exit 12
+cycle
+cycle
+cycle
+[ "$(cat "$FM_HOME/delivered")" = $'alpha\nbravo\ncharlie\nalpha' ] || exit 13
+: > "$FM_HOME/delivered"
+rm "$CONFIG/desktop-reserve"
+cycle
+[ "$(sort "$FM_HOME/delivered")" = $'alpha\nbravo\ncharlie' ] || exit 14
+# Consult the real governor against a private reported sample. The earlier
+# refusal is a hint only. The retry cannot be skipped on another verdict.
+printf 'half\n' > "$CONFIG/desktop-reserve"
+printf 'machine: desktop CPU budget in use\n' > "$STATE/alpha.spawn-deferred.reason"
+export FM_GOVERNOR_DIR="$FM_HOME/pool" FM_GOVERNOR_FIXTURE="$FM_HOME/hardware"
+mkdir -p "$FM_GOVERNOR_DIR/units"
+python3 -IB - "$SCRIPT_DIR" <<'PY'
+import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import fm_owned_wait as wait
+pool = Path(os.environ['FM_GOVERNOR_DIR'])
+sample = dict(available=6<<30, outside=3, swapin=0, runnable=20, pressure_level=1)
+Path(os.environ['FM_GOVERNOR_FIXTURE']).write_text(json.dumps(dict(
+    hardware=dict(cores=4,memory=8<<30,swap=0),sample=sample)))
+(pool/'state.json').write_text(json.dumps(dict(level='critical',at=time.time(),sample=sample)))
+(pool/'units/reserve-held.json').write_text(json.dumps(dict(id='reserve-held',kind='session',
+    state='active',owner='held',expires=time.time()+120)))
+def entry(task,age,extra=''):
+    cause=f'deferred: machine: desktop CPU budget in use; task {task} stays parked and will be retried'
+    return dict(id=task,age_s=age,kind='resume',overdue=age>=900,page_key=task,cause=cause+extra)
+rows=[entry('new',930),entry('old',1500),entry('other',1190,'; another error'),entry('fresh',15)]
+notices=wait.desktop_resume_notices(rows)
+assert [i['id'] for i in notices]==['old','other','fresh'],notices
+assert '1 more' in notices[0]['cause'] and '1 more' not in rows[1]['cause']
+assert len(rows)==4 and wait.desktop_resume_notices(rows[:1])==rows[:1]
+PY
+spawn_desktop_still_full alpha || exit 15
+spawn_desktop_still_full another && exit 16
+rm "$FM_GOVERNOR_DIR/units/reserve-held.json"
+if spawn_desktop_still_full alpha; then exit 17; fi
+SH
+  pass 'desktop timed resumes share the general resume lock and rotate past a deferred task'
+)
+
 test_dependency_transport() (
   local dir report
   dir=$(make_case dependency-transport)
@@ -107,9 +185,10 @@ SH
 )
 
 case "${FM_TEST_ONLY:-}" in
+  test_desktop_resumes) test_desktop_resumes; exit $? ;;
   test_dependency_transport) test_dependency_transport; exit $? ;;
   test_delegated_child_wait) test_delegated_child_wait; exit $? ;;
-  '') test_dependency_transport && test_delegated_child_wait || exit $? ;;
+  '') test_desktop_resumes && test_dependency_transport && test_delegated_child_wait || exit $? ;;
   *) fail "unknown test: $FM_TEST_ONLY" ;;
 esac
 
