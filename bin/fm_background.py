@@ -66,7 +66,12 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--receiver"]:
         print(receiver_setting())
     elif len(sys.argv) >= 3:
-        command = apply(setting(sys.argv[1])) + sys.argv[2:]
+        primary = sys.argv[1] == "--primary"
+        args = sys.argv[2:] if primary else sys.argv[1:]
+        if len(args) < 2:
+            sys.exit(2)
+        # Keep the primary's turn and wake handling ahead of its own workers.
+        command = apply(setting(args[0]), adjust_priority=not primary) + args[1:]
         os.execvp(command[0], command)
     else:
         sys.exit(2)

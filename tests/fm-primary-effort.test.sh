@@ -307,6 +307,43 @@ SH
   assert_absent "$HOME/.codex/config.toml" "launcher wrote to the Codex profile"
   assert_absent "$HOME/.claude/settings.json" "launcher wrote to the Claude profile"
   pass "managed primary launches use argv and preserve choices without editing harness profiles"
+
+  # Exercise the real home launcher with both clients, even on a test host
+  # whose own CPU allowance is already as narrow as the selected reserve.
+  printf '{}\n' > "$home/config/codex-context-windows.json"
+  printf 'half\n' > "$home/config/desktop-reserve"
+  python3 -IB - "$checkout" "$uuid" "$ROOT/bin/fm_background.py" <<'PY' || fail 'primary reserve or resume changed'
+from pathlib import Path
+import json, os, subprocess, sys
+
+root, session = Path(sys.argv[1]), sys.argv[2]
+wrapper = root / "bin/fm_background.py"
+wrapper.write_text("import os, sys\nfrom pathlib import Path\n"
+                   "Path('primary-entry').write_text(sys.argv[1])\n"
+                   f"os.execv(sys.executable, [sys.executable, '-IB', {sys.argv[3]!r}, *sys.argv[1:]])\n")
+probe = Path(os.environ["FM_HOME"]) / "fakebin"
+for client in ("codex", "claude"):
+    executable = probe / client
+    executable.write_text("""#!/usr/bin/env bash
+if [ "$1" = --version ]; then echo 'codex-cli 0.1.0'; exit 0; fi
+exec python3 -IB -c 'import os,sys,json
+print(json.dumps([sys.argv[1:],sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else [],os.nice(0)]))' "$@"
+""")
+    parent = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+    target = parent[-max(1, (os.cpu_count() or len(parent)) // 2):]
+    for profile, expected in (("occasional", target), ("off", parent)):
+        marker = root / "primary-entry"
+        args = ["resume", session] if client == "codex" else ["--resume", session]
+        output = subprocess.check_output(["bash", root / "bin/fm-primary-launch.sh", client, *args],
+                                         env=dict(os.environ, FM_USAGE_PROFILE=profile), timeout=20)
+        argv, cpus, priority = json.loads(output)
+        assert marker.read_text() == "--primary" and argv[-2:] == args, (client, argv)
+        marker.unlink()
+        if sys.platform == "linux":
+            assert (cpus, priority) == (expected, os.nice(0)), (client, cpus, priority)
+            assert sorted(os.sched_getaffinity(0)) == parent
+PY
+  pass "both primary relays honor the home reserve and preserve the parent, priority and resume selection"
 }
 
 test_limits_independent_of_effort

@@ -26,6 +26,15 @@ export FM_HOME=${FM_HOME:-$root}
 config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
 cd -- "$root"
 
+# A terminal-hosted relay starts a fresh process tree outside the watcher's
+# CPU mask. Bind the primary before it creates either the TUI or its server.
+launch_primary() {
+  if [ -f "$config/desktop-reserve" ] && [ -f "$root/bin/fm_background.py" ]; then
+    exec python3 -IB "$root/bin/fm_background.py" --primary "$config" "$@"
+  fi
+  exec "$@"
+}
+
 model=
 model_config=
 next=
@@ -62,7 +71,7 @@ case "$harness" in
     while IFS= read -r value; do
       managed+=(-c "$value")
     done <<< "$values"
-    exec "$root/bin/fm-codex-primary.sh" "${managed[@]}" "$@"
+    launch_primary "$root/bin/fm-codex-primary.sh" "${managed[@]}" "$@"
     ;;
   claude)
     export DISABLE_AUTO_COMPACT=${DISABLE_AUTO_COMPACT-1}
@@ -78,6 +87,6 @@ case "$harness" in
     if [ "$claude_settings" = 0 ] && [ "$DISABLE_AUTO_COMPACT" = 1 ]; then
       set -- --settings '{"autoCompactEnabled":false}' "$@"
     fi
-    exec claude "$@"
+    launch_primary claude "$@"
     ;;
 esac

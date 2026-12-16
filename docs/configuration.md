@@ -786,7 +786,8 @@ On Linux, `one` keeps one logical CPU outside the normal background set and `hal
 The launcher never adds CPUs to an existing mask. A nested launcher keeps the same bound.
 On macOS the launcher requests background scheduling with `taskpolicy -b` when available. macOS decides core placement.
 
-The setting applies to new watcher keepers, worker process trees and governed commands. A receiving test host uses its own setting.
+The setting applies to supervisor sessions started through `bin/fm-primary-launch.sh`, including relays, and to new watcher keepers, worker process trees and governed commands.
+On Linux, the supervisor and its children inherit the CPU limit without a change to the supervisor's CPU priority. A receiving test host uses its own setting.
 It has no effect on existing sessions or unrelated applications. Removing the file restores the usual policy for future launches.
 An absent, invalid or symlinked file leaves the normal policy intact. The existing admission checks, queue limits and memory reserve still apply.
 Publication priority travels only to the receiving slot holder. Tests do not inherit it from the sender.

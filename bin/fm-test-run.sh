@@ -1772,7 +1772,7 @@ families_for_changed_path() {
       printf '%s\n' __script__:fm-progress-reporting.test.sh __script__:fm-progress-holds.test.sh __script__:fm-notification-command.test.sh
       ;;
     bin/fm_background.py)
-      printf '%s\n' __script__:fm-governor.test.sh __script__:fm-test-run-part10.test.sh
+      printf '%s\n' __script__:fm-governor.test.sh __script__:fm-primary-effort.test.sh __script__:fm-test-run-part10.test.sh
       ;;
     bin/fm-governor.py|bin/fm_governor.py|bin/fm-governor-controller.py)
       printf '%s\n' __script__:fm-governor.test.sh __script__:fm-capacity.test.sh __script__:fm-test-run.test.sh
