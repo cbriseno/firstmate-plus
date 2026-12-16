@@ -4,7 +4,9 @@
 Submit: python3 fm-task-job.py STATE TASK NAME COMMAND [ARG...]
 The current directory and PATH/HOME/temporary-directory settings are captured.
 Other environment comes from the owning watcher, excluding the retiring
-process scope and private session bus. Do not put credentials in arguments.
+process scope and private session bus. Ordinary jobs keep their task as
+FM_LOAD_ROOT_TASK, including through command wrappers and with the governor
+off. Do not put credentials in arguments.
 The owning watcher starts the command; NAME must be unique within this task.
 STATE/TASK.jobs/NAME.json records pending/starting/running/stopping/stopped/done/failed,
 PID and exit code. Parking keeps pending jobs queued and records the interruption
@@ -318,12 +320,18 @@ def run_job(path):
             argv = item['argv']
             env = dict(os.environ, **item['env'])
             env['FM_GOVERNOR_OWNER_STATE'] = str(path.parent.parent.resolve())
-            if job_kind(item) not in ('autodispatch', 'lifecycle') and env.get('FM_USAGE_PROFILE') != 'off':
+            ordinary = job_kind(item) not in ('autodispatch', 'lifecycle')
+            if ordinary:
+                # The watcher launches this job outside the worker's environment.
+                # Nested checks still need the owner to verify the landing base.
+                owner = path.parent.name[:-len('.jobs')]
+                env['FM_LOAD_ROOT_TASK'] = owner
+            if ordinary and env.get('FM_USAGE_PROFILE') != 'off':
                 # An ordinary job is one unit of the machine's resource
                 # governor: it queues for the shared pool and runs at the
                 # usage profile's priority; off passes straight through.
                 argv = [sys.executable, '-B', str(ROOT / 'fm-governor.py'), 'run', 'job',
-                        '--owner', path.parent.name[:-len('.jobs')], '--'] + list(argv)
+                        '--owner', owner, '--'] + list(argv)
             try:
                 child = subprocess.Popen(argv, cwd=item['cwd'], env=env,
                                          stdin=subprocess.DEVNULL, stdout=redact.stdin, stderr=subprocess.STDOUT)

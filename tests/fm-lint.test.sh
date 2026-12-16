@@ -2486,7 +2486,7 @@ SH
 }
 
 test_local_delivery_selects_only_its_own_delta() {
-  local tmp repo meta base selected remote
+  local tmp repo meta base selected remote job path
   tmp=$(fm_test_tmproot fm-local-checks)
   repo="$tmp/task copy"
   meta="$tmp/state/fixture.meta"
@@ -2522,6 +2522,20 @@ test_local_delivery_selects_only_its_own_delta() {
   assert_contains "$selected" tests/fm-brief.test.sh 'task test missing'
   assert_contains "$selected" tests/fm-new.test.sh 'new task test missing'
   assert_not_contains "$selected" tests/fm-daemon.test.sh 'unrelated history selected tests'
+  # A watcher's durable job has no worker environment. Even a shell wrapping
+  # both tools must select the same roots as the assigned checkout.
+  mkdir -p "$tmp/state/fixture.jobs"
+  job="$tmp/state/fixture.jobs/wrapped.json"
+  jq -n --arg cwd "$repo" '{state:"starting",scope:"fixture",cwd:$cwd,env:{},
+    argv:["bash","-ec","bash bin/fm-lint.sh --fast --list-files && bash bin/fm-test-run.sh --list --changed"]}' >"$job"
+  env -u FM_LOAD_ROOT_TASK -u FM_TASK_ID FM_USAGE_PROFILE=off FM_TASK_JOB_SCOPE=fixture \
+    FM_DIAGNOSTICS=0 python3 -B "$ROOT/bin/fm-task-job.py" --run "$job" || fail 'run wrapped checks'
+  [ "$(jq -r .state "$job")" = 'done' ] || fail "wrapped checks did not finish: $(cat "${job%.json}.log")"
+  selected=$(cat "${job%.json}.log")
+  assert_not_contains "$selected" tests/fm-daemon.test.sh 'wrapped checks inherited unrelated landing history'
+  for path in tests/fm-brief.test.sh tests/fm-new.test.sh; do
+    [ "$(printf '%s\n' "$selected" | grep -Fcx "$path")" = 2 ] || fail "missing wrapped lint or test root $path: $selected"
+  done
   selected=$(bash "$repo/bin/fm-test-run.sh" --list --changed --base origin/main) || fail 'explicit base'
   assert_contains "$selected" tests/fm-daemon.test.sh 'explicit base was overwritten'
   selected=$(bash "$repo/bin/fm-test-run.sh" --publish --list --changed) || fail 'publication selection'
