@@ -31,6 +31,7 @@ With a desktop reserve, ordinary submissions from one task keep one place in
 the governor queue. Other submissions stay pending until that place clears.
 """
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,7 @@ import re
 import runpy
 import secrets
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -184,6 +186,72 @@ def waiting_owners(state):
         return None
 
 
+# An advisory index for the watcher, never a queue or launch receipt. A full
+# read every five minutes also bounds reuse on filesystems with coarse clocks.
+TERMINAL_LIMIT = 2048
+TERMINAL_MAX_AGE = 300
+
+
+def settled_keys(cache):
+    try:
+        st = cache.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_size > TERMINAL_LIMIT * 32
+                or st.st_size % 32 or not 0 <= time.time() - st.st_mtime < TERMINAL_MAX_AGE):
+            return set()
+        data = cache.read_bytes()
+        return {data[i:i + 32] for i in range(0, len(data), 32)}
+    except OSError:
+        return set()
+
+
+def save_settled(cache, keys):
+    try:
+        if cache.is_symlink():
+            return
+        fd, name = tempfile.mkstemp(dir=cache.parent, prefix='.settled-')
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(b''.join(sorted(keys)))
+            tmp.replace(cache)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass  # A read-only or full cache never blocks dispatch.
+
+
+def dispatch_rows(state):
+    """Skip only unchanged, previously terminal files under the dispatch lock."""
+    cache = state / '.task-job-terminal-v1'
+    previous = settled_keys(cache)
+    current = set()
+    for path in state.glob('*.jobs/*.json'):
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
+        key = None
+        if stat.S_ISREG(st.st_mode):
+            fields = (path.parent.name, path.name, st.st_dev, st.st_ino, st.st_mode,
+                      st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            key = hashlib.sha256(os.fsencode(repr(fields))).digest()
+            if key in previous:
+                if len(current) < TERMINAL_LIMIT:
+                    current.add(key)
+                continue
+        try:
+            item = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        if item['state'] in ('done', 'failed', 'stopped'):
+            if key and len(current) < TERMINAL_LIMIT:
+                current.add(key)
+            continue
+        yield path, item
+    if current != previous:
+        save_settled(cache, current)
+
+
 def dispatch(state):
     for directory in state.glob('*.jobs'):
         # Only a queued autodispatch retry runs before TASK.meta exists, so
@@ -194,8 +262,7 @@ def dispatch(state):
             shutil.rmtree(directory)
     pending = []
     launching = set()
-    for path in state.glob('*.jobs/*.json'):
-        item = json.loads(path.read_text())
+    for path, item in dispatch_rows(state):
         if item['state'] == 'pending':
             try:
                 pending.append((path.stat().st_mtime_ns, path, item))

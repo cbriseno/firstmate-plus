@@ -87,6 +87,94 @@ PY
   pass 'a reserved desktop queues one holder per waiting owner and keeps lifecycle, retries and other homes independent'
 }
 
+test_settled_job_reads() {
+  local base
+  base=$(fm_test_tmproot fm-settled-jobs)
+  python3 -IB - "$ROOT/bin" "$base" <<'PY' || fail 'settled job reuse hid work or reread history'
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+tools, home = map(Path, sys.argv[1:])
+state = home / 'state'
+folder = state / 'source.jobs'
+folder.mkdir(parents=True)
+(state / 'source.meta').touch()
+(state / 'source.parked').write_text('park_keep_jobs=0\n')
+os.environ.update(FM_DIAGNOSTICS='0', FM_USAGE_PROFILE='off', FM_CONFIG_OVERRIDE=str(home / 'config'))
+os.environ.pop('FM_WORKER_PROCESS_SCOPE', None)
+sys.path.insert(0, str(tools))
+dispatch = runpy.run_path(str(tools / 'fm-task-job.py'))['dispatch']
+reads = []
+
+def opened(event, args):
+    if event == 'open' and isinstance(args[0], str) and args[1] in ('r', 'rb'):
+        path = Path(args[0])
+        if path.parent == folder and path.suffix == '.json':
+            reads.append(path.name)
+
+sys.addaudithook(opened)
+
+def submit(name, phase):
+    path = folder / (name + '.json')
+    path.write_text(json.dumps(dict(state=phase, argv=['private marker'])))
+    return path
+
+def check(expected):
+    reads.clear()
+    with patch('subprocess.Popen') as launch:
+        dispatch(state)
+    started = sorted(Path(c.args[0][-1]).name for c in launch.call_args_list)
+    assert started == sorted(expected), started
+    return set(reads)
+
+for n in range(37):
+    submit(str(n), ('done', 'failed', 'stopped')[n % 3])
+pending = submit('waiting', 'pending')
+assert len(check([])) == 38
+warm = check([])
+assert warm == {pending.name}, f'reopened {len(warm)} records after a settled pass'
+# An in-place rewrite of equal length with a restored mtime still changes ctime.
+job = folder / '2.json'
+old = job.stat()
+submit('2', 'pending')
+os.utime(job, ns=(old.st_atime_ns, old.st_mtime_ns))
+assert '2.json' in check([])
+# A replacement at an existing path and a new job both need immediate dispatch.
+submit('new', 'pending').replace(folder / '3.json')
+submit('fresh', 'pending')
+(state / 'source.parked').unlink()
+check(['waiting.json','2.json','3.json','fresh.json'])
+check([])
+cache = state / '.task-job-terminal-v1'
+assert b'private marker' not in cache.read_bytes()
+assert cache.stat().st_size <= 65536
+stamp = cache.stat().st_mtime_ns
+check([])
+assert cache.stat().st_mtime_ns == stamp, "idle poll rewrote the index"
+os.utime(cache, (1, 1))
+assert len(check([])) >= 37
+cache.write_bytes(b'unreadable cache')
+assert len(check([])) >= 37
+cache.unlink()
+sentinel = home / 'unrelated'
+sentinel.write_bytes(b'unchanged')
+cache.symlink_to(sentinel)
+assert len(check([])) >= 37 and cache.is_symlink() and sentinel.read_bytes() == b'unchanged'
+cache.unlink()
+# A terminal cache cannot hold a retired directory in place.
+(state / 'source.meta').unlink()
+check([])
+assert not folder.exists()
+print('ok - only a pending job reopened, replacements and same-size rewrites were admitted, no retired copy was pinned')
+PY
+}
+
+test_settled_job_reads
+if [ "${FM_TEST_ONLY:-}" = settled-jobs ]; then exit 0; fi
 test_desktop_queue
 if [ "${FM_TEST_ONLY:-}" = desktop-queue ]; then exit 0; fi
 [ "$(uname -s)" = Linux ] || { printf 'SKIP: subreaper reaping is Linux-only\n'; exit 0; }
