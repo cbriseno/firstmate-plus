@@ -53,9 +53,25 @@ recheck_parked_workers() {  # <first> <stride> <epoch>, parked_tasks from caller
   return "$failed"
 }
 
-settle_workers() {
+settle_workers() (
   local meta task epoch='' rc=0 pid remaining slots lane
   local -a pids=() parked_tasks=()
+  [ -f "$RECORD" ] || return 0
+  # The order lock must remain available for exemptions and cancellation.
+  # Serialize only the verification pass. Never acknowledge a competing
+  # watcher tick as a successful settlement. The next tick checks the receipts.
+  local settlement="$RECORD.settle.lock"
+  if ! declare -F fm_lock_try_acquire >/dev/null; then
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "$SCRIPT_DIR/fm-wake-lib.sh"
+  fi
+  if [ "$1" = tick ]; then
+    fm_lock_try_acquire "$settlement" || return 75
+  else
+    remaining=$((285 - SECONDS + pause_order_started))
+    [ "$remaining" -gt 0 ] && fm_lock_acquire_wait_max "$settlement" "$remaining" || return 1
+  fi
+  trap 'fm_lock_release "$settlement"' EXIT
   [ -f "$RECORD" ] || return 0
   IFS= read -r epoch < "$RECORD" || :
   # shellcheck source=bin/fm-timeout-lib.sh
@@ -94,7 +110,7 @@ settle_workers() {
     return 1
   fi
   [ "$1" = tick ] || echo "$(uname -n): pause settled in $((SECONDS - pause_order_started))s"
-}
+)
 
 home_only=0
 if [ "${1:-}" = --home-only ]; then home_only=1; shift; fi

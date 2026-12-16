@@ -946,8 +946,13 @@ PY
       wait_healthy
       [ "$(queue_count)" -eq 0 ] || fail 'native fixture queued before the controlled event'
       env -u CODEX_THREAD_ID bash "$OWNER" --guard < "$CASE_HOME/payload" || fail 'healthy native owner did not satisfy guard without tool environment'
-      env -u CODEX_THREAD_ID bash "$ROOT/bin/fm-turnend-guard.sh" < "$CASE_HOME/payload" \
+      env -u CODEX_THREAD_ID FM_DIAGNOSTICS=1 FM_DIAGNOSTICS_HOME="$CASE_HOME/guard-timings" \
+        bash "$ROOT/bin/fm-turnend-guard.sh" < "$CASE_HOME/payload" \
         || fail 'legacy Stop did not accept a verified native owner'
+      jq -se '[.[] | select(.operation=="stop-guard" and .e=="operation.stage") | .stage]
+        | contains(["native-eligibility","native-confirmation"])' \
+        "$CASE_HOME/guard-timings/firstmate/events.jsonl" >/dev/null ||
+        fail 'native handoff timing did not distinguish eligibility from confirmation'
       CODEX_THREAD_ID=33333333-3333-4333-8333-333333333333 run_owner --guard < "$CASE_HOME/payload" \
         || fail 'inherited process environment displaced the root Stop identity'
       [ "$(queue_count)" -eq 0 ] || fail 'guard checks triggered an uncontrolled native event'

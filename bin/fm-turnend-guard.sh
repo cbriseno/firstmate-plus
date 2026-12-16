@@ -208,6 +208,9 @@ stop_fields=$(jq -r '
 IFS=$'\t' read -r is_stop native_stop continued STOP_HOOK_ACTIVE possible_question <<< "$stop_fields"
 primary_scope=0
 fm_primary_scope_matches "$FM_ROOT" "$STATE" && primary_scope=1
+if [ "$primary_scope" = 1 ] && declare -F fm_diag_stage_next >/dev/null; then
+  fm_diag_stage_next primary-checks
+fi
 
 primary_owns_session_lock() {
   [ -s "$STATE/.lock" ] || return 1
@@ -308,13 +311,15 @@ fi
 # as the new shim. This does not establish that either definition was loaded.
 if [ "$CLAUDE_MODE" -eq 0 ] \
   && { [ -n "${FM_CODEX_NATIVE_ENDPOINT:-}" ] || [ -f "$CONFIG/codex-native-supervision.json" ]; }; then
+  declare -F fm_diag_stage_next >/dev/null && fm_diag_stage_next native-eligibility
   # shellcheck source=bin/fm-wake-lib.sh
   . "$SCRIPT_DIR/fm-wake-lib.sh"
   # shellcheck source=bin/fm-codex-native-lib.sh
   . "$SCRIPT_DIR/fm-codex-native-lib.sh"
   if fm_codex_native_required "$FM_ROOT" "$STATE" "$CONFIG" "$PAYLOAD" \
-    && { [ -s "$FM_WAKE_QUEUE" ] || fm_supervision_needed "$STATE"; }; then
+    && fm_supervision_poll_needed "$STATE" "$FM_WAKE_QUEUE"; then
     native_status=0
+    declare -F fm_diag_stage_next >/dev/null && fm_diag_stage_next native-confirmation
     printf '%s' "$PAYLOAD" | "$SCRIPT_DIR/fm-codex-stop-autoarm.sh" --native-guard || native_status=$?
     case "$native_status" in
       0|2) exit "$native_status" ;;

@@ -202,6 +202,18 @@ SH
   [ ! -s "$home/control.log" ] || fail "workers already parked under this pause were parked again: $(cat "$home/control.log")"
   printf 'kind=scout\n' > "$home/state/c.meta"
   unsettled || fail 'a new covered worker did not need settling'
+  # An explicit pause may still be checking the same list while the next
+  # watcher tick runs. A competing pass must neither park c nor claim success.
+  FM_HOME="$home" bash -s -- "$ROOT" "$home" <<'SH' || fail 'competing settlement duplicated the current pass'
+set -eu
+. "$1/bin/fm-wake-lib.sh"
+lock="$2/state/.pause-general.settle.lock"
+fm_lock_try_acquire "$lock"
+trap 'fm_lock_release "$lock"' EXIT
+rc=0
+bash "$2/scripts/fm-pause-general.sh" --settle || rc=$?
+[ "$rc" = 75 ] && [ ! -s "$2/control.log" ] && [ -f "$lock/pid" ] || exit 1
+SH
   FM_HOME="$home" bash "$home/scripts/fm-pause-general.sh" --settle || fail 'the settle pass failed'
   [ "$(cat "$home/control.log")" = c ] || fail "the settle pass did not park only the new worker: $(cat "$home/control.log")"
   mkdir "$home/state/a.jobs"
@@ -216,7 +228,7 @@ test_old_park_receipts_share_the_machine_budget() {
   home=$(make_home old-park-receipts)
   scripts="$home/scripts"
   mkdir -p "$scripts" "$home/pool"
-  cp "$PAUSE" "$ROOT/bin/"{fm-autodispatch-pause-lib.sh,fm-timeout-lib.sh,fm-backend.sh,fm-governor.py,fm_governor.py} "$scripts/"
+  cp "$PAUSE" "$ROOT/bin/"{fm-autodispatch-pause-lib.sh,fm-timeout-lib.sh,fm-backend.sh,fm-governor.py,fm_governor.py,fm-wake-lib.sh,fm-path-lib.sh} "$scripts/"
   printf '10\nfixture\nexempt\n' > "$home/state/.pause-general"
   for task in a b c d e f exempt; do
     printf 'kind=ship\n' > "$home/state/$task.meta"
@@ -1131,6 +1143,11 @@ test_guard_queue_presence() (
   pass 'guard leaves handled and pending remote replies for the drain in queue order'
 )
 
+if [ "${FM_TEST_ONLY:-}" = park-settlement ]; then
+  test_settled_workers_are_not_parked_again
+  test_old_park_receipts_share_the_machine_budget
+  exit $?
+fi
 if [ "${FM_TEST_ONLY:-}" = test_declared_job_wait_parks_only_while_running ]; then
   test_declared_job_wait_parks_only_while_running
   exit

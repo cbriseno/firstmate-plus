@@ -522,7 +522,7 @@ while owned; do
     message='Firstmate delivered these watcher notices. Resolve each decision or worker reply by its own key. Native Stop records receipt.'
     fm_operational_input_encode watcher "$message" message || exit 1
     fm_wake_delivery_snapshot main > "$SNAPSHOT" || { terminal snapshot-unproved; exit 1; }
-    [ -s "$SNAPSHOT" ] || fm_supervision_needed "$STATE" || exit 0
+    fm_supervision_poll_needed "$STATE" "$SNAPSHOT" || exit 0
     batch=$(printf '%s\n\n' "$message" | python3 -B "$RPC" batch \
       --manifest "$SNAPSHOT" --attempt "$ATTEMPT.tmp.$$" --message-file "$MESSAGE" \
       --previous-attempt "$ATTEMPT" --progress "$progress") || { terminal batch-unproved; exit 1; }

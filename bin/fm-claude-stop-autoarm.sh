@@ -256,7 +256,7 @@ fi
 
 # --- need: whatever bin/fm-supervision-lib.sh counts as supervision need ------
 need_supervision() {
-  fm_supervision_needed "$STATE" "$GRACE" ||
+  fm_supervision_registrations "$STATE" || fm_supervision_needed "$STATE" "$GRACE" ||
     { [ -n "$NATIVE_SESSION" ] && [ "$(fm_wake_actor_pending_presence main)" = 1 ]; }
 }
 continuity_owned() {

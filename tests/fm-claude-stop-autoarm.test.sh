@@ -1283,6 +1283,22 @@ test_arms_for_registered_custom_check_without_inflight() {
   pass "auto-arm: a registered custom check arms the cycle even with no tasks in flight"
 }
 
+test_active_registration_avoids_board_read() {
+  local dir status=0
+  dir=$(make_primary_dir "$TMP_ROOT/registered-busy")
+  mkdir -p "$dir/state/procevent"
+  : > "$dir/state/procevent/watch.source"
+  : > "$dir/state/existing.meta"
+  printf '%s\n' '#!/usr/bin/env bash' 'touch "$FM_HOME/state/projected"' 'exit 1' > "$dir/bin/fm-tasks-axi.sh"
+  chmod +x "$dir/bin/fm-tasks-axi.sh"
+  write_arm_fixture "$dir" actionable
+  run_autoarm "$dir" >/dev/null 2>&1 || status=$?
+  expect_code 2 "$status" 'an existing source did not keep supervision active'
+  assert_present "$dir/state/arm-ran" 'the source did not arm its watcher'
+  assert_absent "$dir/state/projected" 'the Stop callback queried the board despite an active source'
+  pass 'Claude keeps a registered source active without reading all task holds'
+}
+
 test_single_flight_admits_exactly_one_owner() {
   local dir rc1 rc2 count
   dir=$(make_primary_dir "$TMP_ROOT/single-flight")
@@ -2613,6 +2629,12 @@ test_fm_lock_status_still_works_with_shared_lib() {
   pass "fm-lock: shared session-lock lib preserves the status path"
 }
 
+if [ "${FM_TEST_ONLY:-}" = registered-supervision ]; then
+  test_active_registration_avoids_board_read
+  test_arms_for_registered_custom_check_without_inflight
+  exit $?
+fi
+
 if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = wait ]; then
   test_verified_wait_reparks_at_stop
   test_host_boundary_rewakes_with_the_host_line rearm
@@ -2663,6 +2685,7 @@ test_benign_cycle_end_with_live_watcher_is_silent
 test_positive_recovery_budget_contention_preserves_episode
 test_owner_mutex_contention_preserves_failure_episode_reset
 test_arms_for_x_mode_poll_need_without_inflight
+test_active_registration_avoids_board_read
 test_arms_for_registered_custom_check_without_inflight
 test_single_flight_admits_exactly_one_owner
 test_term_mid_arm
