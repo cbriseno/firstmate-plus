@@ -6,6 +6,58 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 TMP_ROOT=$(fm_test_tmproot usage-recovery)
 export FM_LIVE=0
+test_usage_batch() (
+  local home="$TMP_ROOT/usage-home" probe="$TMP_ROOT/bin"
+  mkdir -p "$home/state" "$home/data" "$home/config" "$probe"
+  export FM_HOME="$home" FM_DATA_OVERRIDE="$home/data" FM_STATE_OVERRIDE="$home/state"
+  export FM_CONFIG_OVERRIDE="$home/config" FM_DIAGNOSTICS_HOME="$home/stats" FM_DIAGNOSTICS=1
+  export FM_USAGE_PYTHON
+  FM_USAGE_PYTHON=$(command -v python3)
+  cat > "$probe/python3" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *fm_task_usage.py*) printf 'usage\n' >> "$FM_HOME/calls" ;; esac
+exec "$FM_USAGE_PYTHON" "$@"
+SH
+  chmod +x "$probe/python3"
+  export PATH="$probe:$PATH"
+  python3 -IB - "$ROOT/bin" "$home" <<'PY'
+from pathlib import Path
+import json,sys
+from unittest.mock import patch
+sys.path.insert(0,sys.argv[1])
+import fm_task_usage as usage
+home=Path(sys.argv[2])
+session=home/'sessions/day/rollout-one.jsonl'
+session.parent.mkdir(parents=True)
+session.write_text(json.dumps(dict(type="session_meta",payload=dict(id="verified",session_id="one")))+"\n")
+for i in range(12):
+    name=f"task-{i:02d}"
+    folder=home/'data'/name
+    folder.mkdir()
+    (home/'state'/(name+'.meta')).touch()
+    row=dict(harness='codex',model=None,effort=None,session=str(session),started_at='2026-11-01T00:01:00Z')
+    (folder/'sessions.jsonl').write_text(json.dumps(row)+"\n")
+calls=[]
+load=usage.RolloutIndex.load
+def observe(index,root):
+    calls.append(root)
+    return load(index,root)
+with patch.object(usage.RolloutIndex, 'load', observe):
+    assert usage.refresh_active(home/'state', home/'data') == 0
+assert calls == [session.parents[1]], calls
+PY
+  # One malformed task cannot prevent an unrelated task from refreshing.
+  printf '123\n' > "$home/data/task-01/sessions.jsonl"
+  rm -f "$home/data/task-11/usage.json"
+  bash "$ROOT/bin/fm-watch.sh" --refresh-usage
+  [ "$(wc -l < "$home/calls")" -eq 1 ] || fail 'usage started a new interpreter per task'
+  assert_present "$home/data/task-11/usage.json" 'one failed task prevented the last refresh'
+  jq -es 'any(.[]; .operation=="watcher-stage" and .stage=="usage" and .rc==1 and .ms>=0)' \
+    "$home/stats/firstmate/events.jsonl" >/dev/null || fail 'usage duration or partial failure was not recorded'
+  pass 'one interpreter and one index per session root refresh the whole roster and isolate task errors'
+)
+test_usage_batch
+if [ "${FM_TEST_ONLY:-}" = usage-batch ]; then exit 0; fi
 python3 -B - "$ROOT" "$TMP_ROOT" <<'PY'
 import copy, json, os, pathlib, subprocess, sys
 root, base = map(pathlib.Path, sys.argv[1:])

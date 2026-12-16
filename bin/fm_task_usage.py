@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""refresh TASK_DIR writes usage.json from sessions.jsonl; unchanged launch
+"""refresh-active STATE DATA shares one rollout index for an active roster.
+refresh TASK_DIR writes usage.json from sessions.jsonl; unchanged launch
 records and transcript sizes reuse the cache. Watcher slow checks, Claude turn ends and teardown refresh; snapshots only aggregate
 cached files. Per-session records carry the transcript identity, launch metadata,
 price snapshot, and model/effort breakdown; request aggregation deduplicates
@@ -399,6 +400,27 @@ def refresh(folder, force=False, *, index=None):
     fleet_event(folder.parent.parent, 'task.usage', folder.name, result)
 
 
+def refresh_active(state, data):
+    """Reuse sibling discovery during this pass. Each task still owns its cache."""
+    state, data = Path(state), Path(data)
+    index = RolloutIndex(data / '.codex-rollout-index.json')
+    failed = False
+    for meta in sorted(state.glob('*.meta')):
+        if meta.name.startswith('.') or meta.is_symlink() or not meta.is_file():
+            continue
+        folder = data / meta.stem
+        try:
+            if folder.is_symlink():
+                failed = True
+                continue
+            refresh(folder, index=index)
+        except Exception:
+            # The old watcher continued after an individual refresh failed.
+            # Preserve that isolation without copying user content into logs.
+            failed = True
+    return int(failed)
+
+
 class SessionTotals:
     """Share identities and coverage across the tasks in one request or pilot unit."""
 
@@ -484,6 +506,8 @@ if __name__ == '__main__':
     if sys.argv[1:] in (['--help'], ['-h']):
         print(__doc__)
         raise SystemExit(0)
+    if len(sys.argv) == 4 and sys.argv[1] == 'refresh-active':
+        raise SystemExit(refresh_active(*sys.argv[2:]))
     if len(sys.argv) != 3 or sys.argv[1] != 'refresh':
         raise SystemExit(__doc__)
     refresh(sys.argv[2])

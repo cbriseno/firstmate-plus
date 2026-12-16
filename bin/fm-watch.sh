@@ -57,11 +57,12 @@ if [ "${1:-}" = --refresh-usage ]; then
   fm_lock_try_acquire "$usage_lock" || exit 0
   trap 'fm_lock_release "$usage_lock"' EXIT
   trap 'exit 143' TERM
-  for usage_meta in "$STATE"/*.meta; do
-    [ -f "$usage_meta" ] || continue
-    usage_task=${usage_meta##*/}
-    python3 "$SCRIPT_DIR/fm_task_usage.py" refresh "${FM_DATA_OVERRIDE:-$FM_HOME/data}/${usage_task%.meta}" || true
-  done
+  # shellcheck source=bin/fm-diag.sh
+  . "$SCRIPT_DIR/fm-diag.sh" 2>/dev/null || :
+  declare -F fm_diag_stage_begin >/dev/null && fm_diag_stage_begin watcher-stage usage
+  usage_rc=0
+  python3 -B "$SCRIPT_DIR/fm_task_usage.py" refresh-active "$STATE" "${FM_DATA_OVERRIDE:-$FM_HOME/data}" || usage_rc=$?
+  declare -F fm_diag_stage_end >/dev/null && fm_diag_stage_end "$usage_rc"
   exit 0
 fi
 # A home that never existed (a state-only test fixture) is not a home that

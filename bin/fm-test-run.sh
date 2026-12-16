@@ -1410,6 +1410,12 @@ families_for_changed_path() {
     bin/fm_durations.py|bin/fm-diag-export.py|bin/fm-diag.sh)
       printf '%s\n' __script__:fm-diag.test.sh
       ;;
+    bin/fm_task_usage.py)
+      printf '%s\n' __script__:fm-usage-recovery.test.sh __script__:fm-work.test.sh
+      ;;
+    bin/fm-watch.sh)
+      printf '%s\n' watcher-wake-lock __script__:fm-pause-job-watch.test.sh __script__:fm-usage-recovery.test.sh
+      ;;
     tests/fm-captain-hold-lifecycle*.test.sh)
       for test_part in tests/fm-captain-hold-lifecycle*.test.sh; do
         [ -f "$test_part" ] && printf '%s\n' "__script__:${test_part##*/}"
