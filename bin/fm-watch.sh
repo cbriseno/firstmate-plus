@@ -624,9 +624,9 @@ clear_resume_wait() {
 }
 
 pause_operation_running() {  # <lock>
-  local owner
-  fm_lock_read_value owner "$1/pid"
-  [ -n "$owner" ] && ! fm_lock_owner_gone "$1" "$owner"
+  local operation_owner=''
+  fm_lock_read_value operation_owner "$1/pid"
+  [ -n "$operation_owner" ] && ! fm_lock_owner_gone "$1" "$operation_owner"
 }
 
 pause_write_wake() {  # <task> <fault|reminder> <reason>
