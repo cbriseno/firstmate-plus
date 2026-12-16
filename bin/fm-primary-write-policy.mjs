@@ -227,7 +227,7 @@ class Judge {
     const expanded = expandTarget(raw, this.env);
     let value = expanded.value;
     if (this.host && recursive && (expanded.partial || !value)) return { code: "primary-delete", target: raw };
-    if (!value) return this.host ? { code: "primary-write", target: raw } : null;
+    if (!value) return this.host || TASK_RECORD.test(raw) ? { code: "primary-write", target: raw } : null;
     if (!path.isAbsolute(value)) {
       if (!cwd) return this.host ? { code: "primary-write", target: raw } : null;
       value = path.join(cwd, value);
@@ -854,7 +854,8 @@ class ShellAnalyzer {
 // Decision and reasons.
 // ---------------------------------------------------------------------------
 
-const DISPATCH = "register the request and dispatch a worker instead: classify it under the SUPERVISOR.md intake contract, then bin/fm-brief.sh followed by bin/fm-spawn.sh (bin/fm-scout.sh for a scout)";
+const TASK_RECORD = /(?:^|\/)(?:[a-z0-9_-]*notes?|requirements?)\.md$/i;
+const DISPATCH = "register the request and dispatch a worker under the SUPERVISOR.md intake contract with bin/fm-brief.sh followed by bin/fm-spawn.sh";
 
 function reasonFor(denial, tool) {
   const where = `${tool} would write ${denial.target}`;
@@ -867,6 +868,9 @@ function reasonFor(denial, tool) {
     case "primary-privilege": return "The primary never uses sudo or privilege escalation.";
     case "primary-secret": return `Secrets must never be printed: ${denial.target}.`;
     default:
+      if (tool === "Bash" && TASK_RECORD.test(denial.raw || denial.target)) {
+        return `${where}, outside the permitted direct-operation paths. For a local task record, use printf '%s\\n' 'text' | bin/fm-brief.sh --task-record TASK note (or requirements). This appends a working record and grants no scope change. For a project edit, ${DISPATCH}.`;
+      }
       return `${where}, outside the permitted direct-operation paths: ${DISPATCH}. See docs/primary-write-guard.md.`;
   }
 }

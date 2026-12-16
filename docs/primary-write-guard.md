@@ -41,7 +41,9 @@ Terminal backends use their existing launch path.
 The guard decides one thing: whether a tool call makes the primary write outside the allowed paths below.
 It does not judge whether read-and-think work should have been delegated, which has no tool-shape signal.
 It is not a sandbox: its threat model is agent mistakes, the same as the [cd-guard](cd-guard.md) and the [watcher-arm seatbelt](arm-pretool-check.md), not deliberate obfuscation.
-A refusal means dispatch a worker; the deny text says so, and routing around it with another tool is a contract violation even where the guard cannot see it.
+A project edit belongs to a worker. When a task record is the intended
+destination, use the fixed record writer described below. A refusal must
+never be bypassed by changing tools.
 
 ## Scope
 
@@ -70,6 +72,25 @@ Commands that only invoke guarded fleet scripts, such as `bin/fm-spawn.sh` or `b
 Their redirections are judged like any other, so `bin/fm-brief.sh ... > data/<id>/brief.md` is allowed and a redirect into a dotfile follows the configured host policy.
 
 `FM_PRIMARY_WRITE_TEMP_DIRS`, a colon-separated list, replaces the temp-directory set for tests and specialized setup.
+
+## Local task records
+
+Append UTF-8 text on standard input to an existing task in the owning
+home. Replace `TASK` with its exact ID.
+
+```sh
+printf '%s\n' 'Review evidence collected.' | bin/fm-brief.sh --task-record TASK note
+printf '%s\n' 'Keep offline support.' | bin/fm-brief.sh --task-record TASK requirements
+```
+
+The destinations are `data/TASK/notes.md` and `data/TASK/requirements.md`.
+The writer checks the task directory and brief and rejects alternate paths,
+links and a mismatched worker. The record leaves the brief and grants intact.
+To change scope, place the approved paragraph in the appropriate task
+section of the brief and use `bin/fm-brief.sh --authorize` with a valid
+source. Pass the resulting decision ID to `bin/fm-send.sh TASK --scope-change
+--authority ID` before the exact text. Use the stdin form for multiline text
+with a final newline.
 
 ## Refused write shapes
 

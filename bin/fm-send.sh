@@ -10,6 +10,9 @@
 #   It requires the decision ID from fm-brief.sh --authorize. That decision
 #   must still match the task and exact message when the inbox write is locked.
 #   --authority on its own also declares a scope change. fm-promote.sh owns phase changes.
+#   Both flags must precede the text; a scope flag in any later argument is
+#   refused rather than delivered as ordinary steering. A refused scope steer
+#   names one correction for its first missing or mismatched input.
 #        fm-send.sh <exact-task-id> --task-material <brief|diff|verdict|report|reproduction> [<text...>]
 #   --task-material delivers literal text through the home-local worker inbox.
 #   With no text arguments it reads a non-interactive stdin, so a report or
@@ -410,7 +413,7 @@ while :; do
   --scope-change) SCOPE_CHANGE=1; shift ;;
   --authority)
     if [ -n "$SCOPE_AUTHORITY" ] || ! printf '%s' "${2:-}" | grep -Eq '^[0-9a-f]{64}$'; then
-      echo 'error: --authority requires one scope-change decision ID' >&2
+      echo 'error: --authority requires one scope-change decision ID: the 64 lowercase hex characters printed by fm-brief.sh --authorize; nothing was sent' >&2
       exit 2
     fi
     SCOPE_AUTHORITY=$2
@@ -470,8 +473,21 @@ while :; do
   *) break ;;
   esac
 done
+# Scope flags take effect only before the text. Anywhere later they would ride
+# as ordinary steering, so refuse instead of dropping the declaration. Text
+# that merely mentions a flag inside one quoted argument is unaffected.
+for scope_arg in "$@"; do
+  case "$scope_arg" in
+  --scope-change | --scope-change=* | --authority | --authority=*)
+    echo "error: '${scope_arg%%=*}' must precede the message text as its own option, for example: fm-send.sh <exact-task-id> --scope-change --authority <decision-id> '<exact authorized text>'. Quote the message as one argument if the flag is part of it; nothing was sent" >&2
+    exit 2
+    ;;
+  esac
+done
 if [ "$SCOPE_CHANGE" = 1 ] && [ -z "$SCOPE_AUTHORITY" ]; then
-  echo 'error: --scope-change requires --authority with a recorded scope-change decision' >&2
+  scope_hint_task='<exact-task-id>'
+  [ -z "$TARGET_META" ] || scope_hint_task=$(fm_send_id_from_meta "$TARGET_META")
+  echo "error: --scope-change requires --authority with a recorded scope-change decision. Next: put the exact paragraph in the brief, record it with printf %s '<exact brief paragraph>' | fm-brief.sh --authorize $scope_hint_task scope-change <source-id|grant:task|grant:project>, then send that same text with fm-send.sh $scope_hint_task --scope-change --authority <decision-id> '<exact brief paragraph>'; nothing was sent" >&2
   exit 2
 fi
 if [ -n "$SCOPE_AUTHORITY" ]; then

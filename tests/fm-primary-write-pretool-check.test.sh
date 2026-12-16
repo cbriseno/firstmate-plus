@@ -548,6 +548,53 @@ test_assignments_across_list_operators() {
   pass "literal assignments resolve across && and ; but not after || or in a pipeline"
 }
 
+test_scoped_task_records() (
+  local PRIMARY="$TMP_ROOT/working-records"
+  make_home "$PRIMARY"
+  local folder="$PRIMARY/data/example" writer="$ROOT/bin/fm-brief.sh" kind
+  mkdir -p "$folder"
+  printf '# Task\nCurrent contract.\n' > "$folder/brief.md"
+  cp "$folder/brief.md" "$TMP_ROOT/before-brief"
+  expect_allow 'append through the task record command' Bash 'printf "example\\n" | bin/fm-brief.sh --task-record "$task" note'
+  expect_deny 'unresolved relative note' primary-write Bash 'printf "example\\n" >> "$folder/notes.md"'
+  grep -qF 'fm-brief.sh --task-record' "$ERR" || fail 'refusal did not name the supported record writer'
+  expect_deny 'protected project operation' primary-write-project Bash 'printf "example\\n" >> projects/foo/notes.md'
+  printf 'first' | guard_env "$PRIMARY" "$writer" --task-record example note || fail 'first local note failed'
+  printf 'second\n' | guard_env "$PRIMARY" "$writer" --task-record example note || fail 'append failed'
+  printf 'first\nsecond\n' | cmp - "$folder/notes.md" || fail 'the local note did not preserve prior work'
+  printf 'support offline use\n' | guard_env "$PRIMARY" "$writer" --task-record example requirements ||
+    fail 'local requirements failed'
+  grep -qx 'support offline use' "$folder/requirements.md" || fail 'requirement was lost'
+  for kind in brief ../example/notes.md /tmp/notes.md ''; do
+    if printf 'extra' | guard_env "$PRIMARY" "$writer" --task-record example "$kind" >/dev/null 2>&1; then
+      fail "accepted an arbitrary record type: $kind"
+    fi
+  done
+  if printf 'extra' | guard_env "$PRIMARY" "$writer" --task-record ../example note >/dev/null 2>&1; then
+    fail 'accepted a relative task path'
+  fi
+  if printf 'extra' | guard_env "$PRIMARY" FM_TASK_ID=other "$writer" --task-record example note >/dev/null 2>&1; then
+    fail 'wrote a different worker record'
+  fi
+  printf 'original\n' > "$PRIMARY/projects/foo/notes.md"
+  ln -s "$PRIMARY/projects/foo" "$PRIMARY/data/link"
+  if printf 'extra' | guard_env "$PRIMARY" "$writer" --task-record link note >/dev/null 2>&1; then
+    fail 'followed a task directory symlink'
+  fi
+  ln -sf "$PRIMARY/projects/foo/notes.md" "$folder/notes.md"
+  if printf 'extra' | guard_env "$PRIMARY" "$writer" --task-record example note >/dev/null 2>&1; then
+    fail 'followed a record symlink'
+  fi
+  [ -L "$folder/notes.md" ] && [ "$(cat "$PRIMARY/projects/foo/notes.md")" = original ] || fail 'the guarded file changed'
+  cmp "$folder/brief.md" "$TMP_ROOT/before-brief" || fail 'a working record changed the authority contract'
+  pass 'the task writer accepts only local notes or requirements and preserves the brief and project'
+)
+
+if [ "${FM_TEST_ONLY:-}" = task-record ]; then
+  test_scoped_task_records
+  exit
+fi
+test_scoped_task_records
 test_stale_index_lock
 test_assignments_across_list_operators
 test_refuses_captain_environment_writes

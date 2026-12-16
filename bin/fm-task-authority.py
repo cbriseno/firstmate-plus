@@ -7,11 +7,14 @@ The tool checks exact text and task binding, never interprets free-form scope.
 Receipts are immutable and content-addressed. Historical or unknown sources
 remain readable but cannot authorize a new guarantee or a change of phase.
 """
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +42,79 @@ def text_input():
     if not text.strip() or "\0" in text:
         raise ValueError("input must be nonempty UTF-8 text without NUL bytes")
     return text
+
+
+def append_task_record(task, kind):
+    """Append a working note under a fixed, open task directory.
+
+    Neither a caller-supplied path nor the contents of an existing record
+    can choose a destination. Never replace the contract or a receipt.
+    """
+    name = {"note": "notes.md", "requirements": "requirements.md"}.get(kind)
+    if not name or DATA.absolute() != (HOME / "data").absolute():
+        raise ValueError("use fm-brief.sh --task-record TASK note|requirements in the owning home")
+    if os.environ.get("FM_TASK_ID") not in (None, "", task):
+        raise ValueError("cannot write a different worker's record")
+    body = text_input().encode()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    data_fd = os.open(DATA, flags)
+    try:
+        directory = os.open(task, flags, dir_fd=data_fd)
+        try:
+            write_task_record(data_fd, directory, task, name, body)
+        finally:
+            os.close(directory)
+    finally:
+        os.close(data_fd)
+    print(f"appended data/{task}/{name}")
+
+
+def write_task_record(data_fd, directory, task, name, body):
+    def inspect(filename):
+        info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise ValueError("task records require owned regular files with no other links")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def existing():
+        try:
+            return inspect(name)
+        except FileNotFoundError:
+            return None
+
+    if os.fstat(directory).st_uid != os.geteuid():
+        raise ValueError("the task directory belongs to another user")
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    brief = inspect("brief.md")
+    before = existing()
+    temp = ".record-" + secrets.token_hex(12)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            if before:
+                source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(source, "rb") as prior:
+                    info = os.fstat(source)
+                    if (info.st_dev, info.st_ino) != before[:2]:
+                        raise ValueError("the task record changed before reading")
+                    last = b""
+                    for block in iter(lambda: prior.read(65536), b""):
+                        output.write(block)
+                        last = block[-1:]
+                    if last and last != b"\n":
+                        output.write(b"\n")
+            output.write(body if body.endswith(b"\n") else body + b"\n")
+            output.flush()
+            os.fsync(fd)
+        if (not os.path.samestat(os.fstat(directory), os.stat(task, dir_fd=data_fd, follow_symlinks=False))
+                or inspect("brief.md") != brief or existing() != before):
+            raise ValueError("the task changed during the update, inspect the current record before retrying")
+        os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(temp, dir_fd=directory)
+        except FileNotFoundError:
+            pass
 
 
 def receipt_dir(folder):
@@ -162,6 +238,44 @@ def check_decision(folder, effect, key, current):
     return record["scope"]
 
 
+def scope_difference(expected, actual):
+    """Locate the first difference between two texts without echoing either."""
+    if expected.rstrip("\r\n") == actual.rstrip("\r\n"):
+        return "only the trailing line breaks differ"
+    if expected.replace("\r\n", "\n") == actual.replace("\r\n", "\n"):
+        return "only the line-break style differs"
+    want, got = expected.split("\n"), actual.split("\n")
+    for number, (line, sent) in enumerate(zip(want, got), 1):
+        if line != sent:
+            if line.strip() == sent.strip():
+                return f"line {number} differs only in surrounding spaces"
+            return f"the first difference is on line {number}"
+    return f"the decision has {len(want)} lines and the steer has {len(got)}"
+
+
+def check_scope_steer(folder, key, current):
+    """Refuse a sender's scope steer with one correction for its first failure.
+
+    The correction names only this task and decision, never recorded text.
+    """
+    try:
+        scope = check_decision(folder, "scope-change", key, current)
+    except ValueError as error:
+        raise ValueError(
+            f"{error}. Next: with the exact paragraph in the current brief, record it, for example "
+            f"printf %s '<exact brief paragraph>' | fm-brief.sh --authorize {folder.name} scope-change "
+            "<source-id|grant:task|grant:project>, and send the printed decision ID; nothing was sent"
+        ) from None
+    text = text_input()
+    if text != scope:
+        raise ValueError(
+            f"steer differs from the exact scope authorized in the decision ({scope_difference(scope, text)}). "
+            "Next: send the same bytes given to fm-brief.sh --authorize, for example "
+            f"FM_SEND_INBOX_STDIN=1 fm-send.sh {folder.name} --scope-change --authority {key} "
+            "< authorized-scope.txt; nothing was sent"
+        )
+
+
 def check_amendment(folder, scope, brief_hash):
     brief = (folder / "brief.md").read_bytes()
     if digest(brief) != brief_hash:
@@ -186,7 +300,13 @@ fi
         validate_intent(folder, references, intent)
     paragraph = "\n" + scope.rstrip("\n") + "\n"
     if not any(paragraph in "\n" + section for section in (intent, spec)):
-        raise ValueError("record the exact scope change in the durable brief before sending it")
+        raise ValueError(
+            "record the exact scope change in the durable brief before sending it. "
+            "Use one complete paragraph under # Task in ## Firstmate spec or ## Captain's intent. "
+            "Include list markers, spacing and line breaks. "
+            f"Retry with printf %s '<exact paragraph>' | bin/fm-brief.sh --authorize {folder.name} "
+            "scope-change <source-id>. Send that same text with the resulting decision ID."
+        )
 
 
 def verify_steer(folder, filename, effect):
@@ -222,7 +342,13 @@ def verify_steer(folder, filename, effect):
                 or instructions.decode("utf-8").rstrip("\n") != message):
             raise ValueError("steer differs from the ship instructions")
     else:
-        raise ValueError("steer has no decision for the requested effect")
+        if not scope and not promotion:
+            route = "it arrived as ordinary steering without a typed decision"
+        elif scope and promotion:
+            route = "it carries more than one typed decision"
+        else:
+            route = "its typed decision is for another effect"
+        raise ValueError(f"steer has no decision for the requested effect: {route}")
     print("verified")
 
 
@@ -235,6 +361,10 @@ def main():
     if not TASK_ID.fullmatch(target):
         raise ValueError("invalid task ID")
     folder = DATA / target
+    if command == "task-record":
+        kind, = args
+        append_task_record(target, kind)
+        return
     if command == "verify-steer":
         verify_steer(folder, *args)
         return
@@ -259,12 +389,10 @@ def main():
         write_receipt(folder, "decision", effect=effect, source=key,
                       source_identity=source_identity, contract=current, scope=scope)
         return
-    scope = check_decision(folder, effect, key, current)
     if effect == "scope-change":
-        if text_input() != scope:
-            raise ValueError("steer differs from the exact scope authorized in the decision")
-    else:
-        sys.stdout.write(scope)
+        check_scope_steer(folder, key, current)
+        return
+    sys.stdout.write(check_decision(folder, effect, key, current))
 
 
 if __name__ == "__main__":

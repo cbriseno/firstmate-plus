@@ -252,7 +252,7 @@ json_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n\t' '  '
 }
 
-ESCAPED=$(json_escape "[$CODE] $REASON Launch the session with FM_ALLOW_PRIMARY_WRITE=1 for a deliberate exception.")
+ESCAPED=$(json_escape "[$CODE] $REASON")
 printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"},"systemMessage":"%s"}\n' "$ESCAPED" >&2
 [ "$CLAUDE_MODE" -eq 1 ] || printf '{"decision":"deny","reason":"%s"}\n' "$ESCAPED"
 exit 2

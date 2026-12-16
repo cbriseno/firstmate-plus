@@ -4,6 +4,9 @@
 # Prepare the replacement separately. Never redirect output over the input.
 # --requirements <brief> prints the numbered original intent for insertion into
 # ## Captain's requirements after filling the task. Regenerate on added asks.
+# --task-record TASK note|requirements appends UTF-8 text from stdin to that
+# task's notes.md or requirements.md within this home's data directory.
+# These are working records. They never amend a brief or authorize a steer.
 # Acceptance format and semantics are owned by bin/fm-dod-lib.sh.
 # --record-source <task-id> <captain|firstmate|unknown> <reference> [--retrospective]
 # records exact source text on stdin and prints its receipt ID. Use "captain"
@@ -235,7 +238,7 @@ case "${1:-}" in
     [ "$#" = 4 ] || { echo 'usage: fm-brief.sh --replace <brief> <placeholder> <replacement-file>' >&2; exit 2; }
     exec python3 -IB "$SCRIPT_DIR/fm-brief-replace.py" "$2" "$3" "$4"
     ;;
-  --record-source|--authorize)
+  --task-record|--record-source|--authorize)
     command=${1#--}
     shift
     exec python3 -I "$SCRIPT_DIR/fm-task-authority.py" "$command" "$@"

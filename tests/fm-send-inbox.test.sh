@@ -1248,12 +1248,87 @@ EOF
   pass 'scoped steering preserves phase, blind review and exact promotion and scope decisions for Claude and Codex'
 }
 
+# A refused scope steer names one correction for its first wrong input, never
+# echoes recorded text, and never falls back to ordinary delivery.
+test_scope_steer_names_one_correction() {
+  local dir home state brief err source authority scope='Keep the explicit key on the integration path.'
+  dir=$(setup_case scope-guidance codex)
+  home="$dir/home"; state="$home/state"; brief="$home/data/t1/brief.md"; err="$dir/send.err"
+  mkdir -p "$home/data/t1"
+  fm_write_meta "$state/t1.meta" 'window=sess:fm-t1' 'kind=scout' 'harness=codex' 'spawn_gen=first'
+  printf '# Task\n## Captain%ss intent\nDiagnose the stall.\n\n## Firstmate spec\n%s\n' "'" "$scope" > "$brief"
+  source=$(printf '%s' 'Keep the explicit key.' |
+    FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --record-source t1 captain 'chat/fixture') || fail 'source fixture'
+  if printf '%s' 'A paragraph outside the brief.' |
+    FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 scope-change "$source" > "$err" 2>&1; then
+    fail 'a scope change absent from the current brief was authorized'
+  fi
+  assert_contains "$(cat "$err")" '## Firstmate spec' 'a refusal did not identify the accepted heading'
+  assert_contains "$(cat "$err")" 'bin/fm-brief.sh --authorize t1 scope-change' 'a refusal did not explain the exact route'
+  assert_not_contains "$(cat "$err")" "$scope" 'a refusal disclosed text from the brief'
+  # This fixture records a final newline to exercise the stdin route.
+  authority=$(printf '%s\n' "$scope" |
+    FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" --authorize t1 scope-change "$source") || fail 'decision fixture'
+
+  if run_send "$dir" "$err" -- t1 --scope-change "$scope"; then fail 'a scope change without a decision was sent'; fi
+  assert_contains "$(cat "$err")" 'fm-brief.sh --authorize t1 scope-change' 'missing decision had no corrective example'
+  if run_send "$dir" "$err" -- t1 "$scope" --scope-change --authority "$authority"; then
+    fail 'a trailing scope flag fell back to ordinary steering'
+  fi
+  assert_contains "$(cat "$err")" 'must precede the message text' 'trailing flag refusal'
+  if run_send "$dir" "$err" -- t1 "--authority=$authority" "$scope"; then
+    fail 'an attached authority flag fell back to ordinary steering'
+  fi
+  assert_absent "$state/t1.inbox" 'a refused scope steer created an inbox'
+  [ ! -s "$dir/send.log" ] || fail 'a refused scope steer rang the worker'
+
+  if run_send "$dir" "$err" -- t1 --scope-change --authority "$authority" "$scope"; then
+    fail 'a steer without the recorded final newline was sent'
+  fi
+  assert_contains "$(cat "$err")" 'only the trailing line breaks differ' 'trailing newline was not located'
+  assert_contains "$(cat "$err")" "FM_SEND_INBOX_STDIN=1 fm-send.sh t1 --scope-change --authority $authority" \
+    'mismatch had no corrective example'
+  [ "$(grep -c 'Next:' "$err")" = 1 ] || fail 'the omission was not explained exactly once'
+  if run_send "$dir" "$err" -- t1 --authority "$authority" 'Add automatic key detection.'; then
+    fail 'a different guarantee was sent under the decision'
+  fi
+  assert_contains "$(cat "$err")" 'the first difference is on line 1' 'wrong text was not located'
+  assert_not_contains "$(cat "$err")" "$scope" 'the refusal disclosed the recorded scope'
+  assert_absent "$state/t1.inbox" 'a mismatched scope steer reached the inbox'
+
+  printf '%s\n' "$scope" > "$dir/authorized-scope.txt"
+  run_send "$dir" "$err" FM_SEND_INBOX_STDIN=1 -- t1 --scope-change --authority "$authority" \
+    < "$dir/authorized-scope.txt" || fail "the corrective example was refused: $(cat "$err")"
+  FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 001.msg scope-change >/dev/null ||
+    fail 'the corrected steer could not be verified'
+  if FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 001.msg promotion >"$err" 2>&1; then
+    fail 'a scope decision verified as a promotion'
+  fi
+  assert_contains "$(cat "$err")" 'for another effect' 'wrong-effect refusal'
+
+  run_send "$dir" "$err" -- t1 'Continue within the current brief.' || fail 'in-scope ordinary steer failed'
+  if FM_HOME="$home" python3 -I "$ROOT/bin/fm-task-authority.py" verify-steer t1 002.msg scope-change >"$err" 2>&1; then
+    fail 'an ordinary steer verified as a scope change'
+  fi
+  assert_contains "$(cat "$err")" 'arrived as ordinary steering' 'ordinary-route refusal'
+
+  printf '\n# Updated contract\n' >> "$brief"
+  if run_send "$dir" "$err" FM_SEND_INBOX_STDIN=1 -- t1 --scope-change --authority "$authority" \
+    < "$dir/authorized-scope.txt"; then fail 'a stale decision was sent'; fi
+  assert_contains "$(cat "$err")" 'authority receipt does not cover' 'stale refusal changed'
+  assert_contains "$(cat "$err")" 'fm-brief.sh --authorize t1 scope-change' 'stale decision had no corrective example'
+  assert_absent "$state/t1.inbox/003.msg" 'a stale decision reached the inbox'
+  pass 'fm-send names one scope correction, keeps scope flags typed and preserves stale and wrong-effect refusals'
+}
+
 case "${FM_TEST_ONLY:-}" in
-  test_declared_scope_change_requires_authority|test_scope_and_phase_delivery) "$FM_TEST_ONLY"; exit ;;
+  test_declared_scope_change_requires_authority|test_scope_and_phase_delivery|test_scope_steer_names_one_correction)
+    "$FM_TEST_ONLY"; exit ;;
 esac
 
 test_declared_scope_change_requires_authority
 test_scope_and_phase_delivery
+test_scope_steer_names_one_correction
 test_task_material_uses_scoped_grants
 test_task_material_checks_authority_and_destination
 test_primary_assignment_keeps_the_original_key
