@@ -119,8 +119,8 @@ grep -Fxq -- '--approve-for-me' "$TMP_ROOT/args"
 printf 'ok - the native server and editable CLI both disclose skill descriptions on capable Codex versions\n'
 
 # The tests above exercise an unavailable API. A successful private server
-# must receive the overrides without passing them back to a connected exec
-# client, which rejects both keys before attempting a connection.
+# must receive the overrides. Connected exec rejects both keys. The TUI
+# needs the skill flag as well when it supplies other feature settings.
 CODEX_HOME="$codex_home" python3 -IB - "$ROOT/bin" "$state" "$workspace" "$session" <<'PYROUTES'
 from pathlib import Path
 from unittest.mock import Mock
@@ -143,20 +143,27 @@ launch.__globals__.update(
                     check_output=lambda *args, **kwargs: "omit_skill_descriptions stable true\n"),
     runpy=Mock(run_path=lambda path: {"Client": lambda *_: rpc}),
     record_owner=Mock(), prefers_private_observer=lambda command: True, shutil=Mock(which=lambda _: None))
-for args in (["exec", "--json", "Use /guide"], ["--approve-for-me", "Use /guide"],
-             ["resume", session, "--cd", workspace, "Use /guide"]):
+skill = ["-c", "features.omit_skill_descriptions=false"]
+context = ["-c", "features.async_compaction=false"]
+for args, terminal, settings in (
+    (["exec", "--json", "Use /guide"], [], []),
+    (["e", "--json", "Use /guide"], [], []),
+    (["--approve-for-me", "Use /guide"], skill, []),
+    (["--approve-for-me", *context, "Use /guide"], skill, context),
+    (["resume", session, "--cd", workspace, *context, "Use /guide"], skill, context),
+):
     try:
         launch(Path(state), "test", "generation", workspace, ["codex", *args])
     except SystemExit as result:
         assert result.code == 0
     else:
         raise AssertionError("connected launch did not return the client status")
-    assert servers[-1][:-2] == ["codex", "app-server", "-c", "features.omit_skill_descriptions=false",
-                              "-c", 'project_doc_fallback_filenames=["CLAUDE.md"]'], servers[-1]
-    assert clients[-1] == ["codex", "--remote", servers[-1][-1], *args], clients[-1]
-assert len(servers) == len(clients) == 3
+    assert servers[-1][:-2] == ["codex", "app-server", *skill,
+                              "-c", 'project_doc_fallback_filenames=["CLAUDE.md"]', *settings], servers[-1]
+    assert clients[-1] == ["codex", "--remote", servers[-1][-1], *terminal, *args], clients[-1]
+assert len(servers) == len(clients) == 5
 PYROUTES
-printf 'ok - a connected client keeps its arguments and leaves native overrides to the server\n'
+printf 'ok - the terminal preserves skill and context settings while exec leaves native overrides to the server\n'
 
 # A replacement can gain a second, distinct instruction document. Preserve
 # its native precedence, the exact saved chat and the original task text.

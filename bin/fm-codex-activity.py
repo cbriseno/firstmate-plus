@@ -227,9 +227,10 @@ def record_owner(state, task, gen, workspace, command, pid, source="cli", sessio
     return binding["executable"]
 
 
-def launch_with_server(state, task, gen, workspace, command, root=None, observe=False, native_options=()):
+def launch_with_server(state, task, gen, workspace, command, root=None, observe=False,
+                       native_options=(), terminal_options=()):
     # The native extraRoots API is process scoped. A private server retains it
-    # across the bootstrap connection and the unchanged interactive client.
+    # across the bootstrap connection and the connected client.
     with tempfile.TemporaryDirectory(prefix="fm-codex-roots-") as folder:
         remote = "unix://" + str(Path(folder).resolve() / "server.sock")
         server = None
@@ -289,7 +290,10 @@ def launch_with_server(state, task, gen, workspace, command, root=None, observe=
                                      args=(state, task, gen, workspace, server.pid, lambda: server.poll() is None, "vscode"),
                                      kwargs={"hook_server": server if observe else None},
                                      daemon=True).start()
-                return subprocess.call([command[0], "--remote", remote, *command[1:]])
+                # The TUI submits its own feature settings when it starts
+                # a thread. A context option such as async_compaction can
+                # otherwise replace the server's skill description setting.
+                return subprocess.call([command[0], "--remote", remote, *terminal_options, *command[1:]])
         finally:
             if server is not None and server.poll() is None:
                 server.terminate()
@@ -444,12 +448,11 @@ def skill_description_flags(executable, workspace):
     return []
 
 
-def requires_local_client(command, resuming):
+def requires_local_client(command, resuming, executing):
     # An endpoint selected by Firstmate is still remote to the client.
     # Remote resume rejects permission choices, and remote exec rejects
     # server configuration. Never strip these arguments or replay a launch.
     args = command[1:]
-    executing = "exec" in args or "e" in args
     if not resuming and not executing:
         return False
     for arg in args:
@@ -478,7 +481,8 @@ def launch(state, task, gen, workspace, command):
     extra_root = root if root.is_dir() and root.resolve() != (repo / ".agents/skills").resolve() else None
     config = Path(os.environ.get("FM_CONFIG_OVERRIDE") or state.parent / "config")
     private_server = (config / "codex-worker-private-server").is_file() or prefers_private_observer(command)
-    native_options = skill_description_flags(command[0], workspace)
+    skill_options = skill_description_flags(command[0], workspace)
+    native_options = list(skill_options)
     if (repo / "CLAUDE.md").is_file() and not any(
             (repo / name).is_file() for name in ("AGENTS.md", "AGENTS.override.md")):
         native_options.extend(["-c", 'project_doc_fallback_filenames=["CLAUDE.md"]'])
@@ -489,13 +493,15 @@ def launch(state, task, gen, workspace, command):
         archived = None
     if resuming and private_server and not archived:
         raise SystemExit("Cannot reattach the private worker: its exact local session and workspace could not be verified.")
-    local_client = requires_local_client(command, resuming)
+    executing = "exec" in command[1:] or "e" in command[1:]
+    local_client = requires_local_client(command, resuming, executing)
     if local_client and extra_root is not None:
         print("Codex is using the local client to preserve launch settings. "
               "Check the current .claude/skills guides in the task copy.", file=sys.stderr)
     if not local_client and (extra_root is not None or (private_server and not resuming)):
         status = launch_with_server(state, task, gen, workspace, command, extra_root,
-                                    observe=private_server and not resuming, native_options=native_options)
+                                    observe=private_server and not resuming, native_options=native_options,
+                                    terminal_options=() if executing else skill_options)
         if status is not None:
             raise SystemExit(status)
     source = archived["source"] if archived else "cli"
