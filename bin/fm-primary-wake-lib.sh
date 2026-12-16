@@ -99,6 +99,29 @@ fm_primary_plan_review_tick() {  # <continuations JSON>
     "$count tasks older than seven days await review against the current plan; read bin/fm-tasks-axi.sh work plan.status. You record these verdicts as the primary of this home, a secondmate home included: they need no captain or parent authorization$batch"
 }
 
+# Older preserving closes did not distinguish a finished report from a
+# draft. A timer may resume explicitly pending work. It cannot adjudicate
+# a retained result, even when the review list predates an upgrade.
+fm_primary_preserved_review() {  # <task data directory> <hold reason>
+  local dir=$1 reason=$2 saved branch
+  case "$reason" in
+    'Preserved branch '*' requires continued work') ;;
+    *) return 1 ;;
+  esac
+  saved="$dir/preserved-branch.json"
+  [ -f "$saved" ] && [ ! -L "$saved" ] && [ ! -L "$dir" ] || return 0
+  branch=${reason#Preserved branch }
+  branch=${branch% requires continued work}
+  case "$(jq -er --arg ref "$branch" '
+    select(.schema == "fm-preserved-branch.v1" and .branch == $ref)
+    | .scout_disposition // "legacy"' "$saved" 2>/dev/null)" in
+    pending) return 1 ;;
+    legacy)
+      [ -s "$dir/report.md" ] || [ -s "$dir/report.html" ] || return 1 ;;
+  esac
+  return 0
+}
+
 # An external hold states its condition in words. Nothing in code rechecks it
 # unless it carries a date (hold --until, a gate that lifts on that date) or a
 # primary action linked with `work wait.primary`. On 8 Dec 82 rows waited that
@@ -117,7 +140,7 @@ fm_primary_plan_review_tick() {  # <continuations JSON>
 fm_primary_hold_review_tick() {
   local seen="$STATE/.hold-review" window=${FM_HOLD_REVIEW_SECS:-3600} poll=${FM_HOLD_REVIEW_POLL_SECS:-300}
   local data=${FM_DATA_OVERRIDE:-$FM_HOME/data} now refreshed='' rows id first blocked due='' named='' count=0
-  local batch=${FM_HOLD_RELEASE_BATCH:-12} reason today released='' left=0
+  local batch=${FM_HOLD_RELEASE_BATCH:-12} reason today released='' left=0 preserved=''
   case "$window" in ''|*[!0-9]*) window=3600 ;; esac
   case "$batch" in ''|*[!0-9]*) batch=12 ;; esac
   case "$poll" in ''|*[!0-9]*) poll=300 ;; esac
@@ -134,7 +157,11 @@ fm_primary_hold_review_tick() {
 import csv, hashlib, json, os, re, sys, tempfile
 seen, structure, now, state = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 columns, want, rows = None, None, []
+empty_count = empty_list = False
 for line in sys.stdin:
+    if columns is None:
+        empty_count |= line.strip() == "count: 0"
+        empty_list |= line.strip() == "tasks: 0 held tasks in this backlog"
     header = re.match(r"tasks\[(\d+)\]\{([^}]*)\}:", line)
     if header:
         want, columns = int(header.group(1)), header.group(2).split(",")
@@ -142,7 +169,11 @@ for line in sys.stdin:
         rows.append(dict(zip(columns, next(csv.reader([line.strip()], escapechar="\\")))))
     elif columns is not None:
         break
-if want is None or len(rows) != want or not {"id", "state", "hold_kind", "hold_reason", "hold_until", "blocked"} <= set(columns):
+required = {"id", "state", "hold_kind", "hold_reason", "hold_until", "blocked"}
+# The canonical CLI omits the table header for an empty held list.
+if want is None and empty_count and empty_list and not rows:
+    want, columns = 0, required
+if want is None or len(rows) != want or not required <= set(columns):
     sys.exit(1)
 try:
     with open(structure) as f:
@@ -199,6 +230,10 @@ os.replace(tmp, seen)
     while IFS=$'\t' read -r id _ first blocked reason; do
       [ "$blocked" = 0 ] && [ "$((now - first))" -ge "$window" ] || continue
       fm_task_notice_paused "$id" && continue
+      if fm_primary_preserved_review "$data/$id" "$reason"; then
+        preserved+=" $id"
+        continue
+      fi
       case "$reason" in
         *[Cc]apit[aá]n*|*[Cc]aptain*)
           due+=" $id"
@@ -226,6 +261,12 @@ os.replace(tmp, seen)
     triage_log "released undated external holds after $((window / 60)) min:$released"
     # Rows dated now leave the review at the next relisting.
     printf '# 0\n' > "$seen.tmp" && tail -n +2 "$seen" >> "$seen.tmp" && mv "$seen.tmp" "$seen"
+  fi
+  if [ -n "$preserved" ]; then
+    fm_obligation_observe preserved-review preserved-review "$preserved" \
+      "Review the saved report and branch before releasing these preserved tasks:$preserved. Mark verified work complete or explicitly release remaining work." || return 1
+  else
+    fm_obligation_clear preserved-review || return 1
   fi
   if [ "$count" -eq 0 ]; then
     fm_obligation_clear hold-review

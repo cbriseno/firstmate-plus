@@ -6602,6 +6602,183 @@ test_preserving_detached_scout() {
   pass 'an explicit close saves a detached scout and preserves conflicts, aliases, in-progress operations and ships'
 }
 
+# A detached scout whose only pending work is Markdown. Echoes the case dir.
+preserve_markdown_scout_case() {  # <name>
+  local case_dir
+  case_dir=$(make_case "$1")
+  write_meta "$case_dir" local-only scout
+  seed_backlog_in_flight "$case_dir" scout
+  git -C "$case_dir/wt" checkout -q --detach || return 1
+  printf '# Findings\n' > "$case_dir/wt/report.md"
+  printf '%s\n' "$case_dir"
+}
+
+# A refused commit names its stage once and leaves the scout's index, HEAD and
+# Markdown-only files untouched; the retry saves once. A close interrupted by a
+# failed return then finishes from its recorded save without a second commit.
+test_preserving_detached_scout_names_stage_and_retries() {
+  local case_dir ref original hooks index_before saved rc staged
+  local -x FM_WORKER_PROCESS_SCOPE=
+  ref=refs/heads/fm/preserved/task-x1
+  case_dir=$(preserve_markdown_scout_case preserve-detached-stage) || fail 'fixture: detached scout'
+  original=$(git -C "$case_dir/wt" rev-parse HEAD)
+  git -C "$case_dir/wt" add report.md || fail 'fixture: cannot stage the report'
+  printf '# Findings\n\nUnstaged detail.\n' > "$case_dir/wt/report.md"
+  printf 'pending notes\n' > "$case_dir/wt/notes.md"
+  index_before=$(git -C "$case_dir/wt" ls-files --stage)
+  staged=$(git -C "$case_dir/wt" write-tree)
+  hooks="$(git -C "$case_dir/project" rev-parse --path-format=absolute --git-common-dir)/hooks"
+  mkdir -p "$hooks"
+  printf '#!/bin/sh\n[ ! -e "%s" ] || { echo "fixture hook refuses" >&2; exit 1; }\n' \
+    "$case_dir/refuse-commit" > "$hooks/pre-commit"
+  chmod +x "$hooks/pre-commit"
+  : > "$case_dir/refuse-commit"
+
+  rc=0
+  run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  [ "$rc" -ne 0 ] || fail 'a refused commit was reported as a preserving close'
+  [ "$(grep -c 'save stopped at commit:' "$case_dir/stderr")" = 1 ] ||
+    fail "refusal did not name the commit stage once: $(cat "$case_dir/stderr")"
+  [ "$(grep -c 'REFUSED: cannot safely save detached scout task-x1' "$case_dir/stderr")" = 1 ] ||
+    fail 'refusal summary was not shown exactly once'
+  [ "$(git -C "$case_dir/wt" ls-files --stage)" = "$index_before" ] || fail 'a refused commit changed the scout index'
+  [ "$(git -C "$case_dir/wt" rev-parse HEAD)" = "$original" ] || fail 'a refused commit moved HEAD'
+  ! git -C "$case_dir/project" rev-parse --verify --quiet "$ref" >/dev/null || fail 'a refused commit created a branch'
+  assert_present "$case_dir/state/task-x1.meta" 'a refused commit retired the task'
+  assert_absent "$case_dir/data/task-x1/preserved-branch.json" 'a refused commit recorded a save'
+  assert_grep 'Unstaged detail.' "$case_dir/wt/report.md" 'a refused commit changed the report'
+  assert_grep 'pending notes' "$case_dir/wt/notes.md" 'a refused commit lost pending notes'
+
+  rm -f "$case_dir/refuse-commit"
+  run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" ||
+    fail "retry after a refused commit: $(cat "$case_dir/stderr")"
+  saved=$(git -C "$case_dir/project" rev-parse --verify "$ref") || fail 'retry created no branch'
+  [ "$(git -C "$case_dir/project" rev-list --count "$original..$saved")" = 1 ] || fail 'retry did not save exactly once'
+  [ "$(git -C "$case_dir/project" show "refs/firstmate/preserved-index/task-x1/$staged:report.md")" = '# Findings' ] ||
+    fail 'the earlier staged version did not survive the close'
+  [ "$(git -C "$case_dir/project" show "$saved:report.md")" = "$(printf '# Findings\n\nUnstaged detail.')" ] ||
+    fail 'the saved report differs from the copy'
+  [ "$(git -C "$case_dir/project" show "$saved:notes.md")" = 'pending notes' ] || fail 'pending notes were not saved'
+  jq -e --arg head "$saved" '.head == $head and .branch == "fm/preserved/task-x1"' \
+    "$case_dir/data/task-x1/preserved-branch.json" >/dev/null || fail 'retry did not record the save'
+  assert_absent "$case_dir/state/task-x1.meta" 'retry did not close the scout'
+  assert_grep 'preserved-branch:fm/preserved/task-x1' "$case_dir/data/backlog.md" 'retry lost the saved branch note'
+
+  case_dir=$(preserve_markdown_scout_case preserve-detached-return) || fail 'fixture: detached scout'
+  original=$(git -C "$case_dir/wt" rev-parse HEAD)
+  cat > "$case_dir/fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+case "$1" in
+  return)
+    marker="$(dirname "$0")/return-tried"
+    [ -e "$marker" ] && exit 0
+    touch "$marker"
+    exit 1 ;;
+esac
+SH
+  chmod +x "$case_dir/fakebin/treehouse"
+  if run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+    fail 'a failed return was reported as a preserving close'
+  fi
+  saved=$(git -C "$case_dir/project" rev-parse --verify "$ref") || fail 'the interrupted close lost its save'
+  assert_present "$case_dir/state/task-x1.meta" 'a failed return retired the task'
+  [ "$(git -C "$case_dir/wt" rev-parse HEAD)" = "$saved" ] || fail 'the interrupted copy is not at its save'
+  ! git -C "$case_dir/wt" symbolic-ref -q HEAD >/dev/null || fail 'the interrupted copy is not detached'
+  run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" ||
+    fail "retry after a failed return: $(cat "$case_dir/stderr")"
+  [ "$(git -C "$case_dir/project" rev-parse "$ref")" = "$saved" ] || fail 'the retry replaced the save'
+  [ "$(git -C "$case_dir/project" rev-list --count "$original..$saved")" = 1 ] || fail 'the retry saved twice'
+  [ "$(git -C "$case_dir/project" show "$saved:report.md")" = '# Findings' ] || fail 'the Markdown report was not saved'
+  assert_absent "$case_dir/state/task-x1.meta" 'the retry did not close the scout'
+  pass 'a detached scout save names its failed stage, keeps the index, and retries to exactly one save'
+}
+
+# Bounded run of the real preserving close with a chosen metadata-lock wait.
+run_preserve_bounded() {  # <case-dir> <lock-wait-seconds>
+  local case_dir=$1
+  mkdir -p "$case_dir/primary/state"
+  FM_HOME="$case_dir/primary" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" \
+    FM_DATA_OVERRIDE="$case_dir/data" FM_CONFIG_OVERRIDE="$case_dir/config" \
+    PATH="$case_dir/fakebin:$PATH" FM_TEARDOWN_META_LOCK_WAIT_SECS=$2 FM_WORKER_PROCESS_SCOPE='' \
+    fm_run_timed 120 "$TEARDOWN" task-x1 --preserve
+}
+
+# A legacy lock whose PID now names a later unrelated process is recovered
+# without signalling it. A live owner with a matching birth and an unreadable
+# owner record stay protected past a bounded wait; once that owner exits, the
+# same close recovers and completes once.
+test_teardown_meta_lock_bounded_recovery() (
+  local case_dir lock ready rc saved i reused='' holder='' p=''
+  local ref=refs/heads/fm/preserved/task-x1
+  trap 'for p in $reused $holder; do kill "$p" 2>/dev/null || :; wait "$p" 2>/dev/null || :; done' EXIT
+  # shellcheck source=/dev/null # Production libraries are linted separately.
+  . "$ROOT/bin/fm-timeout-lib.sh"
+
+  case_dir=$(preserve_markdown_scout_case meta-lock-reused) || fail 'fixture: detached scout'
+  lock="$case_dir/state/.meta-task-x1.lock"
+  sleep 120 &
+  reused=$!
+  mkdir "$lock" || fail 'fixture: legacy lock directory'
+  printf '%s\n' "$reused" > "$lock/pid" || fail 'fixture: legacy lock'
+  python3 -c 'import os, sys, time; t = time.time() - 3600; os.utime(sys.argv[1], (t, t))' "$lock/pid" ||
+    fail 'fixture: legacy lock age'
+  rc=0
+  run_preserve_bounded "$case_dir" 5 > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "reused legacy owner: $(cat "$case_dir/stderr")"
+  [ "$(grep -c "recovered task task-x1's metadata lock from pid $reused" "$case_dir/stderr")" = 1 ] ||
+    fail "the recovery reason was not shown once: $(cat "$case_dir/stderr")"
+  kill -0 "$reused" 2>/dev/null || fail 'recovery signalled the unrelated process'
+  assert_absent "$case_dir/state/task-x1.meta" 'the recovered close did not complete'
+  git -C "$case_dir/project" rev-parse --verify --quiet "$ref" >/dev/null || fail 'the recovered close saved nothing'
+
+  case_dir=$(preserve_markdown_scout_case meta-lock-live) || fail 'fixture: detached scout'
+  lock="$case_dir/state/.meta-task-x1.lock"
+  ready="$case_dir/holder-ready"
+  FM_HOME="$case_dir" FM_STATE_OVERRIDE="$case_dir/state" bash -c \
+    '. "$1"; fm_lock_try_acquire "$2" || exit 1; : > "$3"; exec sleep 120' _ \
+    "$ROOT/bin/fm-wake-lib.sh" "$lock" "$ready" &
+  holder=$!
+  i=0
+  while [ ! -e "$ready" ] && [ "$i" -lt 100 ]; do
+    kill -0 "$holder" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -e "$ready" ] || fail 'fixture: the live owner never took the metadata lock'
+  rc=0
+  run_preserve_bounded "$case_dir" 2 > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 1 "$rc" "live owner: $(cat "$case_dir/stderr")"
+  [ "$(grep -c "still held after 2s: recorded pid $holder is live and matches its recorded process birth" "$case_dir/stderr")" = 1 ] ||
+    fail "the bounded wait did not name the live owner once: $(cat "$case_dir/stderr")"
+  kill -0 "$holder" 2>/dev/null || fail 'teardown disturbed the live owner'
+  [ "$(cat "$lock/pid")" = "$holder" ] || fail 'teardown replaced a live owner'
+  assert_present "$case_dir/state/task-x1.meta" 'a protected lock let the close proceed'
+  ! git -C "$case_dir/project" rev-parse --verify --quiet "$ref" >/dev/null || fail 'a protected lock let the save proceed'
+  assert_grep '# Findings' "$case_dir/wt/report.md" 'a protected lock lost pending work'
+  kill "$holder"
+  wait "$holder" 2>/dev/null || :
+  rc=0
+  run_preserve_bounded "$case_dir" 5 > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "exited owner: $(cat "$case_dir/stderr")"
+  [ "$(grep -c "recovered task task-x1's metadata lock from pid $holder" "$case_dir/stderr")" = 1 ] ||
+    fail "the exited owner was not named once: $(cat "$case_dir/stderr")"
+  saved=$(git -C "$case_dir/project" rev-parse --verify "$ref") || fail 'the completed close saved nothing'
+  [ "$(git -C "$case_dir/project" show "$saved:report.md")" = '# Findings' ] || fail 'the completed close lost the report'
+  assert_absent "$case_dir/state/task-x1.meta" 'the completed close kept the task'
+
+  case_dir=$(preserve_markdown_scout_case meta-lock-unreadable) || fail 'fixture: detached scout'
+  lock="$case_dir/state/.meta-task-x1.lock"
+  mkdir "$lock" || fail 'fixture: unreadable lock directory'
+  printf 'not-a-pid\n' > "$lock/pid" || fail 'fixture: unreadable owner'
+  rc=0
+  run_preserve_bounded "$case_dir" 1 > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 1 "$rc" "unreadable owner: $(cat "$case_dir/stderr")"
+  assert_grep 'its owner record is missing or unreadable' "$case_dir/stderr" 'the unreadable owner was not named'
+  [ "$(cat "$lock/pid")" = not-a-pid ] || fail 'teardown removed an unreadable owner record'
+  assert_present "$case_dir/state/task-x1.meta" 'an unreadable owner let the close proceed'
+  pass 'teardown recovers a reused legacy metadata lock and keeps live or unreadable owners within a bounded wait'
+)
+
 test_preserving_close_saves_and_records_branch() {
   local case_dir saved kind backlog recovery copy inventory
   local -x FM_WORKER_PROCESS_SCOPE=
@@ -6777,6 +6954,52 @@ test_close_retains_steering() {
   pass 'task close keeps exact pending and acknowledged steer bytes'
 }
 
+test_completed_scout_stays_closed_after_preservation() (
+  local case_dir backlog result ref value phase
+  local -x FM_WORKER_PROCESS_SCOPE=
+  for phase in 'done' pending; do
+    case_dir=$(make_case "preserved-result-$phase")
+    write_meta "$case_dir" local-only scout
+    seed_backlog_in_flight "$case_dir" scout
+    backlog=$case_dir/data/backlog.md
+    mkdir -p "$case_dir/data/task-x1"
+    printf 'Reviewed results.\n' > "$case_dir/data/task-x1/report.md"
+    printf 'decisions_reviewed=1\nfollowups_reviewed=1\nstatus_start_bytes=0\n' >> "$case_dir/state/task-x1.meta"
+    printf 'Saved local detail\n' > "$case_dir/wt/work.txt"
+    printf 'done: All required classifications validated.\n' > "$case_dir/state/task-x1.status"
+    if [ "$phase" = pending ]; then
+      printf 'working: One requested check remains.\n' >> "$case_dir/state/task-x1.status"
+    fi
+    run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" ||
+      fail "preserve $phase failed: $(cat "$case_dir/stderr")"
+    ref=$(jq -er '.head' "$case_dir/data/task-x1/preserved-branch.json") || fail 'missing saved tip'
+    [ "$(git -C "$case_dir/project" show "$ref:work.txt")" = 'Saved local detail' ] || fail 'worktree content lost'
+    # Run the real hold reviewer at an elapsed window, without a sleep.
+    FM_HOME="$case_dir" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" \
+      FM_CONFIG_OVERRIDE="$case_dir/config" FM_DATA_OVERRIDE="$case_dir/data" FM_DIAGNOSTICS=0 \
+      FM_HOLD_REVIEW_SECS=0 FM_HOLD_REVIEW_POLL_SECS=0 \
+      bash -c '. "$1/bin/fm-watch.sh"; fm_primary_hold_review_tick' _ "$ROOT" || fail 'hold pass failed'
+    result=$(backlog_row_state "$case_dir")
+    value=$(tasks-axi show task-x1 --file "$backlog") || fail 'read preserved task'
+    if [ "$phase" = 'done' ]; then
+      [ "$result" = 'done' ] || fail "timer returned a completed scout to dispatch: $value"
+      assert_grep 'report.md' "$backlog" 'finished scout lost its Markdown result'
+      tasks-axi reopen task-x1 --file "$backlog" >/dev/null || fail 'explicit reopen failed'
+      [ "$(backlog_row_state "$case_dir")" = queued ] || fail 'reopen did not queue the scout'
+    else
+      [ "$result" = queued ] || fail 'genuinely pending work was closed'
+      assert_contains "$value" 'held: no' 'the ordinary timer did not release a pending scout'
+    fi
+    [ -s "$case_dir/data/task-x1/report.md" ] || fail 'report lost during review'
+    [ "$(git -C "$case_dir/project" rev-parse 'refs/heads/fm/task-x1')" = "$ref" ] || fail 'saved branch moved'
+  done
+  pass 'preserving a completed scout does not schedule it again, while pending work and explicit reopen remain eligible'
+)
+
+if [ "${FM_TEST_ONLY:-}" = completed-scout ]; then
+  test_completed_scout_stays_closed_after_preservation
+  exit $?
+fi
 if [ "${FM_TEST_ONLY:-}" = test_preserving_close_saves_and_records_branch ]; then
   test_preserving_close_saves_and_records_branch
   exit $?
@@ -7135,6 +7358,9 @@ test_closed_task_recovers_and_cleans_only_proven_copies
 test_preserving_close_hands_installation_to_the_existing_continuation
 test_preserving_close_skips_reassigned_pool_slot
 test_preserving_detached_scout
+test_completed_scout_stays_closed_after_preservation
+test_preserving_detached_scout_names_stage_and_retries
+test_teardown_meta_lock_bounded_recovery
 test_preserving_close_saves_and_records_branch
 
 test_local_integration_branch_safety

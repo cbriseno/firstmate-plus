@@ -5,8 +5,9 @@
 # scout tasks before reporting success (a secondmate teardown transitions none,
 # since secondmates are not backlog items), then refresh/prune the project's
 # clone for PR-based ship tasks.
-# Any task delivering a report requires HTML with visible review actions;
-# --preserve closes without declaring delivery, while --force requires discard approval.
+# A scout can deliver a Markdown report, a requested HTML report or a short result.
+# --preserve saves local work. An eligible finished scout also closes its report.
+# --force requires discard approval.
 # An endpoint whose close could not do its job REFUSES before any record naming
 # it is removed: those records are the only thing that names what survived, so
 # reporting such a close as a completed cleanup strands the endpoint instead of
@@ -248,11 +249,23 @@
 #   For host tasks, retain the validated scratch directory instead of a branch.
 #   An explicit --preserve can save a detached scout in a registered
 #   worktree to fm/preserved/<id>. It never replaces an existing branch.
-#   This saves work, it does not declare delivery or installation. It cannot
-#   combine with --force or --repair-missing-record.
+#   A current completed scout with no remaining work goes through the usual
+#   decision, follow-up and acceptance checks. Its report closes normally.
+#   Other saves leave work pending. A save never proves an installation.
+#   This option cannot combine with --force or --repair-missing-record.
+#   That save stages in a private index, so a failed commit (hook, identity or
+#   signing) leaves the scout's own index, HEAD and files untouched. A refusal
+#   names the failed stage (validation, staging, commit, index sync, ref
+#   creation or verification) once, and a later retry resumes safely.
+#   A distinct staged tree stays recoverable under refs/firstmate/preserved-index/.
 #   --preserve-if parked|reconcile <generation> <project> restricts --preserve
 #   to a quiescent incarnation selected by fm-worktree-archive.sh. Reconcile
 #   requires an absent/closed backlog row or a clean local branch-ready ship.
+#   Each metadata lock wait is bounded by FM_TEARDOWN_META_LOCK_WAIT_SECS (default 30) for
+#   the task metadata lock. bin/fm-wake-lib.sh owns when a recorded owner is
+#   excluded (exit, or birth/legacy evidence of PID reuse); teardown names any
+#   such recovery. A live, unproven or unreadable owner is never removed: at
+#   the bound teardown names it and exits 1 (75 for a watcher close) unchanged.
 #   --force skips ordinary-task dirty and landed-work checks, skips scout report
 #   checks, retains task branches, and discards secondmate child work for kind=secondmate. Only use it
 #   when the captain has explicitly said to discard the work.
@@ -780,6 +793,61 @@ teardown_diag_and_release() {
   return "$rc"
 }
 trap teardown_diag_and_release EXIT
+
+# Bounded metadata-lock acquisition (see the header). fm_lock_try_acquire alone
+# decides whether evidence excludes a recorded owner; this bounds the wait and
+# names the outcome once. Liveness alone never counts as identity here.
+TEARDOWN_META_LOCK_WAIT_SECS=${FM_TEARDOWN_META_LOCK_WAIT_SECS:-30}
+if ! [[ "$TEARDOWN_META_LOCK_WAIT_SECS" =~ ^[1-9][0-9]{0,4}$ ]]; then
+  echo "teardown: invalid FM_TEARDOWN_META_LOCK_WAIT_SECS '$TEARDOWN_META_LOCK_WAIT_SECS'; using 30s" >&2
+  TEARDOWN_META_LOCK_WAIT_SECS=30
+fi
+# Read-only: explain why a held owner could not be excluded.
+teardown_meta_lock_holder() {  # <lockdir>
+  local lockdir=$1 pid stored file rc=0
+  fm_lock_read_value pid "$lockdir/pid"
+  if ! [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]]; then
+    printf 'its owner record is missing or unreadable, so no owner can be excluded'
+    return 0
+  fi
+  file="$lockdir/pid-birth.$pid"
+  fm_lock_process_birth "$pid" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) printf 'recorded pid %s exited at the deadline; a retry can recover the lock' "$pid"; return 0 ;;
+    *) printf 'the identity of recorded pid %s could not be read, so it stays protected' "$pid"; return 0 ;;
+  esac
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    printf 'recorded pid %s is live and its legacy record (no process birth) does not prove the PID was reused' "$pid"
+  elif [ ! -f "$file" ] || [ -L "$file" ]; then
+    printf 'recorded pid %s is live and its process-birth record is unreadable' "$pid"
+  else
+    fm_lock_read_value stored "$file"
+    if [ "$stored" = "$FM_LOCK_PROCESS_BIRTH" ]; then
+      printf 'recorded pid %s is live and matches its recorded process birth' "$pid"
+    else
+      printf 'recorded pid %s is live and its recorded process birth cannot exclude it' "$pid"
+    fi
+  fi
+}
+teardown_acquire_meta_lock() {
+  local reason owner=unreadable
+  if ! fm_lock_try_acquire "$META_LOCK"; then
+    [[ "${FM_LOCK_HELD_PID:-}" =~ ^[1-9][0-9]{0,9}$ ]] && owner="pid $FM_LOCK_HELD_PID"
+    echo "teardown: waiting up to ${TEARDOWN_META_LOCK_WAIT_SECS}s for task $ID's metadata lock (recorded owner $owner)" >&2
+    if ! fm_lock_acquire_wait_max "$META_LOCK" "$TEARDOWN_META_LOCK_WAIT_SECS"; then
+      reason=$(teardown_meta_lock_holder "$META_LOCK")
+      echo "error: task $ID's metadata lock is still held after ${TEARDOWN_META_LOCK_WAIT_SECS}s: $reason; nothing was changed. Never remove that lock while its owner may be live; retry after it exits." >&2
+      [ -z "$WATCHER_CLOSE_PID" ] || exit 75
+      exit 1
+    fi
+  fi
+  META_LOCK_HELD=1
+  if [ -n "${FM_LOCK_RECOVERED_PID:-}" ]; then
+    echo "teardown: recovered task $ID's metadata lock from pid $FM_LOCK_RECOVERED_PID: evidence excludes that owner (it exited, or the PID now belongs to a later process)" >&2
+  fi
+  return 0
+}
 fm_diag_stage_next validate
 fm_lock_try_acquire "$CONTROL_LOCK" || {
   [ -z "$WATCHER_CLOSE_PID" ] || exit 75
@@ -801,8 +869,7 @@ if [ "$RETIRE_CANCELLED" = 1 ]; then
   # waiting: captain-hold transactions can hold it while waiting for meta.
   fm_backlog_record_parent_authorized "$META" "task record" "$STATE" || exit 1
   META_LOCK=$(fm_meta_lock_path "$META") || exit 1
-  fm_lock_acquire_wait "$META_LOCK" || exit 1
-  META_LOCK_HELD=1
+  teardown_acquire_meta_lock
   teardown_require_source "$SCRIPT_DIR/fm-cancelled-retirement-lib.sh"
   # shellcheck source=bin/fm-cancelled-retirement-lib.sh
   . "$SCRIPT_DIR/fm-cancelled-retirement-lib.sh"
@@ -816,8 +883,7 @@ if [ "$REPAIR_MISSING_RECORD" = 1 ]; then
   }
   fm_backlog_record_parent_authorized "$META" "task record" "$STATE" || exit 1
   META_LOCK=$(fm_meta_lock_path "$META") || exit 1
-  fm_lock_acquire_wait "$META_LOCK"
-  META_LOCK_HELD=1
+  teardown_acquire_meta_lock
   if [ -e "$META" ] || [ -L "$META" ]; then
     echo 'error: row-only repair requires absent task metadata; nothing was changed' >&2
     exit 1
@@ -841,8 +907,7 @@ fm_backlog_record_present "$META" "task record" "$STATE" || {
   exit 1
 }
 META_LOCK=$(fm_meta_lock_path "$META") || exit 1
-fm_lock_acquire_wait "$META_LOCK"
-META_LOCK_HELD=1
+teardown_acquire_meta_lock
 fm_backlog_record_present "$META" "task record" "$STATE" || {
   [ -z "$WATCHER_CLOSE_PID" ] || exit 75
   echo "error: teardown refused after locking: $FM_BACKLOG_TRANSITION_ERROR" >&2
@@ -2043,7 +2108,7 @@ BACKLOG_DONE_ARGS=()
 backlog_done_args() {
   local data_relative
   BACKLOG_DONE_ARGS=()
-  if [ "$PRESERVE" = 1 ]; then
+  if [ "$PRESERVE" = 1 ] && [ "$SCOUT_DISPOSITION" != completed ]; then
     local note="preserved-branch:$PRESERVED_BRANCH"
     [ "$KIND" != host ] || note="preserved-path:$DATA/$ID/work"
     [ -z "$PRESERVE_READY_HEAD" ] || note="$note; remaining: Integrate the accepted branch"
@@ -2158,7 +2223,9 @@ backlog_refresh_reminder() {
     else
       printf 'Preserved branch: %s in %s. Work remains unlanded.\n' "$PRESERVED_BRANCH" "$PROJ"
     fi
-    if [ "$PRESERVE_ROW_CLOSED" = 1 ]; then
+    if [ "$SCOUT_DISPOSITION" = completed ]; then
+      printf 'Backlog: %s is complete. The saved scout branch remains available.\n' "$ID"
+    elif [ "$PRESERVE_ROW_CLOSED" = 1 ]; then
       printf 'Backlog: retired the residual record for %s.\n' "$ID"
     elif [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ] && [ "$TEARDOWN_CAPTAIN_OPEN_STATUS" = 0 ]; then
       printf 'Backlog: %s remains open under its captain hold.\n' "$ID"
@@ -2540,29 +2607,130 @@ verify_preserved_worktree() {
 # preserving close may create its first one. A detached ship, an automatic
 # close and a retry with an old receipt still require their original proof.
 preserve_detached_scout() {  # <spawn-gen>
-  local gen=$1 git_dir marker ref existing
-  [ "$KIND" = scout ] && [ -z "$PRESERVE_IF" ] && [ "$INSTALLATION" != 1 ] &&
-    [ -n "$gen" ] && [ ! -e "$DATA/$ID/preserved-branch.json" ] &&
-    [ ! -L "$DATA/$ID/preserved-branch.json" ] &&
-    [ ! "$WT" -ef "$PROJ" ] && worktree_registered_for_project "$PROJ" "$WT" || return 1
-  git_dir=$(git -C "$WT" rev-parse --path-format=absolute --git-dir) || return 1
+  local gen=$1 git_dir marker ref existing dirty nested record="$DATA/$ID/preserved-branch.json"
+  if [ "$KIND" != scout ] || [ -n "$PRESERVE_IF" ] || [ "$INSTALLATION" = 1 ]; then
+    preserve_scout_refuse validation 'only an explicit close of a scout task may create a preserved branch'
+    return 1
+  fi
+  [ -n "$gen" ] || { preserve_scout_refuse validation 'the task record has no spawn generation'; return 1; }
+  if [ -e "$record" ] || [ -L "$record" ]; then
+    preserve_scout_refuse validation "$record is invalid or belongs to another incarnation"
+    return 1
+  fi
+  if [ "$WT" -ef "$PROJ" ] || ! worktree_registered_for_project "$PROJ" "$WT"; then
+    preserve_scout_refuse validation "$WT is not a registered worktree separate from $PROJ"
+    return 1
+  fi
+  git_dir=$(git -C "$WT" rev-parse --path-format=absolute --git-dir) ||
+    { preserve_scout_refuse validation "cannot read the Git directory of $WT"; return 1; }
   for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
-    [ ! -e "$git_dir/$marker" ] && [ ! -L "$git_dir/$marker" ] || return 1
+    if [ -e "$git_dir/$marker" ] || [ -L "$git_dir/$marker" ]; then
+      preserve_scout_refuse validation "an unfinished Git operation ($marker) is in progress"
+      return 1
+    fi
   done
+  # A commit keeps only a nested repository's link, and the return scrubs it.
+  dirty=$(git -C "$WT" status --porcelain --untracked-files=all) ||
+    { preserve_scout_refuse validation "cannot read the status of $WT"; return 1; }
+  nested=$(LC_ALL=C grep -E -m 1 '^\?\? .*/"?$' <<< "$dirty") || nested=
+  if [ -n "$nested" ]; then
+    preserve_scout_refuse validation "untracked nested repository ${nested#?? } needs separate custody"
+    return 1
+  fi
   PRESERVED_BRANCH="fm/preserved/$ID"
   ref="refs/heads/$PRESERVED_BRANCH"
-  git check-ref-format "$ref" || return 1
-  git -C "$PROJ" symbolic-ref -q "$ref" >/dev/null 2>&1 && return 1
+  git check-ref-format "$ref" || { preserve_scout_refuse validation "$ref is not a valid branch name"; return 1; }
+  if git -C "$PROJ" symbolic-ref -q "$ref" >/dev/null 2>&1; then
+    preserve_scout_refuse validation "$ref is a symbolic alias"
+    return 1
+  fi
   if existing=$(fm_preserved_branch_tip "$PROJ" "$PRESERVED_BRANCH"); then
     # A crash between ref creation and receipt publication is recoverable
     # only when both the recorded commit and the complete tree still match.
     PRESERVED_HEAD=$existing
-    verify_preserved_worktree
-    return $?
+    verify_preserved_worktree 2>/dev/null ||
+      { preserve_scout_refuse verification "existing $ref does not hold the complete current copy and is never replaced"; return 1; }
+    return 0
   fi
-  save_pending_worktree || return 1
-  git -C "$PROJ" update-ref --no-deref "$ref" "$PRESERVED_HEAD" '' || return 1
-  verify_preserved_worktree
+  preserve_scout_save "$git_dir" || return 1
+  git -C "$PROJ" update-ref --no-deref "$ref" "$PRESERVED_HEAD" '' ||
+    { preserve_scout_refuse 'ref creation' "could not create $ref at $PRESERVED_HEAD; the saved commit stays checked out"; return 1; }
+  verify_preserved_worktree 2>/dev/null ||
+    { preserve_scout_refuse verification "$ref at $PRESERVED_HEAD does not hold the complete current copy"; return 1; }
+}
+
+# Name the failed stage of a detached scout save. The caller adds the shared
+# refusal, so each attempt shows the exact condition once.
+preserve_scout_refuse() {  # <stage> <condition>
+  echo "REFUSED: detached scout $ID save stopped at $1: $2." >&2
+}
+
+# Stage the complete copy in a private index. The copy's own index changes only
+# after the commit exists, so a refused hook, identity or signature leaves HEAD,
+# index and files as the scout left them. A retry after an interruption at any
+# step finds either no commit yet or a commit whose tree already is the copy.
+preserve_scout_save() {  # <git-dir>; sets PRESERVED_HEAD
+  local git_dir=$1 scratch index real_index rc=0 stage='' condition=''
+  local staged_tree='' base_tree='' final_tree='' staged_ref
+  real_index=$(git -C "$WT" rev-parse --path-format=absolute --git-path index) ||
+    { preserve_scout_refuse staging "cannot locate the index of $WT"; return 1; }
+  if [ -L "$real_index" ] || [ -e "$real_index.lock" ]; then
+    preserve_scout_refuse staging 'the index is a symbolic link or is being updated'
+    return 1
+  fi
+  scratch=$(mktemp -d "$git_dir/fm-preserve.XXXXXX") ||
+    { preserve_scout_refuse staging "cannot create a private index in $git_dir"; return 1; }
+  index="$scratch/index"
+  if [ -f "$real_index" ]; then
+    cp "$real_index" "$index" || { stage=staging condition='cannot copy the current index'; }
+  elif ! GIT_INDEX_FILE=$index git -C "$WT" read-tree HEAD; then
+    stage=staging condition='cannot read HEAD into a private index'
+  fi
+  if [ -z "$stage" ]; then
+    if ! base_tree=$(git -C "$WT" rev-parse 'HEAD^{tree}') ||
+      ! staged_tree=$(GIT_INDEX_FILE=$index git -C "$WT" write-tree); then
+      stage=staging condition='cannot establish the original staged tree'
+    fi
+  fi
+  if [ -z "$stage" ] && ! GIT_INDEX_FILE=$index git -C "$WT" add -A; then
+    stage=staging condition='git add -A could not stage the pending files'
+  fi
+  if [ -z "$stage" ]; then
+    GIT_INDEX_FILE=$index git -C "$WT" diff --cached --quiet || rc=$?
+    case "$rc" in
+      0) ;;
+      1)
+        GIT_INDEX_FILE=$index git -C "$WT" commit -q -m "Save pending work before worker close" ||
+          { stage=commit condition="git commit was refused (hook, identity or signing); HEAD and the index of $WT are unchanged"; }
+        ;;
+      *) stage=staging condition='cannot compare the staged copy with HEAD' ;;
+    esac
+  fi
+  rm -rf -- "$scratch" || :
+  if [ -n "$stage" ]; then
+    preserve_scout_refuse "$stage" "$condition"
+    return 1
+  fi
+  # Keep a staged-only version reachable if the same file was edited again.
+  final_tree=$(git -C "$WT" rev-parse 'HEAD^{tree}') ||
+    { preserve_scout_refuse verification 'cannot read the saved tree'; return 1; }
+  if [ "$staged_tree" != "$base_tree" ] && [ "$staged_tree" != "$final_tree" ]; then
+    staged_ref="refs/firstmate/preserved-index/$ID/$staged_tree"
+    if ! git -C "$WT" update-ref --no-deref "$staged_ref" "$staged_tree" '' 2>/dev/null &&
+      [ "$(git -C "$WT" rev-parse --verify "$staged_ref" 2>/dev/null)" != "$staged_tree" ]; then
+      preserve_scout_refuse verification 'cannot retain the separately staged version'
+      return 1
+    fi
+    printf 'Preserved earlier staged tree: %s\n' "$staged_ref"
+  fi
+  if [ -e "$real_index" ] && [ "$(git -C "$WT" write-tree)" != "$staged_tree" ]; then
+    preserve_scout_refuse 'index sync' 'the original index changed during preservation'
+    return 1
+  fi
+  git -C "$WT" read-tree --reset HEAD ||
+    { preserve_scout_refuse 'index sync' "the saved commit exists but the index of $WT could not follow it; a retry reuses that commit"; return 1; }
+  PRESERVED_HEAD=$(git -C "$WT" rev-parse HEAD) ||
+    { preserve_scout_refuse 'index sync' "cannot read the saved commit in $WT"; return 1; }
 }
 
 save_pending_worktree() {
@@ -3934,7 +4102,46 @@ if [ "$KIND" = secondmate ] && [ "$FORCE" = "--force" ]; then
   cleanup_firstmate_home_children "$HOME_PATH" || exit $?
 fi
 
-SCOUT_REPORT='' SCOUT_RESULT=''
+# Preservation and completion are separate decisions. Only the current
+# launch's final result may take the ordinary scout completion path.
+preserved_scout_disposition() {
+  local status="$STATE/$ID.status" last boundary decisions job
+  [ "$KIND:$PRESERVE" = scout:1 ] || return 0
+  SCOUT_DISPOSITION=pending
+  [ "$RESIDUAL_GIVEN" != 1 ] || return 0
+  [ -f "$status" ] && [ ! -L "$status" ] || return 0
+  last=$(status_last_phase_line "$status") || return 0
+  [ "$(status_line_verb "$last")" = 'done' ] || return 0
+  SCOUT_DISPOSITION=review
+  [ "$TEARDOWN_BACKLOG_APPLIES:$TEARDOWN_BACKLOG_TRANSITION:$PRESERVE_ROW_CLOSED" = 1:close:0 ] || return 0
+  fm_backlog_row_probe "$DATA" "$ID" || return 0
+  if [ "$FM_BACKLOG_ROW_STATE" = 'done no no' ]; then
+    PRESERVE_ROW_CLOSED=1
+    return 0
+  fi
+  [ "$FM_BACKLOG_ROW_KIND:$FM_BACKLOG_ROW_STATE" = 'scout:in_flight no no' ] || return 0
+  boundary=$(fm_meta_get "$META" status_start_bytes) || return 0
+  [[ "$boundary" =~ ^[0-9]{1,15}$ ]] || return 0
+  LC_ALL=C FM_SCOUT_LAST="$last" awk -v start="$boundary" '
+    { if (n >= start && $0 == ENVIRON["FM_SCOUT_LAST"]) found=1; n += length($0) + 1 }
+    END { exit !found }
+  ' "$status" || return 0
+  decisions=$(status_own_open_decisions "$status") || return 0
+  [ -z "$decisions" ] && fm_archive_inbox_clear "$STATE/$ID.inbox" || return 0
+  [ ! -L "$STATE/$ID.jobs" ] || return 0
+  for job in "$STATE/$ID.jobs"/*.json; do
+    [ -e "$job" ] || [ -L "$job" ] || continue
+    [ -f "$job" ] && [ ! -L "$job" ] && fm_task_job_quiescent "$job" || return 0
+  done
+  fm_backlog_check_close_requirements "$DATA" "$ID" in_flight scout || {
+    printf 'REFUSED: %s\n' "$FM_BACKLOG_TRANSITION_ERROR" >&2
+    return 1
+  }
+  SCOUT_DISPOSITION=completed
+}
+
+SCOUT_REPORT='' SCOUT_RESULT='' SCOUT_DISPOSITION=''
+preserved_scout_disposition || exit 1
 # Forced cleanup skips completion gates, but must retain an existing result.
 if [ "$KIND" = scout ] && [ "$FORCE" = "--force" ] && [ "$PRESERVE" != 1 ]; then
   if [ -f "$DATA/$ID/report.md" ]; then
@@ -3943,7 +4150,8 @@ if [ "$KIND" = scout ] && [ "$FORCE" = "--force" ] && [ "$PRESERVE" != 1 ]; then
     SCOUT_REPORT=report.html
   fi
 fi
-if [ "$KIND" = scout ] && [ "$FORCE" != "--force" ] && [ "$PRESERVE" != 1 ]; then
+if [ "$KIND" = scout ] && [ "$FORCE" != "--force" ] &&
+   { [ "$PRESERVE" != 1 ] || [ "$SCOUT_DISPOSITION" = completed ]; }; then
   if [ -f "$DATA/$ID/report.md" ]; then
     SCOUT_REPORT=report.md
   elif [ -s "$DATA/$ID/report.html" ]; then
@@ -4108,7 +4316,7 @@ fi
 
 BACKLOG_CLOSED=0
 BACKLOG_TRANSITION=$TEARDOWN_BACKLOG_TRANSITION
-[ "$PRESERVE" != 1 ] || BACKLOG_TRANSITION=retain
+[ "$PRESERVE" != 1 ] || [ "$SCOUT_DISPOSITION" = completed ] || BACKLOG_TRANSITION=retain
 BACKLOG_TRANSITION_FLAGS=()
 [ "$BACKLOG_TRANSITION" = close ] || BACKLOG_TRANSITION_FLAGS=(--retain)
 BACKLOG_SKIP_REASON=
@@ -4219,7 +4427,7 @@ if [ "$PRESERVE" = 1 ] && [ "$KIND" != host ]; then
     verify_preserved_worktree || exit 1
   fi
   if ! fm_preserved_branch_record "$DATA/$ID" "$PROJ" "$PRESERVED_BRANCH" "$PRESERVED_HEAD" \
-    "${TEARDOWN_META_SPAWN_GEN:-$(fm_meta_get "$META" spawn_gen)}"; then
+    "${TEARDOWN_META_SPAWN_GEN:-$(fm_meta_get "$META" spawn_gen)}" "$SCOUT_DISPOSITION"; then
     echo "REFUSED: could not record saved branch $PRESERVED_BRANCH at $PRESERVED_HEAD for $ID; retaining the task record and copy." >&2
     exit 1
   fi

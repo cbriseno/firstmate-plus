@@ -4,14 +4,15 @@
 # A save survives queue/worktree transitions and can be written again by a
 # later conservative close of the same task.
 
-fm_preserved_branch_record() { # <task-data-dir> <project> <branch> <head> <spawn-gen>
+fm_preserved_branch_record() { # <task-data-dir> <project> <branch> <head> <spawn-gen> [scout disposition]
   local dir=$1 project=$2 branch=$3 head=$4 common tmp record="$1/preserved-branch.json"
   common=$(git -C "$project" rev-parse --path-format=absolute --git-common-dir) || return 1
   [ ! -L "$dir" ] && mkdir -p "$dir" || return 1
   [ ! -L "$record" ] && { [ ! -e "$record" ] || [ -f "$record" ]; } || return 1
   tmp=$(umask 077; mktemp "$dir/.preserved-branch.XXXXXX") || return 1
-  if ! jq -cn --arg repo "$common" --arg branch "$branch" --arg head "$head" --arg gen "$5" \
-    '{schema:"fm-preserved-branch.v1", repo:$repo, branch:$branch, head:$head, spawn_gen:$gen}' >"$tmp" ||
+  if ! jq -cn --arg repo "$common" --arg branch "$branch" --arg head "$head" --arg gen "$5" --arg result "${6:-}" \
+    '{schema:"fm-preserved-branch.v1", repo:$repo, branch:$branch, head:$head, spawn_gen:$gen}
+     + (if $result == "" then {} else {scout_disposition:$result} end)' >"$tmp" ||
     ! mv -f -- "$tmp" "$record"; then
     rm -f -- "$tmp"
     return 1
