@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tests/fm-worker-relay-resume.test.sh - a parked chat already past its context
 # relay point resumes fresh with the saved progress note; one below it, or a
-# home with relay disabled, resumes the same chat.
+# home with relay disabled, resumes the same chat. Relay outcomes require a
+# verified successor startup. FM_TEST_ONLY=relay-startup-readiness runs only that.
 set -u
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -28,6 +29,240 @@ chmod +x "$checker"
 resume_check() {
   FM_RELAY_CHECK="$checker" RELAY_STATE=$1 python3 "$ROOT/bin/fm-worker-relay.py" --resume-check "$home" "$state" demo
 }
+
+# A created endpoint is not a usable successor. Drive the real adapter and the
+# real busy classifier: only a harness-owned record of the new generation (or a
+# post-arm Codex turn end) launches the relay; a dialog, stale or firstmate-owned
+# proof keeps the same successor, note and inbox pending with one notice per
+# blocker; no keys are sent and control is never repeated; a task that finished
+# meanwhile closes quietly.
+test_relay_startup_readiness() {
+  python3 -B - "$ROOT" "$TMP_ROOT" <<'PY' || fail 'worker relay startup readiness failed'
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+root, tmp = map(Path, sys.argv[1:])
+scripts, tools = tmp / 'startup-bin', tmp / 'startup-tools'
+scripts.mkdir()
+tools.mkdir()
+for name in ('fm-worker-relay.py', 'fm_relay_config.py', 'fm_config_defaults.py', 'fm-redact-log.py',
+             'fm-busy-lib.sh', 'fm-busy-render-lib.sh'):
+    shutil.copy(root / 'bin' / name, scripts / name)
+(scripts / 'fm-diag.sh').write_text('exit 0\n')
+(scripts / 'fm-send.sh').write_text('printf "%s\\n" "$1" >> "$FM_HOME/sent"\n')
+(scripts / 'fm-codex-activity.py').write_text(
+    'import os\nprint(open(os.path.join(os.environ["FM_HOME"], "codex-verdict")).read().strip())\n')
+(scripts / 'fm-backend.sh').write_text(r'''
+fm_meta_get() {
+  local line value=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "$2="*) value=${line#*=} ;; esac
+  done < "$1"
+  if [ -n "${3:-}" ]; then printf -v "$3" '%s' "$value"; else printf '%s' "$value"; fi
+}
+fm_backend_of_meta() { printf -v "$2" '%s' tmux; }
+fm_backend_target_of_meta() { fm_meta_get "$1" window "$2"; [ -n "${!2}" ]; }
+fm_backend_validate_task_endpoint() {
+  [ "$2" = worker ] || return 1
+  FM_BACKEND_VALIDATED_BACKEND=tmux
+  FM_BACKEND_VALIDATED_TARGET=sample:fm-worker
+}
+fm_backend_agent_state() { echo alive; }
+fm_backend_capture() { cat "$FM_HOME/pane"; }
+''')
+(scripts / 'fm-control.sh').write_text('exec python3 "$(dirname "$0")/control.py" "$@"\n')
+(scripts / 'control.py').write_text(r'''
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ['FM_HOME'])
+state = home / 'state'
+harness = sys.argv[sys.argv.index('--harness') + 1]
+assert sys.argv[-2:] == ['--relay-generation', 'old']
+with (home / 'calls').open('a') as calls:
+    calls.write('relaunch\n')
+meta = state / 'worker.meta'
+old = meta.read_text()
+(state / 'worker.control-relaunch.meta-prior').write_text(old)
+(state / 'worker.control-relaunch').write_text('v1\ntask=worker\nphase=complete\nrelay_generation=old\n'
+    'relaunch_tx=tx\nbackend=tmux\nendpoint=sample:fm-worker\nworktree=' + str(home) + '\n')
+meta.write_text(old.replace('busy_gen=old', 'busy_gen=new').replace('spawn_gen=original', 'spawn_gen=fresh')
+                + 'control_relaunch_tx=tx\n')
+(state / 'worker.busy-gen').write_text('new\n')
+(state / 'worker.turn-ended').unlink(missing_ok=True)
+if harness == 'claude':
+    (state / 'worker.busy-state').write_text('v1 gen=new seq=1 state=busy source=fm-spawn event=launch ts=1\n')
+sessions = home / 'data/worker/sessions.jsonl'
+first = dict(json.loads(sessions.read_text()), status='archived')
+sessions.write_text(json.dumps(first) + '\n' +
+                    json.dumps(dict(status='active', session=None, harness=harness, launch='fresh')) + '\n')
+''')
+(tools / 'tmux').write_text('#!/bin/sh\necho "$@" >> "$FM_HOME/keys"\nexit 1\n')
+(tools / 'tmux').chmod(0o755)
+relay = [sys.executable, '-B', str(scripts / 'fm-worker-relay.py')]
+DIALOG = ('Quick safety check: Is this a project you created or one you trust?\n'
+          ' 1. Yes, I trust this folder\n 2. No, exit\nEnter to confirm\n')
+
+def world(name, harness):
+    home = tmp / ('startup-' + name)
+    data, state = home / 'data/worker', home / 'state'
+    data.mkdir(parents=True)
+    state.mkdir()
+    (data / 'relay-note-old.md').write_text('handoff note')
+    (data / 'relay-request-old').write_text('requested\n')
+    sessions = data / 'sessions.jsonl'
+    sessions.write_text(json.dumps(dict(status='active', session='first', harness=harness,
+                                        launch='original')) + '\n')
+    (state / 'worker.meta').write_text(
+        f'kind=scout\nworktree={home}\nproject={home}\nwindow=sample:fm-worker\nbusy_gen=old\n'
+        f'spawn_gen=original\nsessions_file={sessions}\nharness={harness}\nmodel=m\neffort=high\n')
+    (state / 'worker.busy-gen').write_text('old\n')
+    (state / 'worker.relay-ready').write_text('["old", "", 0]')
+    (state / 'worker.inbox').mkdir()
+    (state / 'worker.inbox/0001.msg').write_text('from: lead\n--\nstart the next round\n')
+    (home / 'pane').write_text('')
+    env = dict(os.environ, FM_HOME=str(home), FM_DATA_OVERRIDE=str(home / 'data'), FM_DIAGNOSTICS='0',
+               PATH=str(tools) + os.pathsep + os.environ['PATH'])
+    return home, data, state, env
+
+def control(home, state, env, age=True):
+    receipt = home / 'data/worker/relay-outcome-old.json'
+    if age and receipt.exists():
+        os.utime(receipt, (1, 1))
+    subprocess.run([*relay, str(home), str(state), 'worker', 'old', '', '--control', '0'],
+                   check=True, env=env, timeout=60)
+
+def outcome(data):
+    return json.loads((data / 'relay-outcome-old.json').read_text())
+
+def take(state):
+    path = state / 'worker.relay-result'
+    if not path.exists():
+        return ''
+    text = path.read_text()
+    path.unlink()
+    return text
+
+def starting(home, data, state, reason):
+    result = outcome(data)
+    assert result['state'] == 'starting' and result['reason'] == reason, result
+    assert result['successor']['busy_gen'] == 'new' and result['successor']['spawn_gen'] == 'fresh', result
+    assert (state / 'worker.relay-ready').is_file(), 'a blocked startup dropped its safe point'
+    assert (data / 'relay-request-old').read_text() == 'requested\n'
+    assert (data / 'relay-note-old.md').read_text() == 'handoff note'
+    assert (state / 'worker.inbox/0001.msg').is_file(), 'the pending instruction was consumed'
+    assert (home / 'calls').read_text() == 'relaunch\n', 'control repeated for the same successor'
+
+def untouched(home):
+    assert not (home / 'keys').exists(), 'keys were sent to the endpoint'
+    assert not (home / 'sent').exists(), 'the relay queued another reminder'
+
+def busy(state, line):
+    (state / 'worker.busy-state').write_text(line + '\n')
+
+def launched(home, data, state, env):
+    subprocess.run([*relay, '--dispatch', str(home), str(state)], check=True, env=env, timeout=60)
+    for _ in range(400):
+        if outcome(data)['state'] != 'starting' and not (state / 'worker.relay-ready').exists():
+            break
+        time.sleep(.05)
+    result = outcome(data)
+    assert result['state'] == 'launched' and result['successor']['busy_gen'] == 'new', result
+    notice = take(state)
+    assert 'replacement launched; first input verified' in notice, notice
+    saved = (data / 'relay-outcome-old.json').read_bytes()
+    (state / 'worker.relay-ready').write_text('["old", "", 0]')
+    control(home, state, env, age=False)
+    assert not (state / 'worker.relay-ready').exists() and not take(state)
+    assert (data / 'relay-outcome-old.json').read_bytes() == saved
+    assert (home / 'calls').read_text() == 'relaunch\n'
+    assert (state / 'worker.inbox/0001.msg').is_file(), 'the relay consumed the instruction for the successor'
+    untouched(home)
+
+# Claude: a real trust dialog, then stale and firstmate-owned proof, then input.
+home, data, state, env = world('claude', 'claude')
+(home / 'pane').write_text(DIALOG)
+control(home, state, env)
+starting(home, data, state, 'startup-dialog')
+notice = take(state)
+assert 'blocked at startup' in notice and 'startup dialog' in notice and 'sends no keys' in notice, notice
+control(home, state, env)
+starting(home, data, state, 'startup-dialog')
+assert not take(state), 'the same dialog was announced twice'
+(home / 'pane').write_text('Welcome back\n> \n')
+for line in ('v1 gen=new seq=1 state=busy source=fm-spawn event=launch ts=1',
+             'v1 gen=old seq=9 state=idle source=claude-hook event=stop ts=9',
+             'v1 gen=new seq=2 state=idle source=fm-recovery event=reset ts=2'):
+    busy(state, line)
+    control(home, state, env)
+    starting(home, data, state, 'startup-unverified')
+    assert not take(state), ('an unverified start was announced inside its grace period', line)
+receipt = data / 'relay-outcome-old.json'
+receipt.write_text(json.dumps(dict(outcome(data), starting_since=1)))
+control(home, state, env)
+notice = take(state)
+assert 'blocked at startup' in notice and 'no verified first input' in notice, notice
+control(home, state, env)
+assert not take(state), 'an unverified start was announced twice'
+starting(home, data, state, 'startup-unverified')
+busy(state, 'v1 gen=new seq=3 state=busy source=claude-hook event=prompt ts=3')
+os.utime(receipt, (1, 1))
+launched(home, data, state, env)
+print('ok - claude successor waits through its startup dialog and launches on verified input')
+
+# Codex with rollout evidence, and an older client verified only by a turn end after arming.
+for name, waiting, ready in (('codex', 'unknown codex-rollout', 'busy codex-rollout'),
+                             ('codex-legacy', 'unknown codex-unverified', None)):
+    home, data, state, env = world(name, 'codex')
+    (home / 'codex-verdict').write_text(waiting)
+    control(home, state, env)
+    starting(home, data, state, 'startup-unverified')
+    assert not take(state)
+    if ready:
+        (home / 'codex-verdict').write_text(ready)
+    else:
+        turn = state / 'worker.turn-ended'
+        turn.touch()
+        os.utime(state / 'worker.busy-gen', (100, 100))
+        os.utime(turn, (50, 50))
+        control(home, state, env)
+        starting(home, data, state, 'startup-unverified')
+        os.utime(turn, (200, 200))
+    os.utime(data / 'relay-outcome-old.json', (1, 1))
+    launched(home, data, state, env)
+    print('ok - codex successor launches only on verified first input:', name)
+
+# A reviewer approved while its successor sat at a dialog stays closed.
+home, data, state, env = world('approved', 'claude')
+(home / 'pane').write_text(DIALOG)
+control(home, state, env)
+starting(home, data, state, 'startup-dialog')
+take(state)
+(state / 'worker.status').write_text('working: review\ndone: review approved\nnote: report preserved\n')
+control(home, state, env)
+result = outcome(data)
+assert result['state'] == 'closed' and result['reason'] == 'task-finished', result
+assert not take(state), 'a late relay verdict reopened completed review'
+assert not (state / 'worker.relay-ready').exists()
+(state / 'worker.relay-ready').write_text('["old", "", 0]')
+control(home, state, env, age=False)
+subprocess.run([*relay, '--dispatch', str(home), str(state)], check=True, env=env, timeout=60)
+assert not take(state) and outcome(data)['state'] == 'closed'
+assert (home / 'calls').read_text() == 'relaunch\n'
+untouched(home)
+print('ok - a finished task closes its blocked relay without a notice')
+PY
+  pass 'worker relay waits for verified successor startup before launching'
+}
+
+if [ "${FM_TEST_ONLY:-}" = relay-startup-readiness ]; then
+  test_relay_startup_readiness
+  exit $?
+fi
 
 out=$(resume_check reached) || fail 'a chat past its relay point was resumed'
 assert_contains "$out" 'reached its context relay point (compacted)' 'the fresh resume gave no reason'
@@ -399,3 +634,5 @@ sweep()
 assert not warning.exists(), 'the same unavailable probe was announced again'
 print('ok - bad markers and timed-out probes leave other generations runnable')
 PY
+
+test_relay_startup_readiness

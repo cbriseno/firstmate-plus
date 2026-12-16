@@ -22,7 +22,15 @@ The request lock spans the control command. ID.relay-ready survives until
 the generation's data/ID/relay-outcome-GEN.json and ID.relay-result are
 published. After interruption --dispatch reconciles the existing attempt,
 without repeating control. Only a matching transaction, one fresh active
-session and a live validated endpoint confirm a successor. A failed outcome
+session and a live validated endpoint confirm a successor. That proves endpoint
+creation, not startup: the relay is launched only after the busy classifier
+reports a harness-owned busy or idle record of the successor's generation (or,
+for a Codex launch without rollout evidence, a turn end after arming). A
+successor at a recognized startup dialog or still unverified stays starting:
+ready marker, note and inbox stay pending, the same successor is rechecked
+without repeating control or sending keys, and each blocker is announced once
+(an unverified start only after a grace period). A done or failed task closes
+its relay quietly so completed work is not reopened. A failed outcome
 hands its note and checkpoint to supervision. A deferred outcome can retry
 from the same generation. A parked worker uses the ordinary resume path.
 An attempt still holding the request after five minutes gets one review
@@ -61,6 +69,11 @@ from fm_relay_config import local_config, read_config
 ROOT = Path(__file__).resolve().parent
 DEFERRED_RETRY_SECS = 30
 CONTROL_REVIEW_SECS = 300
+STARTUP_RECHECK_SECS = 15
+STARTUP_NOTICE_SECS = 120
+# Sources written only by the harness itself after it accepted input. Seeds,
+# recovery resets and classifier-only verdicts never prove a usable startup.
+FIRST_INPUT_SOURCES = ('claude-hook', 'codex-rollout', 'codex-runtime', 'codex-hook', 'codex-appserver')
 
 
 def deferred_retry_due(marker):
@@ -153,6 +166,17 @@ def held_or_finished(state, task):
     status = state / (task + '.status')
     lines = status.read_text().splitlines() if status.exists() else []
     return bool(lines and re.match(r'^(done|failed|blocked|needs-decision|captain-held)\b', lines[-1]))
+
+
+def task_closed(state, task):
+    """A terminal report outranks a late relay verdict; never reopen it."""
+    status = state / (task + '.status')
+    if status.is_symlink() or not status.is_file():
+        return False
+    for line in reversed(status.read_text().splitlines()):
+        if line.strip() and not re.match(r'^(note|resolved)\b', line):
+            return bool(re.match(r'^(done|failed)\b', line))
+    return False
 
 
 def eligible(state, task, gen):
@@ -268,6 +292,46 @@ def confirmed_successor(env, state, task, data, attempt):
     return dict(spawn_gen=launch, busy_gen=new_gen, transaction=tx, endpoint=saved['window'])
 
 
+def successor_readiness(env, state, task, successor):
+    """Return ready, startup-dialog or startup-unverified for a confirmed successor.
+
+    Only the shared busy classifier decides; the pane tail feeds its own
+    launch-prompt backstop. Nothing here writes to the endpoint.
+    """
+    path = state / (task + '.meta')
+    token = state / (task + '.busy-gen')
+    gen = successor['busy_gen']
+    try:
+        saved = fields(path)
+        if saved.get('busy_gen') != gen or token.read_text().strip() != gen:
+            return 'startup-unverified'
+        armed = token.stat().st_mtime
+        probe = subprocess.run(['bash', '-c',
+            'source "$1/fm-backend.sh" && source "$1/fm-busy-lib.sh" || exit 1\n'
+            'fm_backend_validate_task_endpoint "$2" "$3" >/dev/null || exit 1\n'
+            'tail=$(fm_backend_capture "$FM_BACKEND_VALIDATED_BACKEND" "$FM_BACKEND_VALIDATED_TARGET" 40 2>/dev/null) || tail=\n'
+            'fm_busy_classify_meta "$2" "$3" "$4" "$tail"',
+            '_', str(ROOT), str(path), task, str(state)], env=env, text=True, capture_output=True, timeout=20)
+        verdict = probe.stdout.strip()
+        turn = state / (task + '.turn-ended')
+        notified = (saved.get('harness', '').startswith('codex') and not turn.is_symlink()
+                    and turn.is_file() and turn.stat().st_mtime > armed)
+        if probe.returncode or fields(path) != saved or token.read_text().strip() != gen:
+            return 'startup-unverified'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 'startup-unverified'
+    if verdict == 'unknown launch-prompt':
+        return 'startup-dialog'
+    activity, _, source = verdict.partition(' ')
+    if activity in ('busy', 'idle') and source in FIRST_INPUT_SOURCES:
+        return 'ready'
+    # Arming clears the turn notification; a Codex client without qualified
+    # rollout evidence still reports each completed turn there.
+    if verdict == 'unknown codex-unverified' and notified:
+        return 'ready'
+    return 'startup-unverified'
+
+
 @contextmanager
 def marker_guard(state):
     # A generation's request lock cannot serialize its marker with the next
@@ -332,7 +396,8 @@ class RelayOutcome:
         if self.path.exists():
             value = json.loads(self.path.read_text())
             if (not isinstance(value, dict) or any(value.get(k) != v for k, v in self.record.items())
-                    or value.get('state') not in ('controlling', 'deferred', 'launched', 'parked', 'failed')
+                    or value.get('state') not in ('controlling', 'deferred', 'starting', 'launched', 'parked',
+                                                  'failed', 'closed')
                     or 'notice' in value and not isinstance(value['notice'], str)):
                 raise ValueError('unrelated relay record')
             self.record = value
@@ -348,6 +413,26 @@ class RelayOutcome:
         with marker_guard(self.ready.parent):
             self.write()
             self.deliver_locked()
+
+    def hold(self, reason, successor, message):
+        """Keep the ready marker and pending handoff; announce each blocker once."""
+        now = int(time.time())
+        since = self.record.get('starting_since')
+        announced = self.record.get('announced')
+        if type(since) is not int or self.record.get('successor') != successor:
+            since, announced = now, []
+        if not isinstance(announced, list):
+            announced = []
+        due = message and reason not in announced and (
+            reason == 'startup-dialog' or now - since >= STARTUP_NOTICE_SECS)
+        self.record.pop('review_required', None)
+        self.record.update(state='starting', reason=reason, successor=successor, starting_since=since,
+                           announced=announced)
+        with marker_guard(self.ready.parent):
+            if due:
+                publish_marker(self.result, message)
+                announced.append(reason)
+            self.write()
 
     def deliver_locked(self):
         if 'notice' in self.record:
@@ -394,16 +479,41 @@ class RelayOutcome:
 
 
 def reconcile(outcome, state, data, env, interrupted=False):
+    task = outcome.task
     try:
-        successor = confirmed_successor(env, state, outcome.task, data, outcome.record)
+        closed = task_closed(state, task)
+    except (OSError, ValueError):
+        closed = False
+    if closed:
+        outcome.deferred.unlink(missing_ok=True)
+        outcome.finish('closed', 'task-finished', None)
+        event(env, task, 'dropped', 'task-finished')
+        return
+    try:
+        successor = confirmed_successor(env, state, task, data, outcome.record)
     except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, subprocess.SubprocessError):
         successor = None
-    if successor:
+    readiness = successor_readiness(env, state, task, successor) if successor else None
+    if readiness == 'ready':
         outcome.deferred.unlink(missing_ok=True)
         outcome.finish('launched', 'verified-successor',
-                       f'working: worker context relay {outcome.task} replacement launched; session history={data / "sessions.jsonl"}',
+                       f'working: worker context relay {task} replacement launched; first input verified; '
+                       f'session history={data / "sessions.jsonl"}',
                        successor=successor)
-        event(env, outcome.task, 'launched', 'safe-point')
+        event(env, task, 'launched', 'safe-point')
+    elif readiness:
+        outcome.deferred.unlink(missing_ok=True)
+        detail = ('is waiting at a startup dialog; answer it in the worker endpoint'
+                  if readiness == 'startup-dialog' else
+                  'has no verified first input yet; inspect the worker endpoint')
+        prior = outcome.record.get('reason')
+        outcome.hold(readiness, successor,
+                     f'failed: worker context relay {task} blocked at startup; successor generation='
+                     f'{successor["busy_gen"]} {detail}; automation sends no keys and will not relaunch; '
+                     f'handoff note and inbox stay pending until it is ready; generation={outcome.gen}; '
+                     f'note={outcome.note}')
+        if prior != readiness:
+            event(env, task, 'starting', readiness)
     else:
         reason = 'control-interrupted' if interrupted else (
             'control-relaunch-failed' if outcome.record.get('exit_code') else 'successor-unverified')
@@ -431,14 +541,15 @@ def run_control(home, state, task, gen, pid, env):
             return
         outcome = RelayOutcome(state, task, gen, data)
         prior = outcome.record.get('state')
-        if 'notice' in outcome.record or prior in ('failed', 'parked', 'launched'):
+        if 'notice' in outcome.record or prior in ('failed', 'parked', 'launched', 'closed'):
             with marker_guard(state):
                 outcome.deliver_locked()
             return
-        if prior == 'controlling':
-            # The adapter died after reserving this launch. Never repeat the
-            # destructive command, even if the old generation is still visible.
-            reconcile(outcome, state, data, env, interrupted=True)
+        if prior in ('controlling', 'starting'):
+            # The adapter died after reserving this launch, or its successor
+            # has not finished startup. Never repeat the destructive command,
+            # even if the old generation is still visible.
+            reconcile(outcome, state, data, env, interrupted=prior == 'controlling')
             return
         try:
             record = eligible(state, task, gen)
@@ -524,7 +635,7 @@ def run_control(home, state, task, gen, pid, env):
                     return
             reconcile(outcome, state, data, env)
         except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError) as error:
-            if outcome.record.get('state') not in ('failed', 'parked', 'launched', 'deferred'):
+            if outcome.record.get('state') not in ('failed', 'parked', 'launched', 'deferred', 'starting', 'closed'):
                 outcome.fail(type(error).__name__)
 
 
@@ -545,7 +656,7 @@ def recover_handoff(home, state, task, record, outcome):
     # recover a missing native callback. A probe cannot grant a new identity.
     if (outcome.ready.exists() or outcome.note.is_symlink() or not outcome.note.is_file()
             or not outcome.note.read_text().strip() or not deferred_retry_due(outcome.deferred)
-            or outcome.record.get('state') in ('failed', 'launched', 'parked')):
+            or outcome.record.get('state') in ('failed', 'launched', 'parked', 'starting', 'closed')):
         return
     env = dict(os.environ, FM_HOME=str(home), FM_STATE_OVERRIDE=str(state))
     try:
@@ -623,10 +734,13 @@ def dispatch_ready(home, state, task, ready):
         current = None
     data = relay_data(home, state, task)
     outcome = RelayOutcome(state, task, gen, data)
-    if (not current and outcome.record.get('state') != 'controlling' and 'notice' not in outcome.record
+    phase = outcome.record.get('state')
+    if (not current and phase not in ('controlling', 'starting') and 'notice' not in outcome.record
             and not outcome.missing_source()):
         retire_ready(ready, gen)
         event(dict(os.environ, FM_HOME=str(home)), task, 'dropped', 'stale-safe-point')
+        return
+    if phase == 'starting' and time.time() - outcome.path.stat().st_mtime < STARTUP_RECHECK_SECS:
         return
     if outcome.request.is_file() and not outcome.request.is_symlink():
         with outcome.request.open('r') as lease:

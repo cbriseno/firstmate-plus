@@ -67,6 +67,7 @@ import runpy
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -922,8 +923,10 @@ def observe_hooks(state, task, gen, pid, transcript, alive):
         finally:
             client.close()
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError,
-            IndexError, EOFError, subprocess.SubprocessError):
+            IndexError, EOFError, struct.error, subprocess.SubprocessError):
         # A disappearing worker or unsupported response cannot affect control.
+        # The macOS peer check can fail with struct.error; this daemon thread
+        # must end quietly rather than print over the worker's terminal.
         return
 
 

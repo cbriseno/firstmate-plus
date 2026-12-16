@@ -53,6 +53,7 @@ SH
 }
 
 test_codex_native_hook_diagnostics() {
+  mkdir -p "${LOG%/*}"
   : > "$LOG"
   python3 -IB - "$ROOT/bin" "$LOG" "$TMP_ROOT/hooks.zip" <<'PY' || fail "native hook diagnostics"
 import json
@@ -93,6 +94,9 @@ for changes in (dict(sourcePath='/other'), dict(displayOrder=2), dict(executionM
 assert finish(entries=[dict(kind='error', text=private)])['outcome'] == 'failed'
 assert finish(entries=[dict(kind='error', text='hook timed out after 8s')])['outcome'] == 'failed'
 assert finish(status='blocked')['outcome'] == 'blocked'
+# A policy denial keeps its verdict, and a long run is not a timeout.
+assert finish(status='blocked', durationMs=9000)['outcome'] == 'blocked'
+assert finish(entries=[], durationMs=60000)['outcome'] == 'failed'
 assert finish(status='completed', durationMs=9)['outcome'] == 'completed'
 assert script_name("bash -lc 'exec python3 -B /path/guard.py --arg input.sh'") == "guard.py"
 assert script_name('echo input.sh') is None and script_name('bash -c "echo input.sh"') is None
@@ -153,6 +157,78 @@ with zipfile.ZipFile(archive) as saved:
         assert not set(row).intersection({'command','prompt','text','entries','sourcePath','rc'})
 PY
   pass "Codex worker hook summaries retain a named native timeout without commands, prompts or output"
+}
+
+test_codex_hook_results_during_join() {
+  : > "$LOG"
+  python3 -IB - "$ROOT/bin" "$LOG" <<'PY' || fail "hook results delivered during the join were lost"
+import json
+import os
+from pathlib import Path
+import sys
+
+scripts, log = sys.argv[1:]
+sys.path.insert(0, scripts)
+from fm_codex_hooks import observe
+
+private = 'REDACTED_FIXTURE'
+workspace = '/project/' + private
+source = workspace + '/.codex/hooks.json'
+definition = dict(handlerType='command', source='project', sourcePath=source, eventName='preToolUse',
+                  timeoutSec=5, displayOrder=3, matcher='^Bash$', enabled=True, trustStatus='trusted',
+                  command=f'bash "{workspace}/review-input.sh" --arg {private}')
+run = dict(handlerType='command', source='project', sourcePath=source, eventName='preToolUse',
+           displayOrder=3, executionMode='sync', durationMs=5027, status='failed',
+           entries=[{'kind': 'error', 'text': 'hook timed out after 5s'}], id=private)
+def result(thread=private, **values):
+    return dict(method='hook/completed', params=dict(threadId=thread, run=dict(run, **values)))
+
+class Joining:
+    sequence = 0
+    pending = b'frame'
+
+    def __init__(self):
+        self.queue, self.sent = [], []
+
+    def upgrade(self):
+        pass
+
+    def request(self, method, params, **kwargs):
+        if method == 'initialize':
+            return {}
+        if method == 'thread/loaded/list':
+            return {'data': [private]}
+        assert method == 'thread/read' and params == {'threadId': private, 'includeTurns': False}
+        return dict(cwd=workspace, parent=None, ephemeral=False, status='active')
+
+    def send(self, message):
+        self.sent.append(message['method'])
+        if message['method'] == 'hooks/list':
+            self.queue.append({'id': message['id'], 'result': {'data': [dict(cwd=workspace, hooks=[definition])]}})
+        elif message['method'] == 'thread/resume':
+            assert message['params'] == {'threadId': private, 'excludeTurns': True}
+            # The subscription starts before Codex writes the join response.
+            self.queue += [result(), result(thread='other-thread', status='blocked'),
+                           {'id': message['id'], 'result': {'thread': {'id': private, 'cwd': workspace}}},
+                           {'id': 90, 'method': 'item/commandExecution/requestApproval', 'params': {}},
+                           result(status='blocked', entries=[], durationMs=12),
+                           {'method': 'thread/closed', 'params': {'threadId': private}}]
+
+    def line(self):
+        return self.queue.pop(0)
+
+client = Joining()
+observe(client, private, workspace, os.getpid(), lambda: True)
+assert client.sent == ['initialized', 'hooks/list', 'thread/resume'], client.sent
+assert not client.queue
+raw = Path(log).read_text()
+assert private not in raw
+rows = [json.loads(line) for line in raw.splitlines()]
+assert [(r['hook'], r['event'], r['tool'], r['timeout_s'], r['ms'], r['outcome']) for r in rows] == [
+    ('review-input.sh', 'PreToolUse', 'Bash', 5, 5027, 'timeout'),
+    ('review-input.sh', 'PreToolUse', 'Bash', 5, 12, 'blocked')], rows
+PY
+  pass "Codex worker hook results that precede the join response keep their timeout and denial verdicts"
 }
 
 test_operation_stages() {
@@ -492,10 +568,16 @@ if [ "${FM_TEST_ONLY:-}" = captured-clock ]; then
   test_macos_stage_clock
   exit $?
 fi
+if [ "${FM_TEST_ONLY:-}" = codex-hooks ]; then
+  test_codex_native_hook_diagnostics
+  test_codex_hook_results_during_join
+  exit $?
+fi
 test_captured_event_epoch
 test_emit_keeps_only_schema_tokens
 test_hook_timing_keeps_exit_status
 test_codex_native_hook_diagnostics
+test_codex_hook_results_during_join
 test_operation_stages
 test_macos_stage_clock
 test_worker_sample_counts_unreaped_zombies

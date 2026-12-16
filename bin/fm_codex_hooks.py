@@ -141,14 +141,33 @@ def next_message(client):
     return client.line()
 
 
-def exchange(client, method, params):
+def exchange(client, method, params, early=None):
+    """Return the response. With early, keep the join's own notifications."""
     client.sequence += 1
     client.send({"id": client.sequence, "method": method, "params": params})
     for _ in range(64):
         message = client.line()
         if message.get("id") == client.sequence and "method" not in message:
             return message["result"]
+        # A subscription can deliver a result before its join response.
+        if early is not None and message.get("method") in ("hook/completed", "thread/closed"):
+            early.append(message)
     raise ValueError("missing diagnostic response")
+
+
+def record(message, session, slots, pid, current):
+    """Emit one result. False ends observation of a closed or replaced worker."""
+    if "id" in message and "method" in message:
+        # The interactive client alone answers requests, including approvals.
+        return True
+    if message.get("method") == "thread/closed" and message["params"]["threadId"] == session:
+        return False
+    event = completed(message, session, slots)
+    if event:
+        if not current():
+            return False
+        emit(event, pid)
+    return True
 
 
 def observe(client, session, workspace, pid, current):
@@ -182,19 +201,15 @@ def observe(client, session, workspace, pid, current):
         return
     # Codex delivers final hook results only to subscribers. This is the
     # live-thread join form, without settings, history, prompts or approvals.
-    joined = exchange(client, "thread/resume", {"threadId": session, "excludeTurns": True})["thread"]
+    early = []
+    joined = exchange(client, "thread/resume", {"threadId": session, "excludeTurns": True}, early)["thread"]
     if joined["id"] != session or joined["cwd"] != workspace or joined.get("turns"):
         return
     del joined
-    while True:
-        message = next_message(client)
-        if "id" in message and "method" in message:
-            # The interactive client alone answers requests, including approvals.
-            continue
-        if message.get("method") == "thread/closed" and message["params"]["threadId"] == session:
+    # Results that preceded the response are attributed only after the join
+    # itself proved the same thread and workspace.
+    for message in early:
+        if not record(message, session, slots, pid, current):
             return
-        event = completed(message, session, slots)
-        if event:
-            if not current():
-                return
-            emit(event, pid)
+    while record(next_message(client), session, slots, pid, current):
+        pass
