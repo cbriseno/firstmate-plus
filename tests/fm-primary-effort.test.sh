@@ -51,6 +51,39 @@ x = 1' "$(cat "$h/.codex/config.toml")" "codex toml wrong"
   pass "applies the level to Claude and Codex and keeps other settings"
 }
 
+test_native_supervisor_budget() {
+  local h toml first out
+  h=$(new_home native -)
+  toml="$h/.codex/config.toml"
+  mkdir -p "$h/.codex"
+  printf '%s\n' '[other]' 'project_doc_max_bytes = 7' > "$toml"
+  python3 -IB -c 'import sys; open(sys.argv[1],"wb").write("ä".encode()*34001)' "$h/SUPERVISOR.md"
+  ln -s SUPERVISOR.md "$h/AGENTS.override.md"
+  bash "$SCRIPT" "$h" >/dev/null || fail "could not size home instructions"
+  first=$(cat "$toml")
+  assert_contains "$first" $'project_doc_max_bytes = 68002 # Firstmate supervisor\n[other]\nproject_doc_max_bytes = 7' \
+    "Codex must receive the entire supervisor in bytes without changing a nested key"
+  out=$(bash "$SCRIPT" "$h") || fail "could not refresh home instructions"
+  assert_equals "" "$out" "unchanged instruction budget rewrote settings"
+  printf '123' >> "$h/SUPERVISOR.md"
+  bash "$SCRIPT" "$h" >/dev/null || fail "could not refresh a larger supervisor"
+  assert_contains "$(cat "$toml")" 'project_doc_max_bytes = 68005' "saved budget did not follow an upgrade"
+  assert_not_contains "$(cat "$toml")" '68002' "left a duplicate instruction limit"
+  printf 'short\n' > "$h/SUPERVISOR.md"
+  bash "$SCRIPT" "$h" >/dev/null || fail "could not remove a redundant setting"
+  assert_not_contains "$(cat "$toml")" 'Firstmate supervisor' "kept a short-file override"
+  printf '%040000d' 0 > "$h/SUPERVISOR.md"
+  printf '"project_doc_max_bytes" = 12000 # explicit\n' > "$toml"
+  bash "$SCRIPT" "$h" >/dev/null || fail "could not preserve an explicit setting"
+  assert_contains "$(cat "$toml")" '"project_doc_max_bytes" = 12000 # explicit' "overwrote a local preference"
+  assert_not_contains "$(cat "$toml")" 'Firstmate supervisor' "added a duplicate project key"
+  rm "$h/AGENTS.override.md" "$toml"
+  cp "$h/SUPERVISOR.md" "$h/AGENTS.override.md"
+  bash "$SCRIPT" "$h" >/dev/null || fail "could not prepare a custom home"
+  assert_not_contains "$(cat "$toml")" 'project_doc_max_bytes' "treated a custom file as managed"
+  pass "Codex home settings track only the managed supervisor and preserve custom limits"
+}
+
 test_creates_files_and_is_idempotent() {
   local h out
   h=$(new_home fresh medium)
@@ -219,6 +252,16 @@ SH
   unset DISABLE_AUTO_COMPACT
 
   printf '%s\n' '{"gpt-6.2-sol":1000000}' > "$checkout/defaults/config/codex-context-windows.json"
+  printf '%040001d' 0 > "$checkout/SUPERVISOR.md"
+  ln -s SUPERVISOR.md "$checkout/AGENTS.override.md"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" codex --cd "$checkout" -c project_doc_max_bytes=81000) ||
+    fail "the primary could not supply a local setting"
+  assert_contains "$out" $'-c\nproject_doc_max_bytes=40001' "missing managed byte count on first launch"
+  assert_contains "$out" "$(printf '%s\n-c\nproject_doc_max_bytes=81000' "$checkout")" "lost the explicit override"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" codex --remote unix:///fixture) || fail "remote arguments refused"
+  assert_not_contains "$out" 'project_doc_max_bytes=' "an explicit remote target inherited home settings"
+  out=$(bash "$checkout/bin/fm-primary-launch.sh" codex -C "$home") || fail "alternate directory refused"
+  assert_not_contains "$out" 'project_doc_max_bytes=' "an unrelated working directory inherited the home budget"
   out=$(bash "$checkout/bin/fm-primary-launch.sh" codex resume "$uuid" --model=gpt-6.2-sol \
     -c model_context_window=750000 -- 'Keep my spaces') || fail "could not launch Codex"
   assert_contains "$out" "$checkout" "primary must run from the checkout"
@@ -267,6 +310,7 @@ SH
 }
 
 test_limits_independent_of_effort
+test_native_supervisor_budget
 test_writes_both_harnesses_keeping_other_keys
 test_creates_files_and_is_idempotent
 test_toml_key_after_table_is_inserted_on_top

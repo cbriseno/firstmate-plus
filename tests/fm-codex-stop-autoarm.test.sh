@@ -649,6 +649,10 @@ import sys
 if sys.argv[1] == "--version":
     print("codex-cli " + os.environ["FM_CODEX_FIXTURE_RELEASE"])
     raise SystemExit()
+if sys.argv[1:] == ["features", "list"]:
+    if os.environ["FM_CODEX_FIXTURE_RELEASE"] == "0.175.0":
+        print("omit_skill_descriptions stable true")
+    raise SystemExit()
 home = Path(os.environ["FM_HOME"])
 if sys.argv[1] == "app-server":
     listener = socket.socket(socket.AF_UNIX)
@@ -681,6 +685,8 @@ home = Path(path)
 server, frontend = home / "server-child", home / "frontend-child"
 if scenario == "protocol-launch-current":
     (home / "config/codex-context-windows.json").write_text('{"test-model":1000000}')
+    (home / "SUPERVISOR.md").write_bytes(b"s" * 70000)
+    (home / "AGENTS.override.md").symlink_to("SUPERVISOR.md")
     # A primary relay starts its successor with --no-daemon (10 Dec).
     args = ["bash", home / "bin/fm-primary-launch.sh", "codex", "--no-daemon", "--model", "test-model",
             "--config=model_context_window=750000", "--", "-c", "model_context_window=1"]
@@ -709,8 +715,15 @@ try:
         windows = [arg for arg in daemon_args if arg.startswith("model_context_window=")]
         assert windows == ["model_context_window=1000000", "model_context_window=750000"], windows
         assert "model_post_turn_compact_threshold_percent=0" in daemon_args, daemon_args
+        for call in (daemon_args, tui_args):
+            assert call.count("project_doc_max_bytes=70000") == 1, call
+            assert call.count("features.omit_skill_descriptions=false") == 1, call
         assert tui_args[-6:] == args[-6:], tui_args
         assert "--no-daemon" not in tui_args, tui_args
+    else:
+        for name in ("server-arguments", "frontend-arguments"):
+            call = (home / name).read_text()
+            assert "omit_skill_descriptions" not in call and "project_doc_max_bytes" not in call, call
     command = [sys.executable, "-B", rpc, "selected", "--state", str(state), "--owner-pid"]
     server_pid = server.read_text()
     assert subprocess.run(command + [server_pid], timeout=10).returncode == 0

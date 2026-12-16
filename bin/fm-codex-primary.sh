@@ -15,12 +15,34 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 root="$(pwd -P)" || exit 1
 fm_primary_root_matches "$root" || { echo 'Run the Codex primary from its Firstmate home.' >&2; exit 2; }
 exe=$(command -v codex) || exit 127
+launch_here=1
+cd_next=0
 for arg in "$@"; do
+  if [ "$cd_next" = 1 ]; then
+    [ "$arg" -ef "$root" ] || launch_here=0
+    cd_next=0
+    continue
+  fi
   case "$arg" in
     --remote|--remote=*|--version|-V|--help|-h) exec "$exe" "$@" ;;
+    --cd|-C) cd_next=1 ;;
+    --cd=*) [ "${arg#--cd=}" -ef "$root" ] || launch_here=0 ;;
+    -C?*) [ "${arg#-C}" -ef "$root" ] || launch_here=0 ;;
     --) break ;;
   esac
 done
+# The first primary can start before local settings have been prepared.
+# Supply the native settings to both the terminal and its owned server.
+# Caller's explicit arguments follow the defaults and take precedence.
+if [ "$launch_here" = 1 ]; then
+  doc_bytes=$(fm_primary_document_bytes "$root")
+  [ -z "$doc_bytes" ] || set -- -c "project_doc_max_bytes=$doc_bytes" "$@"
+  if [ -f "$SCRIPT_DIR/fm-codex-activity.py" ] &&
+    setting=$(python3 -B "$SCRIPT_DIR/fm-codex-activity.py" skill-setting "$exe" "$root") &&
+    [ -n "$setting" ]; then
+    set -- -c "$setting" "$@"
+  fi
+fi
 case "$(uname -s):$("$exe" --version 2>/dev/null)" in
   'Linux:codex-cli 0.172.0'|'Darwin:codex-cli 0.172.0'|'Linux:codex-cli 0.174.0'|'Linux:codex-cli 0.175.0') ;;
   *:'codex-cli 0.164.0')

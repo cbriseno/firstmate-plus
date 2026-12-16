@@ -55,3 +55,23 @@ fm_primary_scope_matches() {
   local root=$1 state=$2
   fm_primary_root_matches "$root" && [ -d "$state" ]
 }
+
+# After primary identification, size only Firstmate's native home link.
+# A short document needs no override. Preserve a local operator's own key.
+fm_primary_document_bytes() {
+  local root=$1 config=$1/.codex/config.toml size explicit
+  [ -L "$root/AGENTS.override.md" ] && [ -f "$root/SUPERVISOR.md" ] &&
+    [ ! -L "$root/SUPERVISOR.md" ] && [ "$root/AGENTS.override.md" -ef "$root/SUPERVISOR.md" ] || return 0
+  size=$(LC_ALL=C wc -c < "$root/SUPERVISOR.md") || return 0
+  size=${size//[[:space:]]/}
+  [[ $size =~ ^[0-9]+$ ]] && [ "$size" -gt 32768 ] || return 0
+  if [ -f "$config" ]; then
+    explicit=$(awk '
+      /^[[:space:]]*\[/ { exit }
+      /^project_doc_max_bytes = [0-9]+ # Firstmate supervisor$/ { next }
+      /^[[:space:]]*(project_doc_max_bytes|"project_doc_max_bytes"|\047project_doc_max_bytes\047)[[:space:]]*=/ { print 1; exit }
+    ' "$config") || return 0
+    [ -z "$explicit" ] || return 0
+  fi
+  printf '%s\n' "$size"
+}

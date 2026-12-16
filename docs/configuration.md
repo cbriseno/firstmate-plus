@@ -1146,6 +1146,8 @@ For Codex, use `--model <name>` or `-c model=<name>` to look up the requested mo
 The operational home's override takes precedence over the checkout's managed defaults.
 Without a mapped model, Codex selects its window.
 Explicit Codex configuration overrides on the primary command line take precedence.
+In a primary home where Firstmate linked `AGENTS.override.md` to `SUPERVISOR.md`, Firstmate allows the full supervisor file to load when it exceeds 32 KiB. An explicit project setting for `project_doc_max_bytes` takes precedence. A custom instruction file keeps its own limit.
+On local clients that support skill descriptions, the managed primary requests them at launch. An explicit remote endpoint keeps its own settings.
 Codex enforces its catalog maximum and can still compact at the hard context limit.
 
 Claude's selected model and provider determine its context window.

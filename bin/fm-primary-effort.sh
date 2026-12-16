@@ -84,12 +84,15 @@ tmp=$(mktemp "$root/.codex/.config.toml.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 input=$toml
 [ -f "$input" ] || input=/dev/null
-awk -v level="$level" '
+doc_bytes=$(fm_primary_document_bytes "$root")
+awk -v level="$level" -v doc_bytes="$doc_bytes" '
   function insert_missing() {
     if (!cap++) print "background_terminal_max_timeout = 30000"
     if (level != "" && !effort++) print "model_reasoning_effort = \"" level "\""
+    if (doc_bytes != "") print "project_doc_max_bytes = " doc_bytes " # Firstmate supervisor"
   }
   !intable && /^[[:space:]]*\[/ { insert_missing(); intable = 1 }
+  !intable && /^project_doc_max_bytes = [0-9]+ # Firstmate supervisor$/ { next }
   !intable && /^[[:space:]]*background_terminal_max_timeout[[:space:]]*=/ {
     if (!cap++) print "background_terminal_max_timeout = 30000"
     next

@@ -10,6 +10,8 @@ owned server when the client can attach. Permission-sensitive resumes use
 the local client with the caller's approval arguments. Repositories
 with CLAUDE.md and no native AGENTS file use project_doc_fallback_filenames.
 Workers keep the native skill trigger descriptions on clients that can hide them.
+skill-setting CODEX WORKSPACE prints the supported local catalog override for
+the primary launcher, or nothing if the selected client does not advertise it.
 
 classify STATE ID prints the shared busy classifier's two-field result.
 observe STATE ID adds tab-separated identity, class and message fields when
@@ -1209,6 +1211,11 @@ def turn_backstop(state, failures=False):
 def main():
     if sys.argv[1:] in (["--help"], ["-h"]):
         print(__doc__)
+        return
+    if sys.argv[1:2] == ["skill-setting"] and len(sys.argv) == 4:
+        flags = skill_description_flags(sys.argv[2], sys.argv[3])
+        if flags:
+            print(flags[-1])
         return
     if sys.argv[1:2] == ["notify"] and len(sys.argv) == 8:
         native_notify(Path(sys.argv[2]), *sys.argv[3:])
