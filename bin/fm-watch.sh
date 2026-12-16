@@ -4521,13 +4521,53 @@ worker_review_herdr_pane() {
   fi
 }
 
+# A parked worker with a current, already observed absence has nothing to
+# republish. Read the old receipt in place. It never authorizes a live
+# action, and this path never refreshes its timestamp or clears an alert.
+worker_parked_inventory_current() {  # <task> <meta> <now>
+  local task=$1 meta=$2 now=$3 source entry="$STATE/worker-inventory/$1"
+  local when launch endpoint presence verb terminal extra line field gen target
+  [ -f "$entry" ] && [ ! -L "$entry" ] && [ ! -L "$STATE/worker-inventory" ] || return 1
+  for source in "$meta" "$STATE/$task.parked" "$STATE/$task.status"; do
+    [ -f "$source" ] && [ -r "$source" ] && [ ! -L "$source" ] && [ "$entry" -nt "$source" ] || return 1
+  done
+  for source in "$STATE/.obligation-parked-pane-$task" "$STATE/.deadline-pending-parked-pane-$task" \
+    "$STATE/.control-$task.lock" "$STATE/.spawn-$task.lock"; do
+    [ ! -e "$source" ] && [ ! -L "$source" ] || return 1
+  done
+  {
+    IFS= read -r line || return 1
+    if IFS= read -r extra || [ -n "$extra" ]; then return 1; fi
+  } 2>/dev/null < "$entry" || return 1
+  IFS=$'\t' read -r when launch endpoint presence verb terminal extra <<< "$line"
+  [[ "$when" =~ ^[1-9][0-9]{0,11}$ && "$now" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  # Readers require observations within 900 s. Recheck after the first
+  # third of that window, leaving time for a slow pass or owner turnover.
+  [ "$when" -le "$now" ] && [ $((now - when)) -lt 300 ] || return 1
+  [ "$presence" = dead ] && [ -n "$launch" ] && [ -n "$endpoint" ] &&
+    [ -n "$verb" ] && [[ $terminal =~ ^[a-zA-Z0-9_.:-]+$ ]] &&
+    [ "$line" = "$when"$'\t'"$launch"$'\t'"$endpoint"$'\t'dead$'\t'"$verb"$'\t'"$terminal" ] || return 1
+  for source in "$meta" "$STATE/$task.parked"; do
+    gen='' target=''
+    while IFS= read -r field || [ -n "$field" ]; do
+      case "$field" in
+        spawn_gen=*) [ -z "$gen" ] && [ "$field" = "spawn_gen=$launch" ] || return 1; gen=matched ;;
+        window=*) [ -z "$target" ] && [ "$field" = "window=$endpoint" ] || return 1; target=matched ;;
+      esac
+    done 2>/dev/null < "$source" || return 1
+    [ -n "$gen" ] && [ -n "$target" ] || return 1
+  done
+  fm_task_parking_confirmed "$STATE/$task.parked"
+}
+
 # Pane evidence has a freshness deadline even when a completion owns its
 # lifecycle lock for a long teardown. This producer only observes workers.
 # A replacement watcher can continue the rotation after the last sample.
 worker_inventory_tick() {
   local WORKER_COMPLETION_OWNER=$WATCHER_STAGE_OWNER WORKER_COMPLETION_OWNER_IDENTITY=$FM_WATCH_DELIVERY_IDENTITY
   local meta task kind backend remote_host generation last verb previous='' first=0 i count
-  local cursor="$STATE/.watch-worker-inventory.cursor"
+  local cursor="$STATE/.watch-worker-inventory.cursor" inventory_now
+  fm_epoch_seconds_to inventory_now || inventory_now=0
   local -a roster
   # shellcheck source=/dev/null # Canonical lint root.
   . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
@@ -4548,10 +4588,11 @@ worker_inventory_tick() {
     [ -z "$remote_host" ] || continue
     fm_meta_get "$meta" kind kind
     case "$kind" in host|scout|ship) ;; *) continue ;; esac
+    task=${meta##*/}; task=${task%.meta}
+    if worker_parked_inventory_current "$task" "$meta" "$inventory_now"; then continue; fi
     worker_completion_owner_current || return 0
     fm_backlog_meta_spawn_gen_optional "$meta" "$STATE" || continue
     generation=$FM_BACKLOG_META_SPAWN_GEN
-    task=${meta##*/}; task=${task%.meta}
     status_current_line "$STATE/$task.status" "$kind" last
     status_line_verb "$last" verb
     worker_review_herdr_pane "$task" "$meta" "$generation" "$verb" || continue

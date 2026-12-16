@@ -444,7 +444,7 @@ fm_backlog_row_list() {  # <resolved-data-dir> [flag...]
 }
 
 fm_backlog_row_probe() {  # <data-dir> <id> [--full]
-  local data authorized_data=$1 id=$2 out state held blocked hold_kind command_status source_status
+  local data authorized_data=$1 id=$2 out state held blocked hold_kind command_status source_status fields end_marker
   FM_BACKLOG_ROW_SHOWN_BODY=
   FM_BACKLOG_ROW_SHOWN_ID=
   if ! data=$(fm_backlog_data_absolute "$1"); then
@@ -483,30 +483,50 @@ fm_backlog_row_probe() {  # <data-dir> <id> [--full]
     fi
     return "$command_status"
   fi
-  state=$(printf '%s\n' "$out" | sed -n 's/^  state: *//p' | head -1)
-  held=$(printf '%s\n' "$out" | sed -n 's/^  held: *//p' | head -1)
-  blocked=$(printf '%s\n' "$out" | sed -n 's/^  blocked: *//p' | head -1)
-  hold_kind=$(printf '%s\n' "$out" | sed -n 's/^  hold_kind: *//p' | head -1)
-  FM_BACKLOG_ROW_KIND=$(printf '%s\n' "$out" | sed -n 's/^  kind: *//p' | head -1)
-  # Removing a shortest glob prefix tries every prefix of a long hold reason
-  # after the backend deadline has ended. Read the first creation field
-  # after the header in one pass, consuming the whole pipe even under pipefail.
-  FM_BACKLOG_ROW_CREATED=$(printf '%s\n' "$out" | LC_ALL=C awk '
-    NR > 1 && !seen && sub(/^  created: /, "") { print; seen = 1 }
+  # Parse the whole answer once, including a long hold reason. Preserve
+  # first-field semantics and every displayed ID so ambiguous identity
+  # cannot turn into a successful exact match. Do not echo a private body
+  # for callers that requested only the summary.
+  fields=$(printf '%s\n' "$out" | LC_ALL=C awk -v full="${3:-}" '
+    !s && sub(/^  state: */, "") { state=$0; s=1; next }
+    !h && sub(/^  held: */, "") { held=$0; h=1; next }
+    !b && sub(/^  blocked: */, "") { blocked=$0; b=1; next }
+    !o && sub(/^  hold_kind: */, "") { hold=$0; o=1; next }
+    !k && sub(/^  kind: */, "") { kind=$0; k=1; next }
+    NR > 1 && !c && sub(/^  created: /, "") { created=$0; c=1; next }
+    full == "--full" && sub(/^  id: /, "") { ids[++count]=$0; next }
+    full == "--full" && !d && sub(/^  body: /, "") { body=$0; d=1 }
+    END {
+      print state; print held; print blocked; print hold; print kind; print created
+      print body; print "complete"
+      for (i=1; i<=count; i++) print ids[i]
+    }
   ') || {
-    FM_BACKLOG_ROW_ERROR="tasks-axi show $id: cannot read creation date"
+    FM_BACKLOG_ROW_ERROR="tasks-axi show $id: cannot read task fields"
     return 1
   }
+  {
+    IFS= read -r state
+    IFS= read -r held
+    IFS= read -r blocked
+    IFS= read -r hold_kind
+    IFS= read -r FM_BACKLOG_ROW_KIND
+    IFS= read -r FM_BACKLOG_ROW_CREATED
+    IFS= read -r FM_BACKLOG_ROW_SHOWN_BODY
+    IFS= read -r end_marker
+    IFS= read -r -d '' FM_BACKLOG_ROW_SHOWN_ID || :
+  } <<< "$fields"
+  FM_BACKLOG_ROW_SHOWN_ID=${FM_BACKLOG_ROW_SHOWN_ID%$'\n'}
+  if [ "$end_marker" != complete ]; then
+    FM_BACKLOG_ROW_ERROR="tasks-axi show $id: incomplete task fields"
+    return 1
+  fi
   if [ -z "$state" ]; then
     FM_BACKLOG_ROW_ERROR="tasks-axi show $id returned no state"
     return 1
   fi
   FM_BACKLOG_ROW_RESULT=found
   FM_BACKLOG_ROW_STATE="$state ${held:-no} ${blocked:-no}"
-  if [ "${3:-}" = --full ]; then
-    FM_BACKLOG_ROW_SHOWN_ID=$(printf '%s\n' "$out" | sed -n 's/^  id: //p')
-    FM_BACKLOG_ROW_SHOWN_BODY=$(printf '%s\n' "$out" | sed -n 's/^  body: //p' | head -1)
-  fi
   case "$hold_kind" in
     ''|'"-"'|-) FM_BACKLOG_ROW_HOLD_KIND= ;;
     *) FM_BACKLOG_ROW_HOLD_KIND=$hold_kind ;;

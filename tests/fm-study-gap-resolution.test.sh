@@ -156,7 +156,27 @@ resolve other 'Device report B' || fail 'could not resolve the second study'
 gate owner ship || fail 'an owner with every gap resolved remained blocked'
 bash "$ROOT/bin/fm-tasks-axi.sh" "done" owner >/dev/null || fail 'owner could not close with explicit verification'
 gate study || fail 'closing the verified owner invalidated the completed proof'
-gate other || fail 'sibling proof was lost'
+real_tasks=$(command -v tasks-axi) || fail 'cannot locate the test backlog reader'
+mkdir "$home/probe"
+cat > "$home/probe/tasks-axi" <<'SH'
+#!/bin/sh
+if [ "${1:-}:${2:-}" = show:owner ]; then
+  printf 'read\n' >> "$FM_HOME/reads"
+  if [ "${FM_TEST_READER_DOWN:-0}" = 1 ] || [ ! -e "$FM_HOME/failed-once" ]; then
+    touch "$FM_HOME/failed-once"
+    exit 1
+  fi
+fi
+exec "$FM_TEST_REAL_TASKS" "$@"
+SH
+chmod +x "$home/probe/tasks-axi"
+PATH="$home/probe:$PATH" FM_TEST_REAL_TASKS="$real_tasks" gate other ||
+  fail 'the sibling could not verify its owner after a transient read failure'
+[ "$(wc -l < "$home/reads")" -eq 2 ] || fail 'the transient probe did not recover on the second read'
+: > "$home/reads"
+PATH="$home/probe:$PATH" FM_TEST_REAL_TASKS="$real_tasks" FM_TEST_READER_DOWN=1 refuse gate other
+[ "$(wc -l < "$home/reads")" -eq 2 ] || fail 'unavailable backlog was retried without a bound'
+assert_grep 'backlog read failed' "$home/refusal" 'a failed probe was reported as missing evidence'
 cp "$home/unresolved" "$owner"
 refuse gate study
 jq '.requirements[0].status = "open"' "$home/unresolved" > "$owner"

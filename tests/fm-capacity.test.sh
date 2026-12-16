@@ -925,6 +925,50 @@ test_treehouse_wait_during_pause() {
   pass 'capacity reports the observed project blocker alongside home admission'
 }
 
+test_repeated_memory_refusal() (
+  local home fakebin brief fixture rc out
+  home=$(make_home repeated-memory 0 0)
+  fakebin=$(make_probes "$TMP_ROOT/probe-memory" 0.30 70 4 20971520)
+  brief="$home/data/assignment/brief.md"
+  mkdir -p "$home/data/assignment"
+  printf 'Task\n' >"$brief"
+  printf '2\n' >"$home/config/lane-capacity"
+  printf '/project\nassignment\0--scout\0' >"$home/state/assignment.spawn-deferred"
+  printf 'machine: critical memory contention\n' >"$home/state/assignment.spawn-deferred.reason"
+  mv "$fakebin/df" "$fakebin/measure-disk" || fail 'cannot prepare disk probe'
+  cat > "$fakebin/df" <<'SH'
+#!/usr/bin/env bash
+touch "$FM_HOME/checked-disk"
+exec "${0%/*}/measure-disk" "$@"
+SH
+  chmod +x "$fakebin/df"
+  fixture="$home/pressure.json"
+  export FM_HOME="$home" FM_USAGE_PROFILE=occasional FM_GOVERNOR_FIXTURE="$fixture"
+  export FM_GOVERNOR_DIR="$home/pool-low" FM_GOVERNOR_OWNER=assignment
+  export FM_SPAWN_DEFERRED_RETRY=1 FM_AUTODISPATCH=1 PATH="$fakebin:$BASE_PATH"
+  printf '{"hardware":{"cores":4,"memory":8589934592,"swap":0},"sample":{"outside":0,"runnable":1,"available":268435456,"swapin":0,"pressure_level":1}}\n' >"$fixture"
+  rc=0
+  out=$("$CAPACITY" --admit --task-brief "$brief" 2>&1) || rc=$?
+  expect_code 75 "$rc" "memory refusal disappeared: $out"
+  assert_contains "$out" 'machine: critical memory contention' 'memory reason lost'
+  assert_absent "$home/checked-disk" 'an unchanged refusal scanned the host again'
+  rc=0
+  FM_GOVERNOR_OWNER=other "$CAPACITY" --admit --task-brief "$brief" >/dev/null 2>&1 || rc=$?
+  expect_code 75 "$rc" 'another task bypassed the actual capacity limit'
+  assert_present "$home/checked-disk" 'another task inherited the saved refusal'
+  rm "$home/checked-disk"
+  printf '{"hardware":{"cores":4,"memory":8589934592,"swap":0},"sample":{"outside":0,"runnable":1,"available":6442450944,"swapin":0,"pressure_level":1}}\n' >"$fixture"
+  export FM_GOVERNOR_DIR="$home/pool-recovered"
+  "$CAPACITY" --admit --task-brief "$brief" || fail 'recovered memory stayed blocked'
+  assert_present "$home/checked-disk" 'memory recovery bypassed full admission'
+  python3 -B "$ROOT/bin/fm-governor.py" status --json |
+    jq -e '[.units[]|select(.owner=="assignment")]|length==1' >/dev/null ||
+    fail 'the retry did not hold exactly one actual reservation'
+  pass 'a repeated memory veto avoids the full scan, then live recovery passes all checks and reserves once'
+)
+
+if [ "${FM_TEST_ONLY:-}" = repeated-memory ]; then test_repeated_memory_refusal; exit $?; fi
+test_repeated_memory_refusal
 test_treehouse_wait_during_pause
 test_configured_load_admission
 test_test_queue_admission

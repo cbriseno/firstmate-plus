@@ -291,20 +291,33 @@ def linked_record(linked):
 . "$1/fm-tasks-axi-lib.sh"
 . "$1/fm-backlog-transition-lib.sh"
 . "$1/fm-dod-lib.sh"
-fm_backlog_row_probe "$FM_DATA_OVERRIDE" "$2" || exit 1
+# Retry one failed read inside the existing verification deadline. A
+# missing row or the backend's timeout latch remains authoritative.
+for attempt in 1 2; do
+  if fm_backlog_row_probe "$FM_DATA_OVERRIDE" "$2"; then break; else rc=$?; fi
+  [ "$FM_BACKLOG_ROW_RESULT" != not_found ] || exit 3
+  [ "$FM_BACKLOG_ROW_SHOW_WEDGED" = 0 ] || exit 124
+  case "$rc" in 124|137) exit 124 ;; 1|75) ;; *) exit 6 ;; esac
+  [ "$attempt" = 1 ] && [ "$FM_BACKLOG_ROW_RESULT" = error ] || exit 75
+done
 case "${FM_BACKLOG_ROW_STATE%% *}" in
   queued|in_flight|done) ;;
-  *) exit 1 ;;
+  *) exit 4 ;;
 esac
 printf '%s\0%s\0' "${FM_BACKLOG_ROW_STATE%% *}" "$FM_BACKLOG_ROW_KIND"
-fm_brief_requirements "$3" || exit 1
+fm_brief_requirements "$3" || exit 5
 printf '\0'
-fm_brief_task_heading_body "$3" "## Captain's requirements"
+fm_brief_task_heading_body "$3" "## Captain's requirements" || exit 5
 ''', "_", scripts, linked, str(folder / "brief.md")],
         capture_output=True, text=True, timeout=30,
     )
     if result.returncode:
-        raise ValueError(f"cannot verify linked task {linked} in this backlog")
+        reason = {3: "task not found", 4: "ineligible task state", 5: "unverifiable brief",
+                  6: "backlog unavailable", 75: "backlog read failed", 124: "backlog read timed out"}
+        detail = reason.get(result.returncode, "verification unavailable")
+        raise ValueError(f"cannot verify linked task {linked} in this backlog: {detail}")
+    if folder.is_symlink() or (folder / "acceptance.json").is_symlink() or (folder / "acceptance.json").read_bytes() != raw:
+        raise ValueError(f"acceptance for linked task {linked} changed during verification")
     state, role, source, requirements = result.stdout.split("\0", 3)
     records[linked] = state, role, numbered_requirements(source, requirements), document, raw
     return records[linked]
@@ -426,6 +439,9 @@ try:
                     or linked[0].get("status") != "open-in-owner" or linked[0].get("owner") != task
                     or not nonempty(linked[0].get("evidence"))):
                 raise ValueError(f"cannot verify study gap for {scout} in its original acceptance")
+except subprocess.TimeoutExpired:
+    print("requirements acceptance refused: linked study verification timed out")
+    sys.exit(1)
 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
     print(f"requirements acceptance refused: {error}")
     sys.exit(1)

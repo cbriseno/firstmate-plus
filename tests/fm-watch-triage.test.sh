@@ -6186,6 +6186,61 @@ if [ "${FM_TEST_ONLY:-}" = codex-provider-failure ]; then
   exit $?
 fi
 
+test_inventory_keeps_fresh_parked_evidence() {
+  local dir
+  dir=$(make_case inventory-reuse)
+  cat > "$dir/scan.sh" <<'SH'
+. "$1"
+WATCHER_STAGE_OWNER=$$
+FM_WATCH_DELIVERY_IDENTITY=
+mkdir -p "$WATCH_LOCK" "$STATE/worker-inventory"
+echo "$$" >"$WATCH_LOCK/pid"
+fm_epoch_seconds_to now || exit 1
+for ((i=1; i<=68; i++)); do
+  task="saved-$i"
+  printf 'kind=ship\nbackend=herdr\nwindow=default:w%s:p1\nspawn_gen=g%s\n' "$i" "$i" >"$STATE/$task.meta"
+  printf 'window=default:w%s:p1\nspawn_gen=g%s\npark_phase=stopping\npark_phase=parked\n' "$i" "$i" >"$STATE/$task.parked"
+  printf 'paused: waiting\n' >"$STATE/$task.status"
+  printf '%s\tg%s\tdefault:w%s:p1\tdead\tpaused\ttty-%s\n' "$now" "$i" "$i" "$i" >"$STATE/worker-inventory/$task"
+done
+touch -t 202001010000 "$STATE"/saved-*.meta "$STATE"/saved-*.parked "$STATE"/saved-*.status || exit 1
+printf 'kind=scout\nbackend=herdr\nwindow=default:w0:p1\nspawn_gen=live\n' >"$STATE/current.meta"
+printf 'working: active\n' >"$STATE/current.status"
+worker_review_herdr_pane() { printf '%s\n' "$1" >>"$STATE/visits"; }
+worker_inventory_tick || exit 1
+[ "$(cat "$STATE/visits")" = current ] || { echo 'the fresh parked inventory was republished'; exit 1; }
+p="$STATE/saved-1"
+check() { worker_parked_inventory_current saved-1 "$p.meta" "$1"; }
+check "$((now+299))" || exit 1
+if check "$((now+300))" || check "$((now-1))"; then exit 1; fi
+touch "$STATE/.obligation-parked-pane-saved-1"
+if check "$now"; then exit 1; fi
+rm "$STATE/.obligation-parked-pane-saved-1"
+touch -t 203001010000 "$p.status"
+if check "$now"; then exit 1; fi
+touch -t 202001010000 "$p.status"
+check "$now" || exit 1
+receipt="$STATE/worker-inventory/saved-1"
+for condition in present unknown reused cwd-mismatch; do
+  printf '%s\tg1\tdefault:w1:p1\t%s\tpaused\ttty-1\n' "$now" "$condition" >"$receipt"
+  if check "$now"; then exit 1; fi
+done
+printf '%s\tg1\tdefault:w1:p1\tdead\tpaused\ttty-1\n' "$now" >"$receipt"
+check "$now" || exit 1
+printf 'park_phase=stopping\n' >>"$p.parked"
+touch -t 202001010000 "$p.parked"
+if check "$now"; then exit 1; fi
+printf 'park_phase=parked\n' >>"$p.parked"
+touch -t 202001010000 "$p.parked"
+printf 'spawn_gen=other\n' >>"$p.meta"
+touch -t 202001010000 "$p.meta"
+if check "$now"; then exit 1; fi
+SH
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" bash "$dir/scan.sh" "$WATCH" ||
+    fail 'inventory lost a live worker, reused stale evidence or rewrote a fresh absence'
+  pass 'one live visit for 68 fresh parked receipts and one active worker, with deadline and identity checks'
+}
+
 test_inventory_survives_blocked_completion() {
   local dir state
   dir=$(make_case blocked-completion); state="$dir/state"
@@ -7582,6 +7637,7 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_worker_completion_reuses_parked_visit
     test_parked_resolution_needs_an_owner
     test_parked_action_reused_after_resolution
+    test_inventory_keeps_fresh_parked_evidence
     test_inventory_survives_blocked_completion
     test_worker_completion_close_watchdog
     test_worker_completion_inherited_guard

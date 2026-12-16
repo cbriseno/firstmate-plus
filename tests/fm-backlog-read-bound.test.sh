@@ -129,6 +129,32 @@ LARGE_ROW=$(PATH="$UNIT_FAKEBIN:$BASE_PATH" bash -c '
 assert_equals 'in_flight yes no|external|scout|2024-01-02|large-row|keep this text
 queued no no|||' "$LARGE_ROW" 'the row reader lost or reused a field'
 pass 'a long hold still returns the creation date and full row within the CPU bound'
+# Count actual parser invocations independently of wall time on a busy host.
+(
+  set -u -o pipefail
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-tasks-axi-lib.sh"
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-backlog-transition-lib.sh"
+  fm_backlog_data_absolute() { printf '%s\n' "$1"; }
+  fm_backlog_source_present() { return 0; }
+  fm_backlog_row_show() {
+    printf '%s\n' 'header' '  id: expected' '  id: another' '  state: queued' '  state: done' \
+      '  held: yes' '  blocked: no' '  kind: ship' '  hold_kind: external' '  created: 2026-12-16' \
+      '  created: later' '  body:   preserve  \slashes | tabs' '  body: wrong'
+  }
+  awk() { echo awk >> "$UNIT/parsers"; command awk "$@"; }
+  sed() { echo sed >> "$UNIT/parsers"; command sed "$@"; }
+  head() { echo head >> "$UNIT/parsers"; command head "$@"; }
+  fm_backlog_row_probe "$UNIT/data" expected --full || exit 1
+  [ "$FM_BACKLOG_ROW_SHOWN_ID" = $'expected\nanother' ] || exit 1
+  [ "$FM_BACKLOG_ROW_SHOWN_BODY" = '  preserve  \slashes | tabs' ] || exit 1
+  [ "$FM_BACKLOG_ROW_STATE:$FM_BACKLOG_ROW_KIND:$FM_BACKLOG_ROW_HOLD_KIND:$FM_BACKLOG_ROW_CREATED" = 'queued yes no:ship:external:2026-12-16' ] || exit 1
+  [ "$(cat "$UNIT/parsers")" = awk ] || exit 1
+  fm_backlog_row_probe "$UNIT/data" expected || exit 1
+  [ -z "$FM_BACKLOG_ROW_SHOWN_ID$FM_BACKLOG_ROW_SHOWN_BODY" ] || exit 1
+) || fail 'the row parser started extra filters or changed the displayed fields'
+pass 'one filter preserves ambiguous IDs, body bytes, first fields and private summary boundaries'
 if [ "${FM_TEST_ONLY:-}" = large-row ]; then exit 0; fi
 
 # Three items, so "every skipped item is still named" is actually exercised

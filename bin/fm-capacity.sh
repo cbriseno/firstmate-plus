@@ -279,6 +279,30 @@ policy=$(python3 -B "$SCRIPT_DIR/fm-lane-capacity-policy.py" "$CONFIG" 2>&1) || 
 if [ "$policy" = absent ] && [ "$adaptive" -eq 0 ] && [ ! -e "$LANE_CONFIG" ] && [ ! -L "$LANE_CONFIG" ]; then
   case "$mode" in admit|publish) exit 0 ;; esac
 fi
+# Only a saved retry of this exact task can use a fresh *negative* verdict.
+# A refusal at the minimum possible footprint also rejects every measured
+# lane. Recovery, a changed reason or a failed probe still requires the
+# full check and the actual reservation below.
+if [ "$mode" = admit ] && [ "$notice" = 0 ] && [ "$adaptive" = 1 ] && [ "$policy" != invalid ] &&
+  [ "${FM_AUTODISPATCH:-}" = 1 ] && [ "${FM_SPAWN_DEFERRED_RETRY:-}" = 1 ] &&
+  [ -n "$task_id" ] && [ "$task_id" = "${FM_GOVERNOR_OWNER:-}" ] &&
+  [ -s "$STATE/$task_id.spawn-deferred" ] && [ ! -L "$STATE/$task_id.spawn-deferred" ] &&
+  [ -f "$STATE/$task_id.spawn-deferred.reason" ] && [ ! -L "$STATE/$task_id.spawn-deferred.reason" ] &&
+  [ ! "$LANE_CONFIG" -nt "$STATE/$task_id.spawn-deferred.reason" ]; then
+  previous_memory=''
+  IFS= read -r previous_memory < "$STATE/$task_id.spawn-deferred.reason" || previous_memory=''
+  case "$previous_memory" in
+    'machine: memory kept for the owner'|'machine: critical memory contention')
+      memory_rc=0
+      minimum=$(FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" \
+        python3 -B "$SCRIPT_DIR/fm-governor.py" admit session --owner "$task_id" \
+          --no-reserve --footprint-gb "$LANE_FOOTPRINT_FLOOR_GB" 2>/dev/null) || memory_rc=$?
+      if [ "$memory_rc" = 75 ] && [ "$minimum" = "defer ${previous_memory#machine: }" ]; then
+        echo "deferred: lane capacity of this home ($LANE_CONFIG) does not admit another lane: $previous_memory" >&2
+        exit 75
+      fi ;;
+  esac
+fi
 have_jq=0
 command -v jq >/dev/null 2>&1 && have_jq=1
 if [ "$have_jq" -eq 0 ]; then
