@@ -10,6 +10,11 @@
 # Globals below belong to the sourcing control command.
 # shellcheck disable=SC2034,SC2153
 
+# Bash 3.2 uses the portable clock for quota checks on park and resume.
+# shellcheck source=bin/fm-platform-lib.sh
+. "$SCRIPT_DIR/fm-platform-lib.sh"
+# shellcheck source=bin/fm-quota-axi-lib.sh
+. "$SCRIPT_DIR/fm-quota-axi-lib.sh"
 # shellcheck source=bin/fm-worktree-archive-lib.sh
 . "$SCRIPT_DIR/fm-worktree-archive-lib.sh"
 # shellcheck source=bin/fm-secondmate-registry-lib.sh
@@ -122,8 +127,6 @@ do_park() {
       [ -n "${FM_PARK_WATCH_PID:-}" ] || return 75
     # shellcheck source=bin/fm-dispatch-wait-lib.sh
     . "$SCRIPT_DIR/fm-dispatch-wait-lib.sh"
-    # shellcheck source=bin/fm-quota-axi-lib.sh
-    . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
     fm_codex_weekly_is "$STATE" low || return 75
     # A resume must have an eligible durable backlog row to return to.
     control_backlog_preflight && [[ "$BACKLOG_ROW_STATE" = in_flight\ * ]] || return 75
@@ -508,8 +511,6 @@ do_resume() {
   if [ "$(fm_meta_get "$saved" park_cause)" = codex-weekly-quota ]; then
     # shellcheck source=bin/fm-dispatch-wait-lib.sh
     . "$SCRIPT_DIR/fm-dispatch-wait-lib.sh"
-    # shellcheck source=bin/fm-quota-axi-lib.sh
-    . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
     fm_codex_weekly_is "$STATE" available || {
       echo "deferred: task $ID waits for a fresh Codex weekly balance above the floor" >&2
       return 75
@@ -537,6 +538,8 @@ do_resume() {
   esac
   saved_harness=$(fm_meta_get "$saved" harness)
   resume_resolve_profile "$saved" "$saved_harness" || return 1
+  # Defer before restoring a copy, changing a resume note or claiming a slot.
+  fm_quota_admit_replacement "$STATE" "${NEW_HARNESS:-$HARNESS}" "$ID" || return $?
   archive_ref=$(fm_meta_get "${META:-$STATE/$ID.meta}" archive_ref)
   if [ -z "${WT:-}" ] && [ -n "$archive_ref" ]; then
     project=$(fm_meta_get "$META" project)

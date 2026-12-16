@@ -244,6 +244,16 @@ fm_quota_floor_quiet() {  # <state-dir>
   esac
 }
 
+# A parked job, relay or manual recovery can target Codex even when the
+# previous worker used another harness. Reuse the watcher's episode and
+# credit order. A failed refresh inside an active episode stays protected.
+fm_quota_admit_replacement() {  # <state-dir> <target harness> <task>
+  case "$2" in codex*) ;; *) return 0 ;; esac
+  fm_quota_floor_quiet "$1" || return 0
+  printf 'deferred: task %s waits for a fresh Codex weekly balance above the floor\n' "$3" >&2
+  return 75
+}
+
 # The floor protects Codex usage. A primary that holds the session lock on
 # another harness keeps its wakes; an unknown owner stays quiet as before.
 fm_quota_floor_quiets_primary() {  # <state-dir>

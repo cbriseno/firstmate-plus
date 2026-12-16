@@ -1551,6 +1551,12 @@ case "$ARG3" in
   ;;
 esac
 
+# A direct relaunch also has to respect a floor reached since control's
+# preflight. No replacement metadata or agent has been published yet.
+if [ "$RELAUNCH" -eq 1 ]; then
+  fm_quota_admit_replacement "$STATE" "$HARNESS" "$ID" || exit $?
+fi
+
 # config/crew-exclude-tools (header above): refuse before worker provisioning
 # if this launch cannot honor the list. Secondmate agents are not covered.
 if [ "$KIND" != secondmate ]; then

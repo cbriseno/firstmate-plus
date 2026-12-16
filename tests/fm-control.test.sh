@@ -558,6 +558,47 @@ test_busy_resume_defers_before_admission() {
   pass 'resume recognizes a live lifecycle owner without waiting for or replacing its endpoint'
 }
 
+test_ordinary_resume_respects_codex_floor() {
+  local dir now state out rc episode
+  dir=$(new_case resume-quota)
+  add_task "$dir" t1 codex
+  state="$dir/home/state"
+  printf 'paused: until 2099-01-01T00:00Z\n' > "$state/t1.status"
+  out=$(run_control "$dir" t1 park) || fail "park ordinary worker: $out"
+  cp "$state/t1.parked" "$dir/previous"
+  mkdir -p "$state/t1.inbox"
+  printf 'follow up\n' > "$state/t1.inbox/order.msg"
+  now=$(date +%s)
+  episode=$((now-100))
+  printf '%s low 6 %s %s low\n' "$now" "$now" "$episode" > "$state/.codex-weekly-quota"
+  printf '%s\nkeep_credits=100\n' "$episode" > "$state/.quota-floor-order"
+  printf '%s 100\n' "$now" > "$state/.codex-credits"
+  rc=0
+  out=$(run_control "$dir" t1 resume) || rc=$?
+  expect_code 75 "$rc" "ordinary resume crossed the weekly floor: $out"
+  assert_contains "$out" 'Codex weekly' 'resume must explain the quota wait'
+  cmp -s "$state/t1.parked" "$dir/previous" || fail 'quota wait changed the park receipt'
+  [ "$(cat "$state/t1.inbox/order.msg")" = 'follow up' ] || fail 'quota wait consumed steering'
+  [ ! -e "$state/t1.control-relaunch" ] || fail 'quota wait started a replacement transaction'
+  printf '%s unknown - 0 %s low\n' "$now" "$episode" > "$state/.codex-weekly-quota"
+  rc=0
+  out=$(run_control "$dir" t1 resume) || rc=$?
+  expect_code 75 "$rc" "an unavailable refresh abandoned a protected episode: $out"
+  printf '%s low 6 %s %s low\n' "$now" "$now" "$episode" > "$state/.codex-weekly-quota"
+  printf '%s 101\n' "$now" > "$state/.codex-credits"
+  out=$(run_control "$dir" t1 resume) || :
+  assert_contains "$out" 'replacement agent for t1 could not be launched' 'a valid reserve order did not reach the test launcher'
+  dir=$(new_case relaunch-quota)
+  add_task "$dir" t1 claude
+  alive_as "$dir" claude
+  printf '%s low 6 %s %s low\n' "$now" "$now" "$episode" > "$dir/home/state/.codex-weekly-quota"
+  rc=0
+  out=$(run_control "$dir" t1 relaunch --harness codex --note 'Change profile') || rc=$?
+  expect_code 75 "$rc" "targeting Codex crossed the weekly floor: $out"
+  [ -z "$(keys_sent "$dir")$(literals "$dir")" ] || fail 'the existing worker was interrupted'
+  pass 'ordinary resumes and profile changes respect the weekly reserve before launch'
+}
+
 test_resume_requires_parking() {
   local dir out rc
   dir=$(new_case resume)
@@ -2177,6 +2218,7 @@ test_remote_secondmate_is_refused_by_placement
 test_interrupt_and_exit_lock_before_task_state_resolution
 test_verb_allowlist_is_closed
 test_busy_resume_defers_before_admission
+test_ordinary_resume_respects_codex_floor
 test_resume_requires_parking
 test_relaunch_blocked_dispatch_keeps_owner_running
 test_park_declared_waits_preserves_work

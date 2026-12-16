@@ -785,6 +785,47 @@ SH
   pass "a low weekly balance holds new Codex dispatch, pace alone does not, and retry keeps the saved profile"
 }
 
+mark_spawn_endpoint_dead() {
+  # This suite's ordinary spawn fake reports an ambiguous pane. Model an
+  # actually dead fixture endpoint before testing replacement; no live control.
+  mv "$FAKEBIN_DIR/tmux" "$FAKEBIN_DIR/tmux-base"
+  cat > "$FAKEBIN_DIR/tmux" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  display-message)
+    if [ -e "${0%/*}/.card-time-dead" ]; then
+      case "$*" in
+        *pane_current_command*) printf 'bash\n'; exit 0 ;;
+        *pane_tty*) exit 0 ;;
+      esac
+    fi
+    ;;
+  new-window) rm -f "${0%/*}/.card-time-dead" ;;
+esac
+exec "${0}-base" "$@"
+SH
+  chmod +x "$FAKEBIN_DIR/tmux"
+  touch "$FAKEBIN_DIR/.card-time-dead"
+}
+
+test_relaunch_respects_weekly_floor() {
+  local rec id=reserve-relaunch out rc=0 now
+  rec=$(make_spawn_case reserve-relaunch codex "$id")
+  read_case_record "$rec"
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --harness codex --model gpt-6.2-sol --effort high) ||
+    fail "initial launch failed: $out"
+  cp "$HOME_DIR/state/$id.meta" "$CASE_DIR/prior.meta"
+  mark_spawn_endpoint_dead
+  now=$(date +%s)
+  printf '%s low 6 %s %s low\n' "$now" "$now" "$now" > "$HOME_DIR/state/.codex-weekly-quota"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" --relaunch) || rc=$?
+  expect_code 75 "$rc" "direct relaunch ignored a fresh quota floor: $out"
+  assert_contains "$out" 'Codex weekly' 'incorrect relaunch deferral'
+  cmp -s "$CASE_DIR/prior.meta" "$HOME_DIR/state/$id.meta" || fail 'relaunch replaced worker metadata'
+  [ ! -s "$LAUNCH_LOG" ] || fail 'relaunch sent input while below the floor'
+  pass 'a direct Codex relaunch rechecks the weekly floor before replacing a worker'
+}
+
 test_codex_threads_model_and_max_effort() {
   local rec id out status launch
   id=profile-codex-max-z4
@@ -1771,26 +1812,7 @@ SH
   first_gen=$(sed -n 's/^spawn_gen=//p' "$HOME_DIR/state/$id.meta")
   printf 'working [at=1792875600]: first attempt progress\n' >> "$HOME_DIR/state/$id.status"
   before=$(wc -c < "$HOME_DIR/state/$id.status" | tr -d '[:space:]')
-  # This suite's ordinary spawn fake reports an ambiguous pane. Model an
-  # actually dead fixture endpoint before testing replacement; no live control.
-  mv "$FAKEBIN_DIR/tmux" "$FAKEBIN_DIR/tmux-base"
-  cat > "$FAKEBIN_DIR/tmux" <<'SH'
-#!/usr/bin/env bash
-case "${1:-}" in
-  display-message)
-    if [ -e "${0%/*}/.card-time-dead" ]; then
-      case "$*" in
-        *pane_current_command*) printf 'bash\n'; exit 0 ;;
-        *pane_tty*) exit 0 ;;
-      esac
-    fi
-    ;;
-  new-window) rm -f "${0%/*}/.card-time-dead" ;;
-esac
-exec "${0}-base" "$@"
-SH
-  chmod +x "$FAKEBIN_DIR/tmux"
-  touch "$FAKEBIN_DIR/.card-time-dead"
+  mark_spawn_endpoint_dead
   out=$(FM_FIXTURE_SPAWN_TIME=2026-10-24T21:00:00Z run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" --relaunch)
   status=$?
   expect_code 0 "$status" "timestamp fixture relaunch failed: $out"
@@ -2014,6 +2036,7 @@ test_chained_raw_launch_strips_ai_trailer_in_every_step
 test_claude_threads_model_and_effort
 test_codex_threads_model_and_effort
 test_codex_weekly_quota_admission
+test_relaunch_respects_weekly_floor
 test_codex_threads_model_and_max_effort
 test_codex_omits_max_effort_for_unsupported_model
 test_codex_crewmate_launch_preserves_the_hook_layer

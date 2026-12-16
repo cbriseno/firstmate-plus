@@ -1504,6 +1504,7 @@ do_relaunch() {
   fi
   require_state_verified_backend relaunch
   resolve_relaunch_profile
+  fm_quota_admit_replacement "$STATE" "$TARGET_HARNESS" "$ID" || return $?
 
   case "$KIND" in
     ship|scout|host)
@@ -1608,7 +1609,10 @@ do_relaunch() {
       park_relay_alignment
       return $?
     fi
-    if [ "${FM_CONTROL_QUOTA_RESUME:-0}" = 1 ] && [ "$RELAUNCH_META_PUBLISHED" = 0 ]; then
+    if [ "$RELAUNCH_META_PUBLISHED" = 0 ] && {
+      [ "${FM_CONTROL_QUOTA_RESUME:-0}" = 1 ] ||
+        { [ "$VERB" = resume ] && [ "$launch_rc" = 75 ] && fm_task_parking_confirmed "$STATE/$ID.parked"; }
+    }; then
       case "$launch_rc" in
         75|78)
           journal_write deferred "parked=retained" || return 1
