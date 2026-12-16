@@ -145,6 +145,51 @@ if os.environ.get("FM_TEST_ONLY") == "account-short-children":
     sys.exit(0)
 
 
+def job_children_share_the_queue():
+    """An active launcher is not a license for every later suite to pass an older job."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    hardware = dict(cores=4, memory=8 * GIB)
+    for name, outer, child, priority, expected in (
+            ("test from a job", "job", "test", 1, 75),
+            ("lint from a job", "job", "lint", 1, 75),
+            ("lab from a job", "job", "lab", 1, 75),
+            ("published suite", "job", "test", 0, None),
+            ("work within a host lock", "lab", "test", 1, None)):
+        root, _, env = case("dedicated", hardware, calm(6))
+        pool = root / "pool"
+        with ExitStack() as leave, patch.dict(os.environ, env, clear=True), \
+                patch.object(gov, "_HARDWARE", hardware), patch.object(gov, "processes", return_value={}):
+            def create(kind, owner, **fields):
+                unit, lock = gov.new_unit(kind, owner, pool)
+                leave.callback(lock.close)
+                unit.update(fields)
+                gov.save_unit(pool, unit)
+                return unit
+
+            launcher = create(outer, "active", state="active", pid=os.getpid(), admitted_at=time.time())
+            first = create("lab", "older", queued_at=time.time()-600)
+            newer = create(child, "active", parent=launcher["id"], priority=priority)
+            def attempt(row):
+                gov.write_json(pool / "state.json", dict(at=time.time(), level="critical", sample=calm(6)))
+                return gov.wait_admission("dedicated", row, pool, quiet=True, once=True)
+            assert attempt(newer) == expected, name
+            if expected == 75:
+                assert newer["wait"]["cause"] == "queued behind " + first["id"], name
+                assert attempt(first) is None, name
+                assert attempt(newer) == 75, name
+                gov.remove_unit(pool, first["id"])
+                assert attempt(newer) is None, name
+            else:
+                assert attempt(first) == 75, name
+
+
+job_children_share_the_queue()
+print("ok - new job children take their turn behind runnable work and keep publication and lock progress")
+if os.environ.get("FM_TEST_ONLY") == "job-child-order":
+    sys.exit(0)
+
+
 def governor_wait_pages(hardware, memory_pressure):
     """Replay admission, exact wait records, autonomy and durable watcher pages."""
     from contextlib import ExitStack
@@ -212,8 +257,10 @@ def governor_wait_pages(hardware, memory_pressure):
 
         head = enqueue(locks, "first")
         fresh = enqueue(locks, "fresh", started + 600)
-        assert poll(head, "critical", started + 899) == 75
-        assert poll(fresh, "critical", started + 899) == 75
+        with patch.object(gov, "processes", wraps=gov.processes) as census:
+            assert poll(head, "critical", started + 899) == 75
+            assert poll(fresh, "critical", started + 899) == 75
+            census.assert_not_called()
         before = dict(head["wait"])
         for age, overdue in ((899, False), (900, True)):
             now = started + age
@@ -222,7 +269,9 @@ def governor_wait_pages(hardware, memory_pressure):
         pages("first overdue", "first")
         assert waits()["first"]["bound_s"] == 900 and not waits()["fresh"]["overdue"]
 
-        assert poll(head, "high", started + 920) == 75
+        with patch.object(gov, "processes", wraps=gov.processes) as census:
+            assert poll(head, "high", started + 920) == 75
+            census.assert_not_called()
         assert head["wait"]["cause"] == "high contention" and head["wait"]["cause_since"] == started + 920
         assert head["wait"]["revision"] != before["revision"] and head["wait"]["since"] == before["since"]
         pages("high CPU")
@@ -274,6 +323,9 @@ def governor_wait_pages(hardware, memory_pressure):
         pages("restart after queued page before receipt")
         assert poll(pending, "high", started + 939) == 75
         pages("queued page receipt survives next reading")
+        with patch.object(gov, "processes", wraps=gov.processes) as census:
+            poll(pending, "ok", started + 940, calm(6))
+            census.assert_called_once_with()
 
     differences = [item for item in results if item[1] != item[2]]
     assert not differences, differences

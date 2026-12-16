@@ -1421,21 +1421,37 @@ def wait_admission(profile, unit, root, quiet=False, give_up=None, *, once=False
                 state = tick(profile, root)
                 lock = Lock(root / "admission.lock")
                 live = units(root)
-            table = processes()
+            level = state.get("level", "ok")
+            table = None
+            sample = pass_sample(state)
+            learned = costs(root)
 
-            def admissible(head):
-                return evaluate(profile, live, head, pass_sample(state), costs(root),
-                                state.get("level", "ok"), hardware_cached(), table)[0]
+            def decision_for(request):
+                nonlocal table
+                # Under contention the heavy-work decision uses the measured
+                # machine pressure and active units. Per-process RSS cannot
+                # change the outcome or its cause. Leave the full census to
+                # the controller, which still owns all resource measurements.
+                if table is None and (level == "ok" or request["kind"] not in HEAVY):
+                    table = processes()
+                return evaluate(profile, live, request, sample, learned, level, hardware_cached(), table)
 
             queue = runnable_queue(ordered([item for item in live if item.get("state") == "queued"], live),
-                                   unit["id"], checked, admissible)
-            me = next((item for item in live if item["id"] == unit["id"]), unit)
-            nested = any(item["id"] in ancestors(me, {u["id"]: u for u in live}) for item in live)
+                                   unit["id"], checked, lambda item: decision_for(item)[0])
+            by_id = {item["id"]: item for item in live}
+            me = by_id.get(unit["id"], unit)
+            lineage = [by_id[key]["kind"] for key in ancestors(me, by_id)]
             head = queue and queue[0]["id"] == unit["id"]
+            # A job wrapper can submit a whole sequence of tests. When a
+            # previous queue holder can run, its next child must wait just
+            # like a standalone suite. Work already nested under a lab,
+            # test or lint can hold another host lock needed by the head.
+            # Let that work finish, and keep progress for an unfit head.
+            nested = bool(lineage)
+            if not head and queue and "job" in lineage and set(lineage) <= {"session", "job"}:
+                nested = not decision_for(queue[0])[0]
             if head or nested:
-                sample = pass_sample(state)
-                ok, reason, numbers = evaluate(profile, live, me, sample, costs(root),
-                                               state.get("level", "ok"), hardware_cached(), table)
+                ok, reason, _ = decision_for(me)
                 if ok:
                     unit.update(state="active", admitted_at=time.time())
                     write_json(root / "units" / (unit["id"] + ".json"), unit)
