@@ -376,6 +376,14 @@ host_test_slots() {
     *) slots=$((2 + available_kb / 1048576 - 1)); [ "$slots" -ge 2 ] || slots=2 ;;
   esac
   cpus=$(cpu_count)
+  # The receiver reads its own desktop policy before isolating the test
+  # home. getconf still reports the entire machine inside a CPU mask.
+  if [ "${1:-}" = receiver ]; then
+    case "${FM_RECEIVER_RESERVE:-}" in
+      one) cpus=$((cpus - 1)) ;;
+      half) cpus=$((cpus / 2)) ;;
+    esac
+  fi
   cpu_slots=$((cpus / 2))
   [ "$cpu_slots" -ge 1 ] || cpu_slots=1
   [ "$slots" -le "$cpu_slots" ] || slots=$cpu_slots
@@ -383,7 +391,7 @@ host_test_slots() {
 }
 
 if [ "${1:-}" = --host-test-slots ] && [ "$#" -eq 1 ]; then
-  host_test_slots
+  host_test_slots receiver
   exit 0
 fi
 

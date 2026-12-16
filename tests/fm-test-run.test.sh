@@ -1243,6 +1243,15 @@ test_timing_markers_and_json() {
   fixture="$tmp/ok.test.sh"
   out="$tmp/out.txt"
   json="$tmp/timing.json"
+  mkdir "$tmp/tools"
+  printf '%s\n' '#!/bin/sh' 'echo 4' > "$tmp/tools/getconf"
+  chmod +x "$tmp/tools/getconf"
+  [ "$(PATH="$tmp/tools:$PATH" FM_RECEIVER_RESERVE='' "$RUNNER" --host-test-slots)" = 2 ] ||
+    fail 'a normal four-CPU receiver lost a slot'
+  [ "$(PATH="$tmp/tools:$PATH" FM_RECEIVER_RESERVE=half "$RUNNER" --host-test-slots)" = 1 ] ||
+    fail 'the receiver counted desktop CPUs as test slots'
+  [ "$(PATH="$tmp/tools:$PATH" FM_RECEIVER_RESERVE=one "$RUNNER" --host-test-slots)" = 1 ] ||
+    fail 'a receiver with three available CPUs admitted two competing tests'
   cat >"$fixture" <<'SH'
 #!/usr/bin/env bash
 echo "ok - fixture"
