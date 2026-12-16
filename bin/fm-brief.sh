@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# --replace <brief> <placeholder> <replacement-file> fills a single occurrence
+# from a regular file, preserving line breaks and the brief's permissions.
+# Prepare the replacement separately. Never redirect output over the input.
 # --requirements <brief> prints the numbered original intent for insertion into
 # ## Captain's requirements after filling the task. Regenerate on added asks.
 # Acceptance format and semantics are owned by bin/fm-dod-lib.sh.
@@ -224,6 +227,10 @@
 set -eu
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "${1:-}" in
+  --replace)
+    [ "$#" = 4 ] || { echo 'usage: fm-brief.sh --replace <brief> <placeholder> <replacement-file>' >&2; exit 2; }
+    exec python3 -IB "$SCRIPT_DIR/fm-brief-replace.py" "$2" "$3" "$4"
+    ;;
   --record-source|--authorize)
     command=${1#--}
     shift

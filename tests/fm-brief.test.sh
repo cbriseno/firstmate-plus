@@ -38,6 +38,58 @@ TMP_ROOT=$(fm_test_tmproot fm-brief)
 BRIEF_HOME="$TMP_ROOT/home"
 mkdir -p "$BRIEF_HOME/data"
 
+test_atomic_brief_replace() {
+  python3 -IB - "$ROOT/bin/fm-brief.sh" "$TMP_ROOT" <<'PY' || fail 'placeholder replacement lost input'
+import fcntl
+from pathlib import Path
+import subprocess
+import sys
+
+tool, root = map(Path, sys.argv[1:])
+brief = root / "worker brief"
+source = root / "input"
+original = b"# Task\n{TASK}\nTail\n"
+value = "Read the local guide.\nKeep /requested and preserve $HOME.\n".encode()
+brief.write_bytes(original)
+brief.chmod(0o640)
+source.write_bytes(value)
+
+def run(needle, path, success):
+    before = brief.read_bytes()
+    result = subprocess.run(["bash", tool, "--replace", brief, needle, path],
+                            capture_output=True, timeout=30)
+    assert (result.returncode == 0) == success, result.stderr
+    if not success:
+        assert brief.read_bytes() == before
+    assert not list(root.glob(".brief-*"))
+
+run("{TASK}", source, True)
+assert brief.read_bytes() == original.replace(b"{TASK}", value)
+assert source.read_bytes() == value and brief.stat().st_mode & 0o777 == 0o640
+run("{TASK}", source, False)
+brief.write_bytes(b"{TASK}\n")
+run("{TASK}", brief, True)
+assert brief.read_bytes() == b"{TASK}\n"
+brief.write_bytes(original * 2)
+run("{TASK}", source, False)
+brief.write_bytes(original)
+run("{TASK}", brief, False)
+source.write_bytes(b"  \n")
+run("{TASK}", source, False)
+source.unlink()
+source.symlink_to(brief)
+run("{TASK}", source, False)
+source.unlink()
+source.write_bytes(value)
+with brief.open("rb") as current:
+    fcntl.flock(current, fcntl.LOCK_EX)
+    run("{TASK}", source, False)
+PY
+  pass 'atomic brief preparation preserves multiline input and rejects invalid or contended edits'
+}
+test_atomic_brief_replace
+if [ "${FM_TEST_ONLY:-}" = atomic-brief ]; then exit 0; fi
+
 # The script itself must always parse under the ambient bash. That is Bash 5 in
 # CI and locally, where the issue #958/#1069 parser bug does not fire, so this
 # is a weak guard on its own; test_no_heredoc_in_command_substitution and the
