@@ -184,6 +184,78 @@ PYBRIEF
   pass 'changed batch requires a publication effect'
 }
 
+test_task_set_pipe_and_holder() (
+  local home="$TMP_ROOT/input-pipe"
+  mkdir -p "$home/state" "$home/data" "$home/project" "$home/config" "$home/tools"
+  cat > "$home/tools/cat" <<'HELPER'
+#!/usr/bin/env bash
+if [ "$#" = 1 ] && [ "$1" = "$FM_HOME/state/.task-set.lock/role" ]; then
+  # Distinguish EOF from an open caller pipe. Refuse this fixture's role
+  # publication before it can proceed to a backend or a real allocation.
+  python3 -IB -c 'import os, select, sys
+from pathlib import Path
+ready = select.select([0], [], [], 2)[0]
+Path(sys.argv[1]).write_text("end" if ready and not os.read(0, 1) else "blocked")' "$FM_HOME/reader"
+  exit 1
+fi
+exec /bin/cat "$@"
+HELPER
+  chmod +x "$home/tools/cat"
+  FM_HOME="$home" FM_ROOT_OVERRIDE='' FM_CONFIG_OVERRIDE='' FM_DATA_OVERRIDE='' FM_STATE_OVERRIDE='' \
+    FM_SPAWN_NO_GUARD=1 python3 -IB - "$SPAWN" "$home" <<'PY' || fail "task-set input or owner changed"
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+spawn, home = map(Path, sys.argv[1:])
+lock = home / "state/.task-set.lock"
+command = ["bash", spawn, "queued-spawn", home / "project", "--scout"]
+owner = subprocess.Popen(["bash", "-c", '''
+set -eu
+. "$1"
+fm_lock_try_acquire "$2"
+fm_lock_set_role "$2" task-spawn
+: > "$3"
+read -r pending
+''', "fixture-private-argument", spawn.parent / "fm-wake-lib.sh", lock, home / "ready"],
+                         stdin=subprocess.PIPE)
+try:
+    until = time.monotonic() + 40
+    while not (home / "ready").is_file() and owner.poll() is None and time.monotonic() < until:
+        time.sleep(0.1)
+    assert (home / "ready").is_file() and int((lock / "pid").read_text()) == owner.pid
+    other = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert other.returncode and f"role=task-spawn, recorded PID={owner.pid}, age=" in other.stderr, other.stderr
+    assert "fixture-private-argument" not in other.stderr
+    assert owner.poll() is None and int((lock / "pid").read_text()) == owner.pid
+finally:
+    if owner.poll() is None:
+        owner.kill()
+    owner.wait(timeout=15)
+    owner.stdin.close()
+
+# No EXIT trap ran. The exact former owner is gone. Leave the writer open
+# until after the launch helper has finished to reproduce the original wait.
+env = dict(os.environ, PATH=str(home / "tools") + os.pathsep + os.environ["PATH"])
+with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                      env=env, text=True) as next_launch:
+    try:
+        assert next_launch.wait(timeout=60) != 0
+        err = next_launch.stderr.read()
+        assert "could not record task-set lock holder" in err, err
+        assert (home / "reader").read_text() == "end"
+        assert not lock.exists() and not (home / "state/queued-spawn.meta").exists()
+    finally:
+        if next_launch.poll() is None:
+            next_launch.kill()
+PY
+  pass "contention identifies the holder, a killed owner releases its claim and helpers receive no caller pipe"
+)
+
+test_task_set_pipe_and_holder || exit 1
+if [ "${FM_TEST_ONLY:-}" = task-set-input ]; then exit 0; fi
 test_batch_dispatches_every_pair
 test_batch_mode_boundaries
 test_batch_requires_the_shared_delivery_contract

@@ -187,7 +187,10 @@
 #   fm-spawn.sh tool calls, which may run concurrently. An ordinary queued ship or scout
 #   contending with another spawn saves its dispatch and returns 75 for replay
 #   in work order by the watcher. Automatic dispatch keeps its managed retry.
-#   Forced teardown and unknown holders still refuse. --relaunch is exempt
+#   Direct contention reports the recorded operation, PID and lock age
+#   without showing command arguments. Launch helpers never consume a
+#   calling process's input pipe. Forced teardown and unknown holders
+#   still refuse. --relaunch is exempt
 #   because the existing task's control lock covers it.
 #   A fresh Treehouse-backed spawn also takes the project-identity lock in the local
 #   root Firstmate home's state directory to reconcile existing reservations, then
@@ -1090,6 +1093,21 @@ resolve_project_dir_arg() {
   esac
 }
 
+# The stable replay reason is shared by all retries. Keep changing process
+# details on the direct caller's diagnostic stream only.
+spawn_task_set_notice() {  # <lock directory> <recorded role> <recorded pid>
+  local lock=$1 role=$2 holder=$3 current stamp now age=unknown
+  case "$role" in task-spawn|forced-teardown) ;; *) role=unknown ;; esac
+  [[ $holder =~ ^[1-9][0-9]{0,9}$ ]] && [ -f "$lock/pid" ] && [ ! -L "$lock/pid" ] || return 0
+  if stamp=$(fm_path_mtime "$lock/pid") && [[ $stamp =~ ^[0-9]+$ ]]; then
+    fm_epoch_seconds_to now
+    if [ "$now" -ge "$stamp" ]; then age="$((now - stamp))s"; fi
+  fi
+  fm_lock_read_value current "$lock/pid"
+  [ "$current" = "$holder" ] && fm_lock_birth_matches "$lock" "$holder" || return 0
+  printf 'task %s: home task-set lock held (role=%s, recorded PID=%s, age=%s)\n' "$ID" "$role" "$holder" "$age" >&2
+}
+
 # The watcher owns ordered replay and performs the full admission again.
 # Save only work it can replay, without creating launch resources or replacing
 # an already saved dispatch for the same task.
@@ -1150,6 +1168,9 @@ if [ "$RELAUNCH" -eq 1 ] && [ "$(fm_meta_get "$STATE/$ID.parked" park_cause)" = 
   quota_resume=1
 fi
 if [ "$RELAUNCH" -eq 0 ] || [ "$quota_resume" = 1 ]; then
+  # A launch takes its request from arguments and files. A command helper
+  # waiting on an inherited pipe could otherwise pin the entire task set.
+  if [ ! -t 0 ]; then exec </dev/null; fi
   mkdir -p "$STATE" || {
     echo "error: could not create parent state directory" >&2
     exit 1
@@ -1192,6 +1213,9 @@ if [ "$RELAUNCH" -eq 0 ] || [ "$quota_resume" = 1 ]; then
         echo "deferred: another process holds this home's task-set lock" >&2
       fi
       exit 76
+    fi
+    if [ "${FM_AUTODISPATCH:-0}" != 1 ]; then
+      spawn_task_set_notice "$SPAWN_TASK_SET_LOCK" "$lock_role" "${FM_LOCK_HELD_PID:-}"
     fi
     case "$lock_role" in
       task-spawn)
