@@ -222,7 +222,7 @@ fm_lint_remote() {
     FM_TEST_TRACE=$trace FM_TEST_REMOTE_PHASE_FILE="$out.phase" \
     FM_TIMEOUT_ACTIVE_RESULT="$out.bound" FM_TIMEOUT_ADMISSION_FILE="$out.phase" FM_TIMEOUT_ADMISSION_SECONDS=$allowance \
     fm_run_timed "$seconds" bash "$SELF_DIR/fm-test-remote.sh" lint "$config" "$run" ${args[@]+"${args[@]}"} >"$out" 2>"$err" || rc=$?
-  case "$rc" in 124|137) failure=remote-timeout ;; 0|1) ;; *) failure=transport ;; esac
+  case "$rc" in 124|137) failure='remote-timeout' ;; 0|1) ;; *) failure=transport ;; esac
   fm_diag_flow_end "$rc" "$failure" 2>/dev/null || :
   rm -f -- "$out.phase" "$out.phase.since" "$out.bound"
   fm_run_timed 10 bash "$SELF_DIR/fm-test-remote.sh" cleanup "$config" "$run" >/dev/null 2>&1 || :
