@@ -252,6 +252,92 @@ _fm_task_notice_paused_read() { # <task>
   [ "$key" = pausa-capitan ]
 }
 
+# Presentation is scoped independently of the underlying job. A worker
+# cannot clear a backlog hold by writing another status or changing panes.
+# Cache only inside a single producer or receiver pass.
+fm_notice_operator_held() {  # <task>
+  local task=$1 data=${FM_DATA_OVERRIDE:-${FM_HOME:-${STATE%/*}}/data} names
+  case "$task" in ''|.*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+  fm_task_notice_paused "$task" && return 0
+  if [ -n "${fm_notice_scope:-}" ]; then
+    names=$fm_notice_scope
+  else
+    names=' '
+    if [ -s "${FM_HOME:-${STATE%/*}}/.tasks.toml" ] ||
+      { [ -f "$data/backlog.md" ] && LC_ALL=C grep -qi 'hold-kind:' "$data/backlog.md"; }; then
+      _fm_wake_require_timeout
+      names=$(fm_run_timed 3 python3 -B "$FM_WAKE_LIB_DIR/fm-overseer-observations.py" \
+        notice-holds "$STATE" </dev/null 2>/dev/null) || names=''
+      names=" $names "
+    fi
+    if [ -n "${fm_notice_scope+x}" ]; then fm_notice_scope=$names; fi
+  fi
+  case "$names" in *" $task "*) return 0 ;; esac
+  return 1
+}
+
+fm_notice_budget_held() {  # <metric>
+  local names
+  case "$1" in ''|*[!a-z0-9_]*) return 1 ;; esac
+  if [ -n "${fm_notice_budget_scope:-}" ]; then
+    names=$fm_notice_budget_scope
+  else
+    _fm_wake_require_timeout
+    names=$(FM_STATE_OVERRIDE="$STATE" FM_HOME="${FM_HOME:-${STATE%/*}}" fm_run_timed 3 \
+      python3 -B "$FM_WAKE_LIB_DIR/fm-budgets.py" held-alarms </dev/null 2>/dev/null) || names=''
+    names=" $names "
+    if [ -n "${fm_notice_budget_scope+x}" ]; then fm_notice_budget_scope=$names; fi
+  fi
+  case "$names" in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+# Status, control and terminal failures retain their own evidence. An
+# ordinary redraw or another possible-wedge timer for completed work is
+# neither a new result nor an instruction to take over the endpoint.
+fm_wake_quiet_pane() {  # <window> <bare|wedge>
+  local meta task log status boundary generation busy owner
+  local FM_BACKEND_VALIDATED_BACKEND FM_BACKEND_VALIDATED_TARGET
+  # shellcheck source=/dev/null # Canonical backend root.
+  declare -F fm_backend_meta_for_window >/dev/null || . "$FM_WAKE_LIB_DIR/fm-backend.sh"
+  fm_backend_meta_for_window "$1" "$STATE" meta || return 1
+  task=${meta##*/}; task=${task%.meta}
+  fm_notice_operator_held "$task" && return 0
+  log="$STATE/$task.status"
+  [ -f "$log" ] && [ ! -L "$log" ] && ! compgen -G "$STATE/$task.inbox/*.msg" >/dev/null || return 1
+  _fm_wake_require_classify
+  status=$(status_last_phase_line "$log") || return 1
+  if [ "$(status_line_verb "$status")" != 'done' ]; then
+    if [ "$2" = wedge ]; then
+      [ -f "$STATE/worker-inventory/$task" ] && fm_wake_idle_wait "$1" wedge
+      return
+    fi
+    [ "$2" = bare ] && [ -f "$STATE/$task.busy-state" ] || return 1
+    [ ! -L "$STATE/$task.busy-state" ] && [ ! -L "$STATE/$task.busy-gen" ] || return 1
+    # shellcheck source=/dev/null # Separate activity classifier.
+    declare -F fm_busy_record_read >/dev/null || . "$FM_WAKE_LIB_DIR/fm-busy-lib.sh"
+    busy=$(fm_busy_record_read "$STATE" "$task" 2>/dev/null) || return 1
+    case "$busy" in 'busy claude-hook '*|'busy codex-hook '*) ;; *) return 1 ;; esac
+    generation=$(fm_backend_meta_exact_value "$meta" busy_gen) || return 1
+    owner=$(cksum "$meta" "$log" "$STATE/$task.busy-gen" "$STATE/$task.busy-state") || return 1
+    [ -n "$generation" ] && [ "$(fm_busy_current_gen "$STATE" "$task")" = "$generation" ] &&
+      fm_backend_validate_task_endpoint "$meta" "$task" 2>/dev/null &&
+      [ "$FM_BACKEND_VALIDATED_TARGET" = "$1" ] &&
+      _fm_wake_idle_probe "busy:$owner" "$FM_BACKEND_VALIDATED_BACKEND" "$1" "$meta" "$task" "$generation" busy &&
+      [ "$owner" = "$(cksum "$meta" "$log" "$STATE/$task.busy-gen" "$STATE/$task.busy-state")" ] &&
+      ! compgen -G "$STATE/$task.inbox/*.msg" >/dev/null
+    return
+  fi
+  case "$(fm_backend_meta_exact_value "$meta" kind)" in ship|scout|host) ;; *) return 1 ;; esac
+  generation=$(fm_backend_meta_exact_value "$meta" spawn_gen) || return 1
+  boundary=$(fm_backend_meta_exact_value "$meta" status_start_bytes) || return 1
+  [ -n "$generation" ] && [[ "$boundary" =~ ^[0-9]{1,15}$ ]] || return 1
+  LC_ALL=C FM_PHASE="$status" awk -v start="$boundary" '
+    { if (offset >= start && $0 == ENVIRON["FM_PHASE"]) found = 1; offset += length($0) + 1 }
+    END {exit !found}
+  ' "$log"
+}
+
 fm_wake_obligation_deferred() { # <obligation-id>
   local marker="$STATE/.obligation-$1" last
   [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
@@ -261,6 +347,7 @@ fm_wake_obligation_deferred() { # <obligation-id>
 
 fm_wake_obligation_task_held() { # <obligation-id> <task> [backlog: producer only]
   local key=$1 task=$2
+  fm_notice_operator_held "$task" && return 0
   # Checks of a wait itself or an incomplete park remain eligible during a
   # worker's declared wait. An explicit captain or fleet pause still holds them.
   case "$key" in future-*|pause-*|wait-*|park-*|parked-pane-*|ready-plan-*) fm_task_notice_paused "$task"; return ;; esac
@@ -351,6 +438,16 @@ fm_wake_operational_state() { # <payload> <out-var>
 # Other notices remain eligible for the actor.
 fm_wake_pause_held() { # <kind> <key> <payload>
   local kind=$1 key=$2 payload=$3 task='' rest length config
+  if [ "$kind" = signal ] && fm_wake_status_key_map "$key"; then
+    fm_notice_operator_held "${FM_WAKE_STATUS_KEY%.status}"
+    return
+  fi
+  if [ "$kind" = stale ] || [ "$kind" = check ]; then
+    case "$payload" in
+      "stale: $key") fm_wake_quiet_pane "$key" bare; return ;;
+      "stale: $key (idle "*"s, possible wedge, escalation "*) fm_wake_quiet_pane "$key" wedge; return ;;
+    esac
+  fi
   [ "$kind" = check ] || return 1
   case "$key" in
     procevent:remote-reply-*)
@@ -372,19 +469,19 @@ fm_wake_pause_held() { # <kind> <key> <payload>
     budget:operational-progress)
       fm_wake_operational_state "$payload" rest
       [ "$rest" != due ]; return ;;
+    budget:*) fm_notice_budget_held "${key#budget:}"; return ;;
     *) return 1 ;;
   esac
   case "$task" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
   case "$key" in obligation:*) fm_wake_obligation_task_held "${key#obligation:}" "$task"; return ;; esac
-  case "$key" in primary-action:*) fm_primary_action_held "$task"; return ;; esac
-  fm_task_notice_paused "$task"
+  fm_notice_operator_held "$task"
 }
 
 # A queue reader can own the append lock. Spend at most one probe budget
 # across a pass and sample each unchanged worker only once, including
 # failed probes. The cache is local to each reader, never to a watcher
 # lifetime. The caller separately rechecks deadlines and instructions.
-_fm_wake_idle_probe() {  # <input signature> <backend> <window> <meta> <task> <generation>
+_fm_wake_idle_probe() {  # <input signature> <backend> <window> <meta> <task> <generation> [mode]
   local seconds=5 verdict=idle
   case "${fm_wake_idle_samples:-}" in
     *"$1"$'\tidle\n'*) return 0 ;;
@@ -401,19 +498,21 @@ _fm_wake_idle_probe() {  # <input signature> <backend> <window> <meta> <task> <g
   fm_run_timed "$seconds" bash -c '
     . "$1/fm-backend.sh" && . "$1/fm-busy-lib.sh" &&
       [ "$(fm_backend_agent_state "$2" "$3")" = alive ] &&
-      fm_busy_verified_stop "$4" "$5" "$6" "$7"
-  ' _ "$FM_WAKE_LIB_DIR" "$2" "$3" "$4" "$5" "$STATE" "$6" </dev/null 2>/dev/null || verdict=due
+      fm_busy_pane_observation "$4" "$5" "$6" "$7" "$8"
+  ' _ "$FM_WAKE_LIB_DIR" "$2" "$3" "$4" "$5" "$STATE" "$6" "${7:-stop}" </dev/null 2>/dev/null || verdict=due
   if [ -n "${fm_wake_idle_samples+x}" ]; then fm_wake_idle_samples+="$1"$'\t'"$verdict"$'\n'; fi
   [ "$verdict" = idle ]
 }
 
-# A plain pane observation adds nothing to an already classified worker
-# wait. Never apply this to a fault, a prompt, a wedge or a status signal.
+# A pane observation adds nothing to an already classified worker wait.
+# A timer escalation or inconclusive Codex activity also needs a fresh
+# bound sample from the watcher. A fault, dialog or status is separate.
 # Recheck at every offer, including native Stop delivery before a watcher
 # runs. A held row keeps its sequence for receipts and becomes eligible
 # again if the proof lapses.
-fm_wake_idle_wait() {  # <window>
+fm_wake_idle_wait() {  # <window> [wedge]
   local window=$1 meta task log line generation boundary since now due until bytes owner file
+  local entry sample observed launch target presence verb terminal extra expected mode=stop
   local -a inputs
   local FM_BACKEND_VALIDATED_BACKEND FM_BACKEND_VALIDATED_TARGET
   local interval=${FM_PAUSE_RESURFACE_SECS:-}
@@ -431,6 +530,12 @@ fm_wake_idle_wait() {  # <window>
   done
   _fm_wake_require_classify || return 1
   # A reported status read error is not a classified declaration.
+  entry="$STATE/worker-inventory/$task"
+  if [ -f "$entry" ] && [ ! -L "$entry" ] && [ ! -L "$STATE/worker-inventory" ]; then
+    inputs+=("$entry")
+  else
+    entry=''
+  fi
   owner=$(cksum "${inputs[@]}") || return 1
   bytes=$(_fm_status_file_size "$log") || return 1
   [ "$bytes" -gt 0 ] && [ "$(fm_wake_signal_seen_size "$STATE" "$log")" = "$bytes" ] || return 1
@@ -445,11 +550,29 @@ fm_wake_idle_wait() {  # <window>
   due=$((10#$since + 10#$interval))
   if status_paused_until "$line" until && [ "$until" -lt "$due" ]; then due=$until; fi
   fm_epoch_seconds_to now
-  [ "$since" -le "$now" ] && [ "$now" -lt "$due" ] || return 1
+  [ "$since" -le "$now" ] || return 1
   fm_backend_validate_task_endpoint "$meta" "$task" 2>/dev/null &&
     [ "$FM_BACKEND_VALIDATED_TARGET" = "$window" ] || return 1
   case "$(fm_backend_meta_exact_value "$meta" kind)" in ship|scout|host) ;; *) return 1 ;; esac
-  fm_backend_meta_exact_value "$meta" spawn_gen >/dev/null || return 1
+  launch=$(fm_backend_meta_exact_value "$meta" spawn_gen) || return 1
+  [ -n "$launch" ] || return 1
+  if [ -n "$entry" ] && [ "$FM_BACKEND_VALIDATED_BACKEND" = herdr ]; then
+    status_line_verb "$line" expected
+    if { IFS=$'\t' read -r sample observed target presence verb terminal extra && ! IFS= read -r extra; } < "$entry" &&
+      [[ "$sample" =~ ^[0-9]{1,12}$ && "$terminal" =~ ^[a-zA-Z0-9_.:-]+$ ]] &&
+      [ "$terminal" != - ] && [ -z "$extra" ] && [ "$observed" = "$launch" ] &&
+      [ "$target" = "$window" ] && [ "$presence" = present ] && [ "$verb" = "$expected" ] &&
+      [ "$sample" -ge "$since" ] && [ "$sample" -le "$now" ] && [ "$((now - 10#$sample))" -lt 900 ]; then
+      mode='bound-wait'
+      # A declared date or configured recheck still owns its deadline.
+      # The default age of the pane alone is not a new obligation.
+      if [ -z "${FM_PAUSE_RESURFACE_SECS:-}" ] && ! status_paused_until "$line" until; then
+        due=$((10#$sample + 900))
+      fi
+    fi
+  fi
+  [ "${2:-}" != wedge ] || [ "$mode" = bound-wait ] || return 1
+  [ "$now" -lt "$due" ] || return 1
   generation=$(fm_backend_meta_exact_value "$meta" busy_gen) || return 1
   boundary=$(fm_backend_meta_exact_value "$meta" status_start_bytes) || return 1
   [[ "$boundary" =~ ^[0-9]{1,15}$ ]] || return 1
@@ -463,7 +586,7 @@ fm_wake_idle_wait() {  # <window>
       END { exit !found }
     ' "$log" || return 1
   fi
-  _fm_wake_idle_probe "$owner" "$FM_BACKEND_VALIDATED_BACKEND" "$window" "$meta" "$task" "$generation" || return 1
+  _fm_wake_idle_probe "$mode:$owner" "$FM_BACKEND_VALIDATED_BACKEND" "$window" "$meta" "$task" "$generation" "$mode" || return 1
   fm_epoch_seconds_to now
   [ "$now" -lt "$due" ] && [ "$owner" = "$(cksum "${inputs[@]}")" ] &&
     ! compgen -G "$STATE/$task.inbox/*.msg" >/dev/null
@@ -503,7 +626,7 @@ fm_wake_notice_presentable() { # <kind> <key> <payload> [ack]
 }
 
 fm_wake_print_presentable_notices() { # <queue-file> [<clock-observations>]
-  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
+  local fm_wake_idle_samples='' fm_wake_idle_deadline='' fm_notice_scope='' fm_notice_budget_scope=''
   local line epoch seq kind key payload observations=${2:-/dev/null}
   while IFS= read -r line || [ -n "$line" ]; do
     IFS=$'\t' read -r epoch seq kind key payload <<< "$line"
@@ -3124,6 +3247,13 @@ fm_wake_append_locked() {
 
   clean_key=$(printf '%s' "$key" | fm_wake_clean_field)
   clean_payload=$(printf '%s' "$payload" | fm_wake_clean_field)
+  # A held diagnosis can be released while a previous alarm is still
+  # pending. Preserve that row and sequence across the producer retry.
+  if [ "$kind" = check ] && [[ "$clean_key" =~ ^budget:[a-z0-9_]+$ ]] &&
+    [[ "$clean_payload" = "check: behavior budget exceeded: ${clean_key#budget:}="* ]] &&
+    fm_wake_queued_carries_locked check "$clean_key" "check: behavior budget exceeded: ${clean_key#budget:}="; then
+    return 0
+  fi
   if [ "$kind" = check ] && { [ "$clean_key" = budget:operational-progress ] || [ "$clean_key" = budget:operational-slots ]; }; then
     # Deduplicate under the same lock as append. A held ship retains its
     # exact sequence while other deliveries and test pressure remain due.
@@ -3602,7 +3732,7 @@ fm_wake_filter_rows_locked() {  # <queue view> <sequence file> <include|exclude>
 }
 
 _fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>] [<quota mode>]
-  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
+  local fm_wake_idle_samples='' fm_wake_idle_deadline='' fm_notice_scope='' fm_notice_budget_scope=''
   local actor=$1 rows="$STATE/.branch-eligible-rows" owner="$STATE/.branch-eligible-owner"
   local mode=${2:-} observations=${3:-/dev/null} quota=${4:-all} grant row epoch sequence kind key payload
   case "$actor" in
@@ -4035,7 +4165,7 @@ _fm_wake_actor_pending() {
   shift
   local actor=${1:-main} rows=${2:-$STATE/.branch-eligible-rows} claimed=${4:-}
   local owner=${3:-$STATE/.branch-eligible-owner} grant='' initial_queue current_queue candidates snapshot=0
-  local epoch seq kind key payload count=0 fm_task_notice_paused_seen=' '
+  local epoch seq kind key payload count=0 fm_task_notice_paused_seen=' ' fm_notice_scope='' fm_notice_budget_scope=''
   local trace=${_FM_WAKE_TRACE:-} row_start=''
   local FM_WAKE_QUOTA_MODE
   [ -z "$trace" ] || _fm_wake_trace_reset

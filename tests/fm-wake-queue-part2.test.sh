@@ -620,6 +620,45 @@ test_native_snapshot_purges_after_relay_acknowledgement() (
   pass "native snapshots resume purging after acknowledgement while the successor and its retirement record remain"
 )
 
+test_operator_focus_and_held_delivery() (
+  new_home
+  local STATE=$FM_STATE_OVERRIDE row file before="$FM_HOME/before"
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-wake-lib.sh"
+  # shellcheck disable=SC2329 # The native receipt API calls this verifier.
+  verified_focus() { [ "$1" = main ]; }
+  printf 'needs-decision [key=access]: RETAINED-QUESTION\n' > "$STATE/side.status"
+  printf 'done: REVIEW-ONE\n' > "$STATE/first.status"
+  printf 'done: REVIEW-TWO\n' > "$STATE/second.status"
+  fm_wake_append signal side.status 'signal: side.status'
+  fm_wake_append signal first.status 'signal: first.status'
+  fm_wake_append signal second.status 'signal: second.status'
+  cp "$queue" "$before"
+  printf '%s\n' 100 'Active review' first second > "$STATE/.pause-general"
+  fm_wake_delivery_snapshot main > "$OUT" || fail 'focused native selection failed'
+  jq -es 'map(.sequence) == ["2","3"] and (map(.body) | join(" ") |
+      contains("REVIEW-ONE") and contains("REVIEW-TWO") and (contains("RETAINED-QUESTION")|not))' "$OUT" >/dev/null ||
+    fail "operator focus leaked unrelated work or lost a completion: $(cat "$OUT")"
+  cmp "$queue" "$before" || fail 'a view mutated deferred work'
+  fm_wake_delivery_retire main "$OUT" "$OUT" verified_focus || fail 'cannot confirm active completions'
+  [ "$(wc -l < "$queue")" -eq 1 ] || fail 'held work lost its durable row'
+  printf 'working: unrelated activity\n' >> "$STATE/side.status"
+  [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'progress implicitly lifted focus'
+  mv "$STATE/.pause-general" "$FM_HOME/old-focus"
+  file="$FM_DATA_OVERRIDE/backlog.md"
+  printf '# Backlog\n\n## In flight\n\n- [ ] side - Keep (kind: ship) (hold: Operator pause) (hold-kind: parked)\n\n## Queued\n\n## Done\n' > "$file"
+  [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'a parked operator hold leaked a decision'
+  [ "$(fm_wake_actor_pending_count main)" = 0 ] || fail 'held decision scheduled an empty turn'
+  printf '# Backlog\n\n## In flight\n\n- [ ] side - Keep (kind: ship)\n\n## Queued\n\n## Done\n' > "$file"
+  fm_wake_delivery_snapshot main > "$OUT" || fail 'cannot present the recovered question'
+  row=$(jq -sr 'map(select(.body|contains("RETAINED-QUESTION")))|length' "$OUT")
+  [ "$row" = 1 ] || fail 'resume must expose one decision'
+  fm_wake_delivery_retire main "$OUT" "$OUT" verified_focus || fail 'cannot acknowledge a resumed question'
+  [ ! -s "$queue" ] && [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'a decision was replayed after its receipt'
+  grep -qF RETAINED-QUESTION "$STATE/side.status" || fail 'lost the underlying decision'
+  pass 'focus and explicit holds survive activity and relay, active completions pass and release restores the question once'
+)
+
 test_status_signals_do_not_rewind() (
   new_home
   local STATE=$FM_STATE_OVERRIDE
@@ -723,12 +762,14 @@ PY
 
 case "${FM_TEST_ONLY:-}" in
   status-replay) test_status_signals_do_not_rewind; exit ;;
+  operator-focus) test_operator_focus_and_held_delivery; exit ;;
   native-receipt) test_native_delivery_receipt; exit ;;
   wake-clock) test_shared_eligibility_and_clocks_after_upgrade; exit ;;
   relay-purge) test_native_snapshot_purges_after_relay_acknowledgement; exit ;;
 esac
 
 test_status_signals_do_not_rewind
+test_operator_focus_and_held_delivery
 test_shared_eligibility_and_clocks_after_upgrade
 
 test_mixed_baseline

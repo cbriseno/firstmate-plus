@@ -132,8 +132,12 @@ watch_event_append() {  # <kind> <key> <payload>
     && ! watch_queued_event_actionable "$@"; then
     # A verified wait already owns its recheck. Pane redraws must not
     # schedule a second reminder through the informational summary.
-    if [ "$1" = stale ] && [ "${FM_WAKE_ROW_STATE:-}" = held ]; then
-      triage_log "absorbed ordinary stale during a verified wait: $2"
+    if [ "${FM_WAKE_ROW_STATE:-}" = held ]; then
+      if [ "$1" = signal ]; then
+        "${wake_append:-fm_wake_append}" "$@"
+        return $?
+      fi
+      triage_log "held $1 observation pending release: $2"
       return 0
     fi
     watch_info_record "$1" "$3"

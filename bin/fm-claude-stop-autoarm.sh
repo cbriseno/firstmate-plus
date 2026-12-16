@@ -460,19 +460,21 @@ start_handling_successor() {  # <closed-arm-pid>
   return 1
 }
 
-# The worker can have declared a wait since the watcher closed. Under the
-# queue lock, require every row to be an ordinary observation still held by
-# that proof. A specific close must match one of those rows. Nothing here
+# The worker can have declared a wait or the operator can have paused it
+# since the watcher closed. Under the queue lock require every row to remain
+# held. A specific close must match one of those rows. Nothing here
 # consumes a row or changes a branch grant.
 quiet_close_locked() {  # <single actionable reason>
-  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
+  # shellcheck disable=SC2034 # The shared row predicate reuses these samples.
+  local fm_wake_idle_samples='' fm_wake_idle_deadline='' fm_notice_scope='' fm_notice_budget_scope=''
   local epoch seq kind key payload matched=0
   [ "$1" != 'check: rearm-resurface' ] || matched=1
   if [ ! -s "$FM_WAKE_QUEUE" ]; then [ "$matched" = 1 ]; return; fi
   [ -f "$FM_WAKE_QUEUE" ] && [ -r "$FM_WAKE_QUEUE" ] && [ ! -L "$FM_WAKE_QUEUE" ] || return 1
   fm_wake_branch_grant_live "$STATE/.branch-eligible-rows" "$STATE/.branch-eligible-owner" && return 1
   while IFS=$'\t' read -r epoch seq kind key payload || [ -n "$epoch" ]; do
-    [[ "$epoch" =~ ^[0-9]+$ && "$seq" =~ ^[1-9][0-9]*$ ]] && [ "$kind" = stale ] || return 1
+    [[ "$epoch" =~ ^[0-9]+$ && "$seq" =~ ^[1-9][0-9]*$ ]] || return 1
+    case "$kind" in stale|signal|check) ;; *) return 1 ;; esac
     fm_wake_row_decide "$kind" "$key" "$payload" '' "$epoch" "$seq"
     [ "$FM_WAKE_ROW_STATE" = held ] || return 1
     [ "$payload" != "$1" ] || matched=1
@@ -551,21 +553,29 @@ while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
   # Mechanical recovery and a stale that became a verified wait during
   # handoff can repark without a model turn. A mixed close still wakes.
   if [ "$ACTIONABLE" -eq 1 ] && [ "${HOST_RC:-0}" -eq 0 ] \
+    && [ "$SECONDS" -lt "$HOST_DEADLINE" ] \
     && CLOSE_REASON=$(grep -E "$ACTIONABLE_RE" "$OUT") \
-    && { [ "$CLOSE_REASON" = 'check: rearm-resurface' ] || [[ "$CLOSE_REASON" =~ ^stale:[[:space:]][^[:space:]]+$ ]]; } \
+    && [[ "$CLOSE_REASON" != *$'\n'* && "$CLOSE_REASON" =~ ^(check|signal|stale):[[:space:]] ]] \
     && fm_supervision_main_clear "$FM_HOME" "$STATE"; then
     fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || break
     QUIET_CLOSE=0
-    if quiet_close_locked "$CLOSE_REASON" && fm_autoarm_still_owner "$STATE" "$MY_GEN" \
-      && fm_recovery_marker_snapshot "$STATE/.watcher-down" \
-      && fm_recovery_marker_ack "$STATE/.watcher-down" "${FM_RECOVERY_MARKER_TOKEN##*:}"; then
-      QUIET_CLOSE=1
+    if quiet_close_locked "$CLOSE_REASON" && fm_autoarm_still_owner "$STATE" "$MY_GEN"; then
+      if fm_recovery_marker_snapshot "$STATE/.watcher-down" &&
+        fm_recovery_marker_ack "$STATE/.watcher-down" "${FM_RECOVERY_MARKER_TOKEN##*:}"; then
+        QUIET_CLOSE=1
+      elif [ "$HOST_MODE" -eq 1 ] && [ ! -e "$STATE/.watcher-down" ] && [ ! -L "$STATE/.watcher-down" ]; then
+        # A completed startup can retire the recovery marker before Stop
+        # receives this handoff. Its banner alone needs no handling turn.
+        QUIET_CLOSE=1
+      fi
     fi
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     if [ "$QUIET_CLOSE" -eq 1 ]; then
       rm -f -- "$OUT"
       OUT=
-      attempt=0
+      # An immediate recovery loop must not keep resetting the timeout or
+      # spinning in the plain-arm fallback.
+      if [ "$HOST_MODE" -eq 1 ]; then attempt=0; fi
       continue
     fi
   fi

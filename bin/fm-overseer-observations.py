@@ -1145,6 +1145,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest='action', required=True)
     review = actions.add_parser('worker-review')
+    holds = actions.add_parser('notice-holds')
+    holds.add_argument('state', type=Path)
     review.add_argument('state', type=Path)
     review.add_argument('max_age', type=int)
     review.add_argument('--defer-to-pass', action='store_true')
@@ -1165,6 +1167,14 @@ def main():
     wait.add_argument('--review-in', type=int, required=True, metavar='SECONDS')
     args = parser.parse_args()
     args.state = args.state.absolute()
+    if args.action == 'notice-holds':
+        # Use the canonical adapter's structured disposition. The supervisor
+        # may read these again on release without clearing a single record.
+        home = Path(os.environ.get('FM_HOME') or args.state.parent)
+        dispositions = held_workers(home, args.state)
+        print(' '.join(sorted(task for task, kind in dispositions.items()
+                              if kind in ('parked', 'standby') and SLUG.fullmatch(task))))
+        return
     if args.action == 'worker-review' and args.at_stop and not args.blocking:
         parser.error('--at-stop requires --blocking')
     pane_present = pane_checker()

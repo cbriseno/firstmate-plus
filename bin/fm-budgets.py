@@ -44,6 +44,7 @@ import fcntl
 import glob
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 import subprocess
@@ -589,6 +590,43 @@ def delegated(key, since):
     return False
 
 
+def held_diagnoses(keys):
+    """The documented delegation contract names the metric in an open brief.
+
+    Only a current, explicitly deferred owner can suspend that metric.
+    Missing or ambiguous evidence keeps delivery enabled. No diagnosis
+    changes the independent clocks for delivery or test-slot pressure.
+    """
+    if not keys or not ((DATA / 'backlog.md').is_file() or (HOME / '.tasks.toml').is_file()):
+        return {}
+    from fm_delivery import canonical_read, general_pause_applies, read_text
+    try:
+        config = canonical_read({'config': read_text(HOME, '.tasks.toml', 65536)}) if (HOME / '.tasks.toml').is_file() else {}
+        if config.get('backend', 'markdown') != 'markdown':
+            return {}
+        path = (config.get('markdown') or {}).get('path') or 'data/backlog.md'
+        source = read_text(DATA, 'backlog.md') if path == 'data/backlog.md' else read_text(HOME, path)
+        owners = {}
+        for row in canonical_read({'text': source}):
+            task = row.get('id', '')
+            if row.get('state') not in ('queued', 'in_flight') or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]*', task):
+                continue
+            kind = (row.get('hold') or {}).get('kind')
+            if kind not in ('parked', 'standby', 'captain') and not (STATE / '.pause-general').is_file():
+                continue
+            try:
+                brief = read_text(DATA, task + '/brief.md', 256 * 1024)
+            except (OSError, ValueError):
+                continue
+            matches = keys.intersection(re.findall(r'[a-zA-Z0-9_]+', brief))
+            if matches and (kind in ('parked', 'standby', 'captain') or general_pause_applies(HOME, task)):
+                for metric in matches:
+                    owners.setdefault(metric, task)
+        return owners
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
 def check(now):
     cache = load_json(STATE / '.budgets-cache.json', {})
     hist_path = STATE / 'budgets-history.jsonl'
@@ -596,19 +634,27 @@ def check(now):
     table, counters = compute(now, cache, rows, collect_home_summaries(now))
     cache.pop('summary_recheck', None)
     delivery, slots = capture_operations(now)
+    deferred = held_diagnoses({key for key, row in table.items() if row['exceeded'] and row['alarm']})
     episodes = cache['episodes'] = {key: episode for key, episode in cache.get('episodes', {}).items() if key in table}
     for key, row in table.items():
         ep = episodes.setdefault(key, {'alarms': []})
         if ep.get('basis') != row.get('basis'):
             ep = episodes[key] = dict(alarms=[], basis=row['basis'])
         ep['alarms'] = [a for a in ep.get('alarms', []) if a >= now - RELAPSE_WINDOW]
+        released = ep.pop('diagnosis_task', None)
         if not row['exceeded']:
             ep.pop('since', None)
             ep.pop('notified', None)
             continue
         ep.setdefault('since', now)
         row['since'] = ep['since']
-        if row['alarm'] and not (ep['alarms'] and ep['alarms'][-1] > now - ALARM_EVERY):
+        if key in deferred:
+            ep['diagnosis_task'] = row['diagnosis_task'] = deferred[key]
+            row['notice_held'] = True
+            continue
+        if row['alarm'] and (released or not (ep['alarms'] and ep['alarms'][-1] > now - ALARM_EVERY)):
+            if released:
+                ep.pop('notified', None)
             relapse = (f'; relapse: {len(ep["alarms"])} earlier alarm(s) in 14 days - stop patching, have a fresh reviewer, routed by'
                        ' the dispatch matrix like any worker, read every producer of this measure and propose what to delete or merge') if ep['alarms'] else ''
             reason = (f'check: behavior budget exceeded: {key}={row["value"]} {row["unit"]} over limit {row["limit"]}'
@@ -657,6 +703,8 @@ def main():
     now = int(time.time())
     if command == 'limits':
         print(json.dumps(limits(), indent=1, sort_keys=True))
+    elif command == 'held-alarms':
+        print(' '.join(sorted(held_diagnoses(set(MEASURES)))))
     elif command == 'table':
         previous = load_json(STATE / 'budgets.json', {}).get('measures', {}).get('home_summary_age_s', {})
         print_table(compute(now, load_json(STATE / '.budgets-cache.json', {}),

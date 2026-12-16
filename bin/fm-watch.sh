@@ -2753,6 +2753,12 @@ wedge_timer_check() {  # <window> <since-file> <triage-label> <escalation-count-
         if wedge_dead_record "$win" "$since_file" "$label" "$age" "$hash" "$task" "$agent_state"; then
           return 0
         fi
+        # Check actual endpoint loss first. Only a due timer needs to
+        # consult the worker record or a fresh observation of a wait.
+        if [ -z "$dialog" ] && fm_wake_quiet_pane "$win" wedge; then
+          date +%s > "$since_file"
+          return 0
+        fi
         if wedge_defer_validating "$win" "$since_file" "$label" "$age" "$task"; then
           return 0
         fi
@@ -7595,7 +7601,7 @@ watch_queued_event_actionable() {  # <kind> <key> <payload> [epoch sequence]
 
 main_has_eligible_queued_row() {  # [status | check | first | latest [maximum row] | exact <row>]
   # shellcheck disable=SC2034 # The shared wake predicate consumes this pass's samples.
-  local fm_wake_idle_samples='' fm_wake_idle_deadline=''
+  local fm_wake_idle_samples='' fm_wake_idle_deadline='' fm_notice_scope='' fm_notice_budget_scope=''
   local epoch seq kind key payload row pick=${1:-} limit=${2:-} grant=''
   local watch_queue_probe=1 watch_queue_now='' watch_scan_rows watch_scan_completed='' scan_sig scan_prior
   fm_wake_quota_mode main
@@ -8247,6 +8253,8 @@ resurface_after_downtime() {  # [priority: offer existing due rows only]
 }
 
 process_signals() {
+  # shellcheck disable=SC2034 # One operator snapshot per batch.
+  local fm_notice_scope='' fm_task_notice_paused_seen=' '
   local pending_signals rc
   # Give a final status and its trailing turn-end one grace period to
   # coalesce. Later writes join this batch without pushing its deadline out.
@@ -8298,7 +8306,9 @@ EOF
         case " $FM_SIGNAL_NEEDS_DECISION_FILES " in *" $f "*) file_reason="needs-decision:$files" ;; esac
         case " $FM_SIGNAL_ERROR_FILES " in *" $f "*) file_reason="needs-decision: status-error: $f" ;; esac
         [ -z "$progress_pending" ] || file_reason="$file_reason; progress reconciliation: $progress_pending"
-        if watch_queued_event_actionable signal "${f##*/}" "$file_reason"; then
+        if watch_queued_event_actionable signal "${f##*/}" "$file_reason" ||
+          [ "${FM_WAKE_ROW_STATE:-}" = held ]; then
+          # A scope change defers delivery, not the original evidence.
           fm_wake_append_locked signal "${f##*/}" "$file_reason" try || rc=$?
           [ "$rc" -ne 75 ] || break
           if [ "$rc" -ne 0 ]; then

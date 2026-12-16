@@ -2102,6 +2102,31 @@ PYTHON
   OBSERVATION='unknown codex-unverified' fm_wake_stop_delivery_due || fail 'unknown activity silenced a stale'
   OBSERVATION=$'unknown codex-runtime\tcurrent:session:turn\tsystemError\tturn failed' fm_wake_stop_delivery_due ||
     fail 'a Codex failure was mistaken for a successful stop'
+  window=fm-remote:wCY:p2
+  mkdir -p "$STATE/worker-inventory"
+  sed '/^window=/d' "$STATE/worker.meta" > "$dir/meta"
+  printf 'window=%s\nbackend=herdr\nendpoint_task_id=worker\nherdr_session=fm-remote\nherdr_workspace_id=wCY\nherdr_tab_id=wCY:t2\nherdr_pane_id=wCY:p2\n' \
+    "$window" >> "$dir/meta"
+  mv "$dir/meta" "$STATE/worker.meta"
+  : > "$FM_WAKE_QUEUE"
+  export OBSERVATION='unknown codex-unverified'
+  fm_wake_append stale "$window" "stale: $window" || fail 'cannot queue Codex wait'
+  local phase entry="$STATE/worker-inventory/worker" verb
+  for phase in 'paused: waiting for Firstmate to close this review' 'blocked [key=relay]: waiting on another task'; do
+    printf '%s\n' "$phase" > "$STATE/worker.status"
+    prime_status_seen "$STATE" "$STATE/worker.status"
+    status_line_verb "$phase" verb
+    printf '%s\tlaunch\t%s\tpresent\t%s\tterm-1\n' "$(date +%s)" "$window" "$verb" > "$entry"
+    ! fm_wake_stop_delivery_due || fail "fresh bound wait requested another turn: $verb"
+    fm_wake_row_decide stale "$window" "stale: $window (idle 650s, possible wedge, escalation 2)"
+    [ "$FM_WAKE_ROW_STATE" = held ] || fail 'timer noise escaped a known wait'
+    OBSERVATION=$'unknown codex-runtime\tcurrent:session:turn\tsystemError\tturn failed' fm_wake_stop_delivery_due ||
+      fail 'a current inventory sample obscured a failed turn'
+    printf '%s\told\t%s\tpresent\t%s\tterm-1\n' "$(date +%s)" "$window" "$verb" > "$entry"
+    fm_wake_stop_delivery_due || fail 'sample from a prior launch was trusted'
+    printf '1\tlaunch\t%s\tpresent\t%s\tterm-1\n' "$window" "$verb" > "$entry"
+    fm_wake_stop_delivery_due || fail 'an expired sample silenced an uncertain endpoint'
+  done
   pass 'Herdr process proof and current Codex turn outcomes govern stale delivery'
 )
 
@@ -2134,7 +2159,45 @@ test_idle_wait_rearm_deadline() (
   pass 'a previously quiet rearm surfaces a due observation without waiting for unrelated work'
 )
 
+test_focused_pane_noise() (
+  local dir win=test:fm-worker msg gen queue marker
+  dir=$(make_case pane-focus)
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" PATH="$dir/fakebin:$PATH"
+  export FM_FAKE_TMUX_WINDOW="$win" FM_FAKE_TMUX_CURRENT_COMMAND=claude
+  # shellcheck source=/dev/null
+  . "$WATCH"
+  queue=$dir/state/.wake-queue
+  marker=$dir/state/.pause-general
+  write_waiting_worker "$dir" 'done: approved review' || fail 'cannot record a completed worker'
+  for msg in "stale: $win" "stale: $win (idle 900s, possible wedge, escalation 4)"; do
+    fm_wake_append stale "$win" "$msg" || fail 'queue a pre-upgrade idle observation'
+    [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'finished helper reopened native supervision'
+  done
+  [ "$(wc -l < "$queue")" -eq 2 ] || fail 'delivery removed unacknowledged history'
+  : > "$queue"
+  printf 'working: active review\n' >> "$dir/state/worker.status"
+  prime_status_seen "$dir/state" "$dir/state/worker.status"
+  gen=$(cat "$dir/state/worker.busy-gen")
+  bash "$ROOT/bin/fm-busy-event.sh" apply "$dir/state" worker busy --gen "$gen" --source claude-hook --event tool ||
+    fail 'cannot publish busy evidence'
+  fm_wake_append stale "$win" "stale: $win"
+  [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'a busy worker woke merely for an idle pane'
+  FM_FAKE_TMUX_WINDOWS=other fm_wake_stop_delivery_due || fail 'lost live endpoint was hidden'
+  printf '100\nReview only\nanother\n' > "$marker"
+  [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'out-of-scope worker got through the final filter'
+  mv "$marker" "$dir/former"
+  : > "$dir/state/worker.inbox/001.msg"
+  fm_wake_stop_delivery_due || fail 'active inbox was silenced'
+  : > "$queue"
+  printf 'done: review approved\n' >> "$dir/state/worker.status"
+  fm_wake_append signal worker.status 'signal: worker.status'
+  fm_wake_delivery_snapshot main | jq -es 'length == 1 and (.[0].body|contains("review approved"))' >/dev/null ||
+    fail 'a real active completion was hidden'
+  pass 'completed and busy panes do not make stale turns; active completions, inbox and endpoint failures survive'
+)
+
 test_idle_wait_delivery_cases() {
+  test_focused_pane_noise
   test_verified_idle_wait_stale_delivery
   test_idle_wait_recheck_and_failure
   test_idle_wait_native_activity

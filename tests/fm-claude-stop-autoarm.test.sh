@@ -2236,6 +2236,30 @@ printf '%s\n' "${FM_SUPERVISION_HOST_PARK_SECONDS:-}" >> "$FM_HOME/state/host-bo
 SH
     printf 'printf "gen=%%s owner=%%s primary=%%s mode=%%s\\n" "${FM_SUPERVISION_HOST_AUTOARM_GEN:-}" "${FM_SUPERVISION_HOST_OWNER_PID:-}" "${FM_SUPERVISION_HOST_PRIMARY:-}" "${1:-}" > "$FM_HOME/state/host-env"\n'
     case "$kind" in
+      released-rearm|held-signal|mixed-rearm)
+        printf 'mode=%s\n' "$kind"
+        cat <<'SH'
+state=$FM_HOME/state
+if [ "$(wc -l < "$state/host-ran")" -eq 1 ]; then
+  printf '100\nReview only\nfirst\nsecond\n' > "$state/.pause-general"
+  printf '100\t1\tsignal\tside.status\tsignal: side.status\n' > "$state/.wake-queue"
+  if [ "$mode" = held-signal ]; then
+    printf 'pending:downtime:deferred\n' > "$state/.watcher-down"
+    echo 'signal: side.status'
+    exit 0
+  fi
+  if [ "$mode" = released-rearm ]; then
+    rm -f "$state/.watcher-down"
+    echo 'check: rearm-resurface'
+    exit 0
+  fi
+fi
+if [ "$(wc -l < "$state/host-ran")" -gt 2 ]; then echo 'check: unexpected loop'; exit 1; fi
+printf 'pending:downtime:review\n' > "$state/.watcher-down"
+printf '100\t2\tsignal\tfirst.status\tsignal: first.status\n100\t3\tsignal\tsecond.status\tsignal: second.status\n' >> "$state/.wake-queue"
+echo 'check: rearm-resurface'
+SH
+        ;;
       rearm|wait-stale)
         cat <<'SH'
 if [ "$(wc -l < "$FM_HOME/state/host-ran")" -gt 1 ]; then
@@ -2370,6 +2394,46 @@ test_verified_wait_reparks_at_stop() (
   printf 'Native handling turns: redundant=%s next-signal=%s\n' "$handled" "$signals"
   [ "$handled:$signals" = 0:2 ] || fail 'an idle wait spent a handling turn before the next signal'
   pass 'a verified wait after the watcher close reparks without losing the next signal'
+)
+
+test_focus_reparks_until_review_results() (
+  local dir out status kind calls session transcript payload
+  for kind in released-rearm held-signal mixed-rearm; do
+    dir=$(make_primary_dir "$TMP_ROOT/stop-$kind")
+    mkdir -p "$dir/config"
+    rm -f "$dir/config/supervision-host-off"
+    cp -R "$(dirname "${BASH_SOURCE[0]}")/../bin/." "$dir/bin/" || fail 'cannot install isolated hook dependencies'
+    : > "$dir/state/task.meta"
+    printf 'needs-decision [key=side]: RETAIN-SIDE\n' > "$dir/state/side.status"
+    printf 'done: FIRST-APPROVAL\n' > "$dir/state/first.status"
+    printf 'done: SECOND-APPROVAL\n' > "$dir/state/second.status"
+    write_host_fixture "$dir" "$kind"
+    session=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    transcript="$dir/$session.jsonl"
+    printf '{"type":"assistant"}\n' > "$transcript"
+    printf '%s\n' "$session" > "$dir/state/.lock-session"
+    payload=$(jq -cn --arg s "$session" --arg t "$transcript" \
+      '{hook_event_name:"Stop",session_id:$s,transcript_path:$t,stop_hook_active:false}')
+    out=$(printf '%s\n' "$payload" | FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" CLAUDE_CODE_SESSION_ID="$session" \
+      "$FAKE_CLAUDE" -c '
+        export CLAUDE_PID=$$
+        printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+        "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+      ' 2>&1); status=$?
+    expect_code 2 "$status" "$kind must present real completions"
+    calls=$(wc -l < "$dir/state/host-ran")
+    if [ "$kind" = mixed-rearm ]; then
+      [ "$calls" -eq 1 ] || fail 'recovery with real results did not wake immediately'
+    else
+      [ "$calls" -eq 2 ] || fail "$kind interrupted focus before a reviewer finished: $out"
+    fi
+    assert_not_contains "$out" 'RETAIN-SIDE' 'deferred question escaped the Stop hook'
+    assert_not_contains "$out" 'signal: side.status' 'held reason leaked through a banner'
+    assert_contains "$out" FIRST-APPROVAL 'Stop lost the first approval'
+    assert_contains "$out" SECOND-APPROVAL 'Stop lost the second approval'
+    grep -q 'side.status' "$dir/state/.wake-queue" || fail 'Stop consumed a held row'
+  done
+  pass 'empty recovery and a newly deferred row stay inside Stop until two real completions arrive'
 )
 
 test_host_boundary_rewakes_with_the_host_line() {
@@ -2638,6 +2702,7 @@ if [ "${FM_TEST_ONLY:-}" = registered-supervision ]; then
 fi
 
 if [ "${FM_CLAUDE_AUTOARM_CASE:-}" = wait ]; then
+  test_focus_reparks_until_review_results
   test_verified_wait_reparks_at_stop
   test_host_boundary_rewakes_with_the_host_line rearm
   exit
@@ -2672,6 +2737,7 @@ test_native_delivery_receipt
 test_superseded_generation_receipt_retires_once
 test_queued_command_receipt_retires_once
 test_due_rows_are_delivered_without_a_watcher_close
+test_focus_reparks_until_review_results
 test_verified_wait_reparks_at_stop
 test_idle_continuity_rewakes_for_durable_work
 test_actionable_close_rewakes_with_reason

@@ -359,12 +359,22 @@ fm_busy_turn_failure() {  # <meta-file> <id> <state-dir>
 # observe mode distinguishes a failed turn from a successful stop. Claude
 # also publishes idle on StopFailure, SessionEnd and forced interruption.
 fm_busy_verified_stop() {  # <meta-file> <id> <state-dir> <expected-gen>
+  fm_busy_pane_observation "$1" "$2" "$3" "$4" stop
+}
+
+# For presentation only. A current bound inventory sample can explain an
+# unverified Codex wait, never a failed turn or an instruction to act on
+# a pane. The stricter stop predicate remains the default for other callers.
+fm_busy_pane_observation() {  # <meta> <id> <state> <generation> <stop|bound-wait|busy>
   local observed
   [ -n "$4" ] && [ "$(fm_busy_current_gen "$3" "$2")" = "$4" ] || return 1
   observed=$(fm_busy_classify_meta "$1" "$2" "$3" '' observe) || return 1
-  case "$observed" in
-    'idle codex-rollout'|'idle codex-runtime') ;;
-    'idle claude-hook')
+  case "$5:$observed" in
+    'busy:busy claude-hook'|'busy:busy codex-runtime'|'busy:busy codex-rollout') ;;
+    busy:*) return 1 ;;
+    'bound-wait:unknown codex-unverified') ;;
+    *':idle codex-rollout'|*':idle codex-runtime') ;;
+    *':idle claude-hook')
       case "$(fm_busy_record_read "$3" "$2")" in
         'idle claude-hook stop '*) ;;
         *) return 1 ;;

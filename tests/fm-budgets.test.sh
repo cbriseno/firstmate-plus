@@ -34,6 +34,47 @@ hook_limit() {
   python3 "$BUDGETS" limits | jq -r '.hook_run_p95_ms.limit'
 }
 
+test_deferred_diagnosis_keeps_its_alarm() (
+  new_home
+  local STATE=$HOME_DIR/state limit alarm line record
+  # shellcheck source=/dev/null
+  . "$ROOT/bin/fm-wake-lib.sh"
+  limit=$(hook_limit)
+  hook_runs 20 "$((limit + 1))"
+  alarm="$STATE/budget-hook_run_p95_ms.budget-alarm"
+  record="$HOME_DIR/data/backlog.md"
+  mkdir -p "$HOME_DIR/data/diagnose"
+  printf 'Investigate hook_run_p95_ms_other.\n' > "$HOME_DIR/data/diagnose/brief.md"
+  printf '# Backlog\n\n## In flight\n\n- [ ] diagnose - Review (kind: ship) (hold: Review later) (hold-kind: parked)\n\n## Queued\n\n## Done\n' > "$record"
+  python3 "$BUDGETS" check >/dev/null || fail 'cannot check initial budget'
+  assert_present "$alarm"
+  line=$(cat "$alarm")
+  fm_wake_append check budget:hook_run_p95_ms "$line" || fail 'cannot queue initial alarm'
+  rm -f -- "$alarm"
+  printf 'Investigate hook_run_p95_ms.\n' > "$HOME_DIR/data/diagnose/brief.md"
+  python3 "$BUDGETS" check >/dev/null || fail 'cannot record a deferred budget'
+  jq -e '.measures.hook_run_p95_ms | .exceeded and .notice_held and .diagnosis_task == "diagnose"' \
+    "$STATE/budgets.json" >/dev/null || fail 'held diagnosis lost its evidence'
+  assert_absent "$alarm"
+  [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'deferred budget asked for a turn'
+  fm_wake_row_decide check budget:operational-slots 'check: slot pressure'
+  [ "$FM_WAKE_ROW_STATE" = due ] || fail 'held behavior budget hid slot pressure'
+  printf '100\nActive only\nother\n' > "$STATE/.pause-general"
+  printf '# Backlog\n\n## In flight\n\n- [ ] diagnose - Review (kind: ship)\n\n## Queued\n\n## Done\n' > "$record"
+  [ -z "$(fm_wake_delivery_snapshot main)" ] || fail 'general pause lost the diagnosis'
+  printf 'diagnose\n' >> "$STATE/.pause-general"
+  python3 "$BUDGETS" check >/dev/null || fail 'cannot release the deferred budget'
+  assert_present "$alarm"
+  fm_wake_append check budget:hook_run_p95_ms "$(cat "$alarm")" || fail 'cannot publish a resumed diagnosis'
+  [ "$(wc -l < "$STATE/.wake-queue")" -eq 1 ] || fail 'release duplicated the queued alarm'
+  fm_wake_delivery_snapshot main | jq -es 'length == 1 and .[0].sequence == "1"' >/dev/null ||
+    fail 'original alarm failed to return on release'
+  rm -f -- "$alarm"
+  python3 "$BUDGETS" check >/dev/null || fail 'cannot repeat budget check'
+  assert_absent "$alarm"
+  pass 'held diagnoses retain a single measured alarm and release it without bypassing operational work'
+)
+
 test_exceeded_limit_alarms_once_per_day() {
   new_home
   local limit alarm
@@ -553,6 +594,11 @@ PYTRUNCATED
   pass "the watcher brings forward due delivery with no lane, retaining it until its ref actually advances"
 )
 
+if [ "${FM_TEST_ONLY:-}" = held-budget ]; then
+  test_deferred_diagnosis_keeps_its_alarm
+  test_exceeded_limit_alarms_once_per_day
+  exit
+fi
 if [ "${FM_TEST_ONLY:-}" = integration-clock ]; then
   test_overdue_delivery_with_no_lanes
   exit
@@ -667,6 +713,7 @@ if [ "${FM_TEST_ONLY:-}" = wake-window ]; then
 fi
 test_wake_budget_uses_the_presentation_window_and_identity
 
+test_deferred_diagnosis_keeps_its_alarm
 test_exceeded_limit_alarms_once_per_day
 test_relapse_reviewer_follows_the_dispatch_matrix
 test_watcher_queues_the_alarm_for_firstmate
