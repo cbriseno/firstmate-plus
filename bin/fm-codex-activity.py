@@ -6,7 +6,8 @@ process. Newer native clients can start with a task-owned local app-server.
 The observer checks its socket peer and polls every loaded thread. In direct
 CLI mode the observer checks the worker's rollout and matching writer lock.
 A distinct WORKSPACE/.claude/skills root uses skills/extraRoots/set on an
-owned server. The launch preserves the caller's approval arguments. Repositories
+owned server when the client can attach. Permission-sensitive resumes use
+the local client with the caller's approval arguments. Repositories
 with CLAUDE.md and no native AGENTS file use project_doc_fallback_filenames.
 Workers keep the native skill trigger descriptions on clients that can hide them.
 
@@ -443,6 +444,26 @@ def skill_description_flags(executable, workspace):
     return []
 
 
+def requires_local_client(command, resuming):
+    # An endpoint selected by Firstmate is still remote to the client.
+    # Remote resume rejects permission choices, and remote exec rejects
+    # server configuration. Never strip these arguments or replay a launch.
+    args = command[1:]
+    executing = "exec" in args or "e" in args
+    if not resuming and not executing:
+        return False
+    for arg in args:
+        if arg == "--":
+            break
+        key = arg.partition("=")[0]
+        if key in ("--approve-for-me", "--dangerously-bypass-approvals-and-sandbox",
+                   "-s", "--sandbox", "-a", "--ask-for-approval"):
+            return True
+        if executing and key in ("-c", "--config"):
+            return True
+    return False
+
+
 def launch(state, task, gen, workspace, command):
     # The private server is local to this worker. A real remote receiver is
     # never converted into a local replay or started with different authority.
@@ -468,10 +489,11 @@ def launch(state, task, gen, workspace, command):
         archived = None
     if resuming and private_server and not archived:
         raise SystemExit("Cannot reattach the private worker: its exact local session and workspace could not be verified.")
-    if extra_root is not None or (private_server and not resuming):
-        # An extra skills root is registered on the server that serves this
-        # workspace. Preserve that registration and every approval argument
-        # when the caller resumes a saved thread.
+    local_client = requires_local_client(command, resuming)
+    if local_client and extra_root is not None:
+        print("Codex is using the local client to preserve launch settings. "
+              "Check the current .claude/skills guides in the task copy.", file=sys.stderr)
+    if not local_client and (extra_root is not None or (private_server and not resuming)):
         status = launch_with_server(state, task, gen, workspace, command, extra_root,
                                     observe=private_server and not resuming, native_options=native_options)
         if status is not None:

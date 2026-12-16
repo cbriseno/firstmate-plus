@@ -170,11 +170,23 @@ exercise_catalog() {
     python3 "$ROOT/bin/fm-codex-activity.py" launch "$state" "$task" "$gen" "$workspace" \
       "$fakebin/codex" "$@" > "$TMP_ROOT/fallback.log" 2>&1
 }
+rm -f "$TMP_ROOT/server-args"
 exercise_catalog omit resume "$session" --cd "$workspace" --approve-for-me 'Keep /operator-invoked'
 printf '%s\n' -c 'features.omit_skill_descriptions=false' resume "$session" --cd "$workspace" \
   --approve-for-me 'Keep /operator-invoked' > "$TMP_ROOT/expected-resume"
 cmp "$TMP_ROOT/expected-resume" "$TMP_ROOT/args"
-grep -Fxq 'features.omit_skill_descriptions=false' "$TMP_ROOT/server-args"
+[ ! -e "$TMP_ROOT/server-args" ]
+for choice in --approve-for-me --dangerously-bypass-approvals-and-sandbox '--sandbox=workspace-write'; do
+  exercise_catalog omit resume "$session" --cd "$workspace" "$choice" 'Keep /operator-invoked'
+  printf '%s\n' -c 'features.omit_skill_descriptions=false' resume "$session" --cd "$workspace" \
+    "$choice" 'Keep /operator-invoked' > "$TMP_ROOT/expected-resume"
+  cmp "$TMP_ROOT/expected-resume" "$TMP_ROOT/args"
+  [ ! -e "$TMP_ROOT/server-args" ]
+done
+exercise_catalog omit -c 'developer_instructions="Review the target guide"' exec --json 'Use /guide'
+[ ! -e "$TMP_ROOT/server-args" ]
+grep -Fxq 'developer_instructions="Review the target guide"' "$TMP_ROOT/args"
+printf 'ok - permission overrides and configured exec calls stay on the local client\n'
 for response in unavailable malformed; do
   exercise_catalog "$response" --approve-for-me 'original task'
   printf '%s\n' --approve-for-me 'original task' > "$TMP_ROOT/expected-unchanged"

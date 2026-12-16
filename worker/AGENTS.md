@@ -38,7 +38,8 @@ If the catalog omits trigger descriptions or a project root, consult the applica
 Load each explicitly requested skill and each skill whose description matches the work you are about to do, respecting its invocation settings.
 Use the client's skill loader, or read the listed `SKILL.md` when the client uses file reads to load skills.
 Follow the current guide and its required checks before taking the action it covers.
-After a replacement, load the applicable guides from the current copy. A name in the handoff does not supply the procedure.
+After a replacement or resume, check the current task copy and reload applicable guides.
+The previous chat may still list outdated descriptions. Check a distinct `.claude/skills` directory even when the client retained its earlier catalog.
 
 ## Escenario del capitán
 
