@@ -190,6 +190,77 @@ if os.environ.get("FM_TEST_ONLY") == "job-child-order":
     sys.exit(0)
 
 
+def follower_rechecks():
+    """Quiet followers back off without retaining a grant or losing cancellation."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    hw = dict(cores=4, memory=8 * GIB)
+    for scenario in ("unchanged", "turn", "priority", "silent", "nested", "cancel"):
+        root, _, env = case("dedicated", hw, calm(6))
+        pool = root / "pool"
+        env.pop("FM_GOVERNOR_UNIT", None)
+        env.pop("FM_TEST_PUBLISH", None)
+        now = time.time()
+        clock, rounds, locks = [10.0], [], {}
+        with ExitStack() as leave, patch.dict(os.environ, env, clear=True), \
+                patch.object(gov, "_HARDWARE", hw), patch.object(gov, "processes", return_value={}):
+            def add(kind, name, **fields):
+                item, lock = gov.new_unit(kind, name, pool)
+                leave.callback(lock.close)
+                locks[name] = lock
+                item.update(fields)
+                gov.save_unit(pool, item)
+                return item
+            busy = add("test", "busy", state="active", pid=os.getpid(), admitted_at=now)
+            first = add("lab", "head", queued_at=now - 600)
+            child = add("lint", "follower", parent=busy["id"] if scenario == "nested" else None)
+            if scenario == "nested":
+                add("lab", "second", state="active", pid=os.getpid(), admitted_at=now)
+            gov.write_json(pool / "state.json", dict(at=now, level="critical", sample=calm(6)))
+            def stop():
+                if len(rounds) == (2 if scenario == "cancel" else 10):
+                    return 130
+            def poll(delay):
+                assert delay == gov.timing("queue_poll")
+                clock[0] += delay
+                rounds.append(child["wait"].copy())
+                if len(rounds) != 3:
+                    return
+                if scenario == "priority":
+                    add("job", "priority", priority=0)
+                if scenario in ("turn", "silent"):
+                    for item in (first, busy):
+                        if scenario == "turn":
+                            gov.remove_unit(pool, item["id"])
+                        else:
+                            locks[item["owner"]].close()
+            with patch.object(gov.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(gov.time, "time", return_value=now), \
+                    patch.object(gov.time, "sleep", side_effect=poll), \
+                    patch.object(gov, "units", wraps=gov.units) as reads:
+                result = gov.wait_admission("dedicated", child, pool, quiet=True, give_up=stop)
+            if scenario in ("turn", "silent"):
+                assert result is None and child["state"] == "active", (scenario, rounds)
+                assert len(rounds) == 3, (scenario, rounds)
+                if scenario == "turn":
+                    assert not (pool / "units" / (first["id"] + ".lock")).exists()
+            else:
+                assert result == 130 and child["state"] == "queued", (scenario, rounds)
+            if scenario == "priority":
+                assert rounds[3]["cause"].startswith("queued behind job-"), rounds
+            if scenario == "unchanged":
+                assert reads.call_count <= 5 and all(v == rounds[0] for v in rounds), (reads.call_count, rounds)
+            if scenario == "nested":
+                assert reads.call_count == len(rounds), "a child holding a lock must poll every turn"
+            if scenario == "cancel":
+                assert len(rounds) == 2
+
+follower_rechecks()
+print("ok - unchanged followers avoid full censuses, retain age and revisit on handoff or owner loss")
+if os.environ.get("FM_TEST_ONLY") == "follower-rechecks":
+    sys.exit(0)
+
+
 def governor_wait_pages(hardware, memory_pressure):
     """Replay admission, exact wait records, autonomy and durable watcher pages."""
     from contextlib import ExitStack

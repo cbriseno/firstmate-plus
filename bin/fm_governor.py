@@ -725,9 +725,9 @@ def bind_installed(cli, home):
 
 
 def held(path):
-    """True while another process holds the lock at PATH."""
+    """Probe an existing holder without recreating a concurrently retired file."""
     try:
-        handle = open(path, "a+")
+        handle = open(path, "r+")
     except OSError:
         return False
     try:
@@ -1407,10 +1407,28 @@ def wait_admission(profile, unit, root, quiet=False, give_up=None, *, once=False
 
     announced = False
     checked = {}
+    blocked_version = blocker = None
+    review_at = 0.0
     while True:
         verdict = give_up() if give_up else None
         if verdict is not None:
             return verdict
+        # Most holders in a long queue cannot run ahead of the same blocked
+        # head. Each admission, release and priority change replaces a file
+        # in units/. Skip only a repeated refusal, never grant from a stamp.
+        # Revisit even a silent pool after two controller ticks for lost
+        # holders, changes in machine pressure and legacy in-place writers.
+        version = None
+        if not once and not unit.get("parent"):
+            try:
+                version = file_version(root / "units")
+            except OSError:
+                pass
+        if (version and version == blocked_version and time.monotonic() < review_at
+                and blocker and held(blocker)):
+            time.sleep(timing("queue_poll"))
+            continue
+        blocked_version = None
         lock = Lock(root / "admission.lock")
         try:
             live = units(root)
@@ -1458,6 +1476,11 @@ def wait_admission(profile, unit, root, quiet=False, give_up=None, *, once=False
                     return None
             else:
                 reason = f"queued behind {queue[0]['id']}" if queue else "queued"
+                if (version and queue and level in ("high", "critical")
+                        and ("admissible", queue[0]["id"]) not in checked):
+                    blocker = root / "units" / (queue[0]["id"] + ".lock")
+                    blocked_version = version
+                    review_at = time.monotonic() + 2 * timing("tick")
             wait = recorded(me.get("wait"), unit["id"], reason, time.time(), unit["queued_at"])
             if wait != me.get("wait"):
                 unit["wait"] = wait
