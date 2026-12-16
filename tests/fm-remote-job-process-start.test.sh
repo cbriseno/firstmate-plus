@@ -261,6 +261,28 @@ test_repeated_ensure_never_piles_supervisors() {
   pass "repeated ensure against a healthy worker keeps exactly one supervisor"
 }
 
+test_bounded_owner_record() {
+  local record="$TMP_ROOT/owner-row" value
+  printf '1 2 3\n' > "$record"
+  value=$(PATH=/nonexistent fm_remote_job_read_single_line "$record" 6) ||
+    fail 'owner record requires a child utility or lost its exact byte bound'
+  [ "$value" = '1 2 3' ] || fail 'the owner record changed'
+  fm_remote_job_read_single_line "$record" 5 >/dev/null && fail 'oversized owner accepted'
+  printf '123\n456\n' > "$record"
+  fm_remote_job_read_single_line "$record" 64 >/dev/null && fail 'two owners accepted'
+  printf '12\0003\n' > "$record"
+  fm_remote_job_read_single_line "$record" 64 >/dev/null && fail 'binary owner accepted'
+  printf '123' > "$record"
+  fm_remote_job_read_single_line "$record" 64 >/dev/null && fail 'partial owner accepted'
+  printf '123\n' > "$record"
+  ln -s "$record" "$record.link"
+  fm_remote_job_read_single_line "$record.link" 64 >/dev/null && fail 'linked owner accepted'
+  pass "owner records are byte bounded and require no external utility"
+}
+
+test_bounded_owner_record
+if [ "${FM_TEST_ONLY:-}" = owner-record ]; then exit 0; fi
+
 test_fake_proc_token_is_stable_and_parses_comm
 test_token_changes_with_starttime
 test_malformed_proc_stat_and_pid_are_rejected

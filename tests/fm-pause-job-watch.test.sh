@@ -67,9 +67,49 @@ test_delegated_child_wait() {
   pass 'a declared child wait delivers once through the dependency watcher and retains the primary evidence'
 }
 
+test_dependency_transport() (
+  local dir report
+  dir=$(make_case dependency-transport)
+  mkdir -p "$dir/data" "$dir/config"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+    FM_DIAGNOSTICS_HOME="$dir/diag" FM_DIAGNOSTICS=1 bash -s -- "$WATCH" <<'SH' || fail 'dependency transport failed'
+set -eu
+. "$1"
+fm_run_timed() {
+  [ "$2" = "$SCRIPT_DIR/fm-on.sh" ] && [ "$3" = fixture ] && [ "$4 $5" = 'fm-remote-file.sh get' ] || return 81
+  case "$6" in
+    state/private-name.status) [ "$7" = 1048576 ] || return 82 ;;
+    data/private-name/report.md) [ "$7" = 262144 ] || return 83 ;;
+    *) return 84 ;;
+  esac
+  printf '%s\n' "$1" >> "$FM_HOME/bounds"
+  [ "$1" != 10 ] || return 124
+  [ "$1" = 45 ] || return 85
+  printf 'private-payload\n'
+}
+fm_diag_stage_begin outer poll
+before=$FM_DIAG_STAGE_START
+rc=0
+fm_dependency_remote_file fixture state/private-name.status > "$FM_HOME/probe" || rc=$?
+[ "$rc" = 124 ] && [ ! -s "$FM_HOME/probe" ] || exit 31
+fm_dependency_remote_file fixture state/private-name.status status > "$FM_HOME/status" || exit 32
+fetch_document fixture data/private-name/report.md location || exit 33
+[ "$FM_DIAG_OPERATION" = outer ] && [ "$FM_DIAG_STAGE_NAME" = poll ] && [ "$FM_DIAG_STAGE_START" = "$before" ] || exit 34
+[ "$(cat "$FM_HOME/status")" = private-payload ] && cmp -s "$FM_HOME/status" "$FM_HOME/$location" || exit 35
+SH
+  assert_equals $'10\n45\n45' "$(cat "$dir/bounds")" 'probe or result read bound changed'
+  report="$dir/diag/firstmate/events.jsonl"
+  jq -es '[.[] | select(.e == "operation.stage" and .operation == "dependency") | [.stage,.rc,(.ms >= 0)]]
+    == [["probe",124,true],["status",0,true],["document",0,true]]' "$report" >/dev/null ||
+    fail 'transport timing or timeout lost'
+  if grep -Eq 'private-name|private-payload|fixture' "$report"; then fail 'transport telemetry exposed content'; fi
+  pass 'bounded discovery and attached reads record time and status without leaking payloads'
+)
+
 case "${FM_TEST_ONLY:-}" in
+  test_dependency_transport) test_dependency_transport; exit $? ;;
   test_delegated_child_wait) test_delegated_child_wait; exit $? ;;
-  '') test_delegated_child_wait || exit $? ;;
+  '') test_dependency_transport && test_delegated_child_wait || exit $? ;;
   *) fail "unknown test: $FM_TEST_ONLY" ;;
 esac
 

@@ -1115,14 +1115,8 @@ fm_remote_job_stop_worker_tree() { # <pid>
 }
 
 fm_remote_job_read_single_line() {
-  local file=$1 max=$2 value extra
-  fm_remote_job_regular_bounded "$file" "$max" || return 1
-  IFS= read -r value < "$file" || return 1
-  if IFS= read -r extra < <(tail -n +2 "$file"); then
-    : "$extra"
-    return 1
-  fi
-  [ -n "$value" ] || return 1
+  local value
+  fm_remote_job_read_line "$1" "$2" value || return 1
   printf '%s\n' "$value"
 }
 
@@ -1130,12 +1124,12 @@ fm_remote_job_read_single_line() {
 fm_remote_job_recorded_owner_alive() { # <dir>
   local dir=$1 pid recorded_start recorded_command actual_command
   [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
-  pid=$(fm_remote_job_read_single_line "$dir/pid" 64 2>/dev/null) || return 1
+  fm_remote_job_read_line "$dir/pid" 64 pid 2>/dev/null || return 1
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   [ "$pid" -gt 1 ] || return 1
-  recorded_start=$(fm_remote_job_read_single_line "$dir/start" 256 2>/dev/null) || return 1
+  fm_remote_job_read_line "$dir/start" 256 recorded_start 2>/dev/null || return 1
   fm_remote_job_start_matches "$recorded_start" "$pid" || return 1
-  recorded_command=$(fm_remote_job_read_single_line "$dir/command" 8192 2>/dev/null) || return 1
+  fm_remote_job_read_line "$dir/command" 8192 recorded_command 2>/dev/null || return 1
   actual_command=$(fm_remote_job_process_command "$pid") || return 1
   [ "$recorded_command" = "$actual_command" ] || return 1
   FM_REMOTE_JOB_RECORDED_PID=$pid
@@ -1153,14 +1147,20 @@ fm_remote_job_lock_owner_matches_process() {
 }
 
 fm_remote_job_worker_owned_alive() {
-  local root=$1 account_home=$2 lock pid pid_file identity_file command ps_bin
   [ "${FM_REMOTE_JOB_ACTIVE:-}" != 1 ] || return 0
-  fm_remote_job_prepare_state "$account_home" || return 1
+  fm_remote_job_prepare_state "$2" || return 1
+  fm_remote_job_worker_owned_prepared "$1"
+}
+
+# Reuse the directory checks within one readiness probe. Each new probe
+# reopens state and rechecks the serving process, heartbeat and code.
+fm_remote_job_worker_owned_prepared() {
+  local root=$1 lock pid pid_file identity_file command ps_bin
   lock=$(fm_remote_job_worker_lock_path)
   [ -d "$lock" ] && [ ! -L "$lock" ] || return 1
   [ ! -e "$lock/quarantine" ] && [ ! -L "$lock/quarantine" ] || return 1
   pid_file=$(fm_remote_job_worker_pid_path)
-  pid=$(fm_remote_job_read_single_line "$pid_file" 64) || return 1
+  fm_remote_job_read_line "$pid_file" 64 pid || return 1
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   identity_file=$(fm_remote_job_worker_identity_path)
   fm_remote_job_regular_bounded "$identity_file" 256 || return 1
@@ -1195,16 +1195,15 @@ fm_remote_job_code_identity() { # <remote-root> <account-home>
 }
 
 fm_remote_job_worker_identity_matches() { # <remote-root> <account-home>
-  local root=$1 account_home=$2 identity_file expected actual extra
   [ "${FM_REMOTE_JOB_ACTIVE:-}" != 1 ] || return 0
-  fm_remote_job_prepare_state "$account_home" || return 1
+  fm_remote_job_prepare_state "$2" || return 1
+  fm_remote_job_identity_prepared "$1" "$2"
+}
+
+fm_remote_job_identity_prepared() {
+  local root=$1 account_home=$2 identity_file expected actual
   identity_file=$(fm_remote_job_worker_identity_path)
-  fm_remote_job_regular_bounded "$identity_file" 256 || return 1
-  IFS= read -r actual < "$identity_file" || return 1
-  if IFS= read -r extra < <(tail -n +2 "$identity_file"); then
-    : "$extra"
-    return 1
-  fi
+  fm_remote_job_read_line "$identity_file" 256 actual || return 1
   expected=$(fm_remote_job_code_identity "$root" "$account_home") || return 1
   [ "$actual" = "$expected" ]
 }
@@ -1224,7 +1223,7 @@ fm_remote_job_probe_prepared() { # [expected serving pid] in a prepared state
   ready=$(fm_remote_job_worker_ready_path)
   [ -f "$ready" ] && [ ! -L "$ready" ] || return 1
   if [ -n "${1:-}" ]; then
-    owner=$(fm_remote_job_read_single_line "$ready" 64) || return 1
+    fm_remote_job_read_line "$ready" 64 owner || return 1
     [ "$owner" = "$1" ] || return 1
   fi
   mtime=$(fm_remote_job_path_mtime "$ready" 2>/dev/null || true)
@@ -1242,11 +1241,12 @@ fm_remote_job_probe() { # <account-home>; require a fresh heartbeat outside an a
 
 fm_remote_job_wait_for_probe() { # <remote-root> <account-home>
   local root=$1 account_home=$2 i=0
+  [ "${FM_REMOTE_JOB_ACTIVE:-}" != 1 ] || return 0
   while [ "$i" -lt 200 ]; do
     # A predecessor can leave both a fresh heartbeat and matching code.
     # Require the running owner of this generation before returning ready.
     fm_remote_job_worker_owned_alive "$root" "$account_home" &&
-      fm_remote_job_worker_identity_matches "$root" "$account_home" && return 0
+      fm_remote_job_identity_prepared "$root" "$account_home" && return 0
     i=$((i + 1))
     sleep 0.1
   done
@@ -1478,8 +1478,9 @@ fm_remote_job_start_linux_worker() { # <remote-root> <account-home>
     return 1
   }
   fm_remote_job_prepare_state "$account_home" || return 1
-  if fm_remote_job_worker_owned_alive "$root" "$account_home"; then
-    if fm_remote_job_worker_identity_matches "$root" "$account_home"; then return 0; fi
+  [ "${FM_REMOTE_JOB_ACTIVE:-}" != 1 ] || return 0
+  if fm_remote_job_worker_owned_prepared "$root"; then
+    if fm_remote_job_identity_prepared "$root" "$account_home"; then return 0; fi
     # The owner pid is the serving child; its restart supervisor sits above it
     # and would immediately replace a lone process kill, so stop the whole
     # worker tree through its isolated group.
@@ -1536,6 +1537,9 @@ fm_remote_job_ensure_worker() { # <remote-root> <account-home>
     return
   fi
   fm_remote_job_start_linux_worker "$root" "$account_home" || return 1
+  # A serving worker already passed the same live-owner and code checks.
+  # Only a newly launched worker still owes its first heartbeat.
+  [ "$FM_REMOTE_JOB_REPAIRED" -eq 1 ] || return 0
   fm_remote_job_wait_for_probe "$root" "$account_home" && return 0
   # A replaced Linux supervisor can lose its first ownership race while the
   # prior supervisor finishes releasing the shared worker lock. Retry the

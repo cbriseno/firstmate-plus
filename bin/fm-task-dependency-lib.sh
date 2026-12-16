@@ -72,8 +72,23 @@ fm_dependency_cycle() {  # <waiter> <producer> -> first repeated task
   return 1
 }
 
-fm_dependency_remote_file() {  # <mate> <relative path>
-  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" fm_run_timed 10 "$SCRIPT_DIR/fm-on.sh" "$1" fm-remote-file.sh get "$2" 1048576 </dev/null
+fm_dependency_read() {  # <kind> <mate> <relative path> <max bytes>
+  # Route discovery probes several candidates. Keep those probes short. An
+  # actual delivery also pays the remote worker startup and admission cost.
+  local kind=$1 seconds=45 rc=0 timed=0
+  local FM_DIAG_OPERATION='' FM_DIAG_STAGE_NAME='' FM_DIAG_STAGE_START='' FM_DIAG_MS=''
+  case "$kind" in probe) seconds=10 ;; status|metadata|document) ;; *) return 2 ;; esac
+  if declare -F fm_diag_stage_begin >/dev/null && declare -F fm_diag_stage_end >/dev/null; then
+    fm_diag_stage_begin dependency "$kind" && timed=1
+  fi
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" fm_run_timed "$seconds" "$SCRIPT_DIR/fm-on.sh" \
+    "$2" fm-remote-file.sh get "$3" "$4" </dev/null || rc=$?
+  if [ "$timed" = 1 ]; then fm_diag_stage_end "$rc" || :; fi
+  return "$rc"
+}
+
+fm_dependency_remote_file() {  # <mate> <relative path> [status|metadata]
+  fm_dependency_read "${3:-probe}" "$1" "$2" 1048576
 }
 
 fm_dependency_has_remote_routes() {
@@ -386,7 +401,7 @@ fm_dependency_remote_tick() (  # <waiter> <remote-mate:task> <pause> triples
     fi
     mate=${ref%%:*} producer=${ref#*:}
     rc=0
-    fm_dependency_remote_file "$mate" "state/$producer.status" > "$tmp/status" 2>/dev/null || rc=$?
+    fm_dependency_remote_file "$mate" "state/$producer.status" status > "$tmp/status" 2>/dev/null || rc=$?
     if [ "$rc" = 1 ] && [ -f "$STATE/$mate.status" ]; then
       # The terminal parent report survives a child whose teardown retired its log.
       awk -v child="$producer" '
@@ -449,7 +464,7 @@ fetch_document() { # <id> <remote-relative> <result-var>
   [ ! -L "$destination" ] || return "$_FM_DEPENDENCY_LOCAL_FAILURE"
   err=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-remote-doc-reason.XXXXXX") || return "$_FM_DEPENDENCY_LOCAL_FAILURE"
   tmp=$(umask 077; mktemp "$parent/.remote-doc.XXXXXX") || { rm -f -- "$err"; return "$_FM_DEPENDENCY_LOCAL_FAILURE"; }
-  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" fm_run_timed 10 "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-file.sh get "$rel" "${FM_REMOTE_REPLY_MAX_DOC_BYTES:-262144}" < /dev/null > "$tmp" 2> "$err" || rc=$?
+  fm_dependency_read document "$id" "$rel" "${FM_REMOTE_REPLY_MAX_DOC_BYTES:-262144}" > "$tmp" 2> "$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     # shellcheck disable=SC2034 # Output consumed by remote reply ingest.
     FETCH_DOC_REASON=$(summarize_fetch_reason "$err" "$rel")
@@ -485,7 +500,7 @@ Report: ${FM_DATA_OVERRIDE:-$FM_HOME/data}/${local_doc#data/}" ;;
     git check-ref-format "$ref" || return 1
     secondmate_registry_line_for_id "${FM_DATA_OVERRIDE:-$FM_HOME/data}/secondmates.md" "$mate" || return 1
     [[ "$SECONDMATE_REGISTRY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || return 1
-    if meta=$(fm_dependency_remote_file "$mate" "state/$producer.meta"); then
+    if meta=$(fm_dependency_remote_file "$mate" "state/$producer.meta" metadata); then
       repo=$(printf '%s\n' "$meta" | sed -n 's/^project=//p')
     else
       repo=$SECONDMATE_REGISTRY_HOME
