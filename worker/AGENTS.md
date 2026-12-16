@@ -55,6 +55,8 @@ Lo hace el autor, no un revisor.
 ## Rules
 
 1. Follow the task-specific delivery and branch rules in the brief.
+   Before choosing a delivery workflow, check the target push policy and its source. If missing or outdated, consult the applicable repository instructions and available branch rules.
+   If rewriting published history is prohibited or uncertain, keep the published commits and add a new commit for revisions. A policy statement grants no permission to publish.
 2. Keep project edits inside this worktree; put labs, installations, copies, and other scratch that a later step or a resume needs in `$FM_TASK_WORK` (`data/<id>/work` of this task), which survives reboots, and delete each one as soon as the step that used it is done; the task tmpdir (the parent of `$GOTMPDIR`) and other temporary directories hold only throwaway output that any reboot may erase.
    Scratch, test copies, caches and browser profiles are deleted, not archived; durable results belong in the task's reports.
    A disk cleanup order means deleting disposable material directly with `bin/fm-cleanup.sh --apply` and plain removal; do not archive it, rehearse restores, fingerprint it or write per-item receipts.

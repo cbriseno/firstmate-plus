@@ -69,6 +69,10 @@
 #                the configured merge authority approves, firstmate merges to local main
 # no-mistakes-prod-only is a registry policy, not a task mode; resolve it to one of
 # the three concrete modes at intake before calling this script.
+# --push-policy <line> and --push-policy-source <line> record the target
+# repository's push and history rules in a ship brief before setup. Include
+# the relevant branch and a non-sensitive source. Omit both if unknown.
+# These facts cannot authorize publication or change delivery mode.
 # --branch-prefix <prefix> optionally overrides the ship branch's "fm/" prefix, so
 # the resolved branch is "<prefix><task-id>" instead of the default "fm/<task-id>".
 # Pass an empty prefix ("--branch-prefix ''") for a bare "<task-id>" branch, or a
@@ -320,6 +324,9 @@ BRANCH_PREFIX=fm/
 BRANCH_PREFIX_SET=0
 BASE_BRANCH=
 BASE_BRANCH_SET=0
+PUSH_POLICY=''
+PUSH_POLICY_SOURCE=''
+PUSH_POLICY_SUPPLIED=0
 FORGE=none
 FORGE_SET=0
 SHAPE=
@@ -353,6 +360,8 @@ for a in "$@"; do
       mode) MODE=$a; MODE_SET=1 ;;
       branch-prefix) BRANCH_PREFIX=$a; BRANCH_PREFIX_SET=1 ;;
       base-branch) BASE_BRANCH=$a; BASE_BRANCH_SET=1 ;;
+      push-policy) PUSH_POLICY=$a; PUSH_POLICY_SUPPLIED=1 ;;
+      push-policy-source) PUSH_POLICY_SOURCE=$a; PUSH_POLICY_SUPPLIED=1 ;;
       forge) FORGE=$a; FORGE_SET=1 ;;
       shape) SHAPE=$a; SHAPE_SET=1 ;;
       upstream-consent) UPSTREAM_CONSENT=$a; UPSTREAM_CONSENT_SET=1 ;;
@@ -386,6 +395,9 @@ for a in "$@"; do
     --branch-prefix=*) BRANCH_PREFIX=${a#--branch-prefix=}; BRANCH_PREFIX_SET=1 ;;
     --base-branch) want_value="base-branch" ;;
     --base-branch=*) BASE_BRANCH=${a#--base-branch=}; BASE_BRANCH_SET=1 ;;
+    --push-policy|--push-policy-source) want_value=${a#--} ;;
+    --push-policy=*) PUSH_POLICY=${a#--push-policy=}; PUSH_POLICY_SUPPLIED=1 ;;
+    --push-policy-source=*) PUSH_POLICY_SOURCE=${a#--push-policy-source=}; PUSH_POLICY_SUPPLIED=1 ;;
     --forge) want_value=forge ;;
     --forge=*) FORGE=${a#--forge=}; FORGE_SET=1 ;;
     --shape) want_value=shape ;;
@@ -518,6 +530,19 @@ if [ "$KIND" = ship ]; then
 elif [ "$MODE_SET" -eq 1 ]; then
   echo "error: --mode applies only to ship briefs; a scout delivers a report and a secondmate charter is not a delivery contract" >&2
   exit 1
+fi
+
+if [ "$PUSH_POLICY_SUPPLIED" = 1 ]; then
+  [ "$KIND" = ship ] || { echo 'error: target push policy applies only to a ship brief' >&2; exit 1; }
+  for fact in "$PUSH_POLICY" "$PUSH_POLICY_SOURCE"; do
+    if [[ $fact != *[![:space:]]* || $fact = *[[:cntrl:]]* ]]; then
+      echo 'error: supply both --push-policy and --push-policy-source as nonempty single lines' >&2
+      exit 1
+    fi
+  done
+else
+  PUSH_POLICY='Unknown. Check the repository instructions and branch rules before choosing a delivery workflow.'
+  PUSH_POLICY_SOURCE='No verified rule was provided at intake.'
 fi
 
 # A ship branch's prefix is optional per-project cosmetics, not a delivery
@@ -1050,6 +1075,11 @@ DOD=$(fm_dod_block "$MODE" "$ID" "$BRANCH" "$FORGE" "$BASE_BRANCH" "$UPSTREAM_CO
 
 cat > "$BRIEF" <<EOF
 $TASK_SECTION
+
+# Target push policy
+Repository policy: $PUSH_POLICY
+Source: $PUSH_POLICY_SOURCE
+The delivery contract and any explicitly authorized outward effect still control which actions you may take.
 
 $HERDR_SECTION
 

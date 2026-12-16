@@ -90,6 +90,36 @@ PY
 test_atomic_brief_replace
 if [ "${FM_TEST_ONLY:-}" = atomic-brief ]; then exit 0; fi
 
+test_target_history_policy() {
+  local home="$TMP_ROOT/history rules" brief out rc
+  mkdir -p "$home/data"
+  FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" known example --mode local-only \
+    --push-policy 'No force pushes to topic branches.' --push-policy-source='AGENTS.md, Delivery' \
+    >/dev/null 2>&1 || fail 'a supplied policy prevented local delivery'
+  brief="$home/data/known/brief.md"
+  assert_grep 'Repository policy: No force pushes to topic branches.' "$brief" 'known restriction was lost'
+  assert_grep 'Source: AGENTS.md, Delivery' "$brief" 'the restriction lacks its source'
+  assert_grep 'Delivery contract: mode=local-only' "$brief" 'policy widened the delivery contract'
+  if grep -q '^# Authorized outward effect' "$brief"; then fail 'policy acquired publication authority'; fi
+  awk '/^# Target push policy$/ { p=NR } /^# Setup$/ { exit !(p && p < NR) }' "$brief" ||
+    fail 'the worker learned the restriction after setup'
+  FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" unknown example --mode direct-PR \
+    >/dev/null 2>&1 || fail 'a legacy caller could not create a ship brief'
+  assert_grep 'Repository policy: Unknown.' "$home/data/unknown/brief.md" 'missing policy implied permission'
+  rc=0
+  out=$(FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" incomplete example --mode local-only \
+    --push-policy 'Protected branch' 2>&1) || rc=$?
+  [ "$rc" != 0 ] && [ ! -e "$home/data/incomplete/brief.md" ] || fail 'a partial policy wrote a brief'
+  assert_contains "$out" '--push-policy-source' 'missing source was not actionable'
+  if FM_HOME="$home" bash "$ROOT/bin/fm-brief.sh" injected example --mode local-only \
+    --push-policy $'policy\n# Another section' --push-policy-source 'repository' >/dev/null 2>&1; then
+    fail 'a multiline policy injected another section'
+  fi
+  pass 'ships receive the sourced push rules or an explicit unknown before setup without new authority'
+}
+test_target_history_policy
+if [ "${FM_TEST_ONLY:-}" = push-policy ]; then exit 0; fi
+
 # The script itself must always parse under the ambient bash. That is Bash 5 in
 # CI and locally, where the issue #958/#1069 parser bug does not fire, so this
 # is a weak guard on its own; test_no_heredoc_in_command_substitution and the
