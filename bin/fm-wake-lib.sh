@@ -276,6 +276,30 @@ fm_notice_operator_held() {  # <task>
   return 1
 }
 
+# A committed, unchanged parking receipt is enough to group an old worker
+# in a start digest, never to acknowledge status or steer the endpoint.
+# Preserve visibility of in-progress parking, incoming work, new results
+# and registrations whose launch, window or worktree no longer matches.
+fm_notice_deferred_record() {  # <task> [notice]
+  local task=$1 receipt="$STATE/$1.parked" meta="$STATE/$1.meta" field expected saved
+  case "$task" in ''|.*|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+  if [ -e "$receipt" ] || [ -L "$receipt" ]; then
+    if [ "${2:-}" = notice ] && fm_notice_operator_held "$task"; then return 0; fi
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
+    # shellcheck source=/dev/null # The backend has its own lint root.
+    declare -F fm_task_parking_confirmed >/dev/null || . "$FM_WAKE_LIB_DIR/fm-backend.sh"
+    fm_task_parking_confirmed "$receipt" || return 1
+    for field in spawn_gen window worktree; do
+      fm_meta_get "$meta" "$field" expected
+      fm_meta_get "$receipt" "$field" saved
+      [ -n "$expected" ] && [ "$expected" = "$saved" ] || return 1
+    done
+    [ ! "$STATE/$task.status" -nt "$receipt" ] && ! compgen -G "$STATE/$task.inbox/*.msg" >/dev/null
+    return
+  fi
+  fm_notice_operator_held "$task"
+}
+
 fm_notice_budget_held() {  # <metric>
   local names
   case "$1" in ''|*[!a-z0-9_]*) return 1 ;; esac
@@ -302,7 +326,7 @@ fm_wake_quiet_pane() {  # <window> <bare|wedge>
   declare -F fm_backend_meta_for_window >/dev/null || . "$FM_WAKE_LIB_DIR/fm-backend.sh"
   fm_backend_meta_for_window "$1" "$STATE" meta || return 1
   task=${meta##*/}; task=${task%.meta}
-  fm_notice_operator_held "$task" && return 0
+  fm_notice_deferred_record "$task" notice && return 0
   log="$STATE/$task.status"
   [ -f "$log" ] && [ ! -L "$log" ] && ! compgen -G "$STATE/$task.inbox/*.msg" >/dev/null || return 1
   _fm_wake_require_classify
@@ -439,7 +463,7 @@ fm_wake_operational_state() { # <payload> <out-var>
 fm_wake_pause_held() { # <kind> <key> <payload>
   local kind=$1 key=$2 payload=$3 task='' rest length config
   if [ "$kind" = signal ] && fm_wake_status_key_map "$key"; then
-    fm_notice_operator_held "${FM_WAKE_STATUS_KEY%.status}"
+    fm_notice_deferred_record "${FM_WAKE_STATUS_KEY%.status}" notice
     return
   fi
   if [ "$kind" = stale ] || [ "$kind" = check ]; then

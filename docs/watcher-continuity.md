@@ -250,6 +250,26 @@ A concurrently appended wake has a higher sequence, remains queued, and keeps th
 Consequently, a watcher close during handling republishes the same generation as pending and forces one recovery turn even when no queue row remains, while the outstanding generation-bound acknowledgement stays valid.
 An acknowledged episode does not freeze the generation, because the next downtime after it opens an episode of its own.
 
+## Focus and status inspection
+
+Operator pauses and deferred worker assignments hold their notices in the
+durable queue. Resuming an assignment makes its pending evidence eligible
+again. An ordinary pane redraw adds no new action when a current launch
+has already reported a verified wait. Lost endpoints, failed turns and
+new instructions still require attention. A timer or inventory sample
+never authorizes a control operation on the worker.
+
+A native primary receives the active status appendix on startup and
+context refresh. A later drain by the same live owner abbreviates an
+unchanged appendix. Unread notes still have their own presentation cursor.
+Deferred records remain outside that cursor until presented.
+
+- Use `bin/fm-wake-drain.sh --full` to inspect the complete status appendix.
+  Native delivery still owns the queue and its receipts.
+- Use `FM_SESSION_START_FULL=1 bin/fm-session-start.sh --reemit` when a
+  full inventory of parked records is needed. An incomplete park, changed
+  registration or new inbox item stays visible in the ordinary inventory.
+
 ## Per-actor acknowledgement
 
 `bin/fm-wake-drain.sh` consumes the queue per actor, not per whole-queue cutoff.

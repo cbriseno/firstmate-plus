@@ -1744,6 +1744,83 @@ test_native_receiver_keeps_startup_wakes() {
   pass 'startup leaves the whole wake for the installed native receiver'
 }
 
+# A native-owned drain prints an unchanged status appendix once per owner.
+# Startup and a context re-emit have none of it in context, so both must
+# still carry the full appendix after the same owner already received it.
+test_startup_keeps_active_work_ahead_of_deferred_records() {
+  local rec root home fakebin state path out complete i task normal_bytes full_bytes
+  rec=$(new_world focused-startup)
+  IFS='|' read -r root home fakebin <<< "$rec"
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  state="$home/state"
+  path="$fakebin:$BASE_PATH"
+  mkdir -p "$home/.claude"
+  cp "$ROOT/.claude/settings.json" "$home/.claude/settings.json"
+  ln -s "$(command -v jq)" "$fakebin/jq"
+  for ((i=1; i<=38; i++)); do
+    task="older-$i"
+    printf 'kind=ship\nwindow=old:%s\nspawn_gen=old-%s\nworktree=%s/archive-%s\n' \
+      "$i" "$i" "$home" "$i" > "$state/$task.meta"
+    printf 'needs-decision [key=previous]: DEFERRED-RECORD-%s\n' "$i" > "$state/$task.status"
+    { cat "$state/$task.meta"; printf 'park_phase=parked\n'; } > "$state/$task.parked"
+  done
+  printf 'needs-decision [key=review]: ACTIVE-DECISION\n' > "$state/z-review.status"
+  printf 'kind=scout\nwindow=next\nspawn_gen=new\nworktree=%s/work\n' "$home" > "$state/z-review.meta"
+  printf 'park_phase=stopping\n' > "$state/z-review.parked"
+  printf 'spawn_gen=replaced\n' >> "$state/older-1.meta"
+  mkdir -p "$state/older-2.inbox"
+  : > "$state/older-2.inbox/001.msg"
+  out=$(run_named_harness_session_start claude "$home" "$root" "$path") || fail 'focused startup failed'
+  assert_contains "$out" 'Deferred worker records: 36' 'startup did not group committed parks'
+  assert_contains "$out" 'FM_SESSION_START_FULL=1' 'startup lost the explicit inspection route'
+  assert_contains "$out" 'z-review [key=review] needs-decision: ACTIVE-DECISION' 'old questions crowded out a current decision'
+  assert_contains "$out" '--- older-1 ---' 'stale receipt hid a replacement'
+  assert_contains "$out" '--- older-2 ---' 'committed park hid new instructions'
+  assert_not_contains "$out" 'DEFERRED-RECORD-38' 'startup repeated an old record'
+  complete=$(FM_SESSION_START_FULL=1 run_named_harness_session_start claude "$home" "$root" "$path" --reemit) ||
+    fail 'complete inventory failed'
+  assert_contains "$complete" 'DEFERRED-RECORD-38' 'full inspection lost a deferred record'
+  normal_bytes=$(printf '%s' "$out" | wc -c)
+  full_bytes=$(printf '%s' "$complete" | wc -c)
+  [ "$((full_bytes - normal_bytes))" -ge 8000 ] || fail 'confirmed parks still dominated the digest'
+  printf 'Startup digest bytes: active=%s complete=%s deferred=36\n' "$normal_bytes" "$full_bytes"
+  pass 'startup groups committed parks while preserving active decisions and inspection'
+}
+
+test_native_startup_and_reemit_keep_the_full_appendix() {
+  local rec root home fakebin state out path
+  rec=$(new_world native-appendix-startup)
+  IFS='|' read -r root home fakebin <<< "$rec"
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  state="$home/state"
+  path="$fakebin:$BASE_PATH"
+  mkdir -p "$home/.claude"
+  cp "$ROOT/.claude/settings.json" "$home/.claude/settings.json"
+  ln -s "$(command -v jq)" "$fakebin/jq"
+  printf 'needs-decision [key=fmt]: choose a format\n' > "$state/task-a.status"
+  append_wake "$state" check startup-fixture 'complete wake body for the native turn'
+
+  out=$(run_named_harness_session_start claude "$home" "$root" "$path") || fail 'startup failed'
+  assert_contains "$out" 'Queued wakes remain pending for the primary native receiver.' 'startup did not defer the queue'
+  assert_contains "$out" 'OPEN DECISIONS (still open' 'startup omitted the open-decision appendix'
+  assert_not_contains "$out" 'FLEET STATUS APPENDIX: unchanged' 'startup relied on an earlier presentation'
+
+  # The owner's own drain after startup; it may record or reuse the memo.
+  env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
+    FM_FAKE_HARNESS=claude FM_FAKE_HARNESS_PID="$SESSION_START_TEST_HARNESS_PID" \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$root" PATH="$path" \
+    "$ROOT/bin/fm-wake-drain.sh" >/dev/null 2>&1 || fail 'the follow-up native drain failed'
+
+  out=$(run_named_harness_session_start claude "$home" "$root" "$path" --reemit) || fail 're-emit failed'
+  assert_contains "$out" 'OPEN DECISIONS (still open' 'a context re-emit lost the open-decision appendix'
+  assert_contains "$out" 'choose a format' 'a context re-emit lost the open decision'
+  assert_not_contains "$out" 'FLEET STATUS APPENDIX: unchanged' 'a context re-emit relied on an earlier presentation'
+  assert_not_contains "$out" 'complete wake body for the native turn' 'a re-emit used tool output to deliver the notice'
+  pass 'startup and a context re-emit always carry the full status appendix'
+}
+
 test_local_operation_startup_holds_only_remote_replies() {
   local rec root home fakebin state out seq generation transport tool
   rec=$(new_world mixed-local-startup)
@@ -3290,6 +3367,8 @@ session_cases=(
   test_abnormal_digest_death_banners_and_exits_zero
   test_composition_invokes_real_scripts
   test_native_receiver_keeps_startup_wakes
+  test_startup_keeps_active_work_ahead_of_deferred_records
+  test_native_startup_and_reemit_keep_the_full_appendix
   test_local_operation_startup_holds_only_remote_replies
   test_locked_startup_surfaces_open_primary_actions
   test_defer_paused_retries_interrupted_publication

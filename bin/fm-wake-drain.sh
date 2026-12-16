@@ -19,6 +19,14 @@
 # The manual queue fallback is for actors without a native receiver. A pipe,
 # filter or truncated tool result can hide output after it leaves this script.
 # Native receivers establish delivery through fm-wake-lib.sh instead.
+# When a verified native receiver owns the queue, a drain reports that owner
+# and leaves every row queued. Its status appendix (progress reconciliation,
+# outcome backstop, OPEN DECISIONS, record divergence) is
+# printed once per lock owner and content: a byte-identical repeat for the
+# same live owner becomes one line, and a changed appendix, a new owner or
+# harness, an unverified receiver, or manual fallback prints it in full.
+# --full includes deferred records. --startup always presents current work
+# for a cold start, relay or context re-emit. Unread lines are never memoized.
 # Its ready-result notices display the live branch, while selected rows and
 # acknowledgement records retain their stored identities.
 #
@@ -75,6 +83,10 @@ SCOPE_FINGERPRINT=
 SCOPED_PRESENTATIONS="$STATE/.wake-scoped-presentations"
 PRESENTATION_LOCK_TIMEOUT=${FM_STATUS_PRESENTATION_LOCK_TIMEOUT:-10}
 BRANCH_OUTCOMES_RC=0
+FULL_PRESENTATION=0
+# Set only for a verified native receiver's live lock owner (header).
+STATUS_APPENDIX_OWNER=
+STATUS_APPENDIX_MEMO="$STATE/.wake-status-appendix-shown"
 case "$PRESENTATION_LOCK_TIMEOUT" in ''|*[!0-9]*|0) PRESENTATION_LOCK_TIMEOUT=10 ;; esac
 
 # --- per-actor consume (docs/watcher-continuity.md "Per-actor acknowledgement") --
@@ -299,14 +311,20 @@ require_branch_eligible_rows() {
 usage() {
   printf '%s\n' \
     'usage: fm-wake-drain.sh [--ack SEQUENCE[,SEQUENCE...] --recovery-generation GENERATION [--fingerprint SHA256]]' \
+    '       fm-wake-drain.sh --full | --startup' \
     '       fm-wake-drain.sh --fingerprint-row SEQUENCE KIND KEY' \
     '       fm-wake-drain.sh --select SEQUENCE KIND KEY --fingerprint SHA256' \
-    'Manual fallback for actors without a native receiver. Output can be filtered or truncated downstream.'
+    'Manual fallback for actors without a native receiver. Output can be filtered or truncated downstream.' \
+    '--full includes deferred work. --startup repeats the current status appendix for a new context.'
 }
 
 case "${1:-}" in
   '') ;;
   --help) usage; exit 0 ;;
+  --full|--startup)
+    [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+    FULL_PRESENTATION=${1#--}
+    ;;
   --fingerprint-row|--select)
     SCOPE_MODE=${1#--}
     SCOPE_SEQUENCE=${2:-} SCOPE_KIND=${3:-} SCOPE_KEY=${4:-}
@@ -907,53 +925,137 @@ cap_outcome_line() {  # <line> <max-bytes>
   OUTCOME_LINE_BYTES=${#OUTCOME_LINE}
 }
 
+# Bind the appendix memo to the verified native receiver's live lock owner:
+# harness, pid and process identity. Any of them changing makes the memo stale.
+status_appendix_bind_owner() {
+  local identity session=''
+  STATUS_APPENDIX_OWNER=
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  identity=$(fm_pid_identity "$2" 2>/dev/null) && [ -n "$identity" ] || return 0
+  if [ -e "$STATE/.lock-session" ] || [ -L "$STATE/.lock-session" ]; then
+    session=$(fm_session_lock_recorded_session_id "$STATE") || return 0
+    [[ "$session" =~ ^[A-Za-z0-9._:-]{1,256}$ ]] || return 0
+  fi
+  STATUS_APPENDIX_OWNER="$1"$'\t'"$2"$'\t'"$identity"$'\t'"$session"
+}
+
+status_appendix_digest() {  # <file>...
+  python3 -I -c '
+import hashlib, os, sys
+digest = hashlib.sha256(b"fm-status-appendix-v1\0" + os.fsencode(sys.argv[1]) + b"\0")
+for path in sys.argv[2:]:
+    with open(path, "rb") as source:
+        for part in iter(lambda: source.read(65536), b""):
+            digest.update(part)
+print(digest.hexdigest())
+' "$STATUS_APPENDIX_OWNER" "$@"
+}
+
+# Print the prepared appendix files. For a bound owner, an appendix whose
+# digest matches the one last printed to that owner becomes one line with the
+# explicit full route; otherwise the bytes are printed and, once they reach
+# stdout, recorded as shown. A memo that cannot be read or written only costs
+# a full repeat on the next drain.
+emit_status_appendix() {  # <file>...
+  local digest='' seen='' file content=0 tmp
+  for file in "$@"; do [ ! -s "$file" ] || content=1; done
+  if [ "$content" -eq 0 ]; then
+    # An empty or entirely deferred set ends the previous presentation.
+    # The same bytes can become a new question after a release or reopen.
+    if [ -n "$STATUS_APPENDIX_OWNER" ] && [ -f "$STATUS_APPENDIX_MEMO" ] && [ ! -L "$STATUS_APPENDIX_MEMO" ]; then
+      rm -f -- "$STATUS_APPENDIX_MEMO" || :
+    fi
+    return 0
+  fi
+  if [ -n "$STATUS_APPENDIX_OWNER" ]; then
+    digest=$(status_appendix_digest "$@" 2>/dev/null) || digest=''
+  fi
+  if [ -n "$digest" ] && [ "$FULL_PRESENTATION" = 0 ] && [ -f "$STATUS_APPENDIX_MEMO" ] &&
+    [ ! -L "$STATUS_APPENDIX_MEMO" ] && IFS= read -r seen < "$STATUS_APPENDIX_MEMO" &&
+    [ "$seen" = "$digest" ]; then
+    printf 'FLEET STATUS APPENDIX: unchanged for this primary. Inspect with bin/fm-wake-drain.sh --full.\n'
+    return
+  fi
+  command cat "$@" || return 1
+  [ -n "$digest" ] || return 0
+  # The drain's swept scratch prefix retires a leftover from a crash here.
+  tmp=$(mktemp "$STATE/.status-presentation.prepared.$$.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$digest" > "$tmp" && _fm_atomic_replace "$tmp" "$STATUS_APPENDIX_MEMO"; then
+    return 0
+  fi
+  rm -f -- "$tmp" || :
+}
+
 print_status_sections() {
-  local snapshot=${1:-} fully_presented=${2:-} prepared progress_obligations unknown
+  local snapshot=${1:-} fully_presented=${2:-} progress prepared progress_obligations unknown
+  # Progress lines lead the appendix and are printed even when a later
+  # section fails; the sections print only once all of them are prepared.
+  if ! progress=$(mktemp "$STATE/.status-presentation.prepared.$$.XXXXXX"); then
+    printf 'STATUS PRESENTATION INCOMPLETE: a scratch file could not be created in %s.\n' "$STATE"
+    return 1
+  fi
   fm_diag_step status-presentation progress-check
   progress_obligations=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-tasks-axi.sh" progress-check 2>/dev/null) || progress_obligations='progress reader unavailable; retry the existing owner read'
-  if [ -n "$progress_obligations" ]; then
-    printf 'PROGRESS RECONCILIATION (firstmate-owned; ask the worker for a truthful checkpoint, including unchanged steps; do not infer completion):\n%s\n' "$progress_obligations"
-  fi
-  for unknown in "$STATE"/.progress-unknown-*; do
-    [ -f "$unknown" ] || continue
-    if [ -e "$STATE/.pause-general" ]; then
-      # shellcheck source=bin/fm-autodispatch-pause-lib.sh
-      . "$SCRIPT_DIR/fm-autodispatch-pause-lib.sh"
-      fm_general_pause_applies "$STATE" "${unknown##*/.progress-unknown-}" && continue
-    fi
-    printf 'DELIVERABLE PROGRESS UNKNOWN: %s has no usable deliverable declaration.\n' "${unknown##*/.progress-unknown-}"
-  done
-  if [ -z "$snapshot" ]; then snapshot=$(status_presentation_snapshot "$STATE") || return 1; fi
-  [ -n "$snapshot" ] || return 0
-  fm_diag_step status-presentation scan
-  status_scan_presented_snapshot "$STATE" "$snapshot" "$fully_presented" || return 1
-  prepared=$(mktemp "$STATE/.status-presentation.prepared.$$.XXXXXX") || return 1
   if ! {
-    fm_diag_step status-presentation unread
-    print_unread_status_section "$STATUS_SCAN_UNREAD" \
-      && fm_diag_step status-presentation outcome-backstop \
-      && print_status_outcome_backstop_section "$snapshot" \
+    if [ -n "$progress_obligations" ]; then
+      printf 'PROGRESS RECONCILIATION (firstmate-owned; ask the worker for a truthful checkpoint, including unchanged steps; do not infer completion):\n%s\n' "$progress_obligations"
+    fi
+    for unknown in "$STATE"/.progress-unknown-*; do
+      [ -f "$unknown" ] || continue
+      if [ "$FULL_PRESENTATION" != full ] && fm_notice_deferred_record "${unknown##*/.progress-unknown-}"; then continue; fi
+      printf 'DELIVERABLE PROGRESS UNKNOWN: %s has no usable deliverable declaration.\n' "${unknown##*/.progress-unknown-}"
+    done
+  } > "$progress"; then
+    command cat "$progress" 2>/dev/null || true
+    rm -f -- "$progress"
+    return 1
+  fi
+  if [ -z "$snapshot" ]; then
+    if ! snapshot=$(status_presentation_snapshot "$STATE"); then
+      emit_status_appendix "$progress" || true
+      rm -f -- "$progress"
+      return 1
+    fi
+  fi
+  if [ -z "$snapshot" ]; then
+    emit_status_appendix "$progress" || { rm -f -- "$progress"; return 1; }
+    rm -f -- "$progress"
+    return 0
+  fi
+  fm_diag_step status-presentation scan
+  if ! status_scan_presented_snapshot "$STATE" "$snapshot" "$fully_presented" ||
+    ! prepared=$(mktemp "$STATE/.status-presentation.prepared.$$.XXXXXX"); then
+    emit_status_appendix "$progress" || true
+    rm -f -- "$progress"
+    return 1
+  fi
+  if ! {
+    fm_diag_step status-presentation outcome-backstop
+    print_status_outcome_backstop_section "$snapshot" \
       && fm_diag_step status-presentation open-decisions \
       && print_open_decisions_section "$snapshot" \
       && fm_diag_step status-presentation record-divergence \
       && print_record_divergence_section
   } > "$prepared"; then
-    rm -f -- "$prepared"
+    emit_status_appendix "$progress" || true
+    rm -f -- "$progress" "$prepared"
     return 1
   fi
   # Prepare every section before presentation, but do not commit its receipt
   # until the prepared bytes reach stdout. If the consumer closes or fails,
   # leave the receipt behind so the next drain can recover the presentation.
+  # An unchanged appendix the same native owner already received commits the
+  # same receipt its earlier presentation would have.
   fm_diag_step status-presentation commit
-  if ! command cat "$prepared"; then
-    rm -f -- "$prepared"
+  if ! print_unread_status_section "$STATUS_SCAN_UNREAD" || ! emit_status_appendix "$progress" "$prepared"; then
+    rm -f -- "$progress" "$prepared"
     return 1
   fi
   if ! status_commit_presentation_snapshot "$STATE" "$STATUS_SCAN_ACKNOWLEDGED"; then
-    rm -f -- "$prepared"
+    rm -f -- "$progress" "$prepared"
     return 1
   fi
-  rm -f -- "$prepared"
+  rm -f -- "$progress" "$prepared"
 }
 
 # Include the status behind a signal on the same line as its sequence.
@@ -999,6 +1101,9 @@ print_wake_rows() { # <actor-view>
 }
 
 print_status_presentation() {  # [<deduped-raw-rows>]
+  local active='' record deferred=0
+  # shellcheck disable=SC2034 # One operator snapshot per presentation.
+  local fm_notice_scope='' fm_task_notice_paused_seen=' '
   local rows=${1:-} lock="$STATE/.status-presentation-lock" snapshot annotation_manifest fully_presented='' rc=0
   local lock_rc holder_pid
   # Runs in a subshell: time its parts under their own operation, leaving the
@@ -1031,7 +1136,29 @@ print_status_presentation() {  # [<deduped-raw-rows>]
       fully_presented=$(printf '%s\n' "$annotation_manifest" | awk -F '\t' '$2 == "direct" { sub(/\.status$/, "", $1); print $1 }') || rc=1
     fi
   fi
-  if [ "$rc" -eq 0 ] && [ -n "$snapshot" ]; then print_status_sections "$snapshot" "$fully_presented" || rc=1; fi
+  # Narrow the snapshot before folding decisions or advancing cursors.
+  # Resuming an excluded task must still return its unread status.
+  if [ "$rc" -eq 0 ] && [ -n "$snapshot" ] && [ "$FULL_PRESENTATION" != full ] &&
+    { [ "$FULL_PRESENTATION" = startup ] || [ -n "$STATUS_APPENDIX_OWNER" ]; }; then
+    while IFS= read -r record; do
+      if fm_notice_deferred_record "${record%%$'\t'*}"; then
+        deferred=$((deferred + 1))
+      else
+        active+="$record"$'\n'
+      fi
+    done <<< "$snapshot"
+    if [ "$deferred" -gt 0 ]; then
+      printf 'Deferred status records: %s. Inspect with bin/fm-wake-drain.sh --full.\n' "$deferred"
+      snapshot=${active%$'\n'}
+    fi
+  fi
+  if [ "$rc" -eq 0 ]; then
+    if [ -n "$snapshot" ]; then
+      print_status_sections "$snapshot" "$fully_presented" || rc=1
+    else
+      emit_status_appendix
+    fi
+  fi
   fm_diag_step status-presentation ''
   fm_lock_release "$lock"
   return "$rc"
@@ -1089,9 +1216,11 @@ bind_transfer_ack() {
 # session. A registered native receiver exclusively presents and retires its
 # queue rows. Apply this to every caller, including startup and a relay.
 defer_to_native_receiver() {
-  local receiver=0
+  local receiver=0 FM_HARNESS_NAME='' FM_LOCK_INSPECT_PID=''
   fm_wake_drain_uses_hook "$ACTOR" || receiver=$?
   [ "$receiver" -ne 1 ] || return 0
+  # Capture the proof from this inspection before any nested lock reads.
+  [ "$receiver" -ne 0 ] || status_appendix_bind_owner "$FM_HARNESS_NAME" "$FM_LOCK_INSPECT_PID"
   if [ -n "$SCOPE_MODE$ACK_SEQUENCE" ]; then
     if [ "$receiver" -eq 0 ]; then
       printf 'wake drain: this primary requires a native hook receipt for queued wakes\n' >&2
@@ -1114,7 +1243,7 @@ defer_to_native_receiver() {
   fi
   if [ -s "$FM_WAKE_QUEUE" ]; then
     if [ "$receiver" -eq 0 ]; then
-      printf 'Queued wakes remain pending for the primary native receiver.\n'
+      printf 'Queued wakes remain pending for the primary native receiver. It presents and acknowledges them; this drain changed no queued row.\n'
     else
       printf 'Queued wakes remain pending until the primary receiver can be verified.\n'
     fi

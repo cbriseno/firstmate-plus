@@ -41,7 +41,8 @@
 #                       The configuration cue resolves chat language and offers
 #                       setup once on the first lock-owning start of this home.
 #   3. wake-drain     - presents durable wakes and advances recovery handling
-#                       state, so it only runs when locked. The local bounded
+#                       state, so it only runs when locked. It always asks for
+#                       a fresh status appendix for the active scope. The local bounded
 #                       inactive-outcome startup scan runs in the deferred worker.
 #                       First, on every harness and away posture, it seeds the
 #                       outcome store's display tail copy when that is absent
@@ -1011,7 +1012,11 @@ else
   fm_diag_step session-wake-queue branch-outcome-seed
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-branch-outcome.sh" seed-tail >/dev/null 2>&1 || true
   fm_diag_step session-wake-queue wake-drain
-  DRAIN_OUT=$("$SCRIPT_DIR/fm-wake-drain.sh" 2>&1)
+  # A fresh context needs active decisions again. A subsequent drain by
+  # this owner may abbreviate an identical appendix.
+  DRAIN_VIEW=--startup
+  if [ "${FM_SESSION_START_FULL:-0}" = 1 ]; then DRAIN_VIEW=--full; fi
+  DRAIN_OUT=$("$SCRIPT_DIR/fm-wake-drain.sh" "$DRAIN_VIEW" 2>&1)
   fm_diag_step session-wake-queue ''
   if [ -n "$DRAIN_OUT" ]; then
     printf '%s\n' "$DRAIN_OUT"
@@ -1056,7 +1061,7 @@ Go to a source directly only when:
   - this digest flagged it ABSENT (then rebuild or create it per SUPERVISOR.md),
   - its contents looked unparseable or corrupt,
   - a recovery action needs additional fields from a task's full metadata
-    (the exact metadata path is printed for each task),
+    (active metadata paths follow, deferred records remain under state/),
   - an individual full status log is needed for older wake-event history, or a
     status line was capped and its tail matters (each task's full log path is
     printed with its tail),
@@ -1090,12 +1095,21 @@ fi
 
 subsection "Work under way (state/*.meta)"
 META_FOUND=0
+DEFERRED_COUNT=0
+DEFERRED_EXAMPLES=''
+# shellcheck disable=SC2034 # One operator snapshot per fleet listing.
+fm_notice_scope='' fm_task_notice_paused_seen=' '
 FM_ENDPOINT_INVENTORY_SESSION=''
 FM_ENDPOINT_INVENTORY_WINDOWS=''
 for meta in "$STATE"/*.meta; do
   [ -f "$meta" ] || continue
   META_FOUND=1
   id=${meta##*/}; id=${id%.meta}
+  if [ "${FM_SESSION_START_FULL:-0}" != 1 ] && fm_notice_deferred_record "$id"; then
+    DEFERRED_COUNT=$((DEFERRED_COUNT + 1))
+    if [ "$DEFERRED_COUNT" -le 5 ]; then DEFERRED_EXAMPLES+=" $id"; fi
+    continue
+  fi
   printf '\n--- %s ---\n' "$id"
   printf 'full metadata: %s\n' "$meta"
   window='' backend=tmux
@@ -1144,18 +1158,31 @@ for meta in "$STATE"/*.meta; do
   fi
 done
 [ "$META_FOUND" -eq 1 ] || printf '(none)\n'
+if [ "$DEFERRED_COUNT" -gt 0 ]; then
+  printf 'Deferred worker records: %s (including%s). Read state/<task>.meta and state/<task>.status on demand.\n' \
+    "$DEFERRED_COUNT" "$DEFERRED_EXAMPLES"
+  printf 'For a complete fleet digest use FM_SESSION_START_FULL=1 bin/fm-session-start.sh --reemit.\n'
+fi
 
 subsection "Orphan status logs (state/*.status without matching .meta)"
 ORPHAN_STATUS_FOUND=0
+ORPHAN_DEFERRED=0
 for status in "$STATE"/*.status; do
   [ -f "$status" ] || continue
   id=${status##*/}; id=${id%.status}
   [ -f "$STATE/$id.meta" ] && continue
+  if [ "${FM_SESSION_START_FULL:-0}" != 1 ] && fm_notice_deferred_record "$id"; then
+    ORPHAN_DEFERRED=$((ORPHAN_DEFERRED + 1))
+    continue
+  fi
   ORPHAN_STATUS_FOUND=1
   printf '\n--- %s ---\n' "$id"
   print_status_tail "$status"
 done
 [ "$ORPHAN_STATUS_FOUND" -eq 1 ] || printf '(none)\n'
+if [ "$ORPHAN_DEFERRED" -gt 0 ]; then
+  printf 'Deferred standalone status files: %s. Inspect with bin/fm-wake-drain.sh --full.\n' "$ORPHAN_DEFERRED"
+fi
 
 subsection "AFK"
 # The away posture is the record (bin/fm-afk-contract.sh); the legacy flag

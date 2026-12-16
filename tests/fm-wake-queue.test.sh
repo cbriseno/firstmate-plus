@@ -3708,6 +3708,108 @@ test_secondmate_liveness_cases() {
   test_secondmate_liveness_tick_preserves_unreachable_remote
 }
 
+# A verified native receiver owns the queue. Its drain leaves every row queued,
+# shows the status appendix once per live owner and content, and prints it in
+# full again when it changes, on --full, for a new owner, or on manual fallback.
+test_native_owned_drain_shows_an_unchanged_appendix_once() (
+  local dir state out owner='' attempt drained
+  dir=$(make_case native-appendix)
+  state="$dir/state"
+  out="$dir/drain.out"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
+    FM_DATA_OVERRIDE="$dir/data" FM_SUPERVISION_ACTOR=main
+  unset FM_WAKE_QUEUE FM_WAKE_QUEUE_LOCK
+  mkdir -p "$dir/.claude" "$dir/bin" "$dir/config" "$dir/data"
+  cp "$ROOT/.claude/settings.json" "$dir/.claude/settings.json"
+  cp "$(command -v sleep)" "$dir/bin/claude"
+  trap '[ -z "$owner" ] || kill "$owner" 2>/dev/null || true' EXIT
+  launch_owner() {
+    [ -z "$owner" ] || { kill "$owner" 2>/dev/null || true; wait "$owner" 2>/dev/null || true; }
+    "$dir/bin/claude" 900 &
+    owner=$!
+    printf '%s\n' "$owner" > "$state/.lock"
+    for attempt in $(seq 1 50); do
+      [ "$("$ROOT/bin/fm-lock.sh" status 2>/dev/null)" != "lock: held by live harness pid $owner" ] || return 0
+      sleep 0.1
+    done
+    fail "native appendix: the fixture primary $owner never held the lock"
+  }
+  drain() { "$DRAIN" "$@" > "$out" 2> "$dir/drain.err" || fail "native appendix: drain $* failed"; drained=$(cat "$out"); }
+
+  printf 'needs-decision [key=fmt]: choose a format\n' > "$state/task-a.status"
+  append_wake "$state" check native-fixture 'queued body for the native turn'
+  cp "$state/.wake-queue" "$dir/queue-before"
+  launch_owner
+
+  drain --full
+  assert_contains "$drained" 'Queued wakes remain pending for the primary native receiver.' 'native appendix: the drain did not name the native owner'
+  assert_contains "$drained" 'choose a format' 'native appendix: --full omitted the open decision'
+  assert_not_contains "$drained" 'queued body for the native turn' 'native appendix: a native-owned drain presented a queued row'
+  drain
+  assert_contains "$drained" 'FLEET STATUS APPENDIX: unchanged' 'native appendix: the unchanged repeat was not replaced by one line'
+  assert_contains "$drained" 'bin/fm-wake-drain.sh --full' 'native appendix: the one line did not name the full route'
+  assert_not_contains "$drained" 'choose a format' 'native appendix: the unchanged appendix was repeated'
+  cmp -s "$dir/queue-before" "$state/.wake-queue" || fail 'native appendix: a native-owned drain changed the queue'
+  assert_absent "$state/.main-eligible-rows" 'native appendix: a native-owned drain claimed rows'
+
+  printf 'note: FOR-AFTER-RELEASE\nneeds-decision [key=old]: DEFERRED-QUESTION\n' > "$state/side.status"
+  printf '100\nActive review\ntask-a\n' > "$state/.pause-general"
+  drain --startup
+  assert_contains "$drained" 'choose a format' 'startup did not restore the current blocker'
+  assert_not_contains "$drained" 'DEFERRED-QUESTION' 'startup leaked the held question'
+  assert_not_contains "$drained" 'FOR-AFTER-RELEASE' 'startup leaked a deferred note'
+  drain
+  assert_not_contains "$drained" 'choose a format' 'the immediate drain replayed the startup appendix'
+  rm "$state/.pause-general"
+  drain
+  assert_contains "$drained" 'FOR-AFTER-RELEASE' 'the held note was acknowledged without being printed'
+  assert_contains "$drained" 'DEFERRED-QUESTION' 'release lost the deferred question'
+  drain
+  assert_not_contains "$drained" 'FOR-AFTER-RELEASE' 'a presented note was read again'
+  assert_not_contains "$drained" 'DEFERRED-QUESTION' 'unread lines invalidated the stable decision memo'
+  printf 'note: SECOND-NOTE\n' >> "$state/side.status"
+  drain
+  assert_contains "$drained" 'SECOND-NOTE' 'the memo suppressed a new unread note'
+  printf 'next-session\n' > "$state/.lock-session"
+  drain
+  assert_contains "$drained" 'choose a format' 'a different session on the same live process inherited its memo'
+  drain
+  assert_not_contains "$drained" 'choose a format' 'the new session did not establish its own memo'
+  printf '200\nPaused\n' > "$state/.pause-general"
+  drain
+  assert_not_contains "$drained" 'choose a format' 'all-task pause leaked an active question'
+  rm "$state/.pause-general"
+  drain
+  assert_contains "$drained" 'choose a format' 'the restored question inherited its pre-pause receipt'
+  drain
+  assert_not_contains "$drained" 'choose a format' 'a restored question repeated'
+
+  printf 'needs-decision [key=db]: pick a database\n' >> "$state/task-a.status"
+  drain
+  assert_contains "$drained" 'pick a database' 'native appendix: a changed appendix was suppressed'
+  assert_contains "$drained" 'choose a format' 'native appendix: a changed appendix lost the older open decision'
+  drain
+  assert_not_contains "$drained" 'pick a database' 'native appendix: the changed appendix repeated after it was shown'
+  drain --full
+  assert_contains "$drained" 'pick a database' 'native appendix: --full did not reprint the appendix'
+
+  launch_owner
+  drain
+  assert_contains "$drained" 'choose a format' 'native appendix: a new primary owner inherited the earlier presentation'
+
+  rm -f "$dir/.claude/settings.json"
+  for attempt in 1 2; do
+    drain
+    assert_contains "$drained" 'queued body for the native turn' "native appendix: manual fallback pass $attempt did not present the row"
+    assert_contains "$drained" 'choose a format' "native appendix: manual fallback pass $attempt suppressed the appendix"
+  done
+  pass 'native-owned drains keep rows queued and show an unchanged appendix once per owner'
+)
+
+if [ "${FM_TEST_ONLY:-}" = native-appendix ]; then
+  test_native_owned_drain_shows_an_unchanged_appendix_once
+  exit 0
+fi
 if [ "${FM_TEST_ONLY:-}" = secondmate-liveness ]; then
   test_secondmate_liveness_cases
   exit 0
@@ -3734,6 +3836,7 @@ test_lock_wait_returns_when_its_directory_is_removed
 test_subshell_lock_ownership_without_bashpid
 test_bounded_lock_handoff_after_contention
 test_empty_drain_avoids_external_pid_readers
+test_native_owned_drain_shows_an_unchanged_appendix_once
 test_live_presentation_holder_is_deadlined_without_weakening_ack
 test_malformed_presentation_lock_reports_acquire_failure
 test_secondmate_foreign_queue_stall_tracks_progress_and_alerts_once
