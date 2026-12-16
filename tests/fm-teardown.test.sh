@@ -6552,6 +6552,56 @@ test_status_archive_nested_secondmate_children() {
 
 # The incident lost the only branch naming unlanded work. Saving must retain
 # both that commit and pending untracked bytes through the public close path.
+test_preserving_detached_scout() {
+  local case_dir ref saved original kind mode marker
+  local -x FM_WORKER_PROCESS_SCOPE=
+  ref=refs/heads/fm/preserved/task-x1
+  for mode in save collision symbolic rebase ship; do
+    case_dir=$(make_case "preserve-detached-$mode")
+    kind=scout
+    [ "$mode" != ship ] || kind=ship
+    write_meta "$case_dir" local-only "$kind"
+    seed_backlog_in_flight "$case_dir" "$kind"
+    original=$(git -C "$case_dir/project" rev-parse HEAD)
+    git -C "$case_dir/wt" checkout -q --detach || fail 'cannot detach fixture'
+    printf 'pending detached work\n' > "$case_dir/wt/pending.txt"
+    case "$mode" in
+      collision) git -C "$case_dir/project" branch fm/preserved/task-x1 "$original" || fail 'cannot seed branch' ;;
+      symbolic) git -C "$case_dir/project" symbolic-ref "$ref" refs/heads/other || fail 'cannot seed alias' ;;
+      rebase)
+        marker=$(git -C "$case_dir/wt" rev-parse --path-format=absolute --git-path rebase-apply)
+        mkdir "$marker" || fail 'cannot simulate an unfinished operation' ;;
+    esac
+    if [ "$mode" = save ]; then
+      run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr" ||
+        fail "detached scout: $(cat "$case_dir/stderr")"
+      saved=$(git -C "$case_dir/project" rev-parse --verify "$ref") || fail 'missing local branch'
+      [ "$(git -C "$case_dir/project" show "$saved:pending.txt")" = 'pending detached work' ] ||
+        fail 'pending work lost'
+      assert_grep 'preserved-branch:fm/preserved/task-x1' "$case_dir/data/backlog.md" 'missing reference'
+      jq -e --arg head "$saved" '.head == $head and .branch == "fm/preserved/task-x1"
+        and .spawn_gen == "teardown-test-task-x1"' "$case_dir/data/task-x1/preserved-branch.json" >/dev/null ||
+        fail 'invalid recovery record'
+    else
+      if run_teardown "$case_dir" --preserve > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+        fail "unsafe save accepted in $mode"
+      fi
+      [ -f "$case_dir/state/task-x1.meta" ] && [ -f "$case_dir/wt/pending.txt" ] &&
+        [ "$(git -C "$case_dir/wt" rev-parse HEAD)" = "$original" ] || fail "changed the original in $mode"
+      if [ "$mode" = collision ]; then
+        [ "$(git -C "$case_dir/project" rev-parse "$ref")" = "$original" ] || fail 'existing branch moved'
+      elif [ "$mode" = symbolic ]; then
+        [ "$(git -C "$case_dir/project" symbolic-ref -q "$ref")" = refs/heads/other ] || fail 'alias replaced'
+        ! git -C "$case_dir/project" rev-parse --verify --quiet refs/heads/other || fail 'alias target created'
+      else
+        ! git -C "$case_dir/project" rev-parse --verify --quiet "$ref" || fail 'unexpected branch'
+      fi
+    fi
+    [ "$(git -C "$case_dir/project" rev-parse refs/heads/fm/task-x1)" = "$original" ] || fail 'task branch moved'
+  done
+  pass 'an explicit close saves a detached scout and preserves conflicts, aliases, in-progress operations and ships'
+}
+
 test_preserving_close_saves_and_records_branch() {
   local case_dir saved kind backlog recovery copy inventory
   local -x FM_WORKER_PROCESS_SCOPE=
@@ -7084,6 +7134,7 @@ test_teardown_cpu_pressure
 test_closed_task_recovers_and_cleans_only_proven_copies
 test_preserving_close_hands_installation_to_the_existing_continuation
 test_preserving_close_skips_reassigned_pool_slot
+test_preserving_detached_scout
 test_preserving_close_saves_and_records_branch
 
 test_local_integration_branch_safety

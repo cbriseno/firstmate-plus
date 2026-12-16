@@ -246,6 +246,8 @@
 #   for fm-spawn.sh. Keep its original backlog row visible and
 #   held until work resumes; optional --residual says what remains on that row.
 #   For host tasks, retain the validated scratch directory instead of a branch.
+#   An explicit --preserve can save a detached scout in a registered
+#   worktree to fm/preserved/<id>. It never replaces an existing branch.
 #   This saves work, it does not declare delivery or installation. It cannot
 #   combine with --force or --repair-missing-record.
 #   --preserve-if parked|reconcile <generation> <project> restricts --preserve
@@ -2531,9 +2533,47 @@ verify_preserved_worktree() {
   fi
 }
 
+# A scout can legitimately work without a task branch. Only an explicit
+# preserving close may create its first one. A detached ship, an automatic
+# close and a retry with an old receipt still require their original proof.
+preserve_detached_scout() {  # <spawn-gen>
+  local gen=$1 git_dir marker ref existing
+  [ "$KIND" = scout ] && [ -z "$PRESERVE_IF" ] && [ "$INSTALLATION" != 1 ] &&
+    [ -n "$gen" ] && [ ! -e "$DATA/$ID/preserved-branch.json" ] &&
+    [ ! -L "$DATA/$ID/preserved-branch.json" ] &&
+    [ ! "$WT" -ef "$PROJ" ] && worktree_registered_for_project "$PROJ" "$WT" || return 1
+  git_dir=$(git -C "$WT" rev-parse --path-format=absolute --git-dir) || return 1
+  for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
+    [ ! -e "$git_dir/$marker" ] && [ ! -L "$git_dir/$marker" ] || return 1
+  done
+  PRESERVED_BRANCH="fm/preserved/$ID"
+  ref="refs/heads/$PRESERVED_BRANCH"
+  git check-ref-format "$ref" || return 1
+  git -C "$PROJ" symbolic-ref -q "$ref" >/dev/null 2>&1 && return 1
+  if existing=$(fm_preserved_branch_tip "$PROJ" "$PRESERVED_BRANCH"); then
+    # A crash between ref creation and receipt publication is recoverable
+    # only when both the recorded commit and the complete tree still match.
+    PRESERVED_HEAD=$existing
+    verify_preserved_worktree
+    return $?
+  fi
+  save_pending_worktree || return 1
+  git -C "$PROJ" update-ref --no-deref "$ref" "$PRESERVED_HEAD" '' || return 1
+  verify_preserved_worktree
+}
+
+save_pending_worktree() {
+  git -C "$WT" add -A || return 1
+  if ! git -C "$WT" diff --cached --quiet; then
+    git -C "$WT" commit -m "Save pending work before worker close" || return 1
+  fi
+  PRESERVED_HEAD=$(git -C "$WT" rev-parse HEAD) || return 1
+}
+
 preserve_task_worktree() {
   local branch_ref gen=${TEARDOWN_META_SPAWN_GEN:-$(fm_meta_get "$META" spawn_gen)}
   branch_ref=$(git -C "$WT" symbolic-ref --quiet HEAD) || {
+    [ "$?" = 1 ] || return 1
     # An earlier conservative close may have detached this exact copy before
     # its return failed. Reuse its save only for the same worker incarnation.
     if [ -n "$gen" ] && fm_preserved_branch_read "$DATA/$ID/preserved-branch.json" "$PROJ" &&
@@ -2543,6 +2583,13 @@ preserve_task_worktree() {
       verify_preserved_worktree
       return $?
     fi
+    if [ "$KIND" = scout ] && [ -z "$PRESERVE_IF" ]; then
+      preserve_detached_scout "$gen" || {
+        echo "REFUSED: cannot safely save detached scout $ID in fm/preserved/$ID. Retaining the task and copy." >&2
+        return 1
+      }
+      return 0
+    fi
     echo "REFUSED: --preserve needs an attached task branch at $WT." >&2
     return 1
   }
@@ -2550,11 +2597,7 @@ preserve_task_worktree() {
     refs/heads/*) PRESERVED_BRANCH=${branch_ref#refs/heads/} ;;
     *) echo "REFUSED: --preserve needs a local branch, got $branch_ref at $WT." >&2; return 1 ;;
   esac
-  git -C "$WT" add -A || return 1
-  if ! git -C "$WT" diff --cached --quiet; then
-    git -C "$WT" commit -m "Save pending work before worker close" || return 1
-  fi
-  PRESERVED_HEAD=$(git -C "$WT" rev-parse HEAD) || return 1
+  save_pending_worktree || return 1
   verify_preserved_worktree
 }
 
