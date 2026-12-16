@@ -15,9 +15,9 @@
 #   ancestry alone - marker cleared, proving the ancestry signal is live.
 #   both together  - the precedence verdict this file exists to pin.
 # The fake ps blinds only the ancestry walk, and the suite proves that rather
-# than assuming it. fm-harness.sh reads process ancestry through ps alone; the
-# one source it does not read through ps is the Cursor argv[0] probe, which on
-# Linux reads /proc directly and on macOS falls back to ps. Either way it
+# than assuming it. A custom ps supplies both ancestry fields. The separate
+# Cursor argv[0] probe on Linux reads /proc directly and on macOS falls
+# back to ps. Either way it
 # resolves the harmless real path of a bash-named process, which
 # fm_cursor_process_matches rejects. The no-marker case below asserts `unknown`
 # under the fake ps on whichever platform the run happens on, and it is exactly
@@ -799,6 +799,15 @@ test_supervision_protocol_follows_corrected_verdict() {
   pass "session start renders the Codex protocol for a Codex primary holding a retained CLAUDECODE"
 }
 
+test_parenthesized_harness_name() {
+  local named got
+  named=$(named_bin "$TMP_ROOT/parentheses" 'qa) codex') || fail "cannot prepare a named process"
+  got=$(under_process "$named" CLAUDECODE=1)
+  assert_equals codex "$got" "a closing parenthesis cut off the real executable name"
+  pass "a parenthesized executable still outranks an inherited marker"
+}
+
+test_parenthesized_harness_name
 test_markerless_ancestry_outranks_foreign_marker
 test_genuine_marker_and_ancestry_agree
 test_interpreter_args_match_does_not_outrank_a_marker

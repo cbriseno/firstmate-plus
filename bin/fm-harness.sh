@@ -103,12 +103,30 @@ harness_process_verdict() {  # <pid>
   [ -z "$HARNESS_VERDICT" ] || echo "$HARNESS_VERDICT"
 }
 
-# The same verdict in HARNESS_VERDICT, without a subshell: the ancestry walk
-# runs on every guarded tool call, so each level costs only its ps calls.
-harness_process_verdict_set() {  # <pid>
-  local pid=$1 comm args
+# The ancestry walk needs both the executable name and the parent. Use a
+# single kernel record for the two fields. Keep the original single-column
+# probes when a custom ps or an unusual output format is in use.
+harness_process_verdict_set() {  # <pid> [system ps path]
+  local pid=$1 comm='' args record stat_pattern='^([0-9]+) \((.*)\) [[:alpha:]] ([0-9]+) '
   HARNESS_VERDICT=
-  comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
+  HARNESS_PARENT=
+  case "${2:-}" in
+    /bin/ps|/usr/bin/ps)
+      if [[ $pid =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$pid/stat" ] &&
+        IFS= read -r record 2>/dev/null < "/proc/$pid/stat" &&
+        [[ $record =~ $stat_pattern ]] && [ "${BASH_REMATCH[1]}" = "$pid" ]; then
+        comm=${BASH_REMATCH[2]}
+        HARNESS_PARENT=${BASH_REMATCH[3]}
+      elif record=$(ps -o ppid=,comm= -p "$pid" 2>/dev/null); then
+        read -r HARNESS_PARENT comm <<< "$record"
+        if ! [[ $HARNESS_PARENT =~ ^[0-9]+$ ]] || [ -z "$comm" ]; then
+          HARNESS_PARENT='' comm=''
+        fi
+      fi ;;
+  esac
+  if [ -z "$comm" ]; then
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
+  fi
   case "${comm##*/}" in
     *claude*) HARNESS_VERDICT="comm claude" ;;
     *codex*) HARNESS_VERDICT="comm codex" ;;
@@ -130,19 +148,19 @@ harness_process_verdict_set() {  # <pid>
 # nine parents above session start's probe (login shell, run wrapper, the
 # timeout stage, and a command substitution).
 harness_ancestry() {  # [<pid>]
-  local pid=${1:-$$}
+  local pid=${1:-$$} probe HARNESS_PARENT
+  probe=$(command -v ps 2>/dev/null) || probe=''
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-    harness_process_verdict_set "$pid"
+    harness_process_verdict_set "$pid" "$probe"
     [ -z "$HARNESS_VERDICT" ] || { echo "$HARNESS_VERDICT"; return; }
-    pid=$(ps -o ppid= -p "$pid" 2>/dev/null)
+    pid=${HARNESS_PARENT:-$(ps -o ppid= -p "$pid" 2>/dev/null)}
     pid=${pid//[[:space:]]/}
     # Stop only once the walk has EXAMINED the top of the chain. Inside a PID
     # namespace the harness itself is pid 1 - a container, or the `codex sandbox`
     # this boundary was proven in - so breaking as soon as the next pid is 1
     # skips the one process that identifies the session and hands the verdict
     # straight back to a retained marker. A host's real pid 1 (init, systemd,
-    # launchd) matches no harness name above, so examining it costs one ps call
-    # and can introduce no false positive.
+    # launchd) matches no harness name above.
     case "$pid" in '' | *[!0-9]*) break ;; esac
     [ "$pid" -ge 1 ] || break
   done
