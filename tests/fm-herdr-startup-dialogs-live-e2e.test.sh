@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Opt-in Herdr transport guard for both startup dialogs, with private fake UI.
+# With fm-test-run, set FM_HERDR_STARTUP_DIALOGS_LIVE=1 and
+# FM_HERDR_LAB_LIVE_FLEET_SESSION to the verified caller fleet. The observer
+# checks that identity while the fake UI stays inside a temporary profile.
 # The real Codex surface is covered separately by fm-launch-prompt-signals-live-e2e.
 set -u
 # shellcheck source=tests/lib.sh
@@ -51,7 +54,7 @@ printf 'Working (esc to interrupt)\n'
 sleep 10
 EOT
 chmod +x "$TMP_ROOT/agent.sh"
-herdr_test_fleet "$HELPER" provision "$SESSION" || fail 'Herdr lab provisioning or default-session tripwire failed'
+herdr_test_fleet "$HELPER" provision "$SESSION" || fail 'Herdr lab provisioning or caller identity check failed'
 workspace=$(lab workspace create --cwd "$TMP_ROOT/launch" --label startup-dialogs --no-focus) || fail 'workspace creation failed'
 pane=$(printf '%s' "$workspace" | jq -er '.result.root_pane.pane_id') || fail 'workspace returned no pane'
 launch=$(printf '%q ' bash "$TMP_ROOT/agent.sh" "$TMP_ROOT/launch" "$TMP_ROOT/keys")

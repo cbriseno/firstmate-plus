@@ -122,15 +122,21 @@ def completed(message, session, slots):
                 timeout_s=limit, ms=ms, outcome=outcome)
 
 
-def emit(event, pid):
+def emit(event, pid, category="hook.run"):
     try:
-        subprocess.run(["bash", str(Path(__file__).with_name("fm-diag.sh")), "emit", "hook.run",
+        subprocess.run(["bash", str(Path(__file__).with_name("fm-diag.sh")), "emit", category,
                         "harness=codex", "role=worker", f"session={pid}",
                         *(f"{k}={v}" for k, v in event.items())],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=2, check=False)
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def coverage(pid, verdict):
+    """Describe the observation route separately from execution outcomes."""
+    if verdict in ("local-no-stream", "subscribed", "no-eligible-hooks"):
+        emit({"outcome": verdict}, pid, "hook.observer")
 
 
 def next_message(client):
@@ -170,7 +176,7 @@ def record(message, session, slots, pid, current):
     return True
 
 
-def observe(client, session, workspace, pid, current):
+def observe(client, session, workspace, pid, current, coverage_report=None):
     """Join only a running, bound worker. Never answer requests or submit input."""
     client.upgrade()
     client.request("initialize", {"clientInfo": {"name": "firstmate-worker-hooks", "version": "1"},
@@ -179,6 +185,8 @@ def observe(client, session, workspace, pid, current):
     client.send({"method": "initialized"})
     slots = inventory(exchange(client, "hooks/list", {"threadId": session}), workspace)
     if not slots:
+        if coverage_report is not None and current():
+            coverage_report("no-eligible-hooks")
         return
     while True:
         if not current():
@@ -206,6 +214,8 @@ def observe(client, session, workspace, pid, current):
     if joined["id"] != session or joined["cwd"] != workspace or joined.get("turns"):
         return
     del joined
+    if coverage_report is not None and current():
+        coverage_report("subscribed")
     # Results that preceded the response are attributed only after the join
     # itself proved the same thread and workspace.
     for message in early:

@@ -15,6 +15,7 @@ from fm_durations import FIELDS, records as read_events
 SCHEMA = {
     **FIELDS,
     'hook.run': 'hook harness role session run ms rc event tool timeout_s outcome',
+    'hook.observer': 'harness role session outcome',
     'operation.stage': 'operation stage run ms rc',
     'session.stage': 'stage ms',
     'session.start': 'ms rc last_stage budget_s source harness session',

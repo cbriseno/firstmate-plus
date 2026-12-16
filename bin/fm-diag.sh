@@ -23,12 +23,17 @@
 # EVENTS AND FIELDS (the single owner of this schema; unknown events and
 # fields are dropped):
 #   hook.run        hook harness role session run ms rc event tool timeout_s outcome
-#                   one blocking PreToolUse or Stop hook; session is the
+#                   one PreToolUse or Stop hook; session is the
 #                   harness pid, role primary|worker
+#                   stop-autoarm includes its intentional wait, outside
+#                   the blocking latency budget. A policy refusal, guard
+#                   continuation or native wake retains its real rc.
 #                   A native Codex worker reports its server pid, command
 #                   basename or slot, hook event, unambiguous tool or unknown,
 #                   configured seconds and terminal outcome instead of a
 #                   shell return code. A timeout needs the runner's verdict.
+#   hook.observer   harness role session outcome
+#                   bound Codex worker telemetry coverage, never a hook run
 #   pretool.wake    run result rev ms obs_us belts relay relay_rc checker
 #                   owner_ms relay_ms lib_ms elig_ms snapshot qbytes grant
 #                   filter_ms class_ms
@@ -111,6 +116,7 @@ fm_diag_now_ms() {  # sets FM_DIAG_MS
 fm_diag_schema() {  # <event> -> FM_DIAG_FIELDS
   case "$1" in
     hook.run) FM_DIAG_FIELDS='hook harness role session run ms rc event tool timeout_s outcome' ;;
+    hook.observer) FM_DIAG_FIELDS='harness role session outcome' ;;
     pretool.wake) FM_DIAG_FIELDS='run result rev ms obs_us belts relay relay_rc checker owner_ms relay_ms lib_ms elig_ms snapshot qbytes grant filter_ms class_ms reval_ms visited held slow_ms slow_kind memo_fast memo_sum memo_hit memo_miss' ;;
     operation.stage) FM_DIAG_FIELDS='operation stage run ms rc' ;;
     operation.flow) FM_DIAG_FIELDS='operation phase stage previous run task item ms step_ms rc outcome wait_ms exec_ms paused_ms cpu_ms peak_kib reason' ;;
@@ -173,6 +179,8 @@ fm_diag_emit() {  # <event> [key=value ...]
     case " $FM_DIAG_FIELDS " in *" $key "*) ;; *) continue ;; esac
     case "$key:$value" in *:'') continue ;; esac
     case "$event:$key" in
+      hook.observer:outcome)
+        case "$value" in local-no-stream|subscribed|no-eligible-hooks) ;; *) continue ;; esac ;;
       operation.flow:operation)
         case "$value" in spawn|park|resume|relaunch|interrupt|exit|teardown|suite|remote-lint) ;; *) continue ;; esac ;;
       operation.flow:phase)
@@ -430,14 +438,36 @@ fm_diag_hook_begin() {  # <hook-name>; pair with an EXIT trap running fm_diag_ho
   FM_DIAG_HOOK_START=$FM_DIAG_MS
 }
 
-fm_diag_hook_end() {  # [status]; returns the status it was given (default $?)
+# Use protocol verdicts where available. A long duration by itself never
+# establishes a timeout. Do not log payloads, commands or terminal text.
+fm_diag_hook_result() {  # <hook> <status> [protocol verdict]
+  FM_DIAG_HOOK_EVENT=''
+  case "$1" in
+    pretool|pretool-*) FM_DIAG_HOOK_EVENT=PreToolUse ;;
+    stop-*) FM_DIAG_HOOK_EVENT=Stop ;;
+  esac
+  case "$1:$2:${3:-}" in
+    stop-autoarm:2:native-wake) FM_DIAG_HOOK_RESULT=native-wake ;;
+    stop-autoarm:0:waiting) FM_DIAG_HOOK_RESULT=wait-ended ;;
+    stop-autoarm:2:*) FM_DIAG_HOOK_RESULT=recovery ;;
+    stop-guard:2:*) FM_DIAG_HOOK_RESULT=continuation ;;
+    pretool:2:*|pretool-*:2:deny|pretool-*:0:deny) FM_DIAG_HOOK_RESULT=policy-denied ;;
+    *:0:*) FM_DIAG_HOOK_RESULT=completed ;;
+    *:129:*|*:130:*|*:137:*|*:143:*) FM_DIAG_HOOK_RESULT=interrupted ;;
+    *) FM_DIAG_HOOK_RESULT=failed ;;
+  esac
+}
+
+fm_diag_hook_end() {  # [status] [protocol verdict]
   local rc=${1:-$?} role=primary
   [ -n "${FM_DIAG_HOOK_START:-}" ] || return "$rc"
   fm_diag_now_ms
   fm_diag_harness
   [ -z "${FM_WORKER_PROCESS_SCOPE:-}" ] || role=worker
+  fm_diag_hook_result "$FM_DIAG_HOOK" "$rc" "${2:-${DECISION:-}}"
   fm_diag_emit hook.run hook="$FM_DIAG_HOOK" harness="$FM_DIAG_HARNESS" role="$role" \
-    session="$FM_DIAG_SESSION" run="$$" ms="$(( FM_DIAG_MS - FM_DIAG_HOOK_START ))" rc="$rc"
+    session="$FM_DIAG_SESSION" run="$$" ms="$(( FM_DIAG_MS - FM_DIAG_HOOK_START ))" rc="$rc" \
+    event="$FM_DIAG_HOOK_EVENT" outcome="$FM_DIAG_HOOK_RESULT"
   FM_DIAG_HOOK_START=''
   return "$rc"
 }
@@ -449,8 +479,10 @@ fm_diag_pretool() {  # <run> <parent> <role> <rc> <ms> <seatbelts-ms> <wake-cont
   local rev='' sum=''
   shift 9
   fm_diag_harness "$parent"
+  fm_diag_hook_result pretool "$rc"
   fm_diag_emit hook.run hook=pretool harness="$FM_DIAG_HARNESS" role="$role" \
-    session="$FM_DIAG_SESSION" run="$run" ms="$ms" rc="$rc"
+    session="$FM_DIAG_SESSION" run="$run" ms="$ms" rc="$rc" \
+    event="$FM_DIAG_HOOK_EVENT" outcome="$FM_DIAG_HOOK_RESULT"
   if [ -n "$belts_ms" ]; then
     fm_diag_emit operation.stage operation=pretool stage=seatbelts run="$run" ms="$belts_ms" rc=0
   fi

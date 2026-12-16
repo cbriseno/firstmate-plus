@@ -573,6 +573,20 @@ The watcher compares the system's own records with fixed behavior limits every f
 The optional, gitignored `config/budgets.json` overrides a limit or silences one measure's alarm for this installation; `bin/fm-budgets.py`'s header owns the measures, defaults, file shape, outputs, and skip switches.
 `FM_BUDGETS=0` disables the check.
 
+Inspect `measures.state_growth_mb_per_day` in `state/budgets.json`.
+`bytes_by_producer` groups current file sizes without task names or paths.
+When the comparison sample includes matching detail, `delta_bytes_by_producer`
+reports net changes against the same `baseline_epoch` as the total. A
+negative change can include removals. These values measure occupancy in
+`state/` and exclude evidence retained in `data/`. The existing walk
+collects both totals and categories. Only the latest 25 hours retain
+the extra breakdown.
+
+An open diagnosis that names the exact measure in its brief can defer
+its behavior alarm while the diagnosis is explicitly held. The measure
+remains visible with `notice_held` and `diagnosis_task`. Delivery and test
+capacity keep their independent operational checks.
+
 Run `python3 bin/fm-budgets.py autonomy` for a read-only view of the current autonomy invariants, including the recorded causes and ages of Firstmate-owned waits.
 The `home_git_index` entry covers the home checkout and its own index when it is a linked worktree.
 The watcher asks Firstmate to investigate a persistent `index.lock` after ten minutes or the configured wait limit, whichever comes first.

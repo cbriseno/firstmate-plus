@@ -585,9 +585,18 @@ def bind_open_session(state, task, gen, workspace, pid, alive=None, source="cli"
             break
         if session:
             bind(state, task, gen, session)
-            if (hook_server is not None and hook_server.pid == pid and hook_server.poll() is None
-                    and source == "vscode" and os.environ.get("FM_DIAGNOSTICS") != "0"):
-                observe_hooks(state, task, gen, pid, session, alive)
+            if os.environ.get("FM_DIAGNOSTICS") != "0" and alive():
+                if (hook_server is not None and hook_server.pid == pid and hook_server.poll() is None
+                        and source == "vscode"):
+                    observe_hooks(state, task, gen, pid, session, alive)
+                else:
+                    # A local resume retains the original client settings.
+                    # No native results here says nothing about hook success.
+                    try:
+                        from fm_codex_hooks import coverage
+                        coverage(pid, "local-no-stream")
+                    except ImportError:
+                        pass
             return True
         time.sleep(BIND_POLL_SECONDS)
     try:
@@ -895,7 +904,7 @@ def private_rollout(binding, state, task, gen):
 def observe_hooks(state, task, gen, pid, transcript, alive):
     """Best-effort diagnostics on the binder thread, outside the hook deadline."""
     try:
-        from fm_codex_hooks import observe
+        from fm_codex_hooks import coverage, observe
         binding = decode(owner_path(state, task, gen).read_text())
         if (binding.get("schema") != 1 or binding.get("gen") != gen or binding.get("pid") != pid
                 or not binding.get("endpoint") or binding.get("source") != "vscode"):
@@ -919,7 +928,8 @@ def observe_hooks(state, task, gen, pid, transcript, alive):
         args.socket_owner = rpc["owner_proof"](args)
         client = rpc["Client"](args, {})
         try:
-            observe(client, session, binding["workspace"], pid, current)
+            observe(client, session, binding["workspace"], pid, current,
+                    coverage_report=lambda verdict: coverage(pid, verdict))
         finally:
             client.close()
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError,

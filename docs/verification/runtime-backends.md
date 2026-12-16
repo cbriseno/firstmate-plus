@@ -312,10 +312,23 @@ Refresh it by running `bin/fm-startup-dialogs.sh tmux <target> <harness> <launch
 On 2026-11-20, Codex 0.169.0 on Linux rendered a folder path across multiple rows; the startup dialog handler accepted the exact reconstructed launch path. The `tests/fm-launch-prompt-signals-live-e2e.test.sh` live guard captures that real dialog and replays it in a private pane without writing the trust store. Refresh with `FM_LAUNCH_PROMPT_SIGNALS_LIVE=1 bash bin/fm-test-run.sh tests/fm-launch-prompt-signals-live-e2e.test.sh`.
 On 2026-11-25, `FM_LAUNCH_PROMPT_SIGNALS_LIVE=1 FM_TEST_CODEX_WRAPPED_ONLY=1 bash bin/fm-test-run.sh tests/fm-launch-prompt-signals-live-e2e.test.sh` on Linux printed `ok - codex codex-cli 0.169.0: real wrapped folder dialog accepted in private replay`.
 The portable `tests/fm-startup-dialogs.test.sh` also checks both cursor choices with byte-oriented matching and an actionable refusal notice.
-Herdr's Down key and both dialogs remain unverified for this change.
-Run `FM_HERDR_STARTUP_DIALOGS_LIVE=1 bash bin/fm-test-run.sh tests/fm-herdr-startup-dialogs-live-e2e.test.sh` where the lab helper's fleet-session tripwire is satisfied.
+On 2026-12-16, Linux with Herdr 0.9.5 delivered Enter for the folder,
+Down and Enter for the hooks, and both confirmations in a disposable lab.
+The transport used a synthetic dialog process. The test did not grant
+access to an actual worker or modify any client trust store.
+Refresh the transport check with `FM_HERDR_LAB_LIVE_FLEET_SESSION=NAME FM_HERDR_STARTUP_DIALOGS_LIVE=1 bash bin/fm-test-run.sh tests/fm-herdr-startup-dialogs-live-e2e.test.sh`.
+Replace `NAME` with the verified caller fleet. The caller-side observation
+is read-only and the test UI uses a separate profile.
 
 ## Codex worker hook deadlines
+
+On 2026-12-16, the same isolated guard on Linux with Codex CLI 0.175.0
+and 0.177.3 recorded one subscription and one timeout for `slow-guard.sh`
+per run. Both the live log and the exported archive retained the
+`PreToolUse` event, Bash action, five-second limit and 5,000 ms duration.
+The response provider ran on loopback without credentials. A separate
+local-client fixture reported `local-no-stream` after binding instead of
+claiming that an unobserved hook succeeded.
 
 On 2026-12-15, Linux with Codex CLI 0.177.3 ran an isolated native worker server with a loopback response fixture and no account credentials.
 The session binder joined the active worker without requesting turn history.

@@ -2414,7 +2414,8 @@ test_focus_reparks_until_review_results() (
     printf '%s\n' "$session" > "$dir/state/.lock-session"
     payload=$(jq -cn --arg s "$session" --arg t "$transcript" \
       '{hook_event_name:"Stop",session_id:$s,transcript_path:$t,stop_hook_active:false}')
-    out=$(printf '%s\n' "$payload" | FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" CLAUDE_CODE_SESSION_ID="$session" \
+    out=$(printf '%s\n' "$payload" | FM_DIAGNOSTICS=1 FM_DIAGNOSTICS_HOME="$dir/diag" \
+      FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" CLAUDE_CODE_SESSION_ID="$session" \
       "$FAKE_CLAUDE" -c '
         export CLAUDE_PID=$$
         printf "%s\n" "$$" > "$FM_HOME/state/.lock"
@@ -2431,6 +2432,9 @@ test_focus_reparks_until_review_results() (
     assert_not_contains "$out" 'signal: side.status' 'held reason leaked through a banner'
     assert_contains "$out" FIRST-APPROVAL 'Stop lost the first approval'
     assert_contains "$out" SECOND-APPROVAL 'Stop lost the second approval'
+    jq -es '[.[] | select(.e=="hook.run" and .hook=="stop-autoarm")] |
+      length == 1 and .[0].rc == 2 and .[0].event == "Stop" and .[0].outcome == "native-wake"' \
+      "$dir/diag/firstmate/events.jsonl" >/dev/null || fail 'native delivery appeared as a hook failure'
     grep -q 'side.status' "$dir/state/.wake-queue" || fail 'Stop consumed a held row'
   done
   pass 'empty recovery and a newly deferred row stay inside Stop until two real completions arrive'

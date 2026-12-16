@@ -75,6 +75,46 @@ test_deferred_diagnosis_keeps_its_alarm() (
   pass 'held diagnoses retain a single measured alarm and release it without bypassing operational work'
 )
 
+test_state_growth_attributes_existing_walk() (
+  new_home
+  local state="$HOME_DIR/state" snapshot history now
+  snapshot="$state/budgets.json"
+  history="$state/budgets-history.jsonl"
+  now=$(date +%s)
+  mkdir -p "$state/hidden-task.jobs" "$state/procevent-inbox"
+  printf '0123456789' > "$state/hidden-task.jobs/check.log"
+  printf '{}' > "$state/hidden-task.jobs/check.json"
+  printf 'test' > "$state/procevent-inbox/hidden-event.result"
+  printf '{"t":%s,"key":"state_bytes","value":15,"bytes_by_producer":{"job_logs":12,"process_events":3}}\n' \
+    "$((now - 86400))" > "$history"
+  printf '{"t":%s,"key":"state_bytes","value":7,"bytes_by_producer":{"job_logs":7}}\n' \
+    "$((now - 172800))" >> "$history"
+  python3 "$BUDGETS" check >/dev/null || fail 'cannot record storage usage'
+  jq -e '.measures.state_growth_mb_per_day | .bytes_by_producer.job_logs == 10 and
+    .bytes_by_producer.job_records == 2 and .delta_bytes_by_producer.job_logs == -2 and
+    .delta_bytes_by_producer.process_events == 1 and
+    ([.delta_bytes_by_producer[]] | add) == (([.bytes_by_producer[]] | add) - 15)' "$snapshot" >/dev/null ||
+    fail 'storage totals and deltas do not use the same sample'
+  jq -es '[.[] | select(.key == "state_bytes")] | length == 3 and
+    (.[1] | has("bytes_by_producer") | not) and .[2].bytes_by_producer.job_logs == 10' "$history" >/dev/null ||
+    fail 'producer details grew beyond the comparison window or the aggregate expired'
+  if grep -E 'hidden-(event|task)' "$snapshot" "$history" >/dev/null; then fail 'a producer leaked a name'; fi
+  pass 'the existing storage walk identifies producer growth without paths or an extra scan'
+)
+
+test_stop_wait_is_outside_blocking_budget() (
+  new_home
+  hook_runs 20 20
+  sed 's/"pretool-cd"/"stop-autoarm"/g; s/"ms":20,/"ms":27000000,/g' \
+    "$FM_DIAGNOSTICS_HOME/firstmate/events.jsonl" > "$HOME_DIR/parked"
+  cat "$HOME_DIR/parked" >> "$FM_DIAGNOSTICS_HOME/firstmate/events.jsonl"
+  python3 "$BUDGETS" check >/dev/null || fail 'cannot measure the blocking hooks'
+  jq -e '.measures.hook_run_p95_ms | .value == 20 and .exceeded == false' \
+    "$HOME_DIR/state/budgets.json" >/dev/null || fail 'intentional Stop waits inflated the blocking-hook budget'
+  assert_absent "$HOME_DIR/state/budget-hook_run_p95_ms.budget-alarm"
+  pass 'asynchronous Stop wall time does not generate false blocking latency alarms'
+)
+
 test_exceeded_limit_alarms_once_per_day() {
   new_home
   local limit alarm
@@ -595,6 +635,8 @@ PYTRUNCATED
 )
 
 if [ "${FM_TEST_ONLY:-}" = held-budget ]; then
+  test_state_growth_attributes_existing_walk
+  test_stop_wait_is_outside_blocking_budget
   test_deferred_diagnosis_keeps_its_alarm
   test_exceeded_limit_alarms_once_per_day
   exit
@@ -713,6 +755,8 @@ if [ "${FM_TEST_ONLY:-}" = wake-window ]; then
 fi
 test_wake_budget_uses_the_presentation_window_and_identity
 
+test_state_growth_attributes_existing_walk
+test_stop_wait_is_outside_blocking_budget
 test_deferred_diagnosis_keeps_its_alarm
 test_exceeded_limit_alarms_once_per_day
 test_relapse_reviewer_follows_the_dispatch_matrix

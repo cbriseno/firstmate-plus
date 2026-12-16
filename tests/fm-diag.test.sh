@@ -47,10 +47,35 @@ SH
   printf '{}' | "$ROOT/bin/fm-cd-pretool-check.sh" --command 'ls' >/dev/null 2>&1; rc=$?
   [ "$rc" -eq 0 ] || fail "cd guard exit status changed to $rc"
   jq -e -s 'length == 2 and .[0].hook == "pretool-arm" and .[0].rc == 3 and (.[0].ms | type) == "number"
-    and .[1].hook == "pretool-cd" and .[1].rc == 0 and (.[1].harness | type) == "string"' "$LOG" >/dev/null \
+    and .[0].outcome == "failed" and .[0].event == "PreToolUse"
+    and .[1].hook == "pretool-cd" and .[1].rc == 0 and .[1].outcome == "completed"
+    and (.[1].harness | type) == "string"' "$LOG" >/dev/null \
     || fail "hook.run records missing or wrong: $(cat "$LOG")"
   pass "hook timing records each run and keeps its exit status"
 }
+
+test_hook_protocol_outcomes() (
+  local rc
+  : > "$LOG"
+  # shellcheck source=bin/fm-diag.sh
+  . "$DIAG"
+  fm_diag_hook_begin stop-guard
+  rc=0; fm_diag_hook_end 2 || rc=$?
+  [ "$rc" = 2 ] || fail 'guard status changed'
+  fm_diag_hook_begin stop-autoarm
+  fm_diag_hook_end 0 waiting || fail 'waiting status changed'
+  fm_diag_hook_begin stop-autoarm
+  rc=0; fm_diag_hook_end 2 waiting || rc=$?
+  [ "$rc" = 2 ] || fail 'recovery status changed'
+  fm_diag_hook_begin pretool-write
+  rc=0; fm_diag_hook_end 2 deny || rc=$?
+  [ "$rc" = 2 ] || fail 'policy status changed'
+  jq -es 'map(.outcome) == ["continuation","wait-ended","recovery","policy-denied"]
+    and map(.event) == ["Stop","Stop","Stop","PreToolUse"]
+    and all(.[]; .e=="hook.run" and (.ms|type)=="number")' "$LOG" >/dev/null ||
+    fail 'the same hook return code lost its protocol outcome'
+  pass 'guard feedback, asynchronous waits, recovery and policy refusals retain distinct outcomes'
+)
 
 test_codex_native_hook_diagnostics() {
   mkdir -p "${LOG%/*}"
@@ -165,11 +190,13 @@ test_codex_hook_results_during_join() {
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
+from unittest.mock import Mock
 
 scripts, log = sys.argv[1:]
 sys.path.insert(0, scripts)
-from fm_codex_hooks import observe
+from fm_codex_hooks import coverage, observe
 
 private = 'REDACTED_FIXTURE'
 workspace = '/project/' + private
@@ -218,12 +245,23 @@ class Joining:
         return self.queue.pop(0)
 
 client = Joining()
-observe(client, private, workspace, os.getpid(), lambda: True)
+observe(client, private, workspace, os.getpid(), lambda: True,
+        coverage_report=lambda verdict: coverage(os.getpid(), verdict))
 assert client.sent == ['initialized', 'hooks/list', 'thread/resume'], client.sent
 assert not client.queue
+# A local resume can bind correctly without exposing a native result stream.
+binding = runpy.run_path(str(Path(scripts) / 'fm-codex-activity.py'))['bind_open_session']
+record = Mock()
+binding.__globals__.update(metadata=lambda *_: dict(busy_gen='launch', harness='codex'),
+                           open_rollout=lambda *_: private, bind=record)
+assert binding(Path(log).parent, 'worker', 'launch', workspace, os.getpid(), alive=lambda: True)
+record.assert_called_once()
 raw = Path(log).read_text()
 assert private not in raw
 rows = [json.loads(line) for line in raw.splitlines()]
+routes = [r['outcome'] for r in rows if r['e'] == 'hook.observer']
+assert routes == ['subscribed', 'local-no-stream'], rows
+rows = [r for r in rows if r['e'] == 'hook.run']
 assert [(r['hook'], r['event'], r['tool'], r['timeout_s'], r['ms'], r['outcome']) for r in rows] == [
     ('review-input.sh', 'PreToolUse', 'Bash', 5, 5027, 'timeout'),
     ('review-input.sh', 'PreToolUse', 'Bash', 5, 12, 'blocked')], rows
@@ -563,6 +601,14 @@ SH
   pass 'captured milliseconds keep their original second across a clock boundary'
 )
 
+if [ "${FM_TEST_ONLY:-}" = hook-outcomes ]; then
+  mkdir -p "${LOG%/*}"
+  test_hook_timing_keeps_exit_status
+  test_hook_protocol_outcomes
+  test_codex_native_hook_diagnostics
+  test_codex_hook_results_during_join
+  exit
+fi
 if [ "${FM_TEST_ONLY:-}" = captured-clock ]; then
   test_captured_event_epoch
   test_macos_stage_clock
@@ -576,6 +622,7 @@ fi
 test_captured_event_epoch
 test_emit_keeps_only_schema_tokens
 test_hook_timing_keeps_exit_status
+test_hook_protocol_outcomes
 test_codex_native_hook_diagnostics
 test_codex_hook_results_during_join
 test_operation_stages

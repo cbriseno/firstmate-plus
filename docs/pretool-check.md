@@ -30,6 +30,20 @@ The measured per-hook `hook.run` p50 before this change was 465 ms (arm), 341 ms
 
 The entry records one `hook.run` named `pretool` per action (`bin/fm-diag.sh`). The seatbelts it runs record nothing, so the entry's time covers them.
 The acceptance measure is the `pretool` p50 in `hook.run`, taken per role.
+Use the event and outcome alongside the exit code. A `policy-denied`
+PreToolUse result and a Stop `continuation` can both return 2. The
+asynchronous `stop-autoarm` handler reports its wall time separately from
+blocking latency. `native-wake` identifies an intentional handoff to the
+primary. `recovery` identifies a supervision failure that needs attention.
+
+For a Codex worker, `hook.observer` reports whether the bound client made
+a native result stream available. `subscribed` means later synchronous
+completions can be attributed. `local-no-stream` means this client did
+not provide a stream to Firstmate. `no-eligible-hooks` means the observed
+inventory yielded no attributable synchronous commands. An absent result
+proves neither success nor a timeout. Keep the configured deadline and
+the native outcome with the elapsed time when investigating a failure.
+
 When the lock owner's wake path runs, one `pretool.wake` event with the same `run` attributes its `wake-context` stage to ownership and reading the watcher records.
 The entry's header owns its fields.
 The hook captures timings before submitting them to a background reporter with a five-second deadline and a one-second termination grace.

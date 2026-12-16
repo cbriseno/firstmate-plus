@@ -239,6 +239,11 @@ fi
 [ -e "$STATE/.afk" ] && exit 0
 
 # Reconcile the preceding generation even if this Stop has nothing to arm.
+AUTOARM_VERDICT=''
+# shellcheck source=bin/fm-diag.sh
+if . "$SCRIPT_DIR/fm-diag.sh" 2>/dev/null && fm_diag_hook_begin stop-autoarm; then
+  trap 'fm_diag_hook_end "$?" "$AUTOARM_VERDICT" 2>/dev/null' EXIT
+fi
 # The payload's session must agree with trusted ancestry and the recorded
 # session-lock owner before the transcript can prove receipt.
 NATIVE_SESSION=$(fm_session_lock_trusted_session_id 2>/dev/null || true)
@@ -250,6 +255,7 @@ if [ "$RECOVER_SESSION_LOCK" -eq 0 ]; then
   if [ -n "$NATIVE_SESSION" ] && [ -s "$DELIVERY_RECORD" ] &&
     DELIVERY_BODY=$(claude_emit_delivery continue-part 2>/dev/null) && [ -n "$DELIVERY_BODY" ]; then
     printf '%s\n' "$DELIVERY_BODY" >&2
+    AUTOARM_VERDICT=native-wake
     exit 2
   fi
 fi
@@ -297,6 +303,7 @@ defer_to_open_arm() {
   if [ -n "$NATIVE_SESSION" ] && [ -s "$FM_WAKE_QUEUE" ] &&
     DELIVERY_BODY=$(claude_emit_delivery first-relay 2>/dev/null) && [ -n "$DELIVERY_BODY" ]; then
     printf '%s\n' "$DELIVERY_BODY" >&2
+    AUTOARM_VERDICT=native-wake
     exit 2
   fi
   exit 0
@@ -507,6 +514,7 @@ HOST_DEADLINE=$((SECONDS + HOST_PARK_SECONDS))
 if { [ "$HOST_MODE" -eq 0 ] || claude_first_relay_due; } && [ -n "$NATIVE_SESSION" ] && claude_delivery_settled &&
   fm_wake_stop_delivery_due && DELIVERY_BODY=$(claude_emit_delivery) && [ -n "$DELIVERY_BODY" ]; then
   if autoarm_commit rewake; then
+    AUTOARM_VERDICT=native-wake
     {
       printf 'firstmate queued wake - notices already due are delivered at this turn end.\n'
       printf 'Handle the notices supplied in this turn. The receiving Stop hook records delivery. The next needed watcher cycle arms automatically when this turn ends.\n'
@@ -517,6 +525,7 @@ if { [ "$HOST_MODE" -eq 0 ] || claude_first_relay_due; } && [ -n "$NATIVE_SESSIO
   fm_autoarm_still_owner "$STATE" "$MY_GEN" || exit 0
 fi
 attempt=0
+AUTOARM_VERDICT=waiting
 while [ "$attempt" -lt "$AUTOARM_ATTEMPTS" ]; do
   # A superseded owner must not start or attach another watcher or mutate any
   # watcher/wake state: re-verify generation ownership before every arm
@@ -700,6 +709,7 @@ if [ "$ACTIONABLE" -eq 1 ]; then
     fi
   } >&2
   if autoarm_commit rewake; then
+    AUTOARM_VERDICT=native-wake
     [ -z "$NATIVE_BATCH" ] || fm_primary_wake_native_batch "$NATIVE_BATCH" record || :
     [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
     exit 2

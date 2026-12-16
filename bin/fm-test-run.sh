@@ -3053,8 +3053,9 @@ run_script_bounded() (  # <script> <out> <stream> <ready-file> <begin-suffix>
   # This process remains outside the test home. The actual suite and all
   # lab mutations stay inside the disposable profile.
   case "${script##*/}" in
-    fm-herdr-lab-live.test.sh|fm-control-herdr-projection-e2e.test.sh|fm-backend-herdr-presentation-e2e.test.sh)
+    fm-herdr-lab-live.test.sh|fm-control-herdr-projection-e2e.test.sh|fm-backend-herdr-presentation-e2e.test.sh|fm-herdr-startup-dialogs-live-e2e.test.sh)
       if [ -n "${FM_HERDR_LAB_LIVE_FLEET_SESSION:-}" ] && [ -z "${FM_TEST_HOME_SCOPE:-}" ] &&
+        { [ "${script##*/}" != fm-herdr-startup-dialogs-live-e2e.test.sh ] || [ "${FM_HERDR_STARTUP_DIALOGS_LIVE:-}" = 1 ]; } &&
         [ ! -L "$script" ] && remote_suite_path "$script" >/dev/null; then
         command=(python3 -IB "$ROOT/bin/fm_herdr_lab_observer.py" protect "${command[@]}")
       fi ;;

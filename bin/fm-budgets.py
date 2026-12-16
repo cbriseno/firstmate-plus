@@ -355,15 +355,46 @@ def spend(cache, now):
     return round(worst, 2), (f'costliest task {worst_task}' if worst_task else 'no spend in the window'), total
 
 
-def dir_bytes(path):
-    total = 0
+def state_producer(folder, name):
+    """Stable categories only. Never publish a task identifier or path."""
+    entry = folder or name
+    if folder.endswith('.jobs'):
+        return 'job_logs' if name.endswith('.log') else 'job_records'
+    if entry.startswith(('fleet-ledger', '.fleet-ledger')) or entry.endswith('.fleet-ledger-offset'):
+        return 'fleet_ledger'
+    if entry.startswith(('procevent', '.procevent')):
+        return 'process_events'
+    if entry.startswith(('budgets', '.budgets', 'budget-')):
+        return 'budgets'
+    if entry.startswith(('.wake-', '.watcher-', '.claude-autoarm', '.primary-wake')):
+        return 'wake_delivery'
+    if entry.endswith('.status') or entry.startswith('.status-'):
+        return 'status'
+    if entry.endswith('.inbox') or entry in ('inbox', 'operational-inbox', 'x-inbox', 'steering-history', 'pending-replies'):
+        return 'inboxes'
+    if entry.endswith(('.hooks', '.hooks.json', '.claude-settings.json', '.git-hooks')) or entry == 'hooks':
+        return 'hooks'
+    if entry.endswith(('.control-relaunch', '.control-relaunch.meta-prior', '.control-relaunch.brief-prior',
+                       '.control-relaunch.note', '.relay-result')) or entry.startswith('.relay-'):
+        return 'handoffs'
+    if entry.startswith('.branch-outcome') or entry.endswith('.branch-outcome-index'):
+        return 'branch_outcomes'
+    if not folder and name.endswith('.log'):
+        return 'other_logs'
+    return 'other'
+
+
+def state_usage(path):
+    totals = Counter()
+    prefix = os.path.join(os.fspath(path), '')
     for base, _dirs, files in os.walk(path):
+        folder = base[len(prefix):].split(os.sep, 1)[0]
         for name in files:
             try:
-                total += os.lstat(os.path.join(base, name)).st_size
+                totals[state_producer(folder, name)] += os.lstat(os.path.join(base, name)).st_size
             except OSError:
                 pass
-    return total
+    return totals
 
 
 def history(path):
@@ -458,7 +489,9 @@ def compute(now, cache, rows, summary=None):
     wake_limit = lim['wake_attention_p95_s']
     presentations = [e for e in diagnostic_events if e.get('e') == 'wake.present']
     values['wake_attention_p95_s'] = wake_attention(presentations, now, wake_limit['window_s'], wake_limit['limit'])
-    hooks = [e.get('ms') for e in by('hook.run')]
+    # The asynchronous Stop owner can park for hours without blocking
+    # a model call. Its wall clock belongs in diagnostics only.
+    hooks = [e.get('ms') for e in by('hook.run') if e.get('hook') != 'stop-autoarm']
     values['hook_run_p95_ms'] = (p95(hooks), f'{len(hooks)} hook runs')
     snaps = [e.get('ms') for e in by('work.snapshot')]
     values['work_snapshot_p95_ms'] = (p95(snaps), f'{len(snaps)} snapshots')
@@ -469,9 +502,16 @@ def compute(now, cache, rows, summary=None):
             per_task.setdefault(e.get('task'), []).append(e['zombies'])
     sustained = {t: min(z) for t, z in per_task.items() if len(z) >= 2}
     values['worker_zombies_sustained_max'] = (max(sustained.values()) if sustained else None, f'{len(sustained)} workers sampled')
-    state_bytes = dir_bytes(STATE)
-    old = day_ago(rows, 'state_bytes', now)
-    values['state_growth_mb_per_day'] = (None if old is None else round((state_bytes - old) / 1e6, 2), f'state is {state_bytes / 1e6:.1f} MB')
+    # Reuse the existing state walk. Match aggregate and producer deltas
+    # to the exact same hourly sample, including after an upgrade.
+    usage = state_usage(STATE)
+    state_bytes = sum(usage.values())
+    sample = next((r for r in rows if r.get('key') == 'state_bytes' and type(r.get('value')) is int
+                   and now - 90000 <= r.get('t', 0) <= now - 82800), {})
+    previous_bytes = sample.get('value')
+    values['state_growth_mb_per_day'] = (
+        None if previous_bytes is None else round((state_bytes - previous_bytes) / 1e6, 2),
+        f'state is {state_bytes / 1e6:.1f} MB')
     values['home_summary_age_s'] = (None, 'no home summary observation')
     worst, detail, usd_total = spend(cache, now)
     values['task_usd_per_h_max'] = (worst, detail)
@@ -498,6 +538,21 @@ def compute(now, cache, rows, summary=None):
         exceeded = None if value is None or limit is None else value > limit
         table[key] = dict(item, value=value, limit=limit, exceeded=exceeded, detail=detail)
     summary_measure(table['home_summary_age_s'], summary)
+    growth = table['state_growth_mb_per_day']
+    growth['bytes_by_producer'] = dict(usage)
+    baseline = sample.get('bytes_by_producer')
+    if (isinstance(baseline, dict) and all(type(n) is int and n >= 0 for n in baseline.values())
+            and sum(baseline.values()) == previous_bytes):
+        categories = ('job_logs', 'job_records', 'fleet_ledger', 'process_events', 'budgets',
+                      'wake_delivery', 'status', 'inboxes', 'hooks', 'handoffs',
+                      'branch_outcomes', 'other_logs', 'other')
+        if set(baseline).issubset(categories):
+            delta = {key: usage[key] - baseline.get(key, 0) for key in categories}
+            growth['delta_bytes_by_producer'] = delta
+            growth['baseline_epoch'] = sample['t']
+            largest = max(delta, key=delta.get)
+            if delta[largest] > 0:
+                growth['detail'] += f', largest increase {largest} +{delta[largest]} bytes'
     return table, {'state_bytes': state_bytes, 'usd_total': usd_total}
 
 
@@ -675,9 +730,16 @@ def check(now):
     hour = time.strftime('%Y-%m-%dT%HZ', time.gmtime(now))
     if cache.get('history_hour') != hour:
         keep = [r for r in rows if r.get('t', 0) >= now - HISTORY_DAYS * 86400]
+        for saved in keep:
+            if saved.get('key') == 'state_bytes' and saved.get('t', 0) < now - 90000:
+                saved.pop('bytes_by_producer', None)
         keep += [dict(hour=hour, t=now, key=k, value=r['value'], limit=r['limit'], basis=r.get('basis'))
                  for k, r in table.items()]
-        keep += [dict(hour=hour, t=now, key=k, value=v, limit=None) for k, v in counters.items()]
+        for k, v in counters.items():
+            entry = dict(hour=hour, t=now, key=k, value=v, limit=None)
+            if k == 'state_bytes':
+                entry['bytes_by_producer'] = table['state_growth_mb_per_day']['bytes_by_producer']
+            keep.append(entry)
         tmp = Path(f'{hist_path}.tmp{os.getpid()}')
         tmp.write_text(''.join(json.dumps(r, sort_keys=True) + '\n' for r in keep), encoding='utf-8')
         os.replace(tmp, hist_path)

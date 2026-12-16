@@ -121,11 +121,13 @@ def exercise(base, project, profile, guard, server, endpoint):
             for raw in (log.read_text(), export.read("events.jsonl").decode()):
                 assert not any(value in raw for value in (str(base), private, "pwd", thread))
                 rows = [json.loads(line) for line in raw.splitlines()]
+                assert [r.get("outcome") for r in rows if r.get("e") == "hook.observer"] == ["subscribed"]
                 named = [r for r in rows if r.get("hook") == guard.name]
                 assert len(named) == 1, "the terminated hook needs one named result"
                 assert named[0]["event"] == "PreToolUse" and named[0]["tool"] == "Bash"
                 assert named[0]["timeout_s"] == 5 and named[0]["outcome"] == "timeout"
                 assert named[0]["ms"] == outcomes[0][1]
+        print(f"Verified {guard.name}: PreToolUse Bash deadline=5s duration={outcomes[0][1]}ms outcome=timeout")
         assert not (project / "finished").exists()
     finally:
         client.close()
