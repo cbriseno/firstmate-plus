@@ -2135,7 +2135,33 @@ fm_backend_herdr_worker_pane_sample() {  # <session> <pane> <canonical worktree>
     .result.pane | select(.pane_id == $pane and $tree != "")
     | select(.terminal_id | type == "string" and test("^[a-zA-Z0-9_.:-]+$"))
     | select(.foreground_cwd | type == "string" and length > 0)
-    | if .foreground_cwd == $tree then "present\t" + .terminal_id else "cwd-mismatch\t-" end
+    | if .foreground_cwd == $tree then "present\t" + .terminal_id
+      else "cwd-mismatch\t-\t" + .terminal_id end
+  ' <<< "$out" 2>/dev/null
+}
+
+# Read the live terminal and foreground directory of one pane from the same
+# snapshot, each independently of the other, so a directory change in a tool
+# shell never hides a replaced terminal. Prints "<terminal>\t<directory>" with
+# "-" for a value Herdr did not report usably, or "dead" for a confirmed
+# absent pane; any other answer fails. This only observes: it never binds a
+# terminal to a launch, which the sample above reserves for a matching
+# directory, and never controls the pane.
+fm_backend_herdr_worker_pane_identity() {  # <session> <pane>
+  local session=$1 pane=$2 out code
+  out=$(fm_backend_herdr_cli "$session" pane get "$pane" 2>&1) || :
+  code=$(jq -r '.error.code // empty' <<< "$out" 2>/dev/null) || return 1
+  if [ "$code" = pane_not_found ]; then
+    printf 'dead\n'
+    return 0
+  fi
+  [ -z "$code" ] || return 1
+  jq -er --arg pane "$pane" '
+    def usable(f): if type == "string" then (if f then . else "-" end) else "-" end;
+    .result.pane | select(type == "object") | select(.pane_id == $pane)
+    | [(.terminal_id | usable(test("^[a-zA-Z0-9_.:-]+$") and . != "-")),
+       (.foreground_cwd | usable(startswith("/") and (test("[\\t\\n\\r]") | not)))]
+    | join("\t")
   ' <<< "$out" 2>/dev/null
 }
 

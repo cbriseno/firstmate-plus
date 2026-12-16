@@ -2642,6 +2642,152 @@ SH
   pass 'verified absent registrations remain visible without repeating Stop or granting endpoint control'
 )
 
+# One primary session sees each settled worker finding once per evidence,
+# while explicit inspection keeps every finding and unsettled evidence keeps
+# holding Stop. A terminal replaced behind a directory change is named.
+test_stop_worker_review_once_per_evidence() (
+  local dir="$TMP_ROOT/stop-notices" state task now pid label
+  make_primary_dir "$dir" >/dev/null
+  cp -R "$ROOT/bin/." "$dir/bin/"
+  state=$dir/state
+  mkdir -p "$state/worker-inventory" "$dir/config" "$dir/tools" "$dir/data" "$dir/boards"
+  fixture() {
+    # shellcheck disable=SC2031 # Each fixture has its own PATH in a separate subshell.
+    env FM_HOME="$dir" FM_ROOT_OVERRIDE="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+      FM_BACKEND_HERDR_BIN="$dir/tools/herdr" FM_BACKEND_HERDR_CLIENT_SESSION=lab LAVISH_AXI_STATE_DIR="$dir/boards" \
+      PATH="$dir/tools:$PATH" "$@"
+  }
+  cat > "$dir/tools/herdr" <<'SH'
+#!/usr/bin/env bash
+printf '%s %s\n' "$1" "$2" >> "$FM_HOME/herdr-calls"
+case "$1 $2" in
+  "pane list") cat "$FM_HOME/panes" ;;
+  "pane get")
+    if [ -f "$FM_HOME/pane-$3" ]; then cat "$FM_HOME/pane-$3"
+    else printf '%s\n' '{"error":{"code":"pane_not_found"}}'; exit 1; fi ;;
+  *) exit 2 ;;
+esac
+SH
+  chmod +x "$dir/tools/herdr"
+  now=$(date +%s)
+  for task in moved swapped gone; do
+    mkdir -p "$dir/$task-copy"
+    {
+      printf 'backend=herdr\nkind=ship\nendpoint_task_id=%s\nspawn_gen=g\nwindow=lab:p-%s\nherdr_session=lab\nherdr_pane_id=p-%s\n' "$task" "$task" "$task"
+      printf 'worktree=%s\nproject=project\nherdr_tab_id=tab\nherdr_workspace_id=workspace\n' "$dir/$task-copy"
+    } > "$state/$task.meta"
+  done
+  printf 'uncommitted work\n' > "$dir/moved-copy/edit"
+  sed 's/^spawn_gen=g$/spawn_gen=g2/' "$state/swapped.meta" > "$dir/swapped.relaunched-meta"
+  pane() {  # <task> <terminal> <directory> <file>
+    printf '{"result":{"pane":{"pane_id":"p-%s","terminal_id":"%s","foreground_cwd":"%s"}}}\n' "$1" "$2" "$3" > "$dir/$4"
+  }
+  # A tool shell moved the bound terminal elsewhere; the other terminal was replaced.
+  pane moved term-a /elsewhere pane-p-moved
+  pane moved term-a /elsewhere moved.away
+  pane moved term-a "$dir/moved-copy" moved.home
+  pane swapped term-c /elsewhere pane-p-swapped
+  pane swapped term-d /elsewhere swapped.again
+  pane swapped term-d "$dir/swapped-copy" swapped.home
+  printf '%s\n' '{"result":{"panes":[{"pane_id":"p-moved"},{"pane_id":"p-swapped"}]}}' > "$dir/panes"
+  printf '%s\tg\tlab:p-moved\tcwd-mismatch\tworking\tterm-a\n' "$now" > "$state/worker-inventory/moved"
+  printf '%s\tg\tlab:p-swapped\tcwd-mismatch\tworking\tterm-b\tterm-c\n' "$now" > "$state/worker-inventory/swapped"
+  printf '%s\tg\tlab:p-swapped\tcwd-mismatch\tworking\tterm-b\tterm-d\n' "$now" > "$dir/swapped.sample"
+  printf '%s\tg2\tlab:p-swapped\tpresent\tworking\tterm-d\n' "$now" > "$dir/swapped.relaunched"
+  printf '%s\tg\tlab:p-gone\tdead\tpaused\tterm-g\n' "$now" > "$state/worker-inventory/gone"
+  cp "$state/worker-inventory/gone" "$dir/gone.fresh"
+  printf '%s\tg\tlab:p-gone\tdead\tpaused\tterm-g\n' "$((now - 4000))" > "$dir/gone.expired"
+  printf '# Backlog\n\n## In flight\n\n- [ ] moved - Build (kind: ship) (hold: Waiting)\n- [ ] swapped - Build (kind: ship) (hold: Waiting)\n- [ ] gone - Keep (kind: ship) (hold: Review) (hold-kind: parked)\n\n## Queued\n\n## Done\n' \
+    > "$dir/data/backlog.md"
+  ln -s "$BASH" "$dir/claude"
+  sleep 300 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+  record_watcher_lock "$dir" "$pid" "$(watcher_identity "$dir" "$pid")"
+  touch "$state/.last-watcher-beat"
+  cksum "$state/moved.meta" "$state/gone.meta" "$dir/moved-copy/edit" > "$dir/before"
+  # Every step runs inside one primary process, so all Stops share its lock.
+  session() {
+    # shellcheck disable=SC2016 # The disposable harness owns the lock.
+    fixture "$dir/claude" -c '
+      cd "$FM_HOME" || exit 1
+      echo "$$" > state/.lock
+      for step in "$@"; do
+        case "$step" in
+          stop:*)
+            rc=0
+            echo "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":false}" |
+              bash bin/fm-turnend-guard.sh --claude > "stop-${step#stop:}" 2>&1 || rc=$?
+            echo "$rc" > "rc-${step#stop:}" ;;
+          *) eval "$step" || { echo "step failed: $step" >&2; exit 1; } ;;
+        esac
+      done
+    ' _ "$@"
+  }
+  listed() { grep -q "^$1"$'\t' "$dir/$2"; }
+  delivered() {  # <label> <rc> <tasks listed...>
+    local label=$1 code=$2 task
+    shift 2
+    [ "$(cat "$dir/rc-$label")" = "$code" ] || fail "Stop $label exited $(cat "$dir/rc-$label"), not $code: $(cat "$dir/stop-$label")"
+    for task in moved swapped gone; do
+      case " $* " in
+        *" $task "*) listed "$task" "stop-$label" || fail "Stop $label omitted $task: $(cat "$dir/stop-$label")" ;;
+        *) ! listed "$task" "stop-$label" || fail "Stop $label repeated $task: $(cat "$dir/stop-$label")" ;;
+      esac
+    done
+  }
+  session stop:first stop:repeat \
+    'python3 -B bin/fm-overseer-observations.py worker-review state 900 > inspect-all' \
+    'python3 -B bin/fm-overseer-observations.py worker-review state 900 --blocking > inspect-blocking' \
+    '! python3 -B bin/fm-overseer-observations.py worker-wait state swapped g --requirement r --owner none --condition c --review-in 60 2>/dev/null' \
+    'cp swapped.again pane-p-swapped && cp swapped.sample state/worker-inventory/swapped' stop:replaced \
+    'cp moved.home pane-p-moved' stop:returned \
+    'python3 -B bin/fm-overseer-observations.py worker-review state 900 > inspect-returned' \
+    'cp moved.away pane-p-moved' stop:left \
+    'sed "s/ (hold-kind: parked)//" data/backlog.md > backlog.new && mv backlog.new data/backlog.md' stop:resumed stop:resumed-again \
+    'cp gone.expired state/worker-inventory/gone' stop:expired stop:expired-again \
+    'cp gone.fresh state/worker-inventory/gone' \
+    'cp swapped.relaunched-meta state/swapped.meta && cp swapped.relaunched state/worker-inventory/swapped && cp swapped.home pane-p-swapped' \
+    stop:relaunched \
+    'mv state/.worker-review-stop-notices recorded && ln -s /dev/null state/.worker-review-stop-notices' stop:unrecorded stop:unrecorded-again \
+    'rm state/.worker-review-stop-notices' || fail 'the primary session could not run its steps'
+  delivered first 2 moved swapped
+  grep "^swapped"$'\t' "$dir/stop-first" | grep -q 'terminal changed.*directory is outside' ||
+    fail "a directory change hid the replaced terminal: $(cat "$dir/stop-first")"
+  grep "^moved"$'\t' "$dir/stop-first" | grep -q 'foreground directory differs' ||
+    fail "a tool-shell directory change lost its directory finding: $(cat "$dir/stop-first")"
+  delivered repeat 0
+  for label in inspect-all inspect-blocking; do
+    for task in moved swapped gone; do
+      listed "$task" "$label" || fail "explicit inspection $label omitted $task"
+    done
+  done
+  delivered replaced 2 swapped
+  delivered returned 0
+  if listed moved inspect-returned || ! listed swapped inspect-returned || ! listed gone inspect-returned; then
+    fail "a verified return was not reconciled from live evidence: $(cat "$dir/inspect-returned")"
+  fi
+  delivered left 2 moved
+  # The missing receipt is visible on request and surfaces once on release.
+  delivered resumed 2 gone
+  delivered resumed-again 0
+  delivered expired 2 gone
+  delivered expired-again 2 gone
+  assert_contains "$(cat "$dir/stop-expired-again")" 'observation expired' 'unsettled evidence stopped holding Stop'
+  delivered relaunched 2 gone
+  delivered unrecorded 2 moved gone
+  delivered unrecorded-again 2 moved gone
+  session stop:fresh || fail 'a new primary session could not stop'
+  delivered fresh 2 moved gone
+  if grep '^pane ' "$dir/herdr-calls" | grep -Ev '^pane (list|get)$' >/dev/null; then
+    fail "a Stop review controlled a pane: $(cat "$dir/herdr-calls")"
+  fi
+  cksum "$state/moved.meta" "$state/gone.meta" "$dir/moved-copy/edit" | cmp -s - "$dir/before" ||
+    fail 'a Stop review changed a registration or local work'
+  [ ! -e "$state/gone.parked" ] && [ ! -e "$state/worker-dispositions" ] || fail 'a Stop review manufactured a park or review'
+  pass 'Stop delivers each worker finding once per evidence, keeps unsettled evidence and explicit inspection, and never controls a pane'
+)
+
 test_primary_owned_work_continues_on_both_harnesses() (
   local dir="$TMP_ROOT/primary-backlog" harness output rc gaps now scoped
   make_primary_dir "$dir" >/dev/null
@@ -2870,6 +3016,7 @@ SH
   ) || fail 'directory mismatch could not be sampled'
   assert_contains "$(inventory)" 'foreground directory differs' 'a wrong foreground directory became a generic backend error'
   [ "$(cut -f6 "$dir/state/worker-inventory/example")" = - ] || fail 'directory mismatch vouched for a terminal'
+  [ "$(cut -f7 "$dir/state/worker-inventory/example")" = term-x ] || fail 'directory mismatch lost the independently observed terminal'
   sed -i.bak '/^worktree=/d' "$dir/state/example.meta" && rm -f "$dir/state/example.meta.bak"
   printf '%s\texample\tlab:w1:p2\tdead\tresolved\tterm-one\n' "$now" > "$dir/state/worker-inventory/example"
   printf '# Backlog\n\n## In flight\n\n- [ ] parent-review - Primary action (kind: primary) (hold: Waiting) (hold-kind: parked)\n\n## Queued\n\n## Done\n' \
@@ -3075,6 +3222,10 @@ if [ "${FM_TEST_ONLY:-}" = test_preserved_worker_review ]; then
   test_preserved_worker_review
   exit $?
 fi
+if [ "${FM_TEST_ONLY:-}" = test_stop_worker_review_once_per_evidence ]; then
+  test_stop_worker_review_once_per_evidence
+  exit $?
+fi
 if [ "${FM_TEST_ONLY:-}" = test_unchecked_external_holds_reach_the_primary ]; then
   test_unchecked_external_holds_reach_the_primary
   exit $?
@@ -3106,6 +3257,7 @@ test_post_install_stop_continues_once publication-cut || exit $?
 test_post_install_stop_continues_once overlapping-installs || exit $?
 test_worker_review_waits || exit $?
 test_preserved_worker_review || exit $?
+test_stop_worker_review_once_per_evidence || exit $?
 test_primary_owned_work_continues_on_both_harnesses || exit $?
 test_unchecked_external_holds_reach_the_primary || exit $?
 test_many_plan_reviews_are_delegated_to_one_scout || exit $?

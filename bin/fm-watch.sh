@@ -4541,7 +4541,7 @@ worker_completion_owner_current() {
 # error is unknown; a parked record alone is never a pane-absence receipt.
 worker_review_herdr_pane() {
   local task=$1 meta=$2 generation=$3 current=$4 folder="$STATE/worker-inventory"
-  local presence=unknown target='' temporary sample terminal=- previous='' worktree
+  local presence=unknown target='' temporary sample terminal=- previous='' worktree observed=''
   local backend remote_host sampled_at
   fm_meta_get "$meta" backend backend
   [ "$backend" = herdr ] || return 0
@@ -4564,7 +4564,7 @@ worker_review_herdr_pane() {
       # A missing or returned worktree cannot vouch for a present pane, which
       # then stays unknown, but the pane's absence needs no worktree.
       if sample=$(fm_backend_herdr_worker_pane_sample "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE" "$worktree"); then
-        IFS=$'\t' read -r presence terminal <<< "$sample"
+        IFS=$'\t' read -r presence terminal observed <<< "$sample"
       fi
     fi
   fi
@@ -4574,17 +4574,29 @@ worker_review_herdr_pane() {
   [ -d "$folder" ] || mkdir -p "$folder" || return 1
   if [ -n "$generation" ] && [ -f "$folder/$task" ] && [ ! -L "$folder/$task" ]; then
     previous=$(awk -F '\t' -v gen="$generation" -v target="$target" \
-      '$2 == gen && $3 == target && NF == 6 && $6 ~ /^[a-zA-Z0-9_.:-]+$/ && $6 != "-" {print $6}' "$folder/$task") || return 1
+      '$2 == gen && $3 == target && (NF == 6 || (NF == 7 && ($4 == "cwd-mismatch" || $4 == "reused"))) &&
+       $6 ~ /^[a-zA-Z0-9_.:-]+$/ && $6 != "-" {print $6}' "$folder/$task") || return 1
   fi
   if [ -n "$previous" ]; then
-    if [ "$presence" = present ] && [ "$terminal" != "$previous" ]; then presence=reused; fi
+    if [ "$presence" = present ] && [ "$terminal" != "$previous" ]; then
+      observed=$terminal
+      presence=reused
+    fi
     # An interim absence or error does not erase the terminal already bound
     # to this launch generation.
     terminal=$previous
   fi
+  # Field six is the original binding. An optional seventh field is only
+  # evidence for review, never authority to adopt, steer or close a pane.
+  if [[ "$presence" = cwd-mismatch || "$presence" = reused ]] &&
+    [[ "$observed" =~ ^[a-zA-Z0-9_.:-]+$ ]] && [ "$observed" != - ]; then
+    observed=$'\t'$observed
+  else
+    observed=''
+  fi
   temporary=$(mktemp "$folder/.sample.XXXXXX") || return 1
   if ! fm_epoch_seconds_to sampled_at ||
-    ! printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$sampled_at" "$generation" "$target" "$presence" "$current" "$terminal" > "$temporary" ||
+    ! printf '%s\t%s\t%s\t%s\t%s\t%s%s\n' "$sampled_at" "$generation" "$target" "$presence" "$current" "$terminal" "$observed" > "$temporary" ||
     ! _fm_atomic_replace "$temporary" "$folder/$task"; then
     rm -f -- "$temporary"
     return 1

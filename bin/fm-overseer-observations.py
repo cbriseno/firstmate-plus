@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
 """Review current-home workers and preserve verified absent registrations.
 
-Usage: fm-overseer-observations.py worker-review STATE MAX-AGE-SECONDS [--defer-to-pass] [--blocking]
+Usage: fm-overseer-observations.py worker-review STATE MAX-AGE-SECONDS [--defer-to-pass] [--blocking [--at-stop]]
        fm-overseer-observations.py worker-preserve STATE TASK GENERATION --reason TEXT
        fm-overseer-observations.py worker-wait STATE TASK GENERATION
            --requirement TEXT --owner NAME|none --condition TEXT --review-in SECONDS
 Print one "task<TAB>reason" line per gap, including preserved registrations.
---blocking omits verified unchanged preservations and reviewed waits until due.
+Without --at-stop every gap is listed on every run: that is the explicit
+inspection. --blocking omits verified unchanged preservations and reviewed
+waits until due.
 The primary Stop guard adds --at-stop to remember the first linked brief and
 launch observed after review, separately from the decision and deadline.
+--at-stop also delivers terminal, directory and missing-pane advisories
+once per primary session and unchanged
+evidence (task, reason, registration, sample apart from its time and status
+verb, live pane identity, backlog hold), remembered in
+STATE/.worker-review-stop-notices. A finding whose evidence could not be read
+(an expired, missing or unreadable observation, an unverifiable review, a
+review that is due) keeps holding every Stop, and so does every finding when
+the session lock or that record cannot be read or written.
+A directory mismatch or terminal change is reported with the live terminal and
+directory read separately. A terminal that differs from the one bound to the
+launch is never accepted for a wait, and nothing here steers, rebinds,
+restarts or closes a pane.
 For a linked task, starting work and routine progress leave the wait open.
 New results, decisions, blockers, holds and changes to the reviewed worker
 or its instructions require another review. Notices name the evidence category.
@@ -157,7 +171,7 @@ def cursor_age(state):
     return int(time.time()) - published
 
 
-def read_sample(state, task, max_age):
+def read_sample(state, task, max_age, evidence=None):
     """Time each read after publication. Retry a stale snapshot once during rotation."""
     path = state / 'worker-inventory' / task
     for _ in range(2):
@@ -170,6 +184,12 @@ def read_sample(state, task, max_age):
         # A rotating producer can renew the tail of a long pass later.
         limit = 3 * max_age if cursor is not None and 0 <= cursor <= max_age else max_age
         if 0 <= now - sampled <= limit:
+            if len(row) == 7 and row[3] in ('cwd-mismatch', 'reused'):
+                terminal = row.pop()
+                if terminal == '-' or not re.fullmatch(r'[a-zA-Z0-9_.:-]+', terminal):
+                    raise ValueError('invalid observed terminal')
+                if evidence is not None:
+                    evidence['terminal'] = terminal
             return row
     raise ReviewRequired(f'observation expired (sample={sampled} read={now} age={now - sampled} '
                          f'cursor_age={cursor if cursor is not None else "unavailable"} limit={limit})')
@@ -189,15 +209,133 @@ def park_refusal(state, task, generation):
     return ''
 
 
-def worker_review_gaps(state, max_age, defer_to_pass, pane_present):
-    """Return all gaps and the observations eligible for an explicit review."""
+def live_pane_identity(state, task, fields, timeout=5):
+    """Read the live terminal and directory independently, without control.
+
+    Return None for a confirmed absent pane, else (terminal, directory) with
+    None for a value Herdr did not report usably. Nothing read here is bound
+    to the launch or trusted for control.
+    """
+    session, _, pane = fields.get('window', '').partition(':')
+    result = subprocess.run(['bash', '-c', '''
+. "$1/fm-backend.sh" && fm_backend_validate_task_endpoint "$2" "$3" >/dev/null &&
+    [ "$FM_BACKEND_VALIDATED_TARGET" = "$4:$5" ] &&
+    . "$1/backends/herdr.sh" && fm_backend_herdr_worker_pane_identity "$4" "$5"
+''', '_', str(BIN), str(state / (task + '.meta')), task, session, pane],
+                            capture_output=True, text=True, timeout=timeout)
+    line = result.stdout
+    if result.returncode or not line.endswith('\n') or line.count('\n') != 1:
+        raise ReviewRequired('live pane identity unavailable')
+    line = line[:-1]
+    if line == 'dead':
+        return None
+    terminal, separator, cwd = line.partition('\t')
+    if not separator or '\t' in cwd or not terminal:
+        raise ReviewRequired('live pane identity unavailable')
+    return (None if terminal == '-' else terminal, None if cwd == '-' else cwd)
+
+
+def identity_reader(state):
+    """Share one short fallback budget across older inventory records."""
+    results, stalled = {}, set()
+    deadline = None
+
+    def read(task, fields):
+        nonlocal deadline
+        if deadline is None:
+            deadline = time.monotonic() + 2.0
+        remaining = deadline - time.monotonic()
+        session = fields.get('window', '').partition(':')[0]
+        if task not in results:
+            if session in stalled or remaining <= 0:
+                results[task] = ReviewRequired('live pane identity unavailable')
+            else:
+                try:
+                    results[task] = live_pane_identity(state, task, fields, remaining)
+                except subprocess.TimeoutExpired:
+                    stalled.add(session)
+                    results[task] = ReviewRequired('live pane identity unavailable')
+                except (ReviewRequired, OSError, subprocess.SubprocessError):
+                    results[task] = ReviewRequired('live pane identity unavailable')
+        if isinstance(results[task], Exception):
+            raise results[task]
+        return results[task]
+    return read
+
+
+def mismatch_reason(task, fields, presence, bound, identity, sampled=None):
+    """Report the live terminal and directory separately for a mismatched sample.
+
+    Return (reason or None for a verified return, live evidence, whether a
+    directory wait may be recorded). The watcher keeps the terminal bound to
+    the launch in the sample even when the directory differs, so only a live
+    read shows a terminal replaced behind a directory mismatch.
+    """
+    directory_reason = 'pane foreground directory differs from the registered worktree'
+    terminal_reason = 'pane terminal changed within the same launch'
+    base = directory_reason if presence == 'cwd-mismatch' else terminal_reason
+    if sampled:
+        # The watcher has already read both fields from one Herdr response.
+        # The extra identity must never become the terminal bound to this launch.
+        if presence == 'reused' or bound not in ('', '-', sampled):
+            reason = terminal_reason
+            if presence == 'cwd-mismatch':
+                reason += ', and its foreground directory is outside the registered worktree'
+            return reason + '; verify the pane owner, a wait cannot rebind it', sampled, False
+        return directory_reason, sampled, True
+    try:
+        live = identity(task, fields)
+    except ReviewRequired:
+        # The wait path verifies the live pane itself before recording.
+        return base + '; live terminal identity unavailable', 'unavailable', presence == 'cwd-mismatch'
+    if live is None:
+        return base + '; the pane is now absent, recheck after the next observation', 'absent', False
+    terminal, cwd = live
+    tree = fields.get('worktree', '')
+    try:
+        inside = bool(cwd and os.path.isabs(tree) and Path(cwd).resolve() == Path(tree).resolve())
+    except (OSError, RuntimeError):
+        inside = False
+    directory = 'unavailable' if cwd is None else 'registered' if inside else 'elsewhere'
+    bound = bound if bound and bound != '-' else None
+    if terminal is None:
+        status = 'unavailable'
+    elif bound is None:
+        status = 'unbound'
+    else:
+        status = 'bound' if terminal == bound else 'changed'
+    evidence = [status, terminal, directory]
+    if presence == 'reused' or status == 'changed':
+        reason = terminal_reason
+        if directory != 'registered':
+            reason += ', and its foreground directory is outside the registered worktree'
+        return reason + '; verify the pane owner, a wait cannot rebind it', evidence, False
+    if status == 'unavailable':
+        return directory_reason + '; live terminal identity unavailable', evidence, False
+    if directory == 'registered' and status == 'bound':
+        # The same live evidence the watcher accepts as present.
+        return None, evidence, False
+    if directory == 'registered' or directory == 'unavailable':
+        return base + '; no verified terminal and directory pair', evidence, False
+    return directory_reason, evidence, True
+
+
+def worker_review_gaps(state, max_age, defer_to_pass, pane_present, observed=None, identity=None):
+    """Return all gaps and the observations eligible for an explicit review.
+
+    observed, when given, collects each task's hold, fresh sample and live
+    identity for the once-per-evidence Stop record.
+    """
     gaps = []
     candidates = {}
+    observed = {} if observed is None else observed
+    identity = identity or identity_reader(state)
     home = Path(os.environ.get('FM_HOME') or state.parent)
     data = Path(os.environ.get('FM_DATA_OVERRIDE') or home / 'data')
     held = held_workers(home, state)
     scope_gone = scope_checker(state)
     for task, disposition in held.items():
+        observed.setdefault(task, {})['hold'] = disposition
         record = state / (task + '.meta')
         if disposition == 'parked' and (record.is_symlink() or not record.is_file()):
             gaps.append((task, 'parked worker lacks verified metadata'))
@@ -221,10 +359,12 @@ def worker_review_gaps(state, max_age, defer_to_pass, pane_present):
             gaps.append((task, 'missing launch generation'))
             continue
         reason = 'missing observation'
+        entry = observed.setdefault(task, {})
         try:
-            fields_sample = read_sample(state, task, max_age)
-            _, generation, target, presence, _, *identity = fields_sample
-            terminal = identity[0] if len(identity) == 1 else ''
+            fields_sample = read_sample(state, task, max_age, entry)
+            entry['sample'] = fields_sample
+            _, generation, target, presence, _, *bound = fields_sample
+            terminal = bound[0] if len(bound) == 1 else ''
             parked = state / (task + '.parked')
             saved = {}
             if parked.is_file() and not parked.is_symlink():
@@ -271,12 +411,15 @@ def worker_review_gaps(state, max_age, defer_to_pass, pane_present):
                                   else 'live pane has no registered worktree identity')
                     else:
                         presence = 'dead'
-            elif presence == 'cwd-mismatch':
-                reason = 'pane foreground directory differs from the registered worktree'
-                if not saved and len(fields_sample) == 6 and not parked.is_symlink():
+            elif presence in ('cwd-mismatch', 'reused'):
+                reason, entry['live'], eligible = mismatch_reason(
+                    task, fields, presence, terminal, identity, entry.get('terminal'))
+                if reason is None:
+                    if held.get(task) != 'parked' and not confirmed_park:
+                        continue
+                    reason = 'parked worker still has a pane'
+                elif eligible and not saved and len(fields_sample) == 6 and not parked.is_symlink():
                     candidates[task] = (fields, fields_sample, 'cwd-mismatch')
-            elif presence == 'reused':
-                reason = 'pane terminal changed within the same launch'
             elif presence == 'present':
                 if held.get(task) == 'parked' or confirmed_park:
                     live = pane_present(target)
@@ -558,23 +701,16 @@ def foreground_identity(state, task, fields, sample):
     worktree = Path(fields.get('worktree', ''))
     if not worktree.is_absolute() or not worktree.is_dir():
         raise ReviewRequired('verify the registered checkout before recording a directory wait')
-    session, _, pane = fields['window'].partition(':')
-    result = subprocess.run(['bash', '-c', '''
-. "$1/fm-backend.sh" && fm_backend_validate_task_endpoint "$2" "$3" &&
-    [ "$FM_BACKEND_VALIDATED_TARGET" = "$4:$5" ] &&
-    . "$1/backends/herdr.sh" && fm_backend_herdr_cli "$4" pane get "$5"
-''', '_', str(BIN), str(state / (task + '.meta')), task, session, pane],
-                            capture_output=True, text=True, timeout=5, check=True)
-    response = json.loads(result.stdout)
-    result = response.get('result') if isinstance(response, dict) else None
-    item = result.get('pane') if isinstance(result, dict) else None
-    if not isinstance(item, dict) or response.get('error') is not None or item.get('pane_id') != pane:
-        raise ReviewRequired('live pane identity unavailable')
-    terminal, cwd = item.get('terminal_id'), item.get('foreground_cwd')
-    if (not isinstance(terminal, str) or not re.fullmatch(r'[a-zA-Z0-9_.:-]+', terminal)
-            or terminal == '-' or sample[5] not in ('-', terminal)):
-        raise ReviewRequired('verify the terminal identity before retrying')
-    if not isinstance(cwd, str) or not os.path.isabs(cwd) or Path(cwd).resolve() == worktree.resolve():
+    live = live_pane_identity(state, task, fields)
+    if live is None:
+        raise ReviewRequired('the live pane disappeared, recheck the launch')
+    terminal, cwd = live
+    if terminal is None:
+        raise ReviewRequired('live terminal identity unavailable, verify the terminal identity before retrying')
+    if sample[5] not in ('-', terminal):
+        raise ReviewRequired('live terminal differs from the one bound to this launch, '
+                             'verify the pane owner; a wait cannot rebind it')
+    if cwd is None or Path(cwd).resolve() == worktree.resolve():
         raise ReviewRequired('foreground directory changed or unavailable, refresh the observation')
     return terminal, cwd
 
@@ -895,6 +1031,116 @@ def reviewed_gaps(state, gaps, candidates, pane_present, blocking, max_age, at_s
         yield task, reason
 
 
+STOP_NOTICES = '.worker-review-stop-notices'
+# The evidence behind these could not be read, or a reviewed deadline passed.
+# They keep holding every Stop until resolved.
+UNSETTLED = ('observation expired', 'missing observation', 'unreadable observation',
+             'could not be verified', '[review due]', 'changed during')
+
+
+def read_private(path, limit):
+    """Read a small regular file without following a link or blocking."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('not a regular file')
+        content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError('file too large')
+    return content
+
+
+def stop_session(state):
+    """Identify the primary session holding the lock, or None when unproven."""
+    try:
+        lock = read_private(state / '.lock', 4096)
+    except (OSError, ValueError):
+        return None
+    if not lock.strip():
+        return None
+    try:
+        session = read_private(state / '.lock-session', 4096)
+    except FileNotFoundError:
+        session = b''
+    except (OSError, ValueError):
+        return None
+    return hashlib.sha256(lock + b'\0' + session).hexdigest()
+
+
+def notice_key(state, task, reason, observed):
+    """Digest the evidence behind one finding, or None when it is unsettled."""
+    if (not reason.startswith(('pane foreground directory differs', 'pane terminal changed',
+                               'registered worker pane is absent, no matching park receipt'))
+            or any(marker in reason for marker in UNSETTLED)):
+        return None
+    try:
+        registration = hashlib.sha256(read_private(state / (task + '.meta'), 65536)).hexdigest()
+    except FileNotFoundError:
+        registration = None
+    except (OSError, ValueError):
+        return None
+    entry = observed.get(task, {})
+    sample = entry.get('sample')
+    # The sample time and the worker's routine status verb change every pass.
+    stable = None if sample is None else [sample[1:4], sample[5:]]
+    # A review invalidated by changing evidence is a fresh obligation.
+    if '[reviewed evidence changed:' in reason:
+        return None
+    return digest([task, reason, registration, stable, entry.get('live'), entry.get('hold')])
+
+
+def stop_notices(state, findings, observed):
+    """Deliver each settled finding once per primary session and evidence.
+
+    A finding that clears and returns is delivered again. Any doubt about the
+    session or the record delivers everything, as before.
+    """
+    # A deliberate hold silences an absent worker's reminder. No receipt is
+    # synthesized and an explicit inventory still reports the discrepancy.
+    findings = [(task, reason) for task, reason in findings if not (
+        observed.get(task, {}).get('hold') in ('parked', 'captain', 'standby')
+        and reason.startswith('registered worker pane is absent, no matching park receipt')
+        and not any(marker in reason for marker in ('[review', '[previous wait:', 'unverified')))]
+    session = stop_session(state)
+    path = state / STOP_NOTICES
+    if session is None or state.is_symlink() or path.is_symlink():
+        return findings
+    saved = None
+    try:
+        saved = json.loads(read_private(path, 1 << 20))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, UnicodeError):
+        saved = False
+    seen = set()
+    if (isinstance(saved, dict) and saved.get('schema') == 1 and saved.get('session') == session
+            and isinstance(saved.get('notices'), list)):
+        seen = {key for key in saved['notices'] if isinstance(key, str)}
+    delivered, current = [], set()
+    for task, reason in findings:
+        key = notice_key(state, task, reason, observed)
+        if key is None or key not in seen:
+            delivered.append((task, reason))
+        if key is not None:
+            current.add(key)
+    record = dict(schema=1, session=session, notices=sorted(current))
+    if record != saved and (current or saved):
+        try:
+            if stop_session(state) != session:
+                return findings
+            fd, temporary = tempfile.mkstemp(dir=state, prefix='.worker-review-stop-')
+            try:
+                with os.fdopen(fd, 'w') as stream:
+                    json.dump(record, stream)
+                    stream.write('\n')
+                os.replace(temporary, path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        except OSError:
+            return findings
+    return delivered
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -903,7 +1149,8 @@ def main():
     review.add_argument('max_age', type=int)
     review.add_argument('--defer-to-pass', action='store_true')
     review.add_argument('--blocking', action='store_true')
-    review.add_argument('--at-stop', action='store_true', help='record first linked launches for a verified primary Stop')
+    review.add_argument('--at-stop', action='store_true',
+                        help='for a verified primary Stop: record first linked launches and deliver each finding once per evidence')
     preserve = actions.add_parser('worker-preserve')
     wait = actions.add_parser('worker-wait')
     for action in (preserve, wait):
@@ -918,15 +1165,19 @@ def main():
     wait.add_argument('--review-in', type=int, required=True, metavar='SECONDS')
     args = parser.parse_args()
     args.state = args.state.absolute()
+    if args.action == 'worker-review' and args.at_stop and not args.blocking:
+        parser.error('--at-stop requires --blocking')
     pane_present = pane_checker()
-    gaps, candidates = worker_review_gaps(args.state, args.max_age, args.defer_to_pass, pane_present)
+    observed = {}
+    gaps, candidates = worker_review_gaps(args.state, args.max_age, args.defer_to_pass, pane_present, observed)
     if args.action != 'worker-review':
         record_review(args, candidates)
         return
-    if args.at_stop and not args.blocking:
-        parser.error('--at-stop requires --blocking')
-    for task, reason in reviewed_gaps(args.state, gaps, candidates, pane_present,
-                                      args.blocking, args.max_age, args.at_stop):
+    findings = list(reviewed_gaps(args.state, gaps, candidates, pane_present,
+                                  args.blocking, args.max_age, args.at_stop))
+    if args.at_stop:
+        findings = stop_notices(args.state, findings, observed)
+    for task, reason in findings:
         print(task + '\t' + reason)
 
 

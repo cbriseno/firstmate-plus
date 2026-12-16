@@ -285,6 +285,10 @@ if { compgen -G "$STATE/*.meta" >/dev/null || [ -f "$FM_HOME/.tasks.toml" ] || [
             printf '%s\n' 'Keep the checkpoint, park note, board and hold intact. Check the reported refusal and bin/fm-lavish-watch.sh in-use TASK. With verified ownership and no active listener, retry bin/fm-control.sh TASK park --when-idle only after the blocker clears. Never mark the park complete by hand.' >&2 ;;
         esac
         case "$review" in
+          *'pane terminal changed'*)
+            printf '%s\n' 'The observed terminal does not match the launch. Verify the current pane owner and generation. A directory wait cannot transfer ownership. Do not steer, rebind or close the changed pane.' >&2 ;;
+        esac
+        case "$review" in
           *'foreground directory differs'*)
             printf '%s\n' 'Verify the exact worker and foreground operation. When authorized, use bin/fm-send.sh TASK to ask it to preserve local edits and return to its registered checkout at a safe point. Recheck its directory. Do not rebind, restart or close it based on this observation.' >&2 ;;
         esac
