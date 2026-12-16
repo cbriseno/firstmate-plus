@@ -77,6 +77,7 @@ fm_dependency_read() {  # <kind> <mate> <relative path> <max bytes>
   # actual delivery also pays the remote worker startup and admission cost.
   local kind=$1 seconds=45 rc=0 timed=0
   # Scope the diagnostic helpers to this read so the enclosing stage keeps its clock.
+  # shellcheck disable=SC2034 # fm_diag_stage_begin/end resolve these dynamically.
   local FM_DIAG_OPERATION FM_DIAG_STAGE_NAME FM_DIAG_STAGE_START FM_DIAG_MS
   case "$kind" in probe) seconds=10 ;; status|metadata|document) ;; *) return 2 ;; esac
   if declare -F fm_diag_stage_begin >/dev/null && declare -F fm_diag_stage_end >/dev/null; then
