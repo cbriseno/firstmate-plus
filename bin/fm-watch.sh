@@ -448,11 +448,16 @@ inbox_steer_escalate() {  # <window> <task> <record> <reason>
 # Normal retries keep the watcher blocking rather than waking firstmate.
 # Runs for secondmates too: their pane-staleness exemption is about quiet panes
 # being healthy, while an unacknowledged instruction can still be a stuck steer.
-inbox_steer_check() {  # <window> <task>
+inbox_steer_check() {  # <window> <task> [resumed]
   local w=$1 task=$2 action verb rec count tail40 reason='' ring_rc backend agent_state
+  # The asynchronous pause owner can be handing an older notice to a new
+  # endpoint. Let it record this attempt before another poll tries to ring.
+  if [ "${3:-}" != resumed ] && [ -f "$STATE/.watch-pause-$task.lock/pid" ] &&
+    pause_operation_running "$STATE/.watch-pause-$task.lock"; then return 0; fi
   action=$(fm_task_inbox_due_action "$STATE" "$task") || return 0
   verb=${action%% *}
   [ "$verb" != quiet ] || return 0
+  [ "${3:-}" != resumed ] || [ "$verb" = ring ] || return 0
   if [ "$verb" = retry ] && [ -n "$(status_own_open_decisions "$STATE/$task.status")" ]; then
     return 0
   fi
@@ -466,6 +471,7 @@ inbox_steer_check() {  # <window> <task>
   esac
   backend=$(window_backend "$w")
   agent_state=$(fm_backend_agent_state "$backend" "$w" 2>/dev/null || true)
+  [ "${3:-}" != resumed ] || [ "$agent_state" = alive ] || return 0
   case "$agent_state" in
     dead|missing)
       if [ "$verb" = retry ]; then
@@ -477,6 +483,7 @@ inbox_steer_check() {  # <window> <task>
       ;;
   esac
   if [ "$(status_worker_wait_verb "$STATE/$task.status")" = needs-decision ]; then
+    [ "${3:-}" != resumed ] || return 0
     if [ "$verb" != retry ] && fm_task_inbox_ack_overdue "$rec"; then
       inbox_steer_escalate "$w" "$task" "$rec" 'inbox acknowledgement overdue while the worker waits for a decision'
     fi
@@ -485,6 +492,7 @@ inbox_steer_check() {  # <window> <task>
   watcher_capture "$backend" "$w" 40 "$(window_label "$w")" || WATCHER_CAPTURE=
   tail40=$WATCHER_CAPTURE
   if window_is_busy "$w" "$tail40"; then
+    [ "${3:-}" != resumed ] || return 0
     [ "$verb" != retry ] || return 0
     if fm_task_inbox_ack_overdue "$rec"; then
       inbox_steer_escalate "$w" "$task" "$rec" 'inbox acknowledgement overdue while the worker is busy'
@@ -497,6 +505,12 @@ inbox_steer_check() {  # <window> <task>
       return 0
     fi
     verb=escalate
+  elif [ "${3:-}" = resumed ]; then
+    # A live agent can still be reading its launch input. The ordinary
+    # watcher ladder handles uncertain or occupied composers later.
+    case "$WINDOW_BUSY_VERDICT" in 'idle fm-spawn') return 0 ;; 'idle '*) ;; *) return 0 ;; esac
+    [ "$(fm_backend_composer_state "$backend" "$w" "fm-$task" 2>/dev/null)" = empty ] || return 0
+    [ -f "$rec" ] && [ ! -L "$rec" ] || return 0
   elif [ "$verb" != retry ] && ! fm_task_inbox_clear_busy "$STATE" "$task"; then
     reason="stale: $w (steering-inbox busy bookkeeping unwritable: ${rec%/*}/.busy-state cannot be reset after a non-busy check; inspect the inbox directory)"
     verb=escalate
@@ -1050,6 +1064,28 @@ pause_primary_action_ready() { # <task> <declaration> <action-key>
   [ "$action_epoch" -ge "${stamp:-0}" ] || return 2
 }
 
+# The initial sender rings after resume. If capacity deferred that launch,
+# its retry runs through the control plane alone. Recheck the newly published
+# target under the metadata lock and use the existing delivery ladder once.
+pause_deliver_after_retry() (
+  local task=$1 meta="$STATE/$1.meta" lock target hold_rc=0
+  [ -d "$STATE/$task.inbox" ] && [ ! -L "$STATE/$task.inbox" ] || exit 0
+  # The other home controls may have changed during a long launch.
+  PAUSE_HOLD_SCAN='' WATCH_BACKLOG_PROBED=0 pause_hold_silences "$task" || hold_rc=$?
+  [ "$hold_rc" = 1 ] || exit 0
+  lock=$(fm_meta_lock_path "$meta") || exit 0
+  fm_lock_try_acquire "$lock" || exit 0
+  trap 'fm_lock_release "$lock"' EXIT
+  [ ! -e "$STATE/$task.parked" ] && [ ! -L "$STATE/$task.parked" ] &&
+    ! task_lifecycle_busy "$task" && ! fm_general_pause_applies "$STATE" "$task" &&
+    [ "$(status_declared_wait_line "$STATE/$task.status")" = "$2" ] &&
+    [ "$(cat "$STATE/.pause-notice-$task" 2>/dev/null)" = "$3" ] || exit 0
+  fm_backend_validate_task_endpoint "$meta" "$task" >/dev/null 2>&1 || exit 0
+  target=$FM_BACKEND_VALIDATED_TARGET
+  [ "$(window_to_task "$target" "$STATE")" = "$task" ] || exit 0
+  inbox_steer_check "$target" "$task" resumed
+)
+
 pause_timed_delivery() {
   local task=$1 win=$2 last=$3 key=$4 notice=$5 reason=$6 migration=$7 message=$8
   local marker="$STATE/.pause-notice-$task" legacy="$STATE/.pause-legacy-checked-$task"
@@ -1076,13 +1112,14 @@ pause_timed_delivery() {
       clear_resume_wait "$task" || return 1
       fm_obligation_clear "pause-$task" || return 1
       triage_log "timed-pause resume retry succeeded: $task ($win)"
+      pause_deliver_after_retry "$task" "$last" "$key" || triage_log "resume inbox check deferred: $task"
       return 0
     else
       retry_rc=$?
     fi
     retry_output=${retry_output:-resume exited with status $retry_rc without a diagnostic}
     pause_alignment_record "$task" "$retry_output"
-    resume_wait_observe "$task" "$key" "$retry_output" || return 1
+    resume_wait_observe "$task" "$key" "$retry_output" --exit-status "$retry_rc" || return 1
     touch "$marker" || return 1
     triage_log "timed-pause resume deferred: $task ($win); watcher owns resume retries after $(fm_task_inbox_grace_secs)s; $retry_output"
     return 0
@@ -1105,7 +1142,7 @@ pause_timed_delivery() {
       else
         printf 'pending:%s' "$key" > "$marker" || return 1
       fi
-      resume_wait_observe "$task" "$key" "$retry_output" || return 1
+      resume_wait_observe "$task" "$key" "$retry_output" --exit-status "$retry_rc" || return 1
       retry_note="; watcher owns resume retries after $(fm_task_inbox_grace_secs)s"
     elif [ "$after" -le "$before" ]; then
       reason="check: unverifiable wait for $task: $message The worker could not be reached; reconcile its wait."
@@ -6139,7 +6176,7 @@ pause_resume_worker() {  # <task> <park-cause>
     triage_log "resumed parked task: $task ($cause)"
     return 0
   fi
-  resume_wait_observe "$task" "$cause" "${output:-resume exited with status $rc without a diagnostic}" || return 1
+  resume_wait_observe "$task" "$cause" "${output:-resume exited with status $rc without a diagnostic}" --exit-status "$rc" || return 1
   case "$cause:$rc" in codex-weekly-quota:75|codex-weekly-quota:78) return "$rc" ;; esac
   : > "$failed" || return 1
   pause_alignment_record "$task" "$output"
@@ -6231,21 +6268,25 @@ owned_wait_poll() {
 }
 
 owned_wait_pages() (
-  local pages key detail previous_key rc lock="$STATE/.owned-wait-pages.lock"
+  local pages key detail previous_key classification message rc lock="$STATE/.owned-wait-pages.lock"
   fm_lock_try_acquire "$lock" || return 0
   trap 'fm_lock_release "$lock"' EXIT
   pages=$(owned_wait pages "$@") || return 1
   [ -n "$pages" ] || return 0
   mkdir -p -- "$STATE/owned-waits/paged" || return 1
-  while IFS=$'\t' read -r key detail previous_key; do
+  while IFS=$'\t' read -r key detail previous_key classification; do
     [ ! -e "$STATE/owned-waits/paged/$key" ] || continue
     fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" || continue
     rc=0
     if [ ! -e "$STATE/owned-waits/paged/$key" ]; then
+      message="check: FIRSTMATE FAULT: $detail. Inspect bin/fm-budgets.py autonomy."
+      if [ "$classification" = capacity ]; then
+        message="check: $detail. The watcher will retry when admission permits."
+      fi
       # A pre-upgrade watcher can have queued the same page before writing its receipt.
       if fm_wake_queued_carries_locked check "$key" ||
-        { [ -n "$previous_key" ] && fm_wake_queued_carries_locked check "$previous_key"; } ||
-        fm_wake_append_locked check "$key" "check: FIRSTMATE FAULT: $detail. Inspect bin/fm-budgets.py autonomy." try; then
+        { [ -n "$previous_key" ] && [ "$previous_key" != - ] && fm_wake_queued_carries_locked check "$previous_key"; } ||
+        fm_wake_append_locked check "$key" "$message" try; then
         if : > "$STATE/owned-waits/paged/$key"; then
           case "$key" in firstmate-fault:ready-stall:*|firstmate-fault:ready-work-view:*) captain_fault_notice "$detail" ;; esac
         else

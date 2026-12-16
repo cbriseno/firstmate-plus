@@ -5862,6 +5862,308 @@ SH
   pass 'capacity-blocked timed resumption pages once for each cause without a recurring obligation'
 }
 
+test_resume_and_dispatch_capacity_actions() (
+  local dir state cause
+  dir=$(make_case capacity-actions); state="$dir/state"
+  mkdir -p "$dir/config" "$dir/units" "$dir/locks"
+  printf 'spawn_gen=one\npark_phase=parked\n' > "$state/resuming.parked"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config"
+  export FM_OWNED_WAIT_SECS=0 FM_GOVERNOR_DIR="$dir/units" FM_TEST_LOCK_DIR="$dir/locks"
+  # A new watcher reads the durable receipts on every pass. No notification
+  # leaves this disposable home.
+  sample() {
+    bash -c '
+      . "$1"
+      captain_fault_notice() { :; }
+      diagnostic="deferred: machine: $2; task resuming stays parked and will be retried"
+      if [ -n "$3" ]; then
+        diagnostic="$diagnostic"$'"'"'\n'"'"'"deferred: resuming will resume when capacity is available; response saved at $STATE/resuming.inbox/001.msg"
+      fi
+      # A previously installed watcher did not record the controller exit status.
+      resume_wait_observe resuming 100 "$diagnostic" || exit 1
+      printf "pending\tmachine: %s\n" "$2" | owned_wait dispatch || exit 1
+      owned_wait_pages || exit 1
+    ' _ "$ROOT/bin/fm-watch.sh" "$1" "${2:-}" || fail 'capacity action probe failed'
+  }
+  sample 'high contention' legacy-send
+  for cause in 'critical contention' 'CPU budget in use'; do sample "$cause"; done
+  [ "$(wc -l < "$state/.wake-queue")" -eq 2 ] ||
+    fail "a single capacity action woke the primary repeatedly: $(cat "$state/.wake-queue")"
+  if ! grep -Fq 'CPU budget in use' "$state/owned-waits/resume/resuming" ||
+    ! grep -Fq 'CPU budget in use' "$state/owned-waits/dispatch/pending"; then
+    fail 'the latest admission verdict was lost'
+  fi
+  sample 'critical memory contention'
+  [ "$(wc -l < "$state/.wake-queue")" -eq 4 ] || fail 'a distinct memory shortage was silenced'
+  sample 'queued behind earlier'
+  sample 'queued behind promoted'
+  [ "$(wc -l < "$state/.wake-queue")" -eq 6 ] || fail 'a changed queue head repeated the same action'
+  printf 'spawn_gen=two\npark_phase=parked\n' > "$state/resuming.parked"
+  sample 'queued behind promoted'
+  [ "$(wc -l < "$state/.wake-queue")" -eq 7 ] || fail 'a fresh generation inherited the old notification'
+  sample 'governor sample unavailable'
+  [ "$(wc -l < "$state/.wake-queue")" -eq 9 ] || fail 'a real probe failure did not reach the primary'
+  python3 -B - "$ROOT/bin" <<'PY' || fail 'capacity grouping hid a different refusal'
+import sys
+sys.path.insert(0, sys.argv[1])
+from fm_owned_wait import capacity_action
+
+def action(kind, text):
+    return capacity_action(kind, "pending", dict(cause=text, identity="generation:one", since=1))
+
+prefix = "deferred: lane capacity of this home (test) does not admit another lane: "
+assert action("dispatch", prefix + "machine: high contention") == action("dispatch", "machine: CPU budget in use")
+assert action("dispatch", prefix + "machine: high contention; disk: low") is None
+assert action("dispatch", "machine: queued behind x; store unreadable") is None
+assert action("resume", "deferred: machine: high contention; task another stays parked and will be retried") is None
+assert action("resume", "deferred: machine: critical memory contention; task pending stays parked and will be retried") is None
+PY
+  pass 'resume and dispatch retain live capacity readings and page once per action across watcher restarts'
+)
+
+test_parked_capacity_send_and_retry_share_one_notice() (
+  local dir state
+  dir=$(make_case capacity-send-retry)
+  state="$dir/state"
+  mkdir -p "$dir/scripts" "$dir/config" "$state/parked.inbox"
+  cat > "$dir/scripts/fm-control.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FM_HOME/attempts"
+cat "$FM_HOME/resume-output" >&2
+exit "$(cat "$FM_HOME/resume-exit")"
+SH
+  cat > "$dir/scripts/fm-send.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$2" > "$FM_STATE_OVERRIDE/$1.inbox/001.msg"
+"$(dirname "$0")/fm-control.sh" "$1" resume || rc=$?
+printf 'deferred: %s will resume when capacity is available; response saved at %s\n' "$1" "$FM_STATE_OVERRIDE/$1.inbox/001.msg" >&2
+exit "${rc:-0}"
+SH
+  chmod +x "$dir/scripts/fm-control.sh" "$dir/scripts/fm-send.sh"
+  printf 'kind=scout\nspawn_gen=one\n' > "$state/parked.meta"
+  printf 'spawn_gen=one\npark_phase=parked\n' > "$state/parked.parked"
+  printf 'paused [at=100]: until 2000-01-01T00:00Z\n' > "$state/parked.status"
+  printf '75\n' > "$dir/resume-exit"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_OWNED_WAIT_SECS=0
+  run_attempt() {
+    bash -c '
+      . "$1"
+      SCRIPT_DIR="$FM_HOME/scripts"
+      pause_backlog_hold() { return 1; }
+      fm_task_inbox_grace_secs() { printf 0; }
+      wake() { :; }
+      paused_until_resume test:fm-parked parked "paused [at=100]: until 2000-01-01T00:00Z" || exit 1
+      wait "$!" || exit 1
+      owned_wait_pages
+    ' _ "$ROOT/bin/fm-watch.sh"
+  }
+  printf 'deferred: machine: memory kept for the owner; task parked stays parked and will be retried\n' > "$dir/resume-output"
+  run_attempt || fail 'the first expired wait did not hand off its resume'
+  run_attempt || fail 'the replacement watcher did not retry the resume'
+  run_attempt || fail 'the second retry failed to record the wait'
+  assert_equals 1 "$(wc -l < "$state/.wake-queue" | tr -d ' ')" 'the same denial must not page again after the inbox handoff'
+  grep -Fq 'resume capacity wait for parked' "$state/.wake-queue" || fail 'normal admission should be identified as capacity'
+  ! grep -Fq 'FIRSTMATE FAULT' "$state/.wake-queue" || fail 'normal admission was labeled as a fault'
+  assert_equals 3 "$(wc -l < "$dir/attempts" | tr -d ' ')" 'the watcher must continue retrying'
+  [ -s "$state/parked.inbox/001.msg" ] || fail 'the pending work was lost'
+  [ ! -e "$state/parked.inbox/002.msg" ] || fail 'the watcher enqueued a duplicate resume'
+  printf 'deferred: machine: critical memory contention; task parked stays parked and will be retried\n' > "$dir/resume-output"
+  run_attempt || fail 'the changed capacity cause was not observed'
+  grep -F 'resume capacity wait for parked' "$state/.wake-queue" | grep -Fq 'critical memory contention' ||
+    fail 'the changed capacity cause did not reach the primary'
+  printf '1\n' > "$dir/resume-exit"
+  printf 'error: the replacement agent for parked could not be launched on codex\n' >> "$dir/resume-output"
+  run_attempt || fail 'the actual launch failure was not observed'
+  grep -F 'FIRSTMATE FAULT' "$state/.wake-queue" | grep -Fq 'the replacement agent for parked could not be launched on codex' ||
+    fail 'the capacity diagnostic hid a genuine launch failure'
+  assert_equals 3 "$(wc -l < "$state/.wake-queue" | tr -d ' ')" 'only the first deferral, changed cause, and launch failure should page'
+  pass 'a durable resume deferral survives the inbox handoff and watcher replacement without a duplicate wake'
+)
+
+test_parked_resume_deferral_uses_cause_age() (
+  local dir state
+  dir=$(make_case resume-cause-age)
+  state="$dir/state"
+  mkdir -p "$dir/config" "$dir/units" "$dir/locks"
+  export FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config"
+  export FM_OWNED_WAIT_SECS=900 FM_GOVERNOR_DIR="$dir/units" FM_TEST_LOCK_DIR="$dir/locks"
+  bash -s "$ROOT/bin/fm-watch.sh" <<'SH' || fail 'a parked resume used the wrong notification clock'
+  . "$1"
+  set -e
+  for task in paused presentation oldest newer protected broken; do
+    printf 'spawn_gen=one\npark_phase=parked\n' > "$STATE/$task.parked"
+  done
+  # The due wait has lasted hours. Its current cause was just observed.
+  resume_wait_observe paused key 'deferred: general pause covers task paused' --exit-status 75
+  resume_wait_observe protected key 'deferred: task protected waits for a fresh Codex weekly balance above the floor' --exit-status 75
+  resume_wait_observe presentation key 'deferred: Herdr presentation lock busy; presentation stays parked pending retry' --exit-status 75
+  resume_wait_observe oldest key 'deferred: machine: desktop CPU budget in use; task oldest stays parked and will be retried' --exit-status 75
+  resume_wait_observe newer key "deferred: machine: desktop CPU budget in use; task newer stays parked and will be retried
+deferred: newer will resume when capacity is available; response saved at $STATE/newer.inbox/001.msg"
+  resume_wait_observe broken key 'deferred: machine: desktop CPU budget in use; task broken stays parked and will be retried' --exit-status 1
+  age_records() {
+    python3 -B - "$STATE/owned-waits/resume" "$1" <<'PY'
+import json, sys, time
+from pathlib import Path
+
+now = time.time()
+for path in Path(sys.argv[1]).iterdir():
+    row = json.loads(path.read_text())
+    row['since'] = now - (7200 if path.name == 'oldest' else 3600)
+    row['cause_since'] = now - int(sys.argv[2])
+    path.write_text(json.dumps(row))
+PY
+  }
+  age_records 15
+  owned_wait_pages
+  [ "$(wc -l < "$FM_WAKE_QUEUE")" -eq 1 ]
+  grep -F 'FIRSTMATE FAULT' "$FM_WAKE_QUEUE" | grep -Fq 'resume wait for broken'
+  age_records 905
+  # The direct retry replaces a legacy delivery receipt without restarting
+  # the cause clock. Both CPU refusals should produce one host notice.
+  resume_wait_observe newer key 'deferred: machine: desktop CPU budget in use; task newer stays parked and will be retried' --exit-status 75
+  owned_wait_pages
+  [ "$(wc -l < "$FM_WAKE_QUEUE")" -eq 5 ]
+  grep -Fq 'resume capacity wait for protected' "$FM_WAKE_QUEUE"
+  grep -F 'resume capacity wait for oldest' "$FM_WAKE_QUEUE" | grep -Fq '1 more parked worker'
+  grep -Fq 'resume capacity wait for presentation' "$FM_WAKE_QUEUE"
+  grep -Fq 'resume capacity wait for paused' "$FM_WAKE_QUEUE"
+  owned_wait_pages
+  [ "$(wc -l < "$FM_WAKE_QUEUE")" -eq 5 ]
+  resume_wait_observe oldest key 'error: the replacement agent for oldest could not be launched on codex' --exit-status 1
+  owned_wait_pages
+  grep -F 'FIRSTMATE FAULT' "$FM_WAKE_QUEUE" | grep -Fq 'the replacement agent for oldest could not be launched'
+SH
+  pass 'only a sustained deferral uses the cause deadline and launch failures still page promptly'
+)
+
+test_unfinished_resume_episode() (
+  local dir state record
+  dir=$(make_case interrupted-resume)
+  state="$dir/state"
+  mkdir -p "$dir/scripts" "$dir/config" "$dir/work"
+  cat > "$dir/scripts/fm-control.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' 'backlog still held during resume' >&2
+exit 75
+SH
+  chmod +x "$dir/scripts/fm-control.sh"
+  printf 'kind=ship\nspawn_gen=attempt-1\nwindow=test:fm-waiter\nworktree=%s\n' "$dir/work" > "$state/waiter.meta"
+  cp "$state/waiter.meta" "$state/waiter.parked"
+  printf 'park_phase=stopping\npark_wait=paused [at=100]: until 2000-01-01T00:00Z\n' >> "$state/waiter.parked"
+  printf 'paused [at=100]: until 2000-01-01T00:00Z\n' > "$state/waiter.status"
+  printf '100' > "$state/.pause-notice-waiter"
+  cp "$state/waiter.parked" "$dir/saved"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_OWNED_WAIT_SECS=0 \
+    bash -c '
+      . "$1"
+      SCRIPT_DIR="$2/scripts"
+      pause_backlog_hold() { CAPTAIN_HOLD_IDS=""; return 0; }
+      fm_task_inbox_grace_secs() { printf 0; }
+      for _ in 1 2; do
+        paused_until_resume test:fm-waiter waiter "$(cat "$STATE/waiter.status")" || exit 1
+        wait "$!" || exit 1
+        owned_wait_pages || exit 1
+      done
+    ' _ "$ROOT/bin/fm-watch.sh" "$dir" || fail 'resume retry did not finish'
+  record="$state/owned-waits/resume/waiter"
+  grep -Fq 'backlog still held during resume' "$record" || fail 'did not retain the concrete refusal'
+  grep -Fq 'backlog still held during resume' "$state/.wake-queue" || fail 'an interrupted park hid the overdue resume'
+  [ "$(grep -c 'firstmate-fault:resume:' "$state/.wake-queue")" = 1 ] || fail 'duplicate resume alarm'
+  cmp -s "$dir/saved" "$state/waiter.parked" || fail 'the deadline changed the park receipt'
+  # A fresh controller must neither repeat the page nor carry it to a new launch.
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_OWNED_WAIT_SECS=0 \
+    bash -c '
+      . "$1"
+      owned_wait_pages || exit 1
+      printf "kind=ship\nspawn_gen=attempt-2\nwindow=test:fm-waiter\nworktree=%s\n" "$2/work" > "$STATE/waiter.meta"
+      resume_wait_observe waiter 100 "later refusal from the old launch" || exit 1
+      owned_wait_pages || exit 1
+    ' _ "$ROOT/bin/fm-watch.sh" "$dir" || fail 'could not inspect the replacement owner'
+  [ "$(grep -c 'firstmate-fault:resume:' "$state/.wake-queue")" = 1 ] || fail 'old park followed a new worker'
+  pass 'a verified interrupted park keeps its resume deadline and alerts once without overriding a hold'
+)
+
+test_timed_resume_delivers_pending_notice() (
+  local dir state
+  dir=$(make_case retry-delivery)
+  state="$dir/state"
+  mkdir -p "$dir/scripts" "$dir/config" "$dir/work" "$dir/project"
+  cat > "$dir/scripts/fm-control.sh" <<'CONTROL'
+#!/usr/bin/env bash
+set -eu
+id=$1
+[ "$2" = resume ]
+if [ "$id" = refused ]; then
+  echo 'wait for capacity' >&2
+  exit 75
+fi
+printf 'kind=ship\nharness=codex\nbackend=tmux\nwindow=new:fm-%s\nendpoint_task_id=%s\nspawn_gen=new\nproject=%s/project\nworktree=%s/work\n' \
+  "$id" "$id" "$FM_HOME" "$FM_HOME" > "$FM_STATE_OVERRIDE/$id.meta"
+rm "$FM_STATE_OVERRIDE/$id.parked"
+case "$id" in
+  resolved) printf 'resolved [key=check]: handled\n' >> "$FM_STATE_OVERRIDE/$id.status" ;;
+  acknowledged) mv "$FM_STATE_OVERRIDE/$id.inbox/001.msg" "$FM_STATE_OVERRIDE/$id.inbox/handled/" ;;
+  replaced) printf 'endpoint_task_id=another\n' >> "$FM_STATE_OVERRIDE/$id.meta" ;;
+esac
+CONTROL
+  chmod +x "$dir/scripts/fm-control.sh"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" FM_TASK_INBOX_GRACE_SECS=90 \
+    bash -s -- "$ROOT/bin/fm-watch.sh" "$dir" <<'RETRY' || fail 'pending notice failed its exact resume handoff'
+. "$1"
+SCRIPT_DIR="$2/scripts"
+declared='paused [key=check] [at=100]: waiting for validation [wait-job=check]'
+pause_backlog_hold() {
+  case "$1" in
+    held) CAPTAIN_HOLD_IDS=held; return 0 ;;
+    unreadable) return 2 ;;
+    *) return 1 ;;
+  esac
+}
+fm_backend_agent_state() { if [ "$2" = new:fm-absent ]; then echo missing; else echo alive; fi; }
+fm_backend_composer_state() { if [ "$2" = new:fm-composing ]; then echo pending; else echo empty; fi; }
+fm_backend_send_text_submit() {
+  [ "$1" = tmux ] && [ "$2" = new:fm-ready ] && [ "$7" = fm-ready ] || { echo unsafe >> "$STATE/submits"; return 1; }
+  printf '%s\t%s\n' "$2" "$3" >> "$STATE/submits"
+  printf 'empty\n'
+}
+fm_busy_classify_meta() {
+  case "$2" in
+    busy) echo 'busy codex-rollout' ;;
+    loading) echo 'unknown codex-rollout' ;;
+    *) echo 'idle codex-rollout' ;;
+  esac
+}
+watcher_capture() { WATCHER_CAPTURE=''; }
+for id in refused composing busy absent loading replaced acknowledged resolved held unreadable ready; do
+  printf 'spawn_gen=old\nwindow=old:fm-%s\nkind=ship\n' "$id" > "$STATE/$id.meta"
+  printf 'park_phase=stopping\nspawn_gen=old\npark_phase=parked\n' > "$STATE/$id.parked"
+  printf '%s\n' "$declared" > "$STATE/$id.status"
+  printf '100' > "$STATE/.pause-notice-$id"
+  notice=$(fm_task_inbox_write "$STATE" "$id" "Your declared pause condition has been reached. Pause: $declared") || exit 1
+  touch -t 200001010000 "$notice" "$STATE/.pause-notice-$id" || exit 1
+  pause_timed_delivery "$id" "old:fm-$id" "$declared" 100 100 'condition ready' 0 '' || exit 1
+  [ "$id" = acknowledged ] || [ -f "$notice" ] || exit 2
+  [ ! -e "$STATE/$id.inbox/002.msg" ] || exit 3
+done
+[ -e "$STATE/refused.parked" ] && [ -f "$STATE/acknowledged.inbox/handled/001.msg" ] || exit 4
+[ -s "$STATE/submits" ] || { echo 'no handoff to the new idle endpoint' >&2; exit 5; }
+inbox_steer_check new:fm-ready ready || exit 6
+[ "$(wc -l < "$STATE/submits")" -eq 1 ] || { cat "$STATE/submits"; exit 7; }
+grep -Fq 'new:fm-ready' "$STATE/submits" && grep -Fq 'Firstmate instruction waiting' "$STATE/submits" || exit 8
+RETRY
+  pass 'after a deferred resume only a verified idle successor receives the original pending notice once'
+)
+
+test_resume_owned_waits() {
+  test_parked_resume_capacity_denial_is_bounded
+  test_resume_and_dispatch_capacity_actions
+  test_parked_capacity_send_and_retry_share_one_notice
+  test_parked_resume_deferral_uses_cause_age
+  test_unfinished_resume_episode
+  test_timed_resume_delivers_pending_notice
+}
+
 test_worker_idle_episode_survives_reminders() {
   local dir state
   dir=$(make_case idle-episode); state="$dir/state"
@@ -7629,7 +7931,7 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_status_waits_for_queue_lock_without_stopping_poll
     test_capacity_query_preserves_admission_status
     test_expired_pause_reaches_busy_worker
-    test_parked_resume_capacity_denial_is_bounded
+    test_resume_owned_waits
     test_worker_idle_episode_survives_reminders
     test_slow_pause_resume_dispatch || fail 'slow-pause dispatch regression'
     test_codex_provider_failure_wakes_without_an_idle_or_status_record

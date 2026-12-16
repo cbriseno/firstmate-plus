@@ -128,13 +128,19 @@ Path(os.environ['FM_GOVERNOR_FIXTURE']).write_text(json.dumps(dict(
 (pool/'state.json').write_text(json.dumps(dict(level='critical',at=time.time(),sample=sample)))
 (pool/'units/reserve-held.json').write_text(json.dumps(dict(id='reserve-held',kind='session',
     state='active',owner='held',expires=time.time()+120)))
-def entry(task,age,extra=''):
+state=Path(os.environ['FM_STATE_OVERRIDE'])
+now=time.time()
+for task,age,extra in [('new',930,''),('old',1500,''),('other',1190,'; another error'),('fresh',15,'')]:
     cause=f'deferred: machine: desktop CPU budget in use; task {task} stays parked and will be retried'
-    return dict(id=task,age_s=age,kind='resume',overdue=age>=900,page_key=task,cause=cause+extra)
-rows=[entry('new',930),entry('old',1500),entry('other',1190,'; another error'),entry('fresh',15)]
+    (state/f'{task}.parked').write_text('spawn_gen=one\npark_phase=parked\n')
+    wait.observe(state,'resume',task,'one:key',cause+extra,exit_status=75)
+    path=state/'owned-waits'/'resume'/task
+    row=wait.read(path)
+    wait.write(path,dict(row,since=now-age,cause_since=now-age))
+rows=wait.snapshot(state,wait.rows(state),now)
 notices=wait.desktop_resume_notices(rows)
-assert [i['id'] for i in notices]==['old','other','fresh'],notices
-assert '1 more' in notices[0]['cause'] and '1 more' not in rows[1]['cause']
+assert [i['id'] for i in notices]==['fresh','old','other'],notices
+assert notices[1]['grouped_resumes']==1 and 'grouped_resumes' not in rows[2]
 assert len(rows)==4 and wait.desktop_resume_notices(rows[:1])==rows[:1]
 PY
 spawn_desktop_still_full alpha || exit 15

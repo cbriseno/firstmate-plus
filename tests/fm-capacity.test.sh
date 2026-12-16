@@ -723,6 +723,10 @@ if [ "\$1 \$2" = "pane list" ]; then
   printf '%s\n' '{"result":{"panes":[{"pane_id":"w1:p-live","agent_status":"working"}]}}'
   exit 0
 fi
+if [ "\$1 \$2 \$3" = "pane get w1:p-parked" ]; then
+  printf '%s\n' '{"error":{"code":"pane_not_found"}}'
+  exit 1
+fi
 printf '%s\n' "\$*" >> "$fakebin/slow-path"
 exit 1
 SH
@@ -733,6 +737,18 @@ SH
     "a working pane counts, an absent unparked pane counts, and an absent parked pane does not"
   [ ! -e "$fakebin/slow-path" ] || fail "listed lanes still took a per-pane Herdr read: $(cat "$fakebin/slow-path")"
   assert_equals list "$(cat "$fakebin/listings")" "all three records share one pane listing"
+  # A pre-existing archived scout retains its old endpoint in the receipt,
+  # while the current metadata has no worktree to validate on the fast path.
+  fm_write_meta "$home/state/parked.meta" "kind=scout" "backend=herdr" "endpoint_task_id=parked" "herdr_session=default" \
+    "herdr_workspace_id=w1" "herdr_tab_id=w1:t1" "herdr_pane_id=w1:p-parked" "window=default:w1:p-parked" \
+    "worktree=" "project=$home" "spawn_gen=g-parked" "archive_gen=g-parked" "archive_source=$home/wt-parked" \
+    "archive_ref=refs/firstmate/archive/parked" "archive_source_released=1"
+  fm_write_meta "$home/state/parked.parked" "window=default:w1:p-parked" "worktree=$home/wt-parked" \
+    "spawn_gen=g-parked" "park_phase=stopping" "park_phase=parked"
+  printf 'blocked: awaiting a reviewer\n' > "$home/state/parked.status"
+  out=$(run_capacity_jq "$home" "$fakebin" --json) || fail "archived capacity check failed: $out"
+  assert_equals '["gone","live"]' "$(jq -c '.lanes.ids' <<< "$out")" \
+    "a blocked, archived worker with a confirmed absent endpoint must still release its lane"
   pass "Herdr lanes are counted from one pane listing"
 }
 
@@ -968,6 +984,10 @@ SH
 )
 
 if [ "${FM_TEST_ONLY:-}" = repeated-memory ]; then test_repeated_memory_refusal; exit $?; fi
+if [ "${FM_TEST_ONLY:-}" = parked-lanes ]; then
+  test_parked_worker_releases_lane && test_herdr_lanes_read_one_pane_listing
+  exit $?
+fi
 test_repeated_memory_refusal
 test_treehouse_wait_during_pause
 test_configured_load_admission

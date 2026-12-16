@@ -433,6 +433,74 @@ if os.environ.get("FM_TEST_ONLY") == "account-short-children":
     sys.exit(0)
 
 
+def retry_notification_turnover():
+    """Replay repeated admission decisions on a persistent watcher directory."""
+    import contextlib
+    import io
+    from unittest.mock import patch
+    import fm_owned_wait as waits
+
+    root, _, env = case("dedicated", {"cores": 4, "memory": 8 * GIB}, calm(6))
+    state = root / "state"
+    receipts = state / "owned-waits" / "paged"
+    receipts.mkdir(parents=True)
+    env.update(FM_HOME=str(root), FM_TEST_LOCK_DIR=str(root), FM_OWNED_WAIT_SECS="0")
+    (state / "sleeper.parked").write_text("spawn_gen=one\npark_phase=parked\n")
+    with patch.dict(os.environ, env, clear=True):
+        def pages():
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["wait", str(state), "pages"]), contextlib.redirect_stdout(output):
+                assert waits.main() == 0
+            issued = output.getvalue().splitlines()
+            for item in issued:
+                (receipts / item.split("\t")[0]).touch()
+            return issued
+
+        # The full watcher scan used to delete a receipt on each switch
+        # and announce the same action again a few seconds later.
+        capacity = "machine: memory kept for the owner"
+        retry = "waiting for the general-pause resume already in progress"
+        quota = "Codex weekly quota is at or below 6% remaining"
+        busy = ("deferred: Herdr relaunch could not acquire its presentation lock for sleeper before "
+                "stopping the agent; another relaunch holds it and the agent keeps running")
+        parked_busy = "deferred: Herdr presentation lock busy; sleeper stays parked pending retry"
+        lock = "exit 76; deferred: another process holds this home's task-set lock"
+        rows = []
+        for number in range(5):
+            for value in (capacity, retry, quota, lock, "no recorded launch verdict"):
+                waits.observe(state, "dispatch", "task", "task", value)
+                waits.observe(state, "resume", "sleeper", "one:key", "resume sleeper chat=fixture-" +
+                              str(number) + '\n{"allowed": true}\n' + (busy if number == 0 else parked_busy))
+                rows.extend(pages())
+        print("alternating launch causes", len(rows), "pages", flush=True)
+        assert len(rows) == 6, "a returning admission action woke the same worker twice"
+        assert all("chat=" not in row and "agent keeps running" not in row for row in rows)
+        assert all("last" in row.lower() for row in rows if "quota" in row.lower())
+        waits.observe(state, "dispatch", "task", "task", "could not read ready work")
+        assert len(pages()) == 1
+        assert not pages()
+        waits.observe(state, "dispatch", "task", "task", capacity)
+        assert not pages()
+        waits.observe(state, "dispatch", "task", "task", "a new operator decision is required")
+        assert len(pages()) == 1
+        waits.clear(state, "dispatch", "task")
+        assert not pages()
+        waits.observe(state, "dispatch", "task", "task", capacity)
+        assert len(pages()) == 1
+        (state / "sleeper.parked").write_text("spawn_gen=two\npark_phase=parked\n")
+        waits.observe(state, "resume", "sleeper", "two:key", busy)
+        assert len(pages()) == 1
+        waits.clear(state, "dispatch", "task")
+        waits.clear(state, "resume", "sleeper")
+        assert not pages() and not list(receipts.iterdir())
+
+
+retry_notification_turnover()
+print("ok - retry actions retain their receipt through churn and reset on release or generation change")
+if os.environ.get("FM_TEST_ONLY") == "retry-notifications":
+    sys.exit(0)
+
+
 def job_children_share_the_queue():
     """An active launcher is not a license for every later suite to pass an older job."""
     from contextlib import ExitStack

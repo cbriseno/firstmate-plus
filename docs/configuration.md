@@ -3054,6 +3054,11 @@ An open worker wait without an explicit date uses the obligation interval for a 
 Active worker declarations have a separate review interval of 3600 seconds, adjustable through `FM_WORK_DEADLINE_SECONDS`.
 An explicit task or fleet pause suppresses these task notices until supervision resumes.
 An expired review requests a next action or a dated recheck and preserves the task, its declaration and its work.
+If a resume attempt fails while the park is still stopping, the watcher tracks its deadline for the matching worker generation, endpoint and checkout.
+An overdue refusal reaches the primary once per cause, without overriding any hold.
+After a deferred timed resume succeeds, an idle replacement with an empty composer can receive the pending inbox reminder immediately.
+The watcher rechecks the current endpoint, declaration and delivery interval before ringing.
+It preserves the original message until the worker acknowledges it.
 
 ## Environment variables
 
