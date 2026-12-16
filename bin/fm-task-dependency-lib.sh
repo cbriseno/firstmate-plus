@@ -76,7 +76,8 @@ fm_dependency_read() {  # <kind> <mate> <relative path> <max bytes>
   # Route discovery probes several candidates. Keep those probes short. An
   # actual delivery also pays the remote worker startup and admission cost.
   local kind=$1 seconds=45 rc=0 timed=0
-  local FM_DIAG_OPERATION='' FM_DIAG_STAGE_NAME='' FM_DIAG_STAGE_START='' FM_DIAG_MS=''
+  # Scope the diagnostic helpers to this read so the enclosing stage keeps its clock.
+  local FM_DIAG_OPERATION FM_DIAG_STAGE_NAME FM_DIAG_STAGE_START FM_DIAG_MS
   case "$kind" in probe) seconds=10 ;; status|metadata|document) ;; *) return 2 ;; esac
   if declare -F fm_diag_stage_begin >/dev/null && declare -F fm_diag_stage_end >/dev/null; then
     fm_diag_stage_begin dependency "$kind" && timed=1
@@ -326,7 +327,7 @@ fm_dependency_result_mode() {  # <waiter> <status line> <out-var>: live, parked,
 
 fm_dependency_results() {  # <waiter> <origin> <pause> <snapshot> [remote route] [covered publication]
   local waiter=$1 origin=$2 pause=$3 source=$4 mate=${5:-} current='' n first line message report latest
-  local marker="$STATE/.dependency-result-$1" prior='' offset=0 count=0 staged mode
+  local marker="$STATE/.dependency-result-$1" prior='' offset=0 count=0 staged delivery_mode=''
   if [ -f "$marker" ]; then
     { IFS= read -r prior; IFS= read -r current; IFS= read -r offset; } < "$marker" || true
   fi
@@ -352,8 +353,8 @@ fm_dependency_results() {  # <waiter> <origin> <pause> <snapshot> [remote route]
   n=$((first - 1))
   while IFS= read -r line; do
     n=$((n + 1))
-    fm_dependency_result_mode "$waiter" "$line" mode
-    if [ -n "$mode" ] && [ "$line" != "${6:-}" ]; then
+    fm_dependency_result_mode "$waiter" "$line" delivery_mode
+    if [ -n "$delivery_mode" ] && [ "$line" != "${6:-}" ]; then
       [ "$(status_declared_wait_line "$STATE/$waiter.status")" = "$pause" ] || return 0
       message="Your dependency $origin published this status:
 $line
@@ -371,7 +372,7 @@ Report: $report"
         done
       fi
       [ "$(status_declared_wait_line "$STATE/$waiter.status")" = "$pause" ] || return 0
-      if [ "$mode" = parked ]; then
+      if [ "$delivery_mode" = parked ]; then
         FM_SEND_DEFER_PARKED_STATUS=1 fm_dependency_send "$waiter" "$message" "$origin" "$line" || return 1
       else
         fm_dependency_send "$waiter" "$message" "$origin" "$line" || return 1
