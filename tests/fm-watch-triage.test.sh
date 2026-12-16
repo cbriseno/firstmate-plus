@@ -6350,7 +6350,7 @@ WATCHER_PID=$$ FM_WATCH_DELIVERY_IDENTITY=
 mkdir -p "$WATCH_LOCK"
 echo "$$" > "$WATCH_LOCK/pid"
 watcher_stage_start() { :; }
-codex_weekly_refresh() { :; }
+codex_weekly_refresh() { : > "$STATE/quota-observed"; }
 codex_weekly_quiet_notice() { :; }
 worker_completion_tick() { touch "$STATE/visited"; }
 python3 - "$STATE" <<'PY' &
@@ -6373,13 +6373,16 @@ trap 'touch "$STATE/release"; wait "$holder" 2>/dev/null || :' EXIT
 for ((i=0; i<200; i++)); do [ ! -f "$STATE/held" ] || break; sleep .05; done
 [ -f "$STATE/held" ] || exit 1
 worker_completion_start && wait "$WORKER_COMPLETION_PID" || exit 1
+[ -f "$STATE/quota-observed" ] && [ ! -e "$STATE/.watch-worker-completion.lock/pid" ] &&
+  [ "$(cat "$STATE/.watch-worker-completion.waiting")" = "$WATCHER_PID" ] || exit 1
 [ ! -e "$STATE/visited" ] && [ ! -e "$STATE/.watch-worker-completion.done" ] &&
   grep -q 'worker-completion:stalled.*guard' "$FM_WAKE_QUEUE" && kill -0 "$holder" || exit 1
 touch "$STATE/release"
 wait "$holder" || exit 1
 trap - EXIT
 worker_completion_start && wait "$WORKER_COMPLETION_PID" || exit 1
-[ -f "$STATE/visited" ] && [ -f "$STATE/.watch-worker-completion.done" ]
+[ -f "$STATE/visited" ] && [ -f "$STATE/.watch-worker-completion.done" ] &&
+  [ ! -e "$STATE/.watch-worker-completion.waiting" ]
 SH
   out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" bash "$dir/check.sh" "$WATCH" 2>&1) \
     || fail "completion with inherited guard: $out"

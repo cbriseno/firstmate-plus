@@ -87,6 +87,13 @@ def run(state, guard, parent, watcher, limit, grace, args, archive):
             or (archive is None and not owns(state / ".watch-worker-completion.lock/pid", parent))):
         return 75 if archive is None else 76
 
+    # A different watcher cannot inherit a turn. Only maintenance started
+    # by the waiting watcher yields. An interactive reclaim has no watcher.
+    pending = state / ".watch-worker-completion.waiting"
+    if (archive is not None and watcher and not pending.is_symlink()
+            and pending.is_file() and owns(pending, watcher)):
+        return 76
+
     # A descendant inheriting stdout must never keep Bash's capture pipe open.
     with tempfile.TemporaryFile() as output:
         child = subprocess.Popen(["bash", Path(__file__).with_name("fm-teardown.sh"), *args],

@@ -5110,26 +5110,36 @@ worker_completion_run() {
   fm_current_pid WORKER_COMPLETION_RUN_PID || return 1
   WORKER_COMPLETION_LOCK="$STATE/.watch-worker-completion.lock"
   fm_lock_try_acquire "$WORKER_COMPLETION_LOCK" || return 0
-  # A killed pass can leave its close supervisor finishing the TERM grace.
-  # Its kernel lock covers that gap even after the ordinary PID lock expires.
-  if [ -s "$STATE/.watch-worker-close.guard" ] &&
-    ! FM_STATE_OVERRIDE="$STATE" python3 -B "$SCRIPT_DIR/fm-watch-close.py" --available; then
-    fm_lock_release "$WORKER_COMPLETION_LOCK"
-    return 0
-  fi
-  WORKER_COMPLETION_STARTED=$SECONDS
-  WORKER_COMPLETION_PROGRESS_AT=$((SECONDS + 15))
-  WORKER_COMPLETION_INCOMPLETE=0
-  trap worker_completion_cleanup EXIT
+  # The pass lock serializes quota sampling. A long archive needs the
+  # separate close guard, but must not keep the balance stale until release.
+  trap 'fm_lock_release "$WORKER_COMPLETION_LOCK"' EXIT
   trap 'exit 143' TERM
   worker_completion_owner_current || return 0
-  # The completion pass publishes through the queue. Only the polling owner
-  # delivers or acknowledges those rows and advances its liveness beacon.
+  WORKER_COMPLETION_STARTED=$SECONDS
+  # Only the polling owner delivers or acknowledges rows and advances its beacon.
   wake() { return 0; }
   # shellcheck source=bin/fm-control-lib.sh
   . "$SCRIPT_DIR/fm-control-lib.sh"
   codex_weekly_refresh || triage_log "Codex weekly quota observation unavailable"
   codex_weekly_quiet_notice || triage_log "Codex weekly floor notice could not be queued"
+  # A killed pass can leave its close supervisor finishing the TERM grace.
+  # Its kernel lock covers that gap even after the ordinary PID lock expires.
+  if [ -s "$STATE/.watch-worker-close.guard" ] &&
+    ! FM_STATE_OVERRIDE="$STATE" python3 -B "$SCRIPT_DIR/fm-watch-close.py" --available; then
+    # Let this watcher take a turn before background maintenance starts
+    # another preserving close. No receipt here certifies a finished visit.
+    if worker_completion_owner_current; then
+      watcher_write_memo "$STATE/.watch-worker-completion.waiting" "$WORKER_COMPLETION_OWNER"
+    fi
+    return 0
+  fi
+  if [ -f "$STATE/.watch-worker-completion.waiting" ]; then
+    rm -f -- "$STATE/.watch-worker-completion.waiting" || return 1
+  fi
+  WORKER_COMPLETION_PROGRESS_AT=$((SECONDS + 15))
+  WORKER_COMPLETION_INCOMPLETE=0
+  trap worker_completion_cleanup EXIT
+  worker_completion_owner_current || return 0
   worker_completion_tick
 }
 

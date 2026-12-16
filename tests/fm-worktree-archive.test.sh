@@ -83,6 +83,12 @@ exercise_archive_close_guard() (
   touch "$home/release"
   wait "$supervisor" || fail 'the live worker close was interrupted'
   supervisor=
+  printf '%s\n' "$actor" > "$guard_state/.watch-worker-completion.waiting"
+  rc=0
+  FM_ARCHIVE_WATCH_PID="$actor" "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain > "$home/out" 2>&1 || rc=$?
+  [ "$rc" = 75 ] && [ ! -e "$home/attempts" ] && [ ! -e "$home/fallback" ] ||
+    fail 'background reconciliation overtook a waiting completion pass'
+  printf '99999999\n' > "$guard_state/.watch-worker-completion.waiting"
   rc=0
   FM_ARCHIVE_WATCH_PID=99999999 "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" reclaim "$project" incoming || rc=$?
   [ "$rc" = 75 ] && [ ! -e "$home/attempts" ] || fail 'a replaced watcher started another preserving close'
