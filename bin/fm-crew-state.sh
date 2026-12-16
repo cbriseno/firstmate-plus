@@ -1441,7 +1441,14 @@ if [ "$KIND" != secondmate ]; then
   case "${BUSY_VERDICT%% *}" in
     busy) OBSERVED_AGENT=active_turn; emit working pane "harness busy (${BUSY_VERDICT#* })" ;;
     idle) OBSERVED_AGENT=idle ;;
-    *) emit unknown pane "harness state unavailable ($BUSY_VERDICT)" ;;
+    *)
+      case "$BUSY_VERDICT" in
+        'unknown codex-unverified')
+          emit unknown pane "Codex could not verify the worker launch. Match the recorded launch to the current session before treating the worker as idle ($BUSY_VERDICT)" ;;
+        'unknown codex-rollout'|'unknown codex-runtime')
+          emit unknown pane "Codex could not confirm the current turn. Inspect the worker session and its latest activity before retrying ($BUSY_VERDICT)" ;;
+        *) emit unknown pane "harness state unavailable ($BUSY_VERDICT)" ;;
+      esac ;;
   esac
 fi
 

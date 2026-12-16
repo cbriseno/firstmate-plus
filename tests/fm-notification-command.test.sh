@@ -232,6 +232,11 @@ for error in 'refresh token invalid: synthetic-private-value' 'invalid_grant: sy
 done
 [ "$(grep -c 'Connector login expired:' "$FM_HOME/notices")" = 3 ]
 grep -q 'renew the affected service login' "$FM_HOME/notices"
+grep -q 'identify the service host' "$FM_HOME/notices"
+login_expiry_notice tmux connector service 'connector tools are not available: synthetic-private-value'
+login_expiry_notice tmux connector service 'connector tools unavailable: synthetic-private-value'
+[ "$(grep -c 'Connector tools unavailable:' "$FM_HOME/notices")" = 1 ]
+grep -q 'check whether this worker has the required connector' "$FM_HOME/notices"
 if grep -q synthetic-private-value "$FM_HOME/notices"; then exit 1; fi
 # Within its interval a tick captures nothing; the next due scan catches up.
 rm -f -- "$STATE/.login-expired-tmux-auth_fm-worker"

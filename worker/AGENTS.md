@@ -167,6 +167,7 @@ Later captain words extend the original intent and regenerate the numbered list;
 When an obstacle or pending choice could stop your work, apply this procedure before choosing a status or ending the turn.
 
 1. Read the brief, applicable rules, steering replies, and existing evidence for the affected step.
+   For connector access, identify the service host and distinguish unavailable tools from an expired login. Report the missing capability or action without exposing credentials.
    If they already answer the question or authorize the action, act on them and record the reason; do not request the same authority again.
    Interpret an external event by its documented session state and content; a connection or presence change with no new request or answer creates no new decision or blocker.
 2. Identify the unmet prerequisite and the smallest action that would let the affected work proceed.

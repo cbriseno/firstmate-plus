@@ -1313,24 +1313,35 @@ signal_turnend_panes_churned() {  # <file> ...
 # FM_NOTIFICATION_COMMAND_FILE override; delivery remains installation-owned.
 login_expiry_notice() {  # <backend> <target> <label> <capture>
   local backend=$1 target=$2 label=$3 text=$4 provider action marker
+  local title='login expired' event=login-expired previous=''
   marker="$STATE/.login-expired-$(window_key "$backend-$target")"
   text=$(printf '%s' "$text" | tr '\n\r' '  ' | tr '[:upper:]' '[:lower:]')
   case "$text" in
     *'login expired · please run /login'*) provider=Claude; action='run /login in that session' ;;
     *'your access token could not be refreshed'*'please '*'sign in again.'*)
       provider=Codex; action='run codex logout, then codex login' ;;
+    *'connector tools are not available'*|*'connector tools unavailable'*)
+      provider=Connector
+      title='tools unavailable'
+      event=connector-unavailable
+      action='identify the service host and check whether this worker has the required connector before relaunching' ;;
     *'refresh token'*'invalid'*|*'invalid'*'refresh token'*|*'refresh token'*'expired'*|*'invalid_grant'*|*'login expired'*)
-      provider=Connector; action='renew the affected service login in that session, then retry the required access check' ;;
+      provider=Connector; action='identify the service host, renew the affected service login in that session, then retry the required access check' ;;
     *) rm -f -- "$marker"; return 0 ;;
   esac
-  [ ! -e "$marker" ] || return 0
-  text=$(printf '%s' "$provider login expired: $label ($target). $action." | cut -c1-240)
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ -f "$marker" ] && [ ! -L "$marker" ] || return 0
+    IFS= read -r previous < "$marker" || :
+    # An empty marker is the legacy receipt for an accepted login notice.
+    [ "${previous:-login-expired}" != "$event" ] || return 0
+  fi
+  text=$(printf '%s' "$provider $title: $label ($target). $action." | cut -c1-240)
   if python3 "$SCRIPT_DIR/fm-notify.py" --home "$FM_HOME" \
     --command-file "${FM_NOTIFICATION_COMMAND_FILE:-$CONFIG/notification-command.json}" \
-    --event login-expired --text "$text"; then
-    touch "$marker"
+    --event "$event" --text "$text"; then
+    fm_primary_wake_record "$marker" "$event"
   else
-    triage_log "login-expired notification failed: $label ($target)"
+    triage_log "$event notification failed: $label ($target)"
   fi
 }
 

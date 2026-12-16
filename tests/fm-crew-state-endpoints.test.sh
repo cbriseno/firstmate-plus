@@ -5,6 +5,26 @@ set -u
 # shellcheck source=tests/crew-state-helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/crew-state-helpers.sh"
 
+test_unverified_codex_reports_next_step() {
+  reset_fakes
+  local d out
+  d=$(new_case unverified-codex)
+  make_repo_on_branch "$d/wt" fm/unverified
+  make_fakebin "$d" >/dev/null
+  fm_write_meta "$d/state/unverified.meta" "window=fm:fm-unverified" "worktree=$d/wt" "kind=ship" "harness=codex"
+  FM_FAKE_AXI_STATUS=""
+  FM_FAKE_RUNS_LIST=""
+  FM_FAKE_BUSY=1
+  out=$(run_crew_state "$d" unverified)
+  assert_contains "$out" 'state: unknown' 'an unverified Codex launch became active or idle'
+  assert_contains "$out" 'Match the recorded launch' 'missing next action for an unverified launch'
+  assert_contains "$out" 'codex-unverified' 'the underlying activity verdict was lost'
+  pass 'unverified Codex activity has a reason and a next step on both supported platforms'
+}
+
+test_unverified_codex_reports_next_step
+if [ "${FM_TEST_ONLY:-}" = codex-verification ]; then exit 0; fi
+
 test_no_run_busy_pane
 test_no_run_overview_zero_branch_falls_through
 test_no_run_launch_prompt_parked_is_not_working
