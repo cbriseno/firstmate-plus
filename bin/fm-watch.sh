@@ -866,6 +866,21 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
         fi
       fi
     fi
+  elif status_is_own_job_wait "$last"; then
+    wait_rc=0
+    job_declared=1
+    python3 "$SCRIPT_DIR/fm-pause-job.py" "$STATE" "$task" "$last" || wait_rc=$?
+    if [ "$wait_rc" = 4 ]; then
+      fm_obligation_observe "wait-$task" worker-wait "$last" \
+        "the durable jobs that parked $task could not be verified" "$STATE/$task.parked" "$task"
+      return
+    fi
+    # The job is already an observed condition. There is no missing deadline
+    # for the primary to supply while the record still reports live work.
+    if [ "$wait_rc" = 1 ]; then
+      fm_obligation_clear "pause-$task" && fm_obligation_clear "wait-$task"
+      return
+    fi
   else
     # A legacy free-text pause gets one recheck without guessing its process.
     wait_rc=2
@@ -917,6 +932,11 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
   [ "$wait_rc" != 0 ] || due=1
   [ "$unsafe" = 0 ] || due=1
   [ -z "$wait_problem" ] || due=1
+  # A date can trigger a recheck, never certify a durable job that is
+  # queued, starting or running.
+  if [ "$job_declared" = 1 ] && [[ "$last" = *'[wait-job='* ]] && [ "$wait_rc" = 1 ]; then
+    due=0
+  fi
   if [ "$due" = 1 ] && fm_task_parking_confirmed "$STATE/$task.parked"; then
     if [ -n "$wait_problem" ] || [ "$unsafe" != 0 ]; then
       FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-primary-action.sh" open "$task" \
@@ -1028,6 +1048,9 @@ paused_until_resume() {  # <window> <task> <declared-wait-line>
     return 0
   fi
   message="Your declared pause condition has been reached. Recheck the waiting condition and resume the task if it has cleared; append resolved with the pause's key when resuming, or declare the remaining wait. Pause: $last"
+  if status_is_own_job_wait "$last"; then
+    message="No jobs are still holding this wait. Inspect the terminal records before continuing. Only exit code 0 proves success. Previous wait: $last"
+  fi
   if [ -n "$wait_task" ] && [[ "$wait_task" != *:* ]]; then
     status_last_phase_line "$STATE/$wait_task.status" answer
     # Landing can happen after the observer already delivered the result.
@@ -1089,14 +1112,29 @@ pause_deliver_after_retry() (
 pause_timed_delivery() {
   local task=$1 win=$2 last=$3 key=$4 notice=$5 reason=$6 migration=$7 message=$8
   local marker="$STATE/.pause-notice-$task" legacy="$STATE/.pause-legacy-checked-$task"
-  local before after parked=0 retry_output retry_rc park_cause action_key retry_note=''
+  local before after parked=0 retry_output retry_rc park_cause action_key retry_note='' current
   # A replacement watcher or a new declaration can overtake the dispatch.
   fm_meta_get "$STATE/$task.parked" park_cause park_cause
   case "$park_cause" in general-pause|codex-weekly-quota) return 0 ;; esac
+  status_parked_wait_line "$STATE/$task.status" current
   [ -f "$STATE/$task.meta" ] && ! task_lifecycle_busy "$task" &&
     ! fm_general_pause_applies "$STATE" "$task" &&
-    [ "$(status_declared_wait_line "$STATE/$task.status")" = "$last" ] &&
+    [ "$current" = "$last" ] &&
     [ "$(cat "$marker" 2>/dev/null || true)" = "$notice" ] || return 0
+  if status_is_own_job_wait "$last"; then
+    fm_task_parking_confirmed "$STATE/$task.parked" &&
+      python3 "$SCRIPT_DIR/fm-pause-job.py" "$STATE" "$task" "$last" || return 0
+  elif [[ "$last" = *'[wait-job='* ]]; then
+    # Re-read the exact declaration at handoff. A timer, a parked
+    # registration and a job without a PID are not completion evidence.
+    local result
+    result=$(python3 "$SCRIPT_DIR/fm-pause-job.py" --result "$STATE" "$task" "$last") || return 0
+    case "$result" in
+      'Job '*' passed (exit 0).'|'Job '*' failed '*|'Job '*' was stopped.'*)
+        message="Your declared pause condition has been reached. $result Recheck the waiting condition and resume the task if clear. Pause: $last" ;;
+      *) message="Your durable job needs review. $result Verify the result before continuing. Pause: $last" ;;
+    esac
+  fi
   if action_key=$(status_wait_action_key "$last"); then
     pause_primary_action_ready "$task" "$last" "$action_key" || return 0
   fi
@@ -3900,6 +3938,7 @@ worker_undeclared_message() {  # <turn-ended-file> [pending-transcript-key]
   status_is_captain_relevant "$last" && return 1
   status_file_has_declared_wait "$STATE/$task.status" && return 1
   [ -z "$(status_own_open_decisions "$STATE/$task.status" "$kind")" ] || return 1
+  worker_owns_waiting_job "$task" "$kind" && return 1
   crew_is_provably_working "$task" && return 2
   sessions=$(fm_meta_get "$meta" sessions_file)
   [ -n "$sessions" ] || return 2
@@ -4172,7 +4211,8 @@ obligation_status_tick() {
     # watcher, and this loop ran about 250 of them per pass (8 Dec: 14-33 s).
     fm_meta_get "$meta" kind kind
     case "$kind" in host|scout|ship) ;; *) continue ;; esac
-    last=$(status_current_line "$STATE/$task.status" "$kind")
+    status_current_line "$STATE/$task.status" "$kind" last
+    status_worker_park_line "$STATE/$task.status" "$last" last
     status_line_verb "$last" verb
     case "$verb" in
       blocked|needs-decision|failed)
@@ -4297,6 +4337,8 @@ worker_wait_park() {  # <task> <current-status-line> [observed launch generation
     case "$last" in *'[wait-pid='*) return 0 ;; esac
     for job in "$STATE/$task.jobs"/*.json; do
       [ -f "$job" ] || continue
+      # Control rechecks the whole set under the park lock.
+      status_is_own_job_wait "$last" && break
       if fm_wait_job_declared "$last" "$job"; then
         if [ "$cause" != codex-weekly-quota ]; then
           # A queued job needs its worker to remain eligible for dispatch.
@@ -4343,7 +4385,9 @@ worker_wait_park_run() {  # <task> <status-line> <generation> <cause> <reviewed-
   fi
   # The per-task owner keeps this off the sweep. A whole-command timer here
   # would interrupt control after it has durably committed to stopping.
-  if [ -z "$cause" ] && [[ "$last" == *'[wait-job='* ]]; then wait_job=$last; fi
+  if [ -z "$cause" ] && { status_is_own_job_wait "$last" || [[ "$last" == *'[wait-job='* ]]; }; then
+    wait_job=$last
+  fi
   output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
     FM_PARK_WAIT_JOB="$wait_job" FM_PARK_WATCH_PID="${WORKER_COMPLETION_OWNER:-}" FM_PARK_WATCH_IDENTITY="${WORKER_COMPLETION_OWNER_IDENTITY:-}" FM_PARK_WATCH_GEN="$generation" \
     FM_PARK_REVIEWED_IDLE="$reviewed" FM_PARK_CODEX_WEEKLY="$cause" \
@@ -4359,6 +4403,14 @@ worker_wait_park_run() {  # <task> <status-line> <generation> <cause> <reviewed-
     fm_obligation_observe "park-$task" park-refused "${generation:-}:$rc:$output" \
       "unable to park $task (exit $rc): ${output:-inspect the recorded endpoint}" "" "$task" || return 1
   fi
+}
+
+worker_owns_waiting_job() {  # <task> <kind>
+  local current file="$STATE/$1.status"
+  [ -d "${file%.status}.jobs" ] || return 1
+  status_current_line "$file" "$2" current
+  status_worker_park_line "$file" "$current" current
+  status_is_own_job_wait "$current"
 }
 
 codex_weekly_worker() {  # <task-meta>; scope is this home's native Codex workers
@@ -5041,6 +5093,10 @@ worker_completion_tick() {
         continue
       fi
       status_declared_wait_line "$STATE/$task.status" wait_line
+      if [ -z "$wait_line" ]; then
+        status_worker_park_line "$STATE/$task.status" "$last" last
+        status_is_own_job_wait "$last" && wait_line=$last
+      fi
       own_open=
       [ -n "$wait_line" ] || [ "$landed" != 0 ] || own_open=$(status_own_open_decisions "$STATE/$task.status" "$kind")
       if [ -n "$wait_line" ]; then
@@ -7428,7 +7484,7 @@ task_waits_tick() {
       else
         fm_backend_target_of_meta "$meta" w || :
       fi
-      status_declared_wait_line "$STATE/$task.status" declared_wait
+      status_parked_wait_line "$STATE/$task.status" declared_wait
       paused_until_resume "$w" "$task" "$declared_wait" || return 1
     fi
     if [ -n "$scan_sig" ] && [ -n "$wait_recheck_at" ]; then
@@ -8477,6 +8533,11 @@ pane_observation_pass() {
       watch_remove_markers "$sf"
     else
       busy_now=1
+    fi
+    if [ "$busy_now" -ne 0 ] && [ "$kind" != secondmate ] && worker_owns_waiting_job "$task" "$kind"; then
+      wedge_episode_end "$key"
+      clear_write_tracking "$key"
+      continue
     fi
     if [ "$h" = "$prev" ]; then
       n=$(( $(cat "$cf" 2>/dev/null || echo 0) + 1 ))

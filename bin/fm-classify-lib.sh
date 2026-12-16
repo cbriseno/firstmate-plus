@@ -715,6 +715,51 @@ status_worker_wait_can_park() {  # <status-file> <current line> [verified-idle m
   awk -F '\t' '$2 == "working" {open=1} END {exit open ? 1 : 0}' <<< "$activities"
 }
 
+# A task's durable jobs can park a verified idle worker after the status
+# key closed (or before a pause was reported). Keep this out of the status
+# fold: the job records can change without an append to that file.
+status_worker_park_line() {  # <status-file> <current line> <out-var>
+  local _swp_file=$1 _swp_line=$2 _swp_verb _swp_jobs _swp_path=$1 _swp_task=${1##*/}
+  status_line_verb "$_swp_line" _swp_verb
+  case "$_swp_verb" in
+    ''|working|resolved)
+      if [ -d "${_swp_file%.status}.jobs" ]; then
+        case "$_swp_path" in */*) ;; *) _swp_path="./$_swp_path" ;; esac
+        _swp_jobs=$(python3 "$_FM_CLASSIFY_LIB_DIR/fm-pause-job.py" --active \
+          "${_swp_path%/*}" "${_swp_task%.status}") || _swp_jobs=''
+        [ -z "$_swp_jobs" ] || _swp_line="paused: [wait-own-jobs=$_swp_jobs] Waiting for durable task jobs."
+      fi ;;
+  esac
+  printf -v "$3" '%s' "$_swp_line"
+}
+
+status_is_own_job_wait() {  # <projected wait line>
+  [[ "$1" == 'paused: [wait-own-jobs='* ]]
+}
+
+# The receipt retains the resume condition after the job stops being active.
+# Existing receipts with explicitly named jobs also survive a resolved key.
+status_parked_wait_line() {  # <status-file> <out-var>
+  local _spw_file=$1 _spw_line _spw_saved='' _spw_phase='' _spw_keep_jobs='' _spw_field _spw_status
+  status_declared_wait_line "$_spw_file" _spw_line
+  if [ -f "${_spw_file%.status}.parked" ]; then
+    while IFS= read -r _spw_field; do
+      case "$_spw_field" in
+        park_phase=*) _spw_phase=${_spw_field#park_phase=} ;;
+        park_wait=*) _spw_saved=${_spw_field#park_wait=} ;;
+        park_keep_jobs=*) _spw_keep_jobs=${_spw_field#park_keep_jobs=} ;;
+      esac
+    done < "${_spw_file%.status}.parked"
+    if [ "$_spw_phase" = parked ] && [ -z "$_spw_line" ] &&
+      { { [ "$_spw_keep_jobs" = 1 ] && status_is_own_job_wait "$_spw_saved"; } ||
+        { [ "$_spw_keep_jobs" != 0 ] && status_is_paused "$_spw_saved" && [[ "$_spw_saved" == *'[wait-job='* ]]; }; }; then
+      status_last_phase_line "$_spw_file" _spw_status
+      case "$(status_line_verb "$_spw_status")" in done|failed) ;; *) _spw_line=$_spw_saved ;; esac
+    fi
+  fi
+  printf -v "$2" '%s' "$_spw_line"
+}
+
 # fm_wait_job_declared <wait-line> <job-record>: the record is a job that the
 # declared wait names with [wait-job=NAME]; a wait can name several, and
 # bin/fm-pause-job.py resumes on any of them.

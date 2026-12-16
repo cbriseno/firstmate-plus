@@ -13,6 +13,7 @@ BIN="$TMP_ROOT/bin"
 HOME_DIR="$TMP_ROOT/home"
 mkdir -p "$BIN" "$HOME_DIR/state"
 cp "$ROOT/bin/fm-close-delivered.sh" "$BIN/"
+cp "$ROOT/bin/fm-worktree-archive-lib.sh" "$ROOT/bin/fm-treehouse-reservations-lib.sh" "$BIN/"
 cat > "$BIN/fm-fleet-snapshot.sh" <<'SH'
 #!/usr/bin/env bash
 cat "$FM_HOME/snapshot.json"
@@ -56,7 +57,11 @@ task() {  # <id> <kind> <declaration> <current> <endpoint> <open-decisions>
   task answered scout "done" unknown absent 0 | jq '.current_state.declared_state="blocked"'
   task no-declaration ship '' paused alive 0
   task active-job scout "done" "done" alive 0 | jq '.current_state.background_jobs.items=[{state:"running"}]'
+  task hidden-job host "done" "done" absent 0 |
+    jq '.current_state.background_jobs={items:[{state:"passed"}],omitted:1}'
 } | jq -s '{tasks: .}' > "$HOME_DIR/snapshot.json"
+mkdir -p "$HOME_DIR/state/hidden-job.jobs"
+printf '{"state":"pending"}\n' > "$HOME_DIR/state/hidden-job.jobs/older.json"
 printf 'owns-board\t/x/data/owns-board/report.html\topen\t0\n-\t/x/.lavish/home.html\topen\t0\n' > "$HOME_DIR/boards.tsv"
 mkdir -p "$HOME_DIR/state/steered.inbox"
 printf 'read me\n' > "$HOME_DIR/state/steered.inbox/001.msg"
@@ -77,6 +82,9 @@ assert_contains "$OUT" 'stale | scout | unknown | unknown | - | keep:' 'unreadab
 assert_contains "$OUT" 'answered | scout | unknown | closed | - | keep:' 'an unresolved blocker outranks a stale done event'
 assert_contains "$OUT" 'no-declaration | ship | paused | open | - | keep:' 'missing declarations must not shift columns'
 assert_contains "$OUT" 'active-job | scout | delivered | open | - | keep: unfinished' 'an unfinished job retains the copy'
+assert_contains "$OUT" 'hidden-job | host | delivered | closed | - | keep: unfinished' 'a pending job outside the snapshot retained no copy'
+if run close hidden-job >/dev/null; then fail 'closed the owner of a pending job'; fi
+[ ! -s "$HOME_DIR/calls.log" ] || fail 'a pending job reached teardown'
 case "$OUT" in *a-secondmate*) fail 'a persistent secondmate was listed as closable' ;; esac
 pass 'list shows result, pane, board owner and a verdict for every worker'
 

@@ -9,6 +9,45 @@ TASK_ID="host-test-$$"
 fm_test_spawn_home "$TASK_HOME" codex
 printf 'manual\n' > "$TASK_HOME/config/backlog-backend"
 mkdir -p "$TASK_HOME/user-home"
+# A status publication must wake its owner without relying on a running watcher
+# or a later turn-end. Routine appends cannot requeue an already published span.
+publish_status() {
+  FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" \
+    FM_CONFIG_OVERRIDE="$TASK_HOME/config" bash "$ROOT/bin/fm-task-status.sh" "$@"
+}
+test_failure_refusal() {
+  local OUT FM_TASK_ID queue="$TASK_HOME/state/.wake-queue" before="$TMP_ROOT/before-refusal" prior
+  # Earlier cases may already have delivered an unrelated notice. Require
+  # exactly the original bytes until this task publishes a terminal event.
+  : > "$before"
+  [ ! -f "$queue" ] || cp "$queue" "$before"
+  prior=$(wc -l < "$before")
+  export FM_TASK_ID=reversible
+  publish_status reversible working 'found a reversible design choice'
+  OUT=$(publish_status reversible failed 'still need to choose and implement' 2>&1) \
+    && fail 'worker ended the task with recovery still available'
+  assert_contains "$OUT" 'choose a reversible step, record why, and continue' 'worker got no recovery guidance'
+  [ "$(wc -l < "$TASK_HOME/state/reversible.status")" -eq 1 ] || fail 'refused failure changed the status'
+  if [ -f "$queue" ]; then
+    cmp -s "$before" "$queue" || fail 'refused failure changed the wake queue'
+  elif [ -s "$before" ]; then
+    fail 'refused failure lost an earlier notice'
+  fi
+  publish_status reversible working 'chose the existing format because the change can be reverted locally'
+  publish_status reversible failed 'both authorized recovery paths exhausted' --exhausted-recovery
+  assert_grep 'both authorized recovery paths exhausted' "$TASK_HOME/state/reversible.status" 'terminal failure was lost'
+  [ "$(wc -l < "$queue")" -eq "$((prior + 1))" ] || fail 'terminal failure did not wake Firstmate once'
+  head -n "$((prior + 0))" "$queue" | cmp -s "$before" - || fail 'the earlier notice changed'
+  tail -n 1 "$queue" | grep -Fq reversible || fail 'wrong task announced a terminal failure'
+  pass 'workers get a recovery prompt before a bare terminal failure can change state or wake Firstmate'
+}
+
+if [ "${FM_TEST_ONLY:-}" = refused-failure ]; then
+  publish_status previous needs-decision 'Previous task has a pending question'
+  test_failure_refusal
+  exit $?
+fi
+
 FAKEBIN=$(fm_test_make_spawn_fakebin "$TMP_ROOT/fake")
 # Host-task behavior is independent of the real machine's admission load.
 cat > "$FAKEBIN/getconf" <<'EOF'
@@ -21,6 +60,41 @@ printf 'preserve\n' > "$TARGET"
 run_brief() {
   FM_HOME="$TASK_HOME" HOME="$TASK_HOME/user-home" bash "$ROOT/bin/fm-brief.sh" "$@"
 }
+test_delivered_host_batch_close() (
+  local OUT
+# The batch close runs the real snapshot, board list and teardown on a delivered host.
+run_brief batch-close --host --path "$TARGET" >/dev/null
+python3 - "$TASK_HOME/data/batch-close/brief.md" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('{TASK}', 'Finish host work.').replace('{FIRSTMATE_SPEC}', 'Close in a batch.').replace('{CAPTAIN_REQUIREMENTS}', '1. Fixture requirement.'))
+PY
+OUT=$(FM_MODEL_CATEGORY_OVERRIDE=1 fm_test_run_spawn "$TASK_HOME" "$TASK_HOME/data/batch-close/work" "$FAKEBIN" batch-close --host --harness 'printf fixture' --backend tmux) || fail "batch-close spawn failed: $OUT"
+publish_status batch-close 'done' verified
+run_batch() {
+  FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" FM_DATA_OVERRIDE="$TASK_HOME/data" \
+    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_PROJECTS_OVERRIDE="$TASK_HOME/projects" \
+    HOME="$TASK_HOME/user-home" PATH="$FAKEBIN:$PATH" TMUX=fake,1,0 bash "$ROOT/bin/fm-close-delivered.sh" "$@"
+}
+OUT=$(run_batch list 2>&1) || fail "close list failed: $OUT"
+assert_contains "$OUT" 'batch-close | host | unknown | unknown | - | keep:' 'an unknown harness authorized a close'
+# This fixture starts no client. Account for the remaining fake window
+# before expecting a delivery whose endpoint is known to be gone.
+"$FAKEBIN/tmux" kill-window -t firstmate:fm-batch-close
+OUT=$(run_batch list 2>&1) || fail "closed endpoint listing failed: $OUT"
+assert_contains "$OUT" 'batch-close | host | delivered' 'the view lists the delivered host'
+OUT=$(run_batch close batch-close 2>&1) || fail "batch close failed: $OUT"
+assert_contains "$OUT" '[1/1] batch-close: closed' 'the batch close reports progress'
+[ ! -e "$TASK_HOME/state/batch-close.meta" ] || fail 'the batch close left the worker open'
+[ "$(cat "$TARGET")" = preserve ] || fail 'the batch close changed the host target'
+pass 'the batch close closes a delivered host through the real snapshot and teardown'
+)
+if [ "${FM_TEST_ONLY:-}" = batch-close ]; then
+  export FM_FAKE_LAUNCH_LOG="$TMP_ROOT/launch.log" FM_FAKE_PANE_LOG="$TMP_ROOT/pane.log"
+  test_delivered_host_batch_close
+  exit
+fi
+
 # A rejected incomplete brief must not create scratch and prevent its retry.
 run_brief incomplete --host --path "$TARGET"
 OUT=$(fm_test_run_spawn "$TASK_HOME" "$TASK_HOME/data/incomplete/work" "$FAKEBIN" incomplete --host --harness codex --model codex-test --effort high --backend tmux) && fail 'incomplete brief launched'
@@ -144,24 +218,7 @@ FM_HOME="$TASK_HOME" PATH="$TMP_ROOT/load-bin:$PATH" bash "$ROOT/bin/fm-task-sta
 rm -f -- "$TASK_HOME/config/lane-capacity"
 pass 'load wait declaration compares against admission and preserves a valid boundary'
 
-# A status publication must wake its owner without relying on a running watcher
-# or a later turn-end. Routine appends cannot requeue an already published span.
-publish_status() {
-  FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" \
-    FM_CONFIG_OVERRIDE="$TASK_HOME/config" bash "$ROOT/bin/fm-task-status.sh" "$@"
-}
-export FM_TASK_ID=reversible
-publish_status reversible working 'found a reversible design choice'
-OUT=$(publish_status reversible failed 'still need to choose and implement' 2>&1) \
-  && fail 'worker ended the task with recovery still available'
-assert_contains "$OUT" 'choose a reversible step, record why, and continue' 'worker got no recovery guidance'
-[ "$(wc -l < "$TASK_HOME/state/reversible.status")" -eq 1 ] || fail 'refused failure changed the status'
-[ ! -s "$TASK_HOME/state/.wake-queue" ] || fail 'refused failure woke Firstmate'
-publish_status reversible working 'chose the existing format because the change can be reverted locally'
-publish_status reversible failed 'both authorized recovery paths exhausted' --exhausted-recovery
-assert_grep 'both authorized recovery paths exhausted' "$TASK_HOME/state/reversible.status" 'terminal failure was lost'
-[ "$(wc -l < "$TASK_HOME/state/.wake-queue")" -eq 1 ] || fail 'terminal failure did not wake Firstmate'
-pass 'workers get a recovery prompt before a bare terminal failure can change state or wake Firstmate'
+test_failure_refusal
 
 # A worker may not give up on one failed path: blocked needs two distinct routes it tried.
 export FM_TASK_ID=giveup
@@ -463,6 +520,14 @@ rm -f -- "$TASK_HOME/state/progress-case.parked"
 printf 'resolved [key=still-open]: route chosen\n' >> "$TASK_HOME/state/progress-case.status"
 run_obligation_status_tick >/dev/null
 [ -e "$TASK_HOME/state/.obligation-progress-progress-case" ] || fail 'removing the park receipt did not restore progress monitoring'
+python3 "$ROOT/bin/fm-task-job.py" "$TASK_HOME/state" progress-case build true >/dev/null
+run_obligation_status_tick >/dev/null
+[ ! -e "$TASK_HOME/state/.obligation-progress-progress-case" ] \
+  && [ ! -e "$TASK_HOME/state/.obligation-work-progress-case" ] \
+  || fail 'an owned pending job was treated as unattended after resolution'
+python3 "$ROOT/bin/fm-task-job.py" --detach "$TASK_HOME/state" progress-case build
+run_obligation_status_tick >/dev/null
+[ -e "$TASK_HOME/state/.obligation-progress-progress-case" ] || fail 'detached work kept the task exempt from progress monitoring'
 printf '{"presentation":{"phase":"implementation","progress":{"steps":[{"label":"Work","state":"active"}]}}}\n' > "$TASK_HOME/data/progress-case/presentation.json"
 before=$(wc -l < "$TASK_HOME/state/.wake-queue")
 run_obligation_status_tick >/dev/null
@@ -631,27 +696,7 @@ rm -f "$TASK_HOME/state/hosting.meta" "$TASK_HOME/state/hosting.status" "$LAVISH
 unset LAVISH_AXI_STATE_DIR
 pass 'a done worker that owns an open review board stays open and is explained once'
 
-# The batch close runs the real snapshot, board list and teardown on a delivered host.
-run_brief batch-close --host --path "$TARGET" >/dev/null
-python3 - "$TASK_HOME/data/batch-close/brief.md" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-p.write_text(p.read_text().replace('{TASK}', 'Finish host work.').replace('{FIRSTMATE_SPEC}', 'Close in a batch.').replace('{CAPTAIN_REQUIREMENTS}', '1. Fixture requirement.'))
-PY
-OUT=$(FM_MODEL_CATEGORY_OVERRIDE=1 fm_test_run_spawn "$TASK_HOME" "$TASK_HOME/data/batch-close/work" "$FAKEBIN" batch-close --host --harness 'printf fixture' --backend tmux) || fail "batch-close spawn failed: $OUT"
-publish_status batch-close 'done' verified
-run_batch() {
-  FM_HOME="$TASK_HOME" FM_STATE_OVERRIDE="$TASK_HOME/state" FM_DATA_OVERRIDE="$TASK_HOME/data" \
-    FM_CONFIG_OVERRIDE="$TASK_HOME/config" FM_PROJECTS_OVERRIDE="$TASK_HOME/projects" \
-    HOME="$TASK_HOME/user-home" PATH="$FAKEBIN:$PATH" TMUX=fake,1,0 bash "$ROOT/bin/fm-close-delivered.sh" "$@"
-}
-OUT=$(run_batch list 2>&1) || fail "close list failed: $OUT"
-assert_contains "$OUT" 'batch-close | host | delivered' 'the view lists the delivered host'
-OUT=$(run_batch close batch-close 2>&1) || fail "batch close failed: $OUT"
-assert_contains "$OUT" '[1/1] batch-close: closed' 'the batch close reports progress'
-[ ! -e "$TASK_HOME/state/batch-close.meta" ] || fail 'the batch close left the worker open'
-[ "$(cat "$TARGET")" = preserve ] || fail 'the batch close changed the host target'
-pass 'the batch close closes a delivered host through the real snapshot and teardown'
+test_delivered_host_batch_close
 
 # Run the emitted Claude command: a host grant must not swallow --settings.
 run_brief claude-host --host --path "$TARGET" >/dev/null

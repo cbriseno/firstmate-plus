@@ -30,6 +30,17 @@ command -v jq >/dev/null 2>&1 || { echo "fm-close-delivered: jq not found" >&2; 
 snapshot=$("$SCRIPT_DIR/fm-fleet-snapshot.sh" --json) || exit $?
 boards=$(FM_STATE_OVERRIDE="$STATE" bash "$SCRIPT_DIR/fm-lavish-watch.sh" owned 2>/dev/null) && boards_ok=1 || boards_ok=0
 
+# The snapshot limits background work to a short display list. A pending
+# job outside that list still needs the task's checkout, as does one that
+# arrived after the snapshot. Reuse the archive owner's complete check.
+jobs_settled() {
+  local jobs="$STATE/$1.jobs"
+  [ -e "$jobs" ] || [ -L "$jobs" ] || return 0
+  # shellcheck source=bin/fm-worktree-archive-lib.sh
+  declare -F fm_archive_jobs_settled >/dev/null || . "$SCRIPT_DIR/fm-worktree-archive-lib.sh" || return 1
+  fm_archive_jobs_settled "$jobs"
+}
+
 # Decode the full snapshot once. Keep unknown columns explicit so that
 # Bash does not shift a missing declaration into the current state.
 rows=$(jq -r '
@@ -69,11 +80,13 @@ facts() {
     break
   done <<< "$boards"
   if [ "$kind" = secondmate ]; then return 1
+  elif [ "$decl" = 'done' ] && [ "$cur" = unknown ] && [ "$delivery" != delivered ]; then
+    verdict='keep: done was declared but current activity is unverified'
   elif [ "$delivery" != delivered ]; then verdict="keep: no result delivered yet ($cur)"
   elif [ "$boards_ok" = 0 ]; then verdict='keep: board ownership could not be read'
   elif [ -n "$board" ]; then verdict="keep: owns open board ${board##*/}"
   elif [ "$decisions" != 0 ]; then verdict='keep: open decision'
-  elif [ "$busy" != false ]; then verdict='keep: unfinished or unverified background job'
+  elif [ "$busy" != false ] || ! jobs_settled "$id"; then verdict='keep: unfinished or unverified background job'
   else
     verdict=safe
     for file in "$STATE/$id.inbox"/*.msg "$STATE/$id.inbox"/.*.msg "$STATE/$id.inbox/.msg"; do

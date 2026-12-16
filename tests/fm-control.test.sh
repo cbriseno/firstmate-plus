@@ -285,7 +285,7 @@ test_interrupt_sends_each_harness_verified_key() {
     out=$(run_control "$dir" t1 interrupt); rc=$?
     expect_code 0 "$rc" "interrupt on $harness should succeed"$'\n'"$out"
     IFS=$'\t' read -r expected key repeat clear <<< "$(verified_adapter_contract "$harness")"
-    want=$(for _ in $(seq 1 "$repeat"); do printf '%s\n' "$key"; done)
+    want=$(for ((copy=0; copy<repeat; copy++)); do printf '%s\n' "$key"; done)
     [ -z "$clear" ] || want="$want"$'\n'"$clear"
     got=$(keys_sent "$dir")
     [ "$got" = "$want" ] \
@@ -768,6 +768,7 @@ SH
 # A declared task job runs outside the worker and survives its relaunch, so
 # its wait may park, beside other running jobs; a process wait or an
 # undeclared pending job may not.
+# An owned job also permits an automatic park after its status key closes.
 test_automatic_park_accepts_a_declared_task_job() {
   local dir gen out state
   dir=$(new_case park-job)
@@ -779,13 +780,13 @@ test_automatic_park_accepts_a_declared_task_job() {
   printf 'busy_gen=%s\n' "$gen" >> "$state/t1.meta"
   bash "$ROOT/bin/fm-busy-event.sh" apply "$state" t1 idle --gen "$gen" --source claude-hook --event Stop || fail 'initial idle event'
   mkdir -p "$state/t1.jobs"
-  printf '{"state":"running","pid":1}\n' > "$state/t1.jobs/build.json"
+  printf '{"state":"running","pid":%s}\n' "$$" > "$state/t1.jobs/build.json"
   out=$(run_control "$dir" t1 park --when-idle) || :
   case "$out" in *'owns a pending'*) fail "a declared task job kept its worker's pane: $out" ;; esac
   assert_contains "$out" 'active or unverified work' 'the declared job wait did not reach the process-scope check'
   rm -f -- "$state/t1.parked"
   # Another running job beside the declared wait survives the park too.
-  printf '{"state":"running","pid":1}\n' > "$state/t1.jobs/other.json"
+  printf '{"state":"running","pid":%s}\n' "$$" > "$state/t1.jobs/other.json"
   out=$(run_control "$dir" t1 park --when-idle) || :
   case "$out" in *'owns a pending'*) fail "a running job beside the declared wait kept the pane: $out" ;; esac
   assert_contains "$out" 'active or unverified work' 'the running job beside the wait did not reach the process-scope check'
@@ -795,7 +796,8 @@ test_automatic_park_accepts_a_declared_task_job() {
   printf 'paused: [wait-job=build] [wait-job=queued] waiting for two jobs\n' > "$state/t1.status"
   out=$(run_control "$dir" t1 park --when-idle) || :
   case "$out" in *'owns a pending'*) fail "the second declared job was treated as undeclared: $out" ;; esac
-  rm -f -- "$state/t1.parked"
+  rm -f -- "$state/t1.parked" "$state/t1.jobs/queued.json"
+  printf '{"state":"pending"}\n' > "$state/t1.jobs/other.json"
   printf 'paused: [wait-job=build] waiting for the lint job\n' > "$state/t1.status"
   if out=$(run_control "$dir" t1 park --when-idle); then fail 'parked beside an undeclared pending job'; fi
   assert_contains "$out" 'owns a pending job' 'an undeclared pending job did not keep the worker'
@@ -803,6 +805,16 @@ test_automatic_park_accepts_a_declared_task_job() {
   printf 'paused: [wait-pid=1] until 2099-01-01T00:00Z\n' > "$state/t1.status"
   if out=$(run_control "$dir" t1 park --when-idle); then fail 'parked a worker waiting on its own process'; fi
   assert_contains "$out" 'owns a pending process' 'a process wait did not keep the worker'
+  printf '%s\n' 'working [key=assignment]: Validate the change' \
+    'paused [key=relay]: [wait-job=build] Waiting for the build' \
+    'resolved [key=relay]: Relay received' > "$state/t1.status"
+  out=$(run_control "$dir" t1 park --when-idle) || :
+  assert_contains "$out" 'active or unverified work' 'the closed-key job did not reach the locked process-scope check'
+  if out=$(FM_PARK_WAIT_JOB='paused: [wait-own-jobs=other] Waiting for durable task jobs.' \
+    run_control "$dir" t1 park --when-idle); then
+    fail 'accepted a park proposal for a different job set'
+  fi
+  assert_contains "$out" 'durable job wait changed before parking' 'the controller accepted a stale proposal'
   # A pause on someone else's answer has no condition to watch, but an idle
   # worker observes nothing either: only a steer resumes it, through the inbox.
   rm -rf -- "$state/t1.jobs" "$state/t1.parked"
@@ -1994,10 +2006,10 @@ PY
 }
 
 test_manual_park_stops_legacy_job() {
-  local dir
-  dir=$(new_case park-legacy-job)
+  local mode=${1:-declared} dir
+  dir=$(new_case "park-legacy-job-$mode")
   add_task "$dir" t1 claude
-  python3 - "$ROOT" "$dir" <<'PY' || fail 'parking did not stop the pre-upgrade job'
+  python3 - "$ROOT" "$dir" "$mode" <<'PY' || fail 'parking did not stop the pre-upgrade job'
 import json
 import os
 from pathlib import Path
@@ -2005,14 +2017,20 @@ import subprocess
 import sys
 import time
 
-root, directory = map(Path, sys.argv[1:])
+root, directory = map(Path, sys.argv[1:3])
 home = directory / 'home'
 state = home / 'state'
 jobs = state / 't1.jobs'
 jobs.mkdir()
 record = jobs / 'old.json'
-declaration = 'paused: [wait-job=old] work is running'
-(state / 't1.status').write_text(declaration + '\n')
+declaration = 'paused [key=job]: [wait-job=old] work is running'
+status = state / 't1.status'
+status.write_text(declaration + '\n')
+wait = declaration
+if sys.argv[3] == 'resolved':
+    with status.open('a') as stream:
+        stream.write('resolved [key=job]: Relay received\n')
+    wait = 'paused: [wait-own-jobs=old] Waiting for durable task jobs.'
 with (state / 't1.meta').open('a') as meta:
     meta.write(f'spawn_gen=test\nprocess_scope={state.resolve()}/t1:test\n')
 legacy = directory / 'fm-task-job.py'
@@ -2039,11 +2057,14 @@ try:
     pid = json.loads(record.read_text())['pid']
     control = ['bash', str(root / 'bin/fm-control.sh'), 't1', 'park']
     subprocess.run(control + ['--when-idle'], check=True,
-                   env=dict(env, FM_PARK_WAIT_JOB=declaration))
-    assert (state / 't1.parked').exists(), 'waiting worker did not park'
+                   env=dict(env, FM_PARK_WAIT_JOB=wait))
+    receipt = state / 't1.parked'
+    assert 'park_keep_jobs=1' in receipt.read_text().splitlines(), 'job wait was lost from the parking receipt'
     assert wrapper.poll() is None and json.loads(record.read_text())['state'] == 'running', (
         'retiring the waiting conversation stopped its job')
+    status.write_text(declaration + '\n')
     subprocess.run(control, check=True, env=env)
+    assert 'park_keep_jobs=1' not in receipt.read_text().splitlines(), 'deliberate park left job dispatch admitted'
     assert json.loads(record.read_text())['stop_reason'] == 'park'
     assert json.loads(record.read_text())['state'] == 'stopped'
     wrapper.wait(timeout=10)
@@ -2060,12 +2081,13 @@ finally:
         wrapper.terminate()
         wrapper.wait(timeout=10)
 PY
-  pass 'a declared job survives idle retirement and stops with its detached child on explicit park'
+  pass "a $mode job wait survives idle retirement and stops the job only on deliberate park"
 }
 
 test_pause_task_jobs() {
   test_general_pause_stops_task_jobs
   test_manual_park_stops_legacy_job
+  test_manual_park_stops_legacy_job resolved
 }
 
 # A job is worker work the watcher starts, so it runs at the worker's priority;

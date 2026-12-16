@@ -2556,6 +2556,68 @@ SH
   } > "$fakebin/python3" && chmod +x "$fakebin/python3"
 }
 
+test_resolved_durable_job_wait_parks_and_resumes() (
+  local dir state out
+  dir=$(make_case resolved-durable-job); state="$dir/state"
+  stub_park_scope "$dir/fakebin" || fail 'could not install the park scope fixture'
+  mkdir -p "$state/owned.jobs" "$dir/scripts"
+  printf 'kind=scout\nwindow=test:fm-owned\nharness=claude\nbackend=tmux\n' > "$state/owned.meta"
+  printf '%s\n' 'working [key=assignment]: Validate the change' \
+    'paused [key=relay]: [wait-job=build] Waiting for the build' \
+    'resolved [key=relay]: Relay received' > "$state/owned.status"
+  printf '{"state":"running","pid":%s}\n' "$$" > "$state/owned.jobs/build.json"
+  cat > "$dir/scripts/fm-send.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$2" >> "$FM_HOME/resumes"
+rm -f -- "$FM_STATE_OVERRIDE/$1.parked"
+SH
+  chmod +x "$dir/scripts/fm-send.sh"
+  # Keep production status classification and wait dispatch. The endpoint
+  # adapter records the park checkpoint and the subsequent resume request.
+  # shellcheck disable=SC2016 # Expanded by the inner shell.
+  out=$(FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_CONFIG_OVERRIDE="$dir/config" \
+    PATH="$dir/fakebin:$PATH" bash -c '
+      . "$1"
+      fm_busy_classify_meta() { printf "idle fixture"; }
+      pause_backlog_hold() { return 1; }
+      bash() {
+        case "$1 ${3:-}" in
+          */fm-control.sh\ park)
+            printf "park_phase=parked\npark_keep_jobs=1\npark_wait=%s\n" "$FM_PARK_WAIT_JOB" > "$STATE/$2.parked" ;;
+          *) command bash "$@" ;;
+        esac
+      }
+      tick() {
+        task_waits_tick || return 1
+        wait
+      }
+      worker_completion_tick || exit 1
+      fm_task_parking_confirmed "$STATE/owned.parked" || { echo "active job lost its park"; exit 2; }
+      declared="paused [key=other]: Review until 2080-01-01T00:00Z"
+      printf "%s\n" "$declared" >> "$STATE/owned.status"
+      status_parked_wait_line "$STATE/owned.status" actual
+      [ "$actual" = "$declared" ] || { echo "park receipt shadowed a declared pause"; exit 8; }
+      printf "%s\n" "resolved [key=other]: Review cleared" >> "$STATE/owned.status"
+      ln -s "$SCRIPT_DIR/fm-pause-job.py" "$FM_HOME/scripts/fm-pause-job.py"
+      ln -s "$SCRIPT_DIR/fm-watch-inputs.py" "$FM_HOME/scripts/fm-watch-inputs.py"
+      watcher_backlog_probe
+      SCRIPT_DIR="$FM_HOME/scripts"
+      tick || exit 3
+      [ ! -e "$FM_HOME/resumes" ] || { echo "live job resumed early"; exit 4; }
+      printf "{\042state\042:\042done\042}\n" > "$STATE/owned.jobs/build.json"
+      tick || exit 5
+      [ ! -e "$STATE/owned.parked" ] && grep -Fq "build" "$FM_HOME/resumes" || exit 6
+      tick || exit 7
+      [ "$(wc -l < "$FM_HOME/resumes")" -eq 1 ]
+    ' _ "$WATCH" 2>&1) || fail "resolved durable job: $out"
+  pass 'a running job parks an idle worker past resolution and resumes it once on completion'
+)
+
+if [ "${FM_TEST_ONLY:-}" = resolved-durable-job ]; then
+  test_resolved_durable_job_wait_parks_and_resumes
+  exit $?
+fi
+
 # Real incident (8 Dec): two finished workers kept their panes 21 and 31
 # minutes after their turns ended, with nothing recorded about why. Extra
 # processes in the scope defer the park; the reason is now kept, and a park
@@ -7967,6 +8029,7 @@ case "${FM_TEST_SUITE_PART:-0}" in
     test_nonterminal_stale_repairs_missing_or_corrupt_timer
     ;;
   2)
+    test_resolved_durable_job_wait_parks_and_resumes
     test_wedge_escalation_deferred_while_worktree_is_written
     test_write_deferral_resurfaces_on_the_bounded_cadence
     test_secondmate_home_supervision_churn_is_not_write_evidence

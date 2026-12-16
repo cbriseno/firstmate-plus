@@ -79,6 +79,10 @@ park_backlog_blockers() {  # <out-var>: the open blockers of this task's backlog
 
 park_stop_jobs() {
   [ -d "$STATE/$ID.jobs" ] || return 0
+  local receipt="$STATE/$ID.parked"
+  if [ "$(fm_meta_get "$receipt" park_keep_jobs)" = 1 ]; then
+    sed 's/^park_keep_jobs=1$/park_keep_jobs=0/' "$receipt" > "$receipt.tmp" && mv -f "$receipt.tmp" "$receipt" || return 1
+  fi
   python3 "$SCRIPT_DIR/fm-task-job.py" --stop "$STATE" "$ID" "$1"
 }
 
@@ -89,7 +93,7 @@ park_cancel_copy_tests() {
 
 do_park() {
   fm_diag_flow_step park-check 2>/dev/null || :
-  local pending job wait_line state verdict process_check socket='' park_cause='' saved="$STATE/$ID.parked"
+  local pending job wait_line current_wait state verdict process_check socket='' park_cause='' saved="$STATE/$ID.parked"
   local quota_episode quota_balance park_wait relay_generation=${1:-} saved_relay_generation phase
   local PARK_WHEN_IDLE=$PARK_WHEN_IDLE emergency=${FM_GENERAL_PAUSE_EPOCH:-} stop_status=0 job_stop_reason=park keep_job=0
   # do_exit_agent rechecks this occurrence before sending input.
@@ -154,15 +158,23 @@ do_park() {
   if [ -n "$emergency" ]; then
     fm_general_pause_applies "$STATE" "$ID" && [ "$(head -n 1 "$STATE/.pause-general")" = "$emergency" ] || return 0
   fi
+  if [ "$PARK_WHEN_IDLE" = 1 ] && [ "$phase" != stopping ] && [ -z "$park_cause" ]; then
+    status_worker_park_line "$STATE/$ID.status" "$wait_line" park_wait
+    [ -z "${FM_PARK_WAIT_JOB:-}" ] || [ "$park_wait" = "$FM_PARK_WAIT_JOB" ] ||
+      die 'durable job wait changed before parking; retry the current task'
+  fi
   if fm_general_pause_applies "$STATE" "$ID"; then
     job_stop_reason=general-pause
-  elif [ "$PARK_WHEN_IDLE" = 1 ] && [ -z "$park_cause" ] &&
-       [ -n "${FM_PARK_WAIT_JOB:-}" ] && [ "$wait_line" = "$FM_PARK_WAIT_JOB" ]; then
-    # The watcher retires only the conversation while this job completes.
-    keep_job=1
+  elif [ "$PARK_WHEN_IDLE" = 1 ] && [ -z "$park_cause" ]; then
+    # A verified job wait retires the conversation while the job runs.
+    if { [ -f "$saved" ] && [ "$(fm_meta_get "$saved" park_keep_jobs)" = 1 ]; } ||
+       status_is_own_job_wait "$park_wait" ||
+       { [ -n "${FM_PARK_WAIT_JOB:-}" ] && [ "$park_wait" = "$FM_PARK_WAIT_JOB" ]; }; then
+      keep_job=1
+    fi
   fi
   if [ "$phase" != stopping ] && [ -z "$park_cause" ] &&
-     ! status_worker_wait_can_park "$STATE/$ID.status" "$wait_line" "$PARK_WHEN_IDLE"; then
+     ! status_worker_wait_can_park "$STATE/$ID.status" "$park_wait" "$PARK_WHEN_IDLE"; then
     # Native turn failure or an open backlog prerequisite can attest why a
     # worker without a usable declaration may park.
     if [ "$HARNESS" = codex ] && ! fm_general_pause_applies "$STATE" "$ID" &&
@@ -262,7 +274,10 @@ do_park() {
       fi
     fi
     if [ -z "$park_cause" ]; then
-      status_worker_wait_can_park "$STATE/$ID.status" "$wait_line" "$PARK_WHEN_IDLE" ||
+      status_worker_park_line "$STATE/$ID.status" "$wait_line" current_wait
+      [ "$current_wait" = "$park_wait" ] ||
+        die 'durable job wait changed while parking; retry the current task'
+      status_worker_wait_can_park "$STATE/$ID.status" "$park_wait" "$PARK_WHEN_IDLE" ||
         die 'worker still has an unfinished assignment; retry after its verified wait'
     fi
   fi
@@ -271,7 +286,8 @@ do_park() {
     case "$wait_line" in *'[wait-pid='*) die 'worker still owns a pending process' ;; esac
     for job in "$STATE/$ID.jobs"/*.json; do
       [ -f "$job" ] || continue
-      # A declared job wait is observable after a deliberate park stops it.
+      # Control already verified the current job set under the lock.
+      status_is_own_job_wait "$park_wait" && break
       fm_wait_job_declared "$wait_line" "$job" && continue
       fm_task_job_parks_beside "$wait_line" "$job" && continue
       fm_task_job_quiescent "$job" ||
@@ -301,7 +317,7 @@ do_park() {
     fi
     fm_diag_flow_step checkpoint 2>/dev/null || :
     park_save_checkpoint "$saved" "$park_cause" "$park_wait" "$relay_generation" \
-      "${quota_episode:-}" "${quota_balance:-}" "$park_failure" || return $?
+      "${quota_episode:-}" "${quota_balance:-}" "$park_failure" "$keep_job" || return $?
   fi
   fm_lock_release "$PARK_META_LOCK" || return 1
   PARK_META_LOCK=
@@ -356,8 +372,8 @@ do_park() {
   echo "parked $ID backend=$BACKEND worktree=$WT"
 }
 
-park_save_checkpoint() {  # <receipt> <cause> <wait> <relay generation> <quota episode> <quota balance> <turn failure>
-  local saved=$1 park_cause=$2 park_wait=$3 relay_generation=$4 quota_episode=$5 quota_balance=$6 turn_failure=$7
+park_save_checkpoint() {  # <receipt> <cause> <wait> <relay generation> <quota episode> <quota balance> <turn failure> <keep job>
+  local saved=$1 park_cause=$2 park_wait=$3 relay_generation=$4 quota_episode=$5 quota_balance=$6 turn_failure=$7 keep_job=$8
   local note="$DATA/$ID/park-note.md" emergency=${FM_GENERAL_PAUSE_EPOCH:-} socket=''
   if [ "$KIND" = ship ] && [ -z "$emergency" ]; then
     FM_HOME="$FM_HOME" FM_DATA_OVERRIDE="$DATA" FM_STATE_OVERRIDE="$STATE" \
@@ -375,6 +391,7 @@ park_save_checkpoint() {  # <receipt> <cause> <wait> <relay generation> <quota e
     awk -F= '$1 ~ /^(harness|model|effort|kind|worktree|project|spawn_gen|spawned_at|sessions_file|window|backend|herdr_session|herdr_pane_id)$/ {print}' "$META"
     printf '\npark_phase=stopping\npark_wait=%s\npark_tmux_socket=%s\n' "$park_wait" "$socket"
     [ -z "$park_cause" ] || printf 'park_cause=%s\n' "$park_cause"
+    printf 'park_keep_jobs=%s\n' "$keep_job"
     [ -z "$turn_failure" ] || printf 'park_failure=%s\n' "$turn_failure"
     [ -z "$relay_generation" ] || printf 'park_relay_generation=%s\n' "$relay_generation"
     if [ "$park_cause" = codex-weekly-quota ]; then
