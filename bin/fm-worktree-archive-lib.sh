@@ -11,6 +11,19 @@ fm_archive_git() {
   python3 "$SCRIPT_DIR/fm-worktree-custody.py" "$@"
 }
 
+# A pending order still needs its original checkout. Handled receipts live
+# in a subdirectory. An unverifiable inbox never authorizes a close.
+fm_archive_inbox_clear() { # <task inbox directory>
+  local message
+  [ ! -L "$1" ] || return 1
+  [ -e "$1" ] || return 0
+  [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || return 1
+  for message in "$1"/*.msg; do
+    [ ! -e "$message" ] && [ ! -L "$message" ] || return 1
+  done
+  return 0
+}
+
 # Only done and failed jobs permit custody of an idle checkout. A long
 # history used to start a new JSON reader for every entry under the lock.
 # Recheck the inventory before returning and never cache an earlier pass.

@@ -60,8 +60,39 @@ exec "$FM_ARCHIVE_REAL_BASH" "$@"
 SH
   chmod +x "$home/tools/bash"
   local -x PATH="$home/tools:$PATH"
+  if [ "${FM_TEST_ONLY:-}" = archive_inbox ] || [ -z "${FM_TEST_ONLY:-}" ]; then
+    exercise_inbox_refusal "$home" "$copy"
+    [ "${FM_TEST_ONLY:-}" != archive_inbox ] || return 0
+  fi
   exercise_archive_close_guard "$home" "$project" "$copy"
 }
+
+exercise_inbox_refusal() (
+  local home=$1 copy=$2 inbox="$1/state/held.inbox" out
+  local receipt="$1/state/worktree-archive-refused-reconcile/held"
+  mkdir -p "$inbox/handled" "${receipt%/*}"
+  printf 'unread fixture order\n' > "$inbox/001.msg"
+  touch "$home/succeed"
+  # A generic negative record from an older installation cannot hide a
+  # concrete blocker. A handled message must not wait for its TTL either.
+  printf '%s\nservices\nautomatic preserving close refused the task\n\n' "$(date +%s)" > "$receipt"
+  out=$("$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain 2>&1) ||
+    fail 'unread steering broke archive maintenance'
+  assert_contains "$out" 'unread steering requires disposition' 'a generic refusal hid unread steering'
+  assert_grep 'unread steering requires disposition' "$receipt" 'the reason was not retained'
+  assert_absent "$home/attempts" 'unread steering reached teardown'
+  assert_equals 'unread fixture order' "$(cat "$inbox/001.msg")" 'maintenance consumed an unread order'
+  assert_equals 'unsaved work' "$(cat "$copy/local")" 'maintenance lost the working copy'
+  mv "$inbox/001.msg" "$inbox/handled/"
+  # Simulate coarse timestamps where the inbox did not become visibly newer.
+  touch -r "$receipt" "$inbox"
+  "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain >/dev/null 2>&1 ||
+    fail 'acknowledged steering blocked maintenance'
+  assert_equals 'reconcile' "$(cat "$home/attempts")" 'acknowledgement did not release exactly one retry'
+  assert_present "$inbox/handled/001.msg" 'the handled receipt disappeared'
+  rm -f -- "$home/attempts" "$home/succeed" "$home/fallback" "$receipt"
+  pass 'reconciliation preserves unread orders and retires their refusal as soon as they are handled'
+)
 
 exercise_archive_close_guard() (
   local home=$1 project=$2 copy=$3
@@ -184,7 +215,7 @@ test_archive_job_history() (
 )
 
 case "${FM_TEST_ONLY:-}" in
-  archive_close_guard) test_archive_close_guard; exit $? ;;
+  archive_close_guard|archive_inbox) test_archive_close_guard; exit $? ;;
   archive_job_history) test_archive_job_history; exit $? ;;
   '') test_archive_job_history && test_archive_close_guard || exit 1 ;;
 esac

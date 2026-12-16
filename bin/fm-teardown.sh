@@ -2608,6 +2608,7 @@ preserve_task_worktree() {
 # locks. The scheduler's ordering snapshot alone cannot authorize a return.
 validate_automatic_preserving_close() {
   local parked="$STATE/$ID.parked" status="$STATE/$ID.status" row='' attached endpoint line branch head dirty inventory slot hidden
+  fm_archive_inbox_clear "$STATE/$ID.inbox" || return 1
   case "$KIND" in ship|scout) ;; *) return 1 ;; esac
   [ "$PROJ" -ef "$PRESERVE_PROJECT" ] &&
     [ -z "$(fm_meta_get "$META" remote_host)" ] &&
@@ -2689,6 +2690,7 @@ validate_automatic_preserving_close() {
     PRESERVE_READY_HEAD=$head
   fi
 
+  fm_archive_inbox_clear "$STATE/$ID.inbox" || return 1
   [ "$PRESERVE_SLOT_RELEASED" = 0 ] || return 0
   # Preserve through the archive path when a commit would collapse distinct
   # staged and unstaged versions. Nested repositories need separate custody.

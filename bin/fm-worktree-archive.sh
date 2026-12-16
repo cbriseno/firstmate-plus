@@ -226,6 +226,13 @@ archive_reconcile() ( # [project] [excluded task], bounded to one successful clo
       if [ ! -f "$STATE/$task.backlog-close" ] &&
          archive_refusal_stands "$task" "$(archive_refusal_marker "$task" reconcile)"; then continue; fi
     fi
+    if ! fm_archive_inbox_clear "$STATE/$task.inbox"; then
+      if [ -z "$restriction" ]; then
+        archive_refusal_record "$task" reconcile 'unread steering requires disposition'
+      fi
+      printf 'Refused preserving close for %s: unread steering requires disposition\n' "$task" >&2
+      continue
+    fi
     rc=0
     # A foreground slot request bypasses all negative receipts. Only the
     # periodic pass asks teardown to distinguish validation from contention.
@@ -457,13 +464,23 @@ archive_service_inputs() { # <task> <output variable>
 }
 
 archive_refusal_stands() { # <task> [marker]
-  local task=$1 marker=${2:-} recorded='' input worktree saved='' current=''
+  local task=$1 marker=${2:-} recorded='' input worktree saved='' current='' obstacle=''
   [ -n "$marker" ] || marker=$(archive_refusal_marker "$task")
   [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
   {
     IFS= read -r recorded || return 1
     IFS= read -r saved || saved=''
+    IFS= read -r obstacle || obstacle=''
   } < "$marker"
+  # Acknowledgement can race the receipt write or share its timestamp.
+  # An older generic refusal must not hide new steering on the same path.
+  if [ "$marker" = "$STATE/worktree-archive-refused-reconcile/$task" ]; then
+    if fm_archive_inbox_clear "$STATE/$task.inbox"; then
+      [ "$obstacle" != 'unread steering requires disposition' ] || return 1
+    else
+      [ "$obstacle" = 'unread steering requires disposition' ] || return 1
+    fi
+  fi
   if [ -z "$saved" ]; then
     # Old receipts have no service snapshot. Recheck their original input.
     [ ! "$STATE/.post-install-continuations" -nt "$marker" ] || return 1
@@ -481,15 +498,15 @@ archive_refusal_stands() { # <task> [marker]
   done
 }
 
-archive_refusal_record() { # <task> [kind]
-  local marker temporary services=''
+archive_refusal_record() { # <task> [kind] [reason]
+  local marker temporary services='' reason=${3:-}
   marker=$(archive_refusal_marker "$1" "${2:-}")
   [ -f "$STATE/$1.meta" ] || return 0
   [ -n "${2:-}" ] || [ -n "$(fm_meta_get "$STATE/$1.meta" worktree)" ] || return 0
   mkdir -p "${marker%/*}" || return 0
   temporary=$(mktemp "${marker%/*}/.refused.XXXXXX") || return 0
   archive_service_inputs "$1" services
-  if ! date +%s > "$temporary" || ! printf '%s\n' "$services" >> "$temporary" || ! mv -f -- "$temporary" "$marker"; then
+  if ! date +%s > "$temporary" || ! printf '%s\n%s\n' "$services" "$reason" >> "$temporary" || ! mv -f -- "$temporary" "$marker"; then
     rm -f -- "$temporary"
   fi
 }
@@ -501,6 +518,7 @@ case "${1:-}" in
     candidates=$(archive_candidates "$project" "$excluded" '' parked) || exit 1
     while IFS=$'\t' read -r epoch task; do
       [ -n "$task" ] || continue
+      fm_archive_inbox_clear "$STATE/$task.inbox" || continue
       rc=0
       archive_try_preserving_close "$task" parked "$project" || rc=$?
       case "$rc" in 0) exit 0 ;; 76) exit 75 ;; esac
