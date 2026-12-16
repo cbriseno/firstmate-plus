@@ -93,7 +93,7 @@ RPC="$SCRIPT_DIR/fm-codex-native-rpc.py"
 GRACE=${FM_GUARD_GRACE:-300}
 case "$MODE" in --native-guard) PAYLOAD=$(cat) ;; esac
 needs_watcher() {
-  [ -s "$FM_WAKE_QUEUE" ] || fm_supervision_needed "$STATE"
+  fm_supervision_poll_needed "$STATE" "$FM_WAKE_QUEUE"
 }
 NATIVE_REQUIRED=0
 legacy_message='Firstmate retained the pending notices for native receipt. Upgrade to Codex CLI 0.172.0 and reopen this primary with bash bin/fm-primary-launch.sh codex. To continue the same thread, pass resume and its session ID. Leave the Firstmate queue in place.'

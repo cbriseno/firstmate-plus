@@ -1492,7 +1492,7 @@ families_for_changed_path() {
       printf '%s\n' real-herdr-gated
       printf '%s\n' pure-contract-unit
       ;;
-    bin/fm-watch*|bin/fm-wake*|bin/fm-codex-native-lib.sh|bin/fm-codex-stop-autoarm.sh|bin/fm-inactive-reconcile.sh|\
+    bin/fm-watch*|bin/fm-wake*|bin/fm-codex-native-lib.sh|bin/fm-codex-stop-autoarm.sh|bin/fm-supervision-lib.sh|bin/fm-inactive-reconcile.sh|\
     bin/fm-classify-lib.sh|bin/fm-daemon*|bin/fm-turnend-guard*|bin/fm-guard.sh)
       printf '%s\n' watcher-wake-lock
       printf '%s\n' __script__:fm-pause-job-watch.test.sh
@@ -1671,7 +1671,7 @@ families_for_changed_path() {
         '__script__:fm-codex-native-owner-live.test.sh'
       ;;
     bin/fm-task-job.py)
-      printf '%s\n' '__script__:fm-control.test.sh'
+      printf '%s\n' '__script__:fm-control.test.sh' '__script__:fm-task-job-reap.test.sh'
       ;;
     bin/fm-cleanup.sh|bin/fm_task_scratch.py)
       printf '%s\n' '__script__:fm-cleanup.test.sh' '__script__:fm-control-relaunch.test.sh' '__script__:fm-teardown.test.sh'

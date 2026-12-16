@@ -5,6 +5,90 @@
 set -euo pipefail
 # shellcheck source=tests/lib.sh disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+test_desktop_queue() {
+  local world
+  world=$(fm_test_tmproot fm-job-admission)
+  python3 -IB - "$ROOT/bin" "$world" <<'PY' || fail "ordinary jobs started before their owner's admission"
+import fcntl, json, os, runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+
+tools, home = map(Path, sys.argv[1:])
+state = home / 'state'
+config = home / 'config'
+pool = home / 'pool'
+for p in (config, pool / 'units', state):
+    p.mkdir(parents=True)
+sys.path.insert(0, str(tools))
+os.environ.update(FM_GOVERNOR_DIR=str(pool), FM_CONFIG_OVERRIDE=str(config), FM_HOME=str(home),
+                  FM_USAGE_PROFILE='occasional', FM_DIAGNOSTICS='0')
+os.environ.pop('FM_WORKER_PROCESS_SCOPE', None)
+dispatch = runpy.run_path(str(tools / 'fm-task-job.py'))['dispatch']
+flag = config / 'desktop-reserve'
+flag.write_text('half\n')
+
+def submit(task, name, kind='worker'):
+    path = state / (task + '.jobs') / (name + '.json')
+    path.parent.mkdir(exist_ok=True)
+    (state / (task + '.meta')).touch()
+    path.write_text(json.dumps(dict(state='pending',kind=kind)))
+    return path
+
+def batch():
+    with patch('subprocess.Popen') as start:
+        dispatch(state)
+        return [Path(call.args[0][-1]) for call in start.call_args_list]
+
+jobs = [submit('source', f'cohort-{n:02d}') for n in range(13)]
+for i, job in enumerate(jobs):
+    os.utime(job, (1000+i, 1000+i))
+first = batch()
+assert first == [jobs[0]], first
+assert not batch(), "a replacement watcher overtook the starting job"
+held = (pool / 'units/job-first.lock').open('a')
+fcntl.flock(held, fcntl.LOCK_EX)
+ticket = pool / 'units/job-first.json'
+def record(status, owner_root=state):
+    ticket.write_text(json.dumps(dict(id='job-first',kind='job',owner='source',
+                                      owner_state=str(owner_root),state=status,holder=os.getpid())))
+
+record('queued')
+jobs[0].write_text(json.dumps(dict(state='running',kind='worker',pid=os.getpid())))
+peer = submit('other','urgent')
+life = submit('source','return','lifecycle')
+retry = submit('source','retry','autodispatch')
+assert set(batch()) == {peer, life, retry}
+assert not batch()
+assert all(json.loads(job.read_text())['state']=='pending' for job in jobs[1:])
+record('active')
+assert batch() == [jobs[1]]
+jobs[1].write_text(json.dumps(dict(state='done',kind='worker',exit_code=0)))
+record('queued',home / 'other-state')
+assert batch() == [jobs[2]]
+jobs[2].write_text(json.dumps(dict(state='done',kind='worker',exit_code=0)))
+record('queued')
+held.close()
+assert batch() == [jobs[3]]
+flag.unlink()
+assert set(batch()) == set(jobs[4:])
+flag.write_text('one\n')
+os.environ['FM_USAGE_PROFILE']='off'
+off = {submit('off','first'),submit('off','second')}
+assert set(batch()) == off
+os.environ['FM_USAGE_PROFILE']='occasional'
+paused = [submit('parked', label) for label in ('old', 'new')]
+receipt = state / 'parked.parked'
+receipt.write_text('park_keep_jobs=0\n')
+assert not batch()
+assert all(json.loads(job.read_text())['state']=='pending' for job in paused)
+receipt.unlink()
+assert len(batch()) == 1
+PY
+  pass 'a reserved desktop queues one holder per waiting owner and keeps lifecycle, retries and other homes independent'
+}
+
+test_desktop_queue
+if [ "${FM_TEST_ONLY:-}" = desktop-queue ]; then exit 0; fi
 [ "$(uname -s)" = Linux ] || { printf 'SKIP: subreaper reaping is Linux-only\n'; exit 0; }
 STATE=$(fm_test_tmproot fm-task-job-reap)/state
 mkdir -p "$STATE/reap.jobs"

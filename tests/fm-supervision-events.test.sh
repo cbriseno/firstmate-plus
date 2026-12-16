@@ -16,6 +16,48 @@ TMP=$(fm_test_tmproot fm-supervision-events)
 STATE_DIR="$TMP/state"
 mkdir -p "$STATE_DIR"
 
+test_supervision_presence() (
+  local lab="$TMP/presence" state="$TMP/presence/state"
+  mkdir -p "$state/procevent" "$lab/bin"
+  cp "$ROOT/bin/fm-supervision-lib.sh" "$lab/bin/"
+  export LAVISH_AXI_STATE_DIR="$lab/no-board" FM_SUPERVISION_CALLS="$lab/work-calls"
+  # shellcheck source=/dev/null
+  . "$lab/bin/fm-supervision-lib.sh"
+  cat > "$lab/bin/fm-tasks-axi.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'read\n' >> "$FM_SUPERVISION_CALLS"
+printf '%s\n' '{"schema":"fm-work-supervision.v1","tasks":[{"id":"held","needed":false}]}'
+SH
+  chmod +x "$lab/bin/fm-tasks-axi.sh"
+  : > "$state/held.meta"
+  : > "$state/untrusted.check.sh"
+  : > "$state/procevent/input.source"
+  for _ in 1 2 3; do
+    fm_supervision_poll_needed "$state" "$state/.wake-queue" || fail 'a live source lost its listener'
+  done
+  rm "$state/procevent/input.source"
+  : > "$state/untrusted.check-trust"
+  fm_supervision_poll_needed "$state" "$state/.wake-queue" || fail 'a trusted check lost supervision'
+  rm "$state/untrusted.check-trust"
+  : > "$state/x-watch.check.sh"
+  fm_supervision_poll_needed "$state" "$state/.wake-queue" || fail 'the relay lost supervision'
+  rm "$state/x-watch.check.sh"
+  printf 'pending\n' > "$state/override"
+  fm_supervision_poll_needed "$state" "$state/override" || fail 'unread notices were ignored'
+  assert_absent "$FM_SUPERVISION_CALLS" 'a positive registration read the entire work board'
+  fm_supervision_poll_needed "$state" "$state/.wake-queue" && fail 'a held task or an untrusted check kept supervision active'
+  assert_equals 1 "$(wc -l < "$FM_SUPERVISION_CALLS" | tr -d ' ')" 'missing fallback work read'
+  : > "$state/free.meta"
+  fm_supervision_poll_needed "$state" "$state/.wake-queue" || fail 'unknown metadata was silently ignored'
+  : > "$state/procevent/input.source"
+  fm_supervision_status "$state"
+  [ "$FM_SUP_IN_FLIGHT" = 1 ] && [ "$FM_SUP_SOURCES" = 1 ] &&
+    [ "$(wc -l < "$FM_SUPERVISION_CALLS")" -eq 3 ] || fail 'the detailed report lost its work projection'
+  pass 'supervision polls avoid repeated board reads and retain the detailed health report'
+)
+test_supervision_presence
+if [ "${FM_TEST_ONLY:-}" = supervision-presence ]; then exit 0; fi
+
 # Source the watcher with an isolated state/home. The guard returns before the
 # lock/loop, so only the functions load.
 export FM_STATE_OVERRIDE="$STATE_DIR"

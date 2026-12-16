@@ -68,6 +68,27 @@ fm_supervision_relay_handoff() {
   ' "$sup_ticket" >/dev/null 2>&1
 }
 
+# A registration alone proves a need for supervision, even if every task
+# is on hold. Keep these counts identical for presence and full reports.
+fm_supervision_registrations() {
+  local state=$1 source check id
+  FM_SUP_SOURCES=0
+  for source in "$state"/procevent/*.source; do
+    [ -e "$source" ] || continue
+    FM_SUP_SOURCES=$((FM_SUP_SOURCES + 1))
+  done
+  FM_SUP_CHECKS=0
+  for check in "$state"/*.check.sh; do
+    [ -e "$check" ] || continue
+    id=${check##*/}
+    id=${id%.check.sh}
+    [ "$id" != x-watch ] || continue
+    [ -e "$state/$id.check-trust" ] || continue
+    FM_SUP_CHECKS=$((FM_SUP_CHECKS + 1))
+  done
+  [ -f "$state/x-watch.check.sh" ] || [ "$FM_SUP_SOURCES" -gt 0 ] || [ "$FM_SUP_CHECKS" -gt 0 ]
+}
+
 # fm_supervision_status <state-dir> [grace-seconds]
 # Populates, for the state dir at $1:
 #   FM_SUP_IN_FLIGHT      count of metadata tasks without a proven backlog hold
@@ -92,7 +113,7 @@ fm_supervision_relay_handoff() {
 # grace-seconds defaults to $FM_GUARD_GRACE, then 300, matching fm-guard.sh.
 # Always returns 0; callers read the vars, or use fm_supervision_unhealthy below.
 fm_supervision_status() {
-  local state=$1 grace=${2:-${FM_GUARD_GRACE:-300}} meta source check id beat m age lavish_status lavish_script lavish_home snapshot owner home
+  local state=$1 grace=${2:-${FM_GUARD_GRACE:-300}} meta id beat m age lavish_status lavish_script lavish_home snapshot owner home
   FM_SUP_NEEDED=false
   FM_SUP_WATCHER_FRESH=false
   FM_SUP_BEACON_DESC=never
@@ -122,26 +143,7 @@ fm_supervision_status() {
       | [$ARGS.positional[] | select($exemptions[.] != 1)] | length
     ' -- "$@" 2>/dev/null) || FM_SUP_IN_FLIGHT=$#
   fi
-  FM_SUP_SOURCES=0
-  for source in "$state"/procevent/*.source; do
-    [ -e "$source" ] || continue
-    FM_SUP_SOURCES=$((FM_SUP_SOURCES + 1))
-  done
-  FM_SUP_CHECKS=0
-  for check in "$state"/*.check.sh; do
-    [ -e "$check" ] || continue
-    id=${check##*/}
-    id=${id%.check.sh}
-    if [ "$id" = x-watch ]; then
-      continue
-    fi
-    [ -e "$state/$id.check-trust" ] || continue
-    FM_SUP_CHECKS=$((FM_SUP_CHECKS + 1))
-  done
-  if [ "$FM_SUP_IN_FLIGHT" -gt 0 ] \
-    || [ -f "$state/x-watch.check.sh" ] \
-    || [ "$FM_SUP_SOURCES" -gt 0 ] \
-    || [ "$FM_SUP_CHECKS" -gt 0 ]; then
+  if fm_supervision_registrations "$state" || [ "$FM_SUP_IN_FLIGHT" -gt 0 ]; then
     FM_SUP_NEEDED=true
   fi
   # A published board can precede its first source registration, or outlive its
@@ -175,6 +177,13 @@ fm_supervision_status() {
   # shellcheck disable=SC2034 # Read by callers (fm-guard.sh) after sourcing.
   [ -s "$state/.wake-queue" ] && FM_SUP_QUEUE_PENDING=true
   return 0
+}
+
+# The Stop callback asks only whether to keep listening. A registration
+# already settles that question. Recheck it on each poll and consult the
+# work owner as soon as the last registration disappears.
+fm_supervision_poll_needed() { # <state-dir> <wake-queue>
+  [ -s "$2" ] || fm_supervision_registrations "$1" || fm_supervision_needed "$1"
 }
 
 # fm_supervision_needed <state-dir> [grace-seconds]

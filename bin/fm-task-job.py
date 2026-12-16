@@ -25,6 +25,8 @@ Internal: --dispatch STATE (owning watcher), --run RECORD (outside worker scope)
 --autodispatch STATE TASK HOME CONFIG (queued allocation retry).
 Dispatchers share a nonblocking lock in STATE so a replacement watcher can
 leave an in-flight pass to finish and try remaining pending jobs next poll.
+With a desktop reserve, ordinary submissions from one task keep one place in
+the governor queue. Other submissions stay pending until that place clears.
 """
 import fcntl
 import json
@@ -162,6 +164,24 @@ def paused(path, item):
     return kind != 'lifecycle' and (state / (task + '.parked')).is_file()
 
 
+def waiting_owners(state):
+    """Peek at real queue holders without sampling the machine or reaping jobs."""
+    config = Path(os.environ.get('FM_CONFIG_OVERRIDE') or state.parent / 'config')
+    if not (config / 'desktop-reserve').is_file():
+        return None
+    try:
+        import fm_background
+        import fm_governor
+        if not fm_background.setting(config) or fm_governor.profile_source()[0] is None:
+            return None
+        return {ticket['owner'] for ticket in fm_governor.live_unit_records(fm_governor.governor_dir(), time.time())
+                if ticket.get('kind') == 'job' and ticket.get('owner_state') == str(state)
+                and ticket.get('state') == 'queued' and ticket.get('owner')}
+    except (ImportError, AttributeError, OSError, TypeError, ValueError):
+        # A partial upgrade still delegates final admission to the governor.
+        return None
+
+
 def dispatch(state):
     for directory in state.glob('*.jobs'):
         # Only a queued autodispatch retry runs before TASK.meta exists, so
@@ -170,9 +190,39 @@ def dispatch(state):
                 item.get('kind') == 'autodispatch' and item.get('state') in ('pending', 'starting', 'running')
                 for item in (json.loads(path.read_text()) for path in directory.glob('*.json'))):
             shutil.rmtree(directory)
+    pending = []
+    launching = set()
     for path in state.glob('*.jobs/*.json'):
         item = json.loads(path.read_text())
-        if item['state'] != 'pending' or paused(path, item):
+        if item['state'] == 'pending':
+            try:
+                pending.append((path.stat().st_mtime_ns, path, item))
+            except FileNotFoundError:
+                continue
+        elif item['state'] == 'starting' and job_kind(item) not in ('autodispatch', 'lifecycle'):
+            # A second dispatcher can win the lock before the new runner.
+            # A lost pre-launch record must not pin the task indefinitely.
+            try:
+                if 0 <= time.time() - path.stat().st_mtime < 30:
+                    launching.add(path.parent.name[:-len('.jobs')])
+            except FileNotFoundError:
+                continue
+    if not pending:
+        return
+    waiting = waiting_owners(state)
+    if waiting is not None:
+        waiting.update(launching)
+        pending.sort(key=lambda row: (row[0], row[1]))
+    for _, path, item in pending:
+        owner = path.parent.name[:-len('.jobs')]
+        ordinary = job_kind(item) not in ('lifecycle', 'autodispatch')
+        if ordinary and waiting is not None and owner in waiting:
+            continue
+        if paused(path, item):
+            # Ordinary jobs use the same home grant and parking receipt.
+            # Check an unchanged owner once this pass, then retry next pass.
+            if ordinary and waiting is not None:
+                waiting.add(owner)
             continue
         if os.environ.get('FM_WORKER_PROCESS_SCOPE'):
             raise RuntimeError('job dispatch must run outside a worker scope')
@@ -183,6 +233,8 @@ def dispatch(state):
                              start_new_session=True, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env=dict(os.environ, **{SCOPE: item['scope']}))
+            if ordinary and waiting is not None:
+                waiting.add(owner)
         except OSError as error:
             item.update(state='failed', error=str(error))
             write(path, item)
