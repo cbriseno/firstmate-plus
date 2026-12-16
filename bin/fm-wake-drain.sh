@@ -1106,6 +1106,10 @@ defer_to_native_receiver() {
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     DRAIN_LOCK_HELD=false
   fi
+  if [ "$FM_WAKE_QUOTA_MODE" = notice ]; then
+    print_quota_floor
+    exit $?
+  fi
   if [ -s "$FM_WAKE_QUEUE" ]; then
     if [ "$receiver" -eq 0 ]; then
       printf 'Queued wakes remain pending for the primary native receiver.\n'
@@ -1165,6 +1169,7 @@ read_scoped_row_locked() {
   digest=$(python3 "$SCRIPT_DIR/fm-wake-scope.py" select "$FM_WAKE_QUEUE" "$SCOPE_SEQUENCE" "$DRAIN_VIEW_TMP" \
     "$SCOPE_KIND" "$SCOPE_KEY" "$SCOPE_FINGERPRINT") || return 1
   IFS=$'\t' read -r epoch seq kind key payload < "$DRAIN_VIEW_TMP" || return 1
+  fm_wake_quota_row_allowed "$FM_WAKE_QUOTA_MODE" "$kind" "$key" || return 1
   if ! fm_wake_notice_presentable "$kind" "$key" "$payload" "$SCOPE_MODE" "$epoch" "$seq"; then
     echo 'wake drain: the selected row is paused or retired' >&2
     return 1
@@ -1212,10 +1217,37 @@ require_scoped_ack_locked() {
 }
 
 
+print_quota_floor() {
+  local language=${FM_LANGUAGE:-}
+  if [ -z "$language" ]; then
+    { IFS= read -r language < "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/language"; } 2>/dev/null || :
+  fi
+  fm_quota_floor_notice_text "$FM_CODEX_WEEKLY_BALANCE" "$language"
+  printf '\n'
+}
+
+select_quota_notice_locked() {
+  local grant='' epoch seq kind key payload
+  [ -f "$FM_WAKE_QUEUE" ] || return 1
+  if fm_wake_branch_grant_live "$ELIGIBLE_ROWS_FILE" "$ELIGIBLE_OWNER_FILE"; then
+    grant=$ELIGIBLE_ROWS_FILE
+  fi
+  while IFS=$'\t' read -r epoch seq kind key payload; do
+    fm_wake_quota_row_allowed "$FM_WAKE_QUOTA_MODE" "$kind" "$key" || continue
+    SCOPE_MODE=select SCOPE_SEQUENCE=$seq SCOPE_KIND=$kind SCOPE_KEY=$key
+    return 0
+  done < <(_fm_wake_filter_pending_rows main "$grant" '' < "$FM_WAKE_QUEUE")
+  return 1
+}
+
+FM_WAKE_QUOTA_MODE=all
+if [ -z "$ACK_SEQUENCE" ]; then fm_wake_quota_mode "$ACTOR"; fi
+
 # The main drain advances safe pauses and queued resumes before taking the wake
 # queue lock. Snapshot and acknowledgement paths remain observation-only.
 if [ -n "$SCOPE_MODE$ACK_SEQUENCE" ]; then defer_to_native_receiver; fi
-if [ "$ACTOR" = main ] && [ -z "$SCOPE_MODE$ACK_SEQUENCE" ] && [ -d "${FM_DATA_OVERRIDE:-$FM_HOME/data}/work-requests" ]; then
+if [ "$ACTOR" = main ] && [ "$FM_WAKE_QUOTA_MODE" = all ] &&
+  [ -z "$SCOPE_MODE$ACK_SEQUENCE" ] && [ -d "${FM_DATA_OVERRIDE:-$FM_HOME/data}/work-requests" ]; then
   fm_diag_step wake-drain work-reconcile
   FM_HOME="$FM_HOME" bash "$SCRIPT_DIR/fm-tasks-axi.sh" work reconcile >/dev/null \
     || echo 'work reconciliation failed; inspect pause and resume requests' >&2
@@ -1240,12 +1272,19 @@ fi
 DRAIN_LOCK_HELD=true
 fm_diag_step wake-drain retire-dead
 refuse_retired_drain
+if [ -z "$ACK_SEQUENCE" ]; then fm_wake_quota_mode "$ACTOR"; fi
 defer_to_native_receiver
+if [ "$FM_WAKE_QUOTA_MODE" = notice ] && [ -z "$SCOPE_MODE" ]; then
+  if ! select_quota_notice_locked; then
+    print_quota_floor
+    exit $?
+  fi
+fi
 # Every main drain sheds rows whose subject is gone. Scoped review, the only
 # mode a home that needs it reaches, used to skip this, so dead rows piled up
 # and were re-evaluated on every watcher poll. Malformed rows stay for review
 # until an unscoped drain retires them below.
-[ "$ACTOR" != main ] || retire_unconsumable_rows_locked dead-only
+[ "$ACTOR" != main ] || [ "$FM_WAKE_QUOTA_MODE" = notice ] || retire_unconsumable_rows_locked dead-only
 fm_diag_step wake-drain "${SCOPE_MODE:-claim}"
 case "$SCOPE_MODE" in
   fingerprint-row)
@@ -1273,7 +1312,7 @@ case "$SCOPE_MODE" in
     DRAIN_VIEW_TMP=
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     DRAIN_LOCK_HELD=false
-    assert_watcher_liveness
+    if [ "$FM_WAKE_QUOTA_MODE" = all ]; then assert_watcher_liveness; fi
     printf 'WAKE_ACK_REQUIRED: after handling the selected row run bin/fm-wake-drain.sh --ack %s --recovery-generation %s --fingerprint %s\n' \
       "$SCOPE_SEQUENCE" "$SCOPE_GENERATION" "$SCOPE_FINGERPRINT" >&2
     exit "$?"

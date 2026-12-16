@@ -10,6 +10,8 @@ case "${1:-}" in ""|--guard) . "${BASH_SOURCE[0]%/*}/fm-hook-checkout-lib.sh" 2>
 # fm-watch-arm child, bounded by a one-hour lease and the existing Perl owner-
 # death watchdog. The native hook's two-hour timeout is an outer failure bound.
 # The receipt records the claim before sending and readiness after admission.
+# A quiet weekly floor retains ordinary pending input. A native receipt can
+# still deliver the exempt floor notice by itself.
 # If the admission response is missing, bounded reads reconcile the same
 # client ID in the queue or receiving turn before Stop reports readiness.
 # The connected receiver must correlate
@@ -82,6 +84,10 @@ fi
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-operational-input.sh
 . "$SCRIPT_DIR/fm-operational-input.sh"
+# shellcheck source=bin/fm-platform-lib.sh
+. "$SCRIPT_DIR/fm-platform-lib.sh"
+# shellcheck source=bin/fm-quota-axi-lib.sh
+. "$SCRIPT_DIR/fm-quota-axi-lib.sh"
 
 LOCK="$STATE/.codex-native.lock"
 RECORD="$STATE/.codex-native.json"
@@ -89,6 +95,7 @@ FALLBACK="$STATE/.codex-native-fallback"
 HANDOFF="$STATE/.codex-native-handoff.json"
 ATTEMPT="$STATE/.codex-native-attempt.jsonl"
 PARTS="$STATE/.codex-native-parts.json"
+PARTS_ATTEMPT="$STATE/.codex-native-parts-attempt.jsonl"
 RPC="$SCRIPT_DIR/fm-codex-native-rpc.py"
 GRACE=${FM_GUARD_GRACE:-300}
 case "$MODE" in --native-guard) PAYLOAD=$(cat) ;; esac
@@ -102,6 +109,7 @@ if [ "$MODE" = --native-guard ]; then
   # A successor can reach Stop while the outgoing primary still owns the
   # queue. Native continuation is an obligation of the lock owner alone.
   fm_session_lock_owned_by_self "$STATE" || exit 0
+  fm_quota_floor_quiet "$STATE" && exit 0
   if fm_codex_native_required "$FM_ROOT" "$STATE" "$CONFIG" "$PAYLOAD" && needs_watcher; then
     NATIVE_REQUIRED=1
   fi
@@ -109,6 +117,7 @@ fi
 block_native_stop() {
   # The release can commit while this hook waits for an async receipt.
   fm_session_lock_owned_by_self "$STATE" || exit 0
+  fm_quota_floor_quiet "$STATE" && exit 0
   if ! fm_codex_native_required "$FM_ROOT" "$STATE" "$CONFIG" "$PAYLOAD" || ! needs_watcher; then
     echo 'Native supervision ownership changed during the shared Stop check; retry the current owner.' >&2
     exit 2
@@ -336,7 +345,7 @@ cleanup() {
   [ -z "$SNAPSHOT" ] || rm -f "$SNAPSHOT"
   [ -z "$MESSAGE" ] || rm -f "$MESSAGE"
   rm -f "$ATTEMPT.tmp.$$"
-  rm -f "$PARTS.tmp.$$"
+  rm -f "$PARTS.tmp.$$" "$PARTS_ATTEMPT.tmp.$$"
   rm -f "$RECORD.tmp.$$" "$HANDOFF.tmp.$$"
   fm_lock_release "$LOCK"
 }
@@ -454,6 +463,12 @@ recover_receipt() {
   fi
   confirm_receipt "$phase" "$generation"
 }
+hold_at_floor() {
+  # The queue, part cursor and previous receipts stay untouched. No
+  # delivery was attempted, so no ambiguous-input latch is needed.
+  publish quota-held || exit 1
+  exit 0
+}
 progress=null
 if [ -n "$FM_CN_PROOF" ]; then
   if ! recover_receipt; then
@@ -503,12 +518,17 @@ if [ "$progress" = null ] && { [ -z "$FM_CN_PROOF" ] || ! fm_wake_stop_delivery_
   esac
 fi
 message=$legacy_message
+fm_wake_quota_mode main codex
+if [ "$FM_WAKE_QUOTA_MODE" = notice ] && [ -z "$FM_CN_PROOF" ]; then hold_at_floor; fi
 KEEP_FALLBACK=0
-if [ "$rc" -ne 0 ] && ! fm_timed_out "$rc"; then
+if [ "$FM_WAKE_QUOTA_MODE" = all ] && [ "$rc" -ne 0 ] && ! fm_timed_out "$rc"; then
   KEEP_FALLBACK=1
   owned && printf '%s\n' "$BINDING" > "$FALLBACK" || exit 1
 fi
 while owned; do
+  fm_wake_quota_mode main codex
+  quota_mode=$FM_WAKE_QUOTA_MODE
+  if [ "$quota_mode" = notice ] && [ -z "$FM_CN_PROOF" ]; then hold_at_floor; fi
   [ "$(date +%s)" -lt "$DEADLINE" ] || { terminal lease-ended; exit 1; }
   CLIENT_ID=$(python3 -c 'import uuid; print(uuid.uuid4())') || exit 1
   SUBMISSION=
@@ -520,22 +540,37 @@ while owned; do
   send_args=()
   if [ -n "$FM_CN_PROOF" ]; then
     message='Firstmate delivered these watcher notices. Resolve each decision or worker reply by its own key. Native Stop records receipt.'
-    fm_operational_input_encode watcher "$message" message || exit 1
-    fm_wake_delivery_snapshot main > "$SNAPSHOT" || { terminal snapshot-unproved; exit 1; }
+    fm_wake_delivery_snapshot main "$quota_mode" > "$SNAPSHOT" || { terminal snapshot-unproved; exit 1; }
+    if [ "$quota_mode" = notice ] && [ ! -s "$SNAPSHOT" ]; then hold_at_floor; fi
     fm_supervision_poll_needed "$STATE" "$SNAPSHOT" || exit 0
+    fm_operational_input_encode watcher "$message" message || exit 1
+    batch_progress=$progress
+    previous_attempt=$ATTEMPT
+    if [ "$progress" != null ]; then
+      pinned_hash=$(jq -er '.attempt_sha256' <<< "$progress") || exit 1
+      if [ "$(fm_custom_check_sha256 "$ATTEMPT")" != "$pinned_hash" ]; then
+        previous_attempt=$PARTS_ATTEMPT
+      fi
+      if [ "$quota_mode" = notice ]; then
+        batch_progress=null
+      fi
+    fi
     batch=$(printf '%s\n\n' "$message" | python3 -B "$RPC" batch \
       --manifest "$SNAPSHOT" --attempt "$ATTEMPT.tmp.$$" --message-file "$MESSAGE" \
-      --previous-attempt "$ATTEMPT" --progress "$progress") || { terminal batch-unproved; exit 1; }
+      --previous-attempt "$previous_attempt" --progress "$batch_progress") || { terminal batch-unproved; exit 1; }
     BODY_SHA256=$(jq -r '.body_sha256' <<< "$batch")
     ATTEMPT_SHA256=$(jq -r '.attempt_sha256' <<< "$batch")
     PART=$(jq -c '.part' <<< "$batch")
-    if [ "$progress" != null ] && jq -e '.resumed == false' <<< "$batch" >/dev/null; then
-      # The old row is no longer eligible in this snapshot. Its verified
-      # prefix cannot apply to a replacement row or a different batch.
-      owned && rm -f "$PARTS" || exit 1
-      progress=null
-    fi
+    if [ "$quota_mode" = all ] && fm_quota_floor_quiet "$STATE"; then hold_at_floor; fi
     if [ -n "$ATTEMPT_SHA256" ]; then
+      # An exempt notice or a replacement batch can overwrite the attempt
+      # before admission. Preserve any verified prefix until another receipt
+      # supersedes it.
+      if [ "$progress" != null ] && [ "$previous_attempt" = "$ATTEMPT" ] &&
+        [ "$ATTEMPT_SHA256" != "$pinned_hash" ]; then
+        cp "$ATTEMPT" "$PARTS_ATTEMPT.tmp.$$" &&
+          mv -f "$PARTS_ATTEMPT.tmp.$$" "$PARTS_ATTEMPT" || exit 1
+      fi
       mv -f "$ATTEMPT.tmp.$$" "$ATTEMPT" || exit 1
     else
       printf '%s\n' "$message" > "$MESSAGE"
@@ -547,6 +582,13 @@ while owned; do
   fi
   # The generation's singleton plus atomic pre-dispatch receipt is the claim.
   # A dead/interrupted sender retains the latch; no later hook replays it.
+  if [ "$quota_mode" = all ] && fm_quota_floor_quiet "$STATE"; then hold_at_floor; fi
+  if [ -n "$FM_CN_PROOF" ] && [ "$batch_progress" != null ] &&
+    jq -e '.resumed == false' <<< "$batch" >/dev/null; then
+    # The verified prefix cannot apply to an unrelated batch.
+    owned && rm -f "$PARTS" "$PARTS_ATTEMPT" || exit 1
+    progress=null
+  fi
   publish delivering || exit 1
   owned && printf '%s\n' "$BINDING" > "$FALLBACK" || exit 1
   admitted=0
@@ -627,6 +669,7 @@ while owned; do
     case "$status" in
       failed)
         [ "$(jq -r '.error_class' "$OUT")" = capacity ] || { terminal turn-failed; exit 1; }
+        if fm_quota_floor_quiet "$STATE"; then hold_at_floor; fi
         [ "$ATTEMPTS" -lt 2 ] || { terminal retry-exhausted; exit 1; }
         [ "$FAILED_TURN" != "$OBSERVED_TURN" ] && [ -n "$OBSERVED_TURN" ] || { terminal correlation-unproved; exit 1; }
         FAILED_TURN=$OBSERVED_TURN

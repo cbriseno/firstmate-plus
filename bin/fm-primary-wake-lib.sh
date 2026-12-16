@@ -561,6 +561,9 @@ fm_primary_wake_tick() {
     read -r current < "$STATE/.lock" && [ "$current" = "$owner" ] &&
     [ "$(fm_pid_identity "$owner")" = "$identity" ] &&
     [ ! -e "$STATE/.afk" ] && ! fm_afk_contract_away_present "$STATE" || return 0
+  # The reserve may have lapsed during endpoint lookup. Revalidate the row
+  # before claiming the input, just as the native Stop owner rechecks its batch.
+  if [ -f "$STATE/.codex-weekly-quota" ]; then main_has_eligible_queued_row exact "$row" || return 0; fi
   # An ambiguous submit cannot justify a second automatic attempt of this row.
   fm_lock_try_acquire "$autoarm_lock" || return 0
   if fm_primary_wake_claude_claimed "$owner" "$detected" ||

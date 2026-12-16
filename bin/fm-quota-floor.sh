@@ -22,10 +22,6 @@ STATE=${FM_STATE_OVERRIDE:-$FM_HOME/state}
 
 case "${1:-}" in
   order)
-    fm_codex_weekly_read "$STATE" && [ "$FM_CODEX_WEEKLY_LAST" = low ] && [ "$FM_CODEX_WEEKLY_EPISODE" != 0 ] || {
-      echo 'fm-quota-floor: no Codex weekly floor episode to order work through' >&2
-      exit 1
-    }
     keep=
     if [ "${2:-}" = --keep-credits ]; then
       keep=${3:-}
@@ -33,8 +29,23 @@ case "${1:-}" in
     elif [ -n "${2:-}" ]; then
       sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2
     fi
-    { printf '%s\n' "$FM_CODEX_WEEKLY_EPISODE"; [ -z "$keep" ] || printf 'keep_credits=%s\n' "$keep"; } > "$STATE/.quota-floor-order"
-    echo "ordered: work continues through Codex weekly floor episode $FM_CODEX_WEEKLY_EPISODE${keep:+ while more than $keep credits remain}" ;;
+    # Publish episode and reserve together so readers cannot see an
+    # unrestricted order while a reserved order is being written.
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "$SCRIPT_DIR/fm-wake-lib.sh"
+    fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
+    pending=''
+    trap 'if [ -n "$pending" ]; then rm -f -- "$pending"; fi; fm_lock_release "$FM_WAKE_QUEUE_LOCK"' EXIT
+    fm_codex_weekly_read "$STATE" && [ "$FM_CODEX_WEEKLY_LAST" = low ] && [ "$FM_CODEX_WEEKLY_EPISODE" != 0 ] || {
+      echo 'fm-quota-floor: no Codex weekly floor episode to order work through' >&2
+      exit 1
+    }
+    episode=$FM_CODEX_WEEKLY_EPISODE
+    pending=$(mktemp "$STATE/.quota-floor-order.XXXXXX")
+    { printf '%s\n' "$episode"; [ -z "$keep" ] || printf 'keep_credits=%s\n' "$keep"; } > "$pending"
+    _fm_atomic_replace "$pending" "$STATE/.quota-floor-order"
+    fm_quota_floor_rearm_locked "$STATE"
+    echo "ordered: work continues through Codex weekly floor episode $episode${keep:+ while more than $keep credits remain}" ;;
   clear)
     rm -f -- "$STATE/.quota-floor-order"
     echo 'cleared: the Codex weekly floor keeps this home quiet again' ;;

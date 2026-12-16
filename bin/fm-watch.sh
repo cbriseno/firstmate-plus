@@ -4342,16 +4342,12 @@ codex_weekly_refresh() {
   for meta in "$STATE"/*.meta; do
     codex_weekly_worker "$meta" && break
   done
-  codex_weekly_worker "${meta:-}" || return 0
+  codex_weekly_worker "${meta:-}" || codex_primary_owner || return 0
   fm_codex_weekly_write "$STATE" "$now" unknown - 0 "$episode" "$last" || return 1
   snapshot=$(fm_run_timed 5 quota-axi --json --provider codex --no-credential-refresh \
     --max-age "${FM_DISPATCH_QUOTA_RECHECK_SECONDS}s" 2>/dev/null </dev/null) || return 0
   sample=$(fm_quota_codex_weekly_sample <<< "$snapshot") || return 0
   IFS=$'\t' read -r verdict balance stamp credits <<< "$sample"
-  if [[ "${credits:-}" =~ ^[0-9]{1,12}$ ]]; then
-    printf '%s %s\n' "$now" "$credits" > "$STATE/.codex-credits.tmp" &&
-      mv -f "$STATE/.codex-credits.tmp" "$STATE/.codex-credits"
-  fi
   observed=$now
   if [ "$stamp" != - ]; then
     observed=$(python3 -c '
@@ -4363,43 +4359,68 @@ if stamp.tzinfo is None:
 print(int(stamp.timestamp()))
 ' "$stamp" 2>/dev/null) || return 0
   fi
+  if [[ "${credits:-}" =~ ^[0-9]{1,12}$ ]]; then
+    printf '%s %s\n' "$observed" "$credits" > "$STATE/.codex-credits.tmp" &&
+      mv -f "$STATE/.codex-credits.tmp" "$STATE/.codex-credits"
+  fi
   if [ "$verdict" = low ] && [ "$last" != low ]; then episode=$now; fi
   fm_codex_weekly_write "$STATE" "$now" "$verdict" "$balance" "$observed" "$episode" "$verdict"
 }
 
-codex_weekly_notice() {  # <park|resume> <episode> <balance> <affected tasks>
+codex_weekly_notice() {  # <quiet|park|resume> <episode> <balance> <affected tasks>
   local action=$1 episode=$2 balance=$3 tasks=$4 key marker previous='' reason notice rc=0 sent=0
+  local serial=0
   local language=${FM_LANGUAGE:-} command_file=${FM_NOTIFICATION_COMMAND_FILE:-$CONFIG/notification-command.json}
   marker="$STATE/.codex-weekly-notice-$action"
   key="codex-weekly-quota:$action:$episode"
   if [ -z "$language" ] && [ -f "$CONFIG/language" ]; then IFS= read -r language < "$CONFIG/language" || :; fi
   case "$action:${language%%[-_]*}" in
-    quiet:[eE][sS]) notice="Cuota semanal de Codex al $balance %. Firstmate queda en pausa hasta que la cuota se reinicie: no lanza ni reanuda workers de Codex, estaciona los que estén trabajando y no despierta a los primarios. Si el capitán ordena seguir antes, el primario corre bin/fm-quota-floor.sh order." ;;
-    quiet:*) notice="Codex weekly balance is $balance%. Firstmate is paused until the quota resets: no Codex launch or resume, running Codex workers park, and primaries are not woken. If the captain orders work before then, the primary runs bin/fm-quota-floor.sh order." ;;
+    quiet:*) notice=$(fm_quota_floor_notice_text "$balance" "$language") ;;
     park:[eE][sS]) notice="Cuota semanal de Codex al $balance %. Empezó el estacionamiento al terminar el turno de estos workers: $tasks." ;;
     resume:[eE][sS]) notice="Cuota semanal de Codex al $balance %. Empezó la reanudación de estos workers según capacidad y orden del backlog: $tasks." ;;
     park:*) notice="Codex weekly balance is $balance%. Workers parking after their turns: $tasks." ;;
     resume:*) notice="Codex weekly balance is $balance%. Workers resuming by backlog order and capacity: $tasks." ;;
   esac
   reason="check: $notice"
-  if [ ! -f "$command_file" ]; then
+  if [ "$action" = quiet ] || [ ! -f "$command_file" ]; then
     case "${language%%[-_]*}" in
       [eE][sS]) reason="$reason Informa al capitán." ;;
       *) reason="$reason Tell the captain." ;;
     esac
   fi
   fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || return 1
-  { IFS= read -r previous < "$marker"; } 2>/dev/null || :
+  if [ "$action" = quiet ]; then
+    if ! fm_quota_floor_quiet "$STATE" || [ "$FM_CODEX_WEEKLY_EPISODE" != "$episode" ]; then
+      fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+      return 0
+    fi
+    { IFS= read -r previous && IFS= read -r serial; } 2>/dev/null < "$marker" || serial=0
+    [[ "$serial" =~ ^[0-9]{1,11}$ ]] || serial=0
+    # An episode-only receipt can hide a lapsed order or a notice that had
+    # no adapter. Reissue it once under the new transition record.
+    if [ "$serial" = 0 ] && { [ ! -f "$command_file" ] ||
+      { [ -f "$STATE/.quota-floor-order" ] &&
+        [ "$(head -n 1 "$STATE/.quota-floor-order")" = "$episode" ]; }; }; then previous=0; fi
+    serial=$((10#$serial + 1))
+    key="$key:$serial"
+  else
+    { IFS= read -r previous < "$marker"; } 2>/dev/null || :
+  fi
   if [[ ! "$previous" =~ ^[0-9]{1,11}$ ]] || [ "$previous" -lt "$episode" ]; then
-    if [ "$action" = quiet ] || fm_wake_queued_keys_locked check | grep -Fxq -- "$key" ||
+    if fm_wake_queued_keys_locked check | grep -Fxq -- "$key" ||
+      { [ "$action" = quiet ] && [ -f "$command_file" ] && [ ! -e "$CONFIG/local-operation" ] &&
+        python3 "$SCRIPT_DIR/fm-notify.py" --home "$FM_HOME" --command-file "$command_file" \
+          --event "codex-weekly-quota-$action" --text "${notice:0:240}" >/dev/null 2>&1; } ||
       fm_wake_append_locked check "$key" "$reason"; then
-      if printf '%s\n' "$episode" > "$marker"; then sent=1; else rc=1; fi
+      if [ "$action" = quiet ]; then
+        if fm_quota_floor_mark_locked "$STATE" "$episode" "$serial"; then sent=1; else rc=1; fi
+      elif printf '%s\n' "$episode" > "$marker"; then sent=1; else rc=1; fi
     else
       rc=1
     fi
   fi
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
-  if [ "$sent" = 1 ] && [ -f "$command_file" ]; then
+  if [ "$action" != quiet ] && [ "$sent" = 1 ] && [ -f "$command_file" ]; then
     python3 "$SCRIPT_DIR/fm-notify.py" --home "$FM_HOME" --command-file "$command_file" \
       --event "codex-weekly-quota-$action" --text "${notice:0:240}" >/dev/null 2>&1 ||
       triage_log "optional Codex weekly quota notice could not be delivered ($action)"
@@ -4427,11 +4448,13 @@ codex_weekly_interrupt() {  # <task> <activity>
   fi
 }
 
-# Tell the captain once per low episode that the home is quiet, even when no
-# worker was running to park. Only the optional notification command carries
-# it: waking the primary to relay it would spend what the floor protects.
+# A valid order can lapse without changing the weekly episode.
 codex_weekly_quiet_notice() {
-  fm_quota_floor_quiet "$STATE" || return 0
+  if ! fm_quota_floor_quiet "$STATE"; then
+    [ -f "$STATE/.codex-weekly-notice-quiet" ] || return 0
+    fm_quota_floor_rearm "$STATE"
+    return $?
+  fi
   codex_weekly_notice quiet "$FM_CODEX_WEEKLY_EPISODE" "$FM_CODEX_WEEKLY_BALANCE" ''
 }
 
@@ -5188,6 +5211,9 @@ worker_completion_run() {
   wake() { return 0; }
   # shellcheck source=bin/fm-control-lib.sh
   . "$SCRIPT_DIR/fm-control-lib.sh"
+  # Preserve an open interval before refreshing a stale reading or reducing
+  # credits below the reserve in this same pass.
+  fm_quota_floor_rearm "$STATE" || triage_log "Codex weekly floor notice could not be rearmed"
   codex_weekly_refresh || triage_log "Codex weekly quota observation unavailable"
   codex_weekly_quiet_notice || triage_log "Codex weekly floor notice could not be queued"
   # A killed pass can leave its close supervisor finishing the TERM grace.
@@ -7519,6 +7545,7 @@ main_has_eligible_queued_row() {  # [status | check | first | latest [maximum ro
   local fm_wake_idle_samples='' fm_wake_idle_deadline=''
   local epoch seq kind key payload row pick=${1:-} limit=${2:-} grant=''
   local watch_queue_probe=1 watch_queue_now='' watch_scan_rows watch_scan_completed='' scan_sig scan_prior
+  fm_wake_quota_mode main
   FM_PRIMARY_WAKE_ROW=
   FM_PRIMARY_WAKE_PROCESS_EVENT=0
   FM_WAKE_CLOCK_OBSERVATIONS=
@@ -7530,12 +7557,9 @@ main_has_eligible_queued_row() {  # [status | check | first | latest [maximum ro
   if fm_wake_branch_grant_live "$STATE/.branch-eligible-rows" "$STATE/.branch-eligible-owner"; then
     grant="$STATE/.branch-eligible-rows"
   fi
-  # At the Codex weekly floor no row wakes a Codex primary: the queue waits for
-  # the reset or the captain's order. A drain presents the whole batch, so even
-  # one exempt notice cost a full turn of routine checks.
-  if declare -F fm_quota_floor_quiets_primary >/dev/null && fm_quota_floor_quiets_primary "$STATE"; then return 1; fi
   while IFS=$'\t' read -r epoch seq kind key payload; do
     [ -n "$seq" ] || continue
+    fm_wake_quota_row_allowed "$FM_WAKE_QUOTA_MODE" "$kind" "$key" || continue
     case "$pick" in
       status) [ "$kind" = signal ] && [[ "$key" = *.status ]] || continue ;;
       check) [ "$kind" = check ] || continue ;;

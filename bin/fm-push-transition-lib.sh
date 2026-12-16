@@ -185,14 +185,17 @@ wake() {
     watcher_stage_offer "$@"
     return "$?"
   fi
-  local output_status=0 surfaced='' f endpoint ident deferred=0 pick=''
+  local output_status=0 surfaced='' f endpoint ident deferred=0 pick='' reason=$1 FM_WAKE_QUOTA_MODE=all
   # Every producer goes through the same delivery decision, including the
   # away-mode handoff and recovery paths. Queued history is not current work.
   if declare -F main_has_eligible_queued_row >/dev/null; then
     [ ! -r "$STATE/.primary-turn" ] || pick=latest
     if main_has_eligible_queued_row "$pick"; then
       if [ "$pick" = latest ]; then fm_primary_wake_detected "$FM_PRIMARY_WAKE_ROW" || true; fi
-    elif { declare -F fm_quota_floor_quiets_primary >/dev/null && fm_quota_floor_quiets_primary "$STATE"; } || {
+      # The eligible witness can be the floor notice even when a different
+      # producer called wake. Never publish that producer's ordinary payload.
+      if [ "$FM_WAKE_QUOTA_MODE" = notice ]; then reason='check: rearm-resurface'; fi
+    elif [ "$FM_WAKE_QUOTA_MODE" = notice ] || {
       [ "${FM_WATCH_RECOVERY_DECISIONS:-0}" != 1 ] &&
         ! { [ "$1" = "check: rearm-resurface" ] && declare -F recovery_needs_main >/dev/null && recovery_needs_main; }; }; then
       watch_info_record deferred "$1"
@@ -206,7 +209,7 @@ wake() {
     fi
     return 0
   fi
-  if declare -F queued_status_surface_snapshot >/dev/null; then
+  if [ "$FM_WAKE_QUOTA_MODE" = all ] && declare -F queued_status_surface_snapshot >/dev/null; then
     surfaced=$(queued_status_surface_snapshot)
   fi
   case "$1" in
@@ -215,7 +218,7 @@ wake() {
   esac
   trap '' HUP INT TERM
   [ -z "$FM_WAKE_POST_OUTPUT_ACTION" ] || trap '' PIPE
-  if echo "$1"; then
+  if echo "$reason"; then
     output_status=0
     while IFS=$'\t' read -r f endpoint ident; do
       [ -n "$f" ] || continue
@@ -227,10 +230,10 @@ wake() {
     done <<EOF
 $surfaced
 EOF
-    watch_delivery_publish "$1" || true
+    watch_delivery_publish "$reason" || true
     printf '%s\n' "$(date +%s)" > "$STATE/.last-info-summary"
     # shellcheck disable=SC2034 # Read by bin/fm-watch.sh's EXIT cleanup.
-    FM_WATCH_DELIVERED_REASON=$1
+    FM_WATCH_DELIVERED_REASON=$reason
   else
     output_status=1
   fi

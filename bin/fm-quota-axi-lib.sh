@@ -224,11 +224,13 @@ fm_quota_floor_ordered() {  # <state-dir>; after fm_codex_weekly_read
   read -r observed credits 2>/dev/null < "$1/.codex-credits" || return 1
   [[ "$observed:$credits" =~ ^[0-9]{1,11}:[0-9]{1,12}$ ]] || return 1
   now=${EPOCHSECONDS:-$(fm_platform_epoch)} || return 1
-  [ "$((now - observed))" -lt 3600 ] && [ "$credits" -gt "$reserve" ]
+  [ "$observed" -le "$now" ] && [ "$((now - 10#$observed))" -lt 3600 ] &&
+    [ "$credits" -gt "$reserve" ]
 }
 
-# The floor keeps the home quiet: no Codex launch or resume, and no wake for its
-# primary except the floor's own notice. A stale low reading does not start it.
+# The floor prevents Codex launch and resume. The wake library filters
+# primary delivery separately so the reserve notice can still be presented.
+# A stale low reading does not start it.
 # A read in progress or failed keeps the last verdict, so only a balance above
 # the floor, a watcher that stopped checking or the captain's order ends it.
 fm_quota_floor_quiet() {  # <state-dir>
@@ -256,9 +258,10 @@ fm_quota_admit_replacement() {  # <state-dir> <target harness> <task>
 
 # The floor protects Codex usage. A primary that holds the session lock on
 # another harness keeps its wakes; an unknown owner stays quiet as before.
-fm_quota_floor_quiets_primary() {  # <state-dir>
+fm_quota_floor_quiets_primary() {  # <state-dir> [verified harness]
   local pid='' comm args
   fm_quota_floor_quiet "$1" || return 1
+  case "${2:-}" in codex) return 0 ;; '') ;; *) return 1 ;; esac
   { IFS= read -r pid; } 2>/dev/null < "$1/.lock" || return 0
   [[ "$pid" =~ ^[0-9]{1,10}$ ]] || return 0
   comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
@@ -270,6 +273,51 @@ fm_quota_floor_quiets_primary() {  # <state-dir>
       case "$args" in *codex*) return 0 ;; *claude*) return 1 ;; esac ;;
   esac
   return 0
+}
+
+fm_quota_floor_notice_text() {  # <weekly balance> <language>
+  local balance=$1
+  if [[ ! "$balance" =~ ^[0-9]{1,3}([.][0-9]+)?$ ]]; then
+    case "${2%%[-_]*}" in
+      [eE][sS]) printf 'La última lectura de cuota semanal de Codex fue baja. Firstmate conserva los avisos y mantiene en pausa el trabajo de Codex mientras verifica la cuota.' ;;
+      *) printf 'The last Codex weekly reading was low. Firstmate is retaining pending notices and keeping Codex work paused while it checks the balance.' ;;
+    esac
+    return 0
+  fi
+  case "${2%%[-_]*}" in
+    [eE][sS]) printf 'Cuota semanal de Codex al %s %%. Firstmate queda en pausa para Codex. Los avisos pendientes se conservan hasta que se recupere la cuota o se autorice continuar. Consulta bin/fm-quota-floor.sh status.' "$balance" ;;
+    *) printf 'Codex weekly balance is %s%%. Firstmate paused Codex work. Pending notices are retained until the balance recovers or the captain authorizes continuation. Check bin/fm-quota-floor.sh status.' "$balance" ;;
+  esac
+}
+
+# Keep a monotonic transition number across authorized windows within one
+# low episode. The wake queue lock serializes publication and rearming.
+fm_quota_floor_mark_locked() {  # <state-dir> <active episode or 0> <transition number>
+  local marker="$1/.codex-weekly-notice-quiet" tmp
+  tmp=$(mktemp "$marker.XXXXXX") || return 1
+  if ! printf '%s\n%s\n' "$2" "$3" > "$tmp" || ! _fm_atomic_replace "$tmp" "$marker"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+fm_quota_floor_rearm() (  # <state-dir>
+  [ -f "$1/.codex-weekly-notice-quiet" ] || exit 0
+  fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK" || exit 1
+  trap 'fm_lock_release "$FM_WAKE_QUEUE_LOCK"' EXIT
+  fm_quota_floor_rearm_locked "$1"
+)
+
+fm_quota_floor_rearm_locked() {  # <state-dir>
+  local marker="$1/.codex-weekly-notice-quiet" active='' serial=0
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 0
+  { IFS= read -r active && IFS= read -r serial; } < "$marker" || serial=0
+  [ -n "$active" ] && [ "$active" != 0 ] || return 0
+  # A failed read is not evidence of recovery. An order whose reserve
+  # was never available does not create a new quiet transition either.
+  if fm_quota_floor_quiet "$1" || [ "$FM_CODEX_WEEKLY_LAST" = unknown ]; then return 0; fi
+  [[ "$serial" =~ ^[0-9]{1,11}$ ]] || serial=0
+  fm_quota_floor_mark_locked "$1" 0 "$serial"
 }
 
 fm_codex_weekly_write() {  # <state-dir> <attempt> <verdict> <balance> <observed> <episode> <last-known>

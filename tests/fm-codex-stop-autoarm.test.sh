@@ -155,11 +155,12 @@ PY
       assert_equals 'pending wake' "$(cat "$STATE/.wake-queue")" 'successor Stop changed the wake queue'
       pass 'native Stop allows the non-owning successor to end its turn'
       ;;
-    native-rejected-admission|native-lost-admission)
+    native-rejected-admission|native-lost-admission|native-floor-lease)
       python3 - "$OWNER" "$scenario" "$THREAD" <<'PY' || fail 'native admission evidence failed'
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -237,6 +238,109 @@ with tempfile.TemporaryDirectory(prefix='fm-cn-test-', dir='/tmp') as private:
                         return event
 
         with (home / 'owner.err').open('wb') as log:
+            if scenario == 'native-floor-lease':
+                # Exercise the actual owner after its watcher lease expires.
+                # The reserve lapses during that wait. Only the disposable
+                # arm and socket peer are fixtures.
+                shadow = home / 'lease' / 'bin'
+                shutil.copytree(root, shadow, symlinks=True)
+                arm = shadow / 'fm-watch-arm.sh'
+                assert not arm.is_symlink()
+                arm.write_text("""#!/bin/bash
+set -eu
+printf '%s 100\\n' "$(date +%s)" > "$FM_HOME/state/.codex-credits"
+if [ -f "$FM_HOME/announce-floor" ]; then
+  . "${0%/*}/fm-watch.sh"
+  codex_weekly_quiet_notice
+fi
+touch "$FM_HOME/lease-expired"
+exit 124
+""")
+                stamp = int(time.time())
+                # Keep this event on the watcher path first. Then restore
+                # the same downtime hint to exercise immediate Stop delivery.
+                marker = state / '.watcher-down'
+                saved_marker = home / 'saved-watcher-hint'
+                marker.rename(saved_marker)
+                usage = state / '.codex-weekly-quota'
+                usage.write_text(f'{stamp} low 0 {stamp} {stamp} low\n')
+                (state / '.quota-floor-order').write_text(f'{stamp}\nkeep_credits=100\n')
+                (state / '.codex-credits').write_text(f'{stamp} 101\n')
+                held = subprocess.Popen(['bash', shadow / Path(owner).name], env=env, stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=log)
+                try:
+                    held.stdin.write(payload)
+                    held.stdin.close()
+                    wait_for(lambda: held.poll() is not None or (home / 'calls').stat().st_size,
+                             'the lease did not finish')
+                    assert (home / 'lease-expired').exists(), (
+                        'the fixture did not reach the lease boundary', held.poll(),
+                        (state / '.watcher-down').exists(),
+                        json.loads(record.read_text())['phase'] if record.exists() else 'no owner',
+                        (home / 'owner.err').read_text()[-360:])
+                    balance = (state / '.codex-credits').read_text().split()
+                    assert balance[1:] == ['100'], ('the watcher did not record the simulated reserve', balance)
+                    verdict = subprocess.run(['bash', root / 'fm-quota-floor.sh', 'status'],
+                                             env=env, capture_output=True, text=True, timeout=10)
+                    assert verdict.stdout.startswith('quiet:'), ('the test floor is not engaged', verdict.stdout, verdict.stderr)
+                    assert not (home / 'calls').read_bytes(), (
+                        'expired watcher lease submitted work at the credit reserve',
+                        json.loads(record.read_text())['phase'], (home / 'owner.err').read_text()[-400:])
+                    assert held.wait(timeout=10) == 0
+                    assert json.loads(record.read_text())['phase'] == 'quota-held'
+                    assert not fallback.exists() and original in queue.read_bytes().splitlines()
+                    assert not wake_event('wake.present') and not wake_event('wake.ack')
+                    saved_marker.rename(marker)
+                    result = subprocess.run(['bash', owner, '--native-guard'], env=env, input=payload,
+                                            capture_output=True, timeout=15)
+                    assert result.returncode == 0, 'the Stop guard reopened work at the floor'
+                    (state / '.primary-turn').write_text(f'active\t{stamp}\t{pid}\t{identity}\n')
+                    result = subprocess.run(['bash', owner, '--guard'], env=env, input=payload,
+                                            capture_output=True, timeout=15)
+                    assert result.returncode == 0, result.stderr
+                    assert (state / '.primary-turn').read_text().startswith('idle\t'), (
+                        'the protected primary closed its turn without an idle receipt')
+                    result = subprocess.run(['bash', shadow / Path(owner).name], env=env, input=payload,
+                                            capture_output=True, timeout=15)
+                    assert result.returncode == 0 and not (home / 'calls').read_bytes()
+                    assert original in queue.read_bytes().splitlines() and not fallback.exists()
+
+                    # Repeat the lease boundary with the watcher publishing an
+                    # exempt notice. It must be received while the floor is
+                    # active, without presenting or retiring the ordinary row.
+                    marker.rename(saved_marker)
+                    (home / 'lease-expired').unlink()
+                    (home / 'announce-floor').touch()
+                    (state / '.codex-credits').write_text(f'{stamp} 101\n')
+                    held = subprocess.Popen(['bash', shadow / Path(owner).name], env=env,
+                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+                    held.stdin.write(payload)
+                    held.stdin.close()
+                    wait_for(lambda: held.poll() is not None or (home / 'turns').read_text() != '[]',
+                             'the floor notice did not reach the native receiver')
+                    assert (home / 'lease-expired').exists()
+                    turns = json.loads((home / 'turns').read_text())
+                    assert len(turns) == 1, 'the floor notice did not reach the native receiver'
+                    body = turns[0]['input'][0]['text']
+                    assert 'Codex weekly balance' in body and 'Complete notice' not in body, body
+                    (home / 'outcome').write_text('completed')
+                    wait_for(lambda: b'codex-weekly-quota:quiet:' not in queue.read_bytes(),
+                             'native receipt did not retire the floor notice')
+                    assert original in queue.read_bytes().splitlines()
+                    assert not wake_event('wake.present') and not wake_event('wake.ack')
+                    result = subprocess.run(['bash', shadow / Path(owner).name], env=env,
+                                            input=json.dumps(dict(json.loads(payload), turn_id=turns[0]['id'])).encode(),
+                                            capture_output=True, timeout=60)
+                    assert result.returncode == 0, result.stderr
+                    assert held.wait(timeout=30) == 0
+                    if not marker.exists():
+                        saved_marker.rename(marker)
+                    usage.write_text(f'{stamp} available 45 {stamp} {stamp} available\n')
+                    (home / 'outcome').write_text('inProgress')
+                finally:
+                    if held.poll() is None:
+                        held.terminate()
+                        held.wait(timeout=15)
             callback = subprocess.Popen(['bash', owner], env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.DEVNULL, stderr=log)
             callback.stdin.write(payload)
@@ -267,7 +371,10 @@ with tempfile.TemporaryDirectory(prefix='fm-cn-test-', dir='/tmp') as private:
                              'authenticated input after a lost response did not retire the row')
                     wait_for(lambda: wake_event('wake.ack'), 'verified retirement did not record its own instant')
                     assert wake_event('wake.ack')['acknowledged_at'] >= shown['presented_at']
-                assert len((home / 'calls').read_text().splitlines()) == 1, 'callback repeated queue submission'
+                expected_calls = 2 if scenario == 'native-floor-lease' else 1
+                assert len((home / 'calls').read_text().splitlines()) == expected_calls, 'callback repeated queue submission'
+                if scenario == 'native-floor-lease':
+                    print('ok - a lapsed reserve prevents lease delivery and the recovered balance admits one verified turn')
             finally:
                 if callback.poll() is None:
                     callback.terminate()
@@ -1176,7 +1283,7 @@ if [ -z "$FM_CODEX_NATIVE_CASES" ]; then
   protocol_pid=$!
   FM_CODEX_NATIVE_CASES='capacity capacity-exhausted outcome-inProgress outcome-completed outcome-interrupted' bash "$0" &
   outcome_pid=$!
-  FM_CODEX_NATIVE_CASES='outcome-failed foreign lease retry-interrupted revoke-observer native-rejected-admission native-lost-admission non-owner-stop' bash "$0" &
+  FM_CODEX_NATIVE_CASES='outcome-failed foreign lease retry-interrupted revoke-observer native-rejected-admission native-lost-admission native-floor-lease non-owner-stop' bash "$0" &
   recovery_pid=$!
   result=0
   wait "$protocol_pid" || result=1

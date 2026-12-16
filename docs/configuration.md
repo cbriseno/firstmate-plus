@@ -722,12 +722,17 @@ New native Codex ship and scout launches additionally wait when quota-axi measur
 Use ahead of pace never holds a launch on its own.
 The queued invocation retains its selected model and reasoning effort and is rechecked after five minutes.
 Admission uses the usual limits when the weekly balance is missing, stale, or unmeasurable.
-At that floor the home stays quiet until the quota resets: the watcher parks running Codex workers, interrupting a turn still open after ten minutes at most, and wakes no primary; its single notice goes only through the optional notification command.
-Other wake rows wait in the queue. When the captain orders work before the reset, the primary runs `bin/fm-quota-floor.sh order` in each home the order covers; dispatch, resume and wakes then proceed until the next low episode. `clear` withdraws the order and `status` reports the state.
-With `--keep-credits N` the order spends the account's additional Codex credits only down to N: the watcher records the credit balance quota-axi reports, and below N, or without a reading under an hour old, the home is quiet again.
+At the floor, the watcher parks running Codex workers, and the Codex primary retains ordinary notices for the next eligible delivery.
+Each transition into protection generates one operator notice through the configured notification command or an exempt wake row.
+Native Stop and the manual fallback can present the exempt row on its own while the floor is active.
+The tracked primary relay waits for protection to clear.
+When the captain orders work before the reset, the primary runs `bin/fm-quota-floor.sh order` in each authorized home.
+`clear` withdraws the order and `status` reports the state.
+With `--keep-credits N`, the balance must exceed N and the reading must be less than one hour old.
+Reaching the reserve or losing the fresh reading restores protection, even within the same weekly episode.
 The watcher also samples the same account in the background at most every five minutes, without refreshing credentials.
 At or below the floor, it parks active Codex workers after a verified idle turn, keeping their worktrees and saved progress.
-Claude workers and the primary continue operating.
+Claude workers and a Claude primary continue operating.
 Missing, stale, or unmeasurable balances do not initiate parking.
 Once a fresh balance exceeds the floor, the watcher resumes quota-parked workers in backlog order as capacity permits.
 Steering sent while a worker is quota-parked stays in its inbox for resume.

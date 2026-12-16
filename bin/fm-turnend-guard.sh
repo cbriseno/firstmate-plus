@@ -307,6 +307,15 @@ if { compgen -G "$STATE/*.meta" >/dev/null || [ -f "$FM_HOME/.tasks.toml" ] || [
   fi
 fi
 
+record_primary_stop_owner() {
+  local owner identity
+  [ "$native_stop" = true ] &&
+    IFS= read -r owner 2>/dev/null < "$STATE/.lock" &&
+    fm_session_lock_owned_by_self "$STATE" "$owner" &&
+    identity=$(fm_pid_identity "$owner") || return 1
+  PRIMARY_TURN_OWNER=$owner PRIMARY_TURN_IDENTITY=$identity
+}
+
 # The already-registered Stop entrypoint must enforce the same opt-in boundary
 # as the new shim. This does not establish that either definition was loaded.
 if [ "$CLAUDE_MODE" -eq 0 ] \
@@ -316,8 +325,15 @@ if [ "$CLAUDE_MODE" -eq 0 ] \
   . "$SCRIPT_DIR/fm-wake-lib.sh"
   # shellcheck source=bin/fm-codex-native-lib.sh
   . "$SCRIPT_DIR/fm-codex-native-lib.sh"
-  if fm_codex_native_required "$FM_ROOT" "$STATE" "$CONFIG" "$PAYLOAD" \
-    && fm_supervision_poll_needed "$STATE" "$FM_WAKE_QUEUE"; then
+  # Check for eligible main rows at delegation time. The native guard owns
+  # the close verdict, and the native callback still owns the receipt.
+  if fm_codex_native_required "$FM_ROOT" "$STATE" "$CONFIG" "$PAYLOAD" &&
+    fm_supervision_poll_needed "$STATE" "$FM_WAKE_QUEUE"; then
+    fm_harness_cache_ancestry
+    if record_primary_stop_owner; then
+      fm_wake_quota_mode main codex
+      [ "$FM_WAKE_QUOTA_MODE" = all ] || exit 0
+    fi
     native_status=0
     declare -F fm_diag_stage_next >/dev/null && fm_diag_stage_next native-confirmation
     printf '%s' "$PAYLOAD" | "$SCRIPT_DIR/fm-codex-stop-autoarm.sh" --native-guard || native_status=$?
@@ -352,12 +368,7 @@ if ! declare -F fm_session_lock_foreign_owner_live >/dev/null; then
   # shellcheck source=bin/fm-session-lock-lib.sh
   . "$SCRIPT_DIR/fm-session-lock-lib.sh"
 fi
-if [ "$native_stop" = true ] &&
-  IFS= read -r PRIMARY_TURN_OWNER 2>/dev/null < "$STATE/.lock" &&
-  stop_identity=$(fm_pid_identity "$PRIMARY_TURN_OWNER") &&
-  fm_session_lock_owned_by_self "$STATE" "$PRIMARY_TURN_OWNER"; then
-  PRIMARY_TURN_IDENTITY=$stop_identity
-fi
+record_primary_stop_owner || true
 # A permitted follow-up Stop ends the same owned turn. Record its boundary
 # through guard_exit before returning from the one-block loop guard.
 if [ "$CLAUDE_MODE" -eq 0 ] && [ "$STOP_HOOK_ACTIVE" = "true" ]; then

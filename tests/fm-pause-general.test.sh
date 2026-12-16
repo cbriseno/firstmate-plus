@@ -841,6 +841,68 @@ SH
   pass 'watcher: quota resumes preserve backlog order and defer a full worktree pool without a competing retry'
 }
 
+test_codex_floor_notice_follows_transitions() (
+  local home
+  home=$(make_home floor-transitions)
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_CONFIG_OVERRIDE="$home/config" \
+    FM_DATA_OVERRIDE="$home/data" FM_LANGUAGE=en FM_NOTIFICATION_COMMAND_FILE="$home/config/test-adapter.json" \
+    bash -s -- "$ROOT" <<'SH' || fail "weekly floor transition failed at checkpoint $?"
+set -eu
+. "$1/bin/fm-watch.sh"
+floor="$1/bin/fm-quota-floor.sh"
+drain="$1/bin/fm-wake-drain.sh"
+now=$(date +%s)
+weekly="$STATE/.codex-weekly-quota"
+credits="$STATE/.codex-credits"
+printf '%s low 1 %s %s low\n' "$now" "$now" "$now" > "$weekly"
+fm_wake_append check preserved "check: ordinary work stays queued"
+# An older watcher recorded the episode without an operator delivery.
+printf '%s\n' "$now" > "$STATE/.codex-weekly-notice-quiet"
+codex_weekly_quiet_notice
+codex_weekly_quiet_notice
+count() { grep -c 'codex-weekly-quota:quiet:' "$FM_WAKE_QUEUE" || :; }
+[ "$(count)" = 1 ] || exit 11
+cp "$FM_WAKE_QUEUE" "$FM_HOME/before"
+main_has_eligible_queued_row check || exit 22
+text=$(bash "$drain" 2>"$FM_HOME/ack") || exit 12
+[[ "$text" = *"Codex weekly balance"* && "$text" != *"ordinary work"* ]] || exit 13
+cmp "$FM_WAKE_QUEUE" "$FM_HOME/before" || exit 14
+seq=$(awk -F '\t' '$4 ~ /^codex-weekly-quota:quiet:/ {print $2}' "$FM_WAKE_QUEUE")
+[[ "$FM_PRIMARY_WAKE_ROW" = *-"$seq" ]] || exit 15
+[[ "$(wake 'check: ordinary work stays queued')" = 'check: rearm-resurface' ]] || exit 24
+ordinary=$(awk -F '\t' '$4 == "preserved" {print $2}' "$FM_WAKE_QUEUE")
+if bash "$drain" --fingerprint-row "$ordinary" check preserved >/dev/null 2>&1; then exit 23; fi
+printf '%s 101\n' "$now" > "$credits"
+bash "$floor" order --keep-credits 100 >/dev/null
+if fm_quota_floor_quiet "$STATE"; then exit 16; fi
+# The reserve is reached before the watcher gets another pass.
+printf '%s 100\n' "$now" > "$credits"
+codex_weekly_quiet_notice
+codex_weekly_quiet_notice
+[ "$(count)" = 2 ] || exit 17
+printf '%s 101\n' "$now" > "$credits"
+codex_weekly_quiet_notice
+printf '%s 101\n' "$((now-3601))" > "$credits"
+codex_weekly_quiet_notice
+codex_weekly_quiet_notice
+[ "$(count)" = 3 ] || exit 18
+[ "$(awk -F '\t' '$4 ~ /^codex-weekly-quota:quiet:/ {seen[$4]++} END {for(k in seen) n++; print n+0}' "$FM_WAKE_QUEUE")" = 3 ] ||
+  exit 19
+read -r ack_seq flag generation fingerprint_flag fingerprint < <(
+  sed -n 's/^.* run bin\/fm-wake-drain.sh --ack //p' "$FM_HOME/ack")
+[ "$ack_seq:$flag:$fingerprint_flag" = "$seq:--recovery-generation:--fingerprint" ] || exit 25
+bash "$drain" --ack "$seq" --recovery-generation "$generation" --fingerprint "$fingerprint" >/dev/null || exit 26
+[ "$(count)" = 2 ] || exit 27
+codex_weekly_quiet_notice
+[ "$(count)" = 2 ] || exit 28
+printf '%s available 90 %s %s available\n' "$now" "$now" "$now" > "$weekly"
+codex_weekly_quiet_notice
+main_has_eligible_queued_row || exit 20
+grep -Fq 'ordinary work stays queued' "$FM_WAKE_QUEUE" || exit 21
+SH
+  pass 'weekly reserve: a visible notice per quiet transition and no routine input at the floor'
+)
+
 test_codex_weekly_floor_keeps_the_primary_quiet() {
   local home
   home=$(make_home floor-quiet)
@@ -1172,6 +1234,10 @@ if [ "${FM_TEST_ONLY:-}" = test_due_wakes_can_carry_informational_rows ]; then
   test_due_wakes_can_carry_informational_rows
   exit 0
 fi
+if [ "${FM_TEST_ONLY:-}" = test_codex_floor_notice_follows_transitions ]; then
+  test_codex_floor_notice_follows_transitions
+  exit 0
+fi
 if [ "${FM_TEST_ONLY:-}" = test_codex_weekly_floor_keeps_the_primary_quiet ]; then
   test_codex_weekly_floor_keeps_the_primary_quiet
   exit 0
@@ -1203,6 +1269,7 @@ test_a_failed_resume_does_not_starve_the_next_worker
 test_alignment_refused_resume_waits_for_a_verdict
 test_codex_weekly_quota_parking
 test_codex_weekly_floor_keeps_the_primary_quiet
+test_codex_floor_notice_follows_transitions
 test_codex_floor_order_keeps_a_credit_reserve
 test_due_wakes_can_carry_informational_rows
 test_declared_wait_expiry_is_quiet_during_the_pause

@@ -26,6 +26,26 @@ case "${OSTYPE:-}" in
 esac
 [ -d "$STATE" ] || mkdir -p "$STATE"
 
+# New primary deliveries share this verdict. Receipt and acknowledgement paths
+# must keep their original authority when protection starts after presentation.
+fm_wake_quota_mode() {  # <actor> [verified harness]; sets FM_WAKE_QUOTA_MODE
+  FM_WAKE_QUOTA_MODE=all
+  [ "$1" = main ] && [ -f "$STATE/.codex-weekly-quota" ] || return 0
+  if ! declare -F fm_quota_floor_quiets_primary >/dev/null; then
+    # shellcheck source=bin/fm-quota-axi-lib.sh
+    . "$FM_WAKE_LIB_DIR/fm-quota-axi-lib.sh"
+  fi
+  if ! declare -F fm_platform_epoch >/dev/null; then
+    # shellcheck source=bin/fm-platform-lib.sh
+    . "$FM_WAKE_LIB_DIR/fm-platform-lib.sh"
+  fi
+  if fm_quota_floor_quiets_primary "$STATE" "${2:-}"; then FM_WAKE_QUOTA_MODE=notice; fi
+}
+
+fm_wake_quota_row_allowed() {  # <mode> <kind> <key>
+  [ "$1" = all ] || [[ "$2:$3" =~ ^check:codex-weekly-quota:quiet:[0-9]{1,11}:[0-9]{1,11}$ ]]
+}
+
 # Delivery and drain both discard results whose integration owner has changed,
 # primary actions already resolved, and obligations already cleared: no actor
 # can consume them, and kept rows were re-evaluated on every poll forever.
@@ -3585,10 +3605,10 @@ fm_wake_filter_rows_locked() {  # <queue view> <sequence file> <include|exclude>
   ' "$1"
 }
 
-_fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>]
+_fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>] [<quota mode>]
   local fm_wake_idle_samples='' fm_wake_idle_deadline=''
   local actor=$1 rows="$STATE/.branch-eligible-rows" owner="$STATE/.branch-eligible-owner"
-  local mode=${2:-} observations=${3:-/dev/null} grant row epoch sequence kind key payload
+  local mode=${2:-} observations=${3:-/dev/null} quota=${4:-all} grant row epoch sequence kind key payload
   case "$actor" in
     main|branch) ;;
     *) return 2 ;;
@@ -3613,6 +3633,7 @@ _fm_wake_delivery_rows_locked() {  # <actor> [ack] [<clock-observations>]
         # its task paused again (row 28270, 10 Dec).
         if [ "$mode" != ack ]; then
           IFS=$'\t' read -r epoch sequence kind key payload <<< "$row"
+          fm_wake_quota_row_allowed "$quota" "$kind" "$key" || continue
           fm_wake_row_decide "$kind" "$key" "$payload" '' "$epoch" "$sequence"
           [ "$observations" = /dev/null ] ||
             printf '%s-%s %s\n' "$epoch" "$sequence" "$FM_WAKE_ROW_STATE" 2>/dev/null >> "$observations" || true
@@ -3764,15 +3785,20 @@ fm_wake_pin_or_filter_worker_offers_locked() { # <view> <scratch>
 # Native adapter API. Manifest records contain sequence, row_sha256,
 # and body. Transport the UTF-8 body verbatim and retain the attempted entries
 # in the adapter's own session/generation record. Selection grants no receipt.
-fm_wake_delivery_snapshot() (  # <actor> > manifest.jsonl
-  local scratch locked=0
+fm_wake_delivery_snapshot() (  # <actor> [<quota mode>] > manifest.jsonl
+  local scratch locked=0 quota=${2:-}
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/fm-wake-delivery-view.XXXXXX") || exit 1
   trap 'rm -rf -- "$scratch"; if [ "$locked" = 1 ]; then fm_lock_release "$FM_WAKE_QUEUE_LOCK"; fi' EXIT
   fm_lock_acquire_wait_bounded "$FM_WAKE_QUEUE_LOCK" "${FM_STATUS_PRESENTATION_LOCK_TIMEOUT:-10}" || exit "$?"
   locked=1
   fm_wake_clean_worker_offer_scratch_locked || true
   : > "$scratch/states" || true
-  _fm_wake_delivery_rows_locked "$1" view "$scratch/states" > "$scratch/eligible" || exit 1
+  # A caller can further narrow this snapshot using its verified harness.
+  if [ "$quota" != notice ]; then
+    fm_wake_quota_mode "$1"
+    quota=$FM_WAKE_QUOTA_MODE
+  fi
+  _fm_wake_delivery_rows_locked "$1" view "$scratch/states" "$quota" > "$scratch/eligible" || exit 1
   [ "$1" != main ] || _fm_wake_purge_retired_locked "$scratch/states" || true
   fm_wake_clock_locked "$scratch/states" /dev/null || true
   fm_wake_pin_or_filter_worker_offers_locked "$scratch/eligible" "$scratch/filtered" native || exit 1
@@ -4013,8 +4039,10 @@ _fm_wake_actor_pending() {
   local owner=${3:-$STATE/.branch-eligible-owner} grant='' initial_queue current_queue candidates snapshot=0
   local epoch seq kind key payload count=0 fm_task_notice_paused_seen=' '
   local trace=${_FM_WAKE_TRACE:-} row_start=''
+  local FM_WAKE_QUOTA_MODE
   [ -z "$trace" ] || _fm_wake_trace_reset
   [ -f "$FM_WAKE_QUEUE" ] || { _fm_wake_pending_answer 0; return 0; }
+  fm_wake_quota_mode "$actor"
   if fm_wake_branch_grant_live "$rows" "$owner"; then
     grant=$rows
     # shellcheck disable=SC2034 # Wake trace fields are read by the tracing caller.
@@ -4048,6 +4076,7 @@ _fm_wake_actor_pending() {
   [ -z "$trace" ] || _fm_wake_trace_lap FM_WAKE_TRACE_FILTER_US
   while IFS=$'\t' read -r epoch seq kind key payload; do
     [ -n "$epoch" ] || continue
+    fm_wake_quota_row_allowed "$FM_WAKE_QUOTA_MODE" "$kind" "$key" || continue
     if [ -n "$seq" ]; then
       [ -z "$trace" ] || row_start=${EPOCHREALTIME//[.,]/}
       if ! fm_wake_notice_presentable "$kind" "$key" "$payload" '' "$epoch" "$seq" ||

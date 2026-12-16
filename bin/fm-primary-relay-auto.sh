@@ -31,6 +31,15 @@ case "${1:-}" in
 esac
 payload=$(cat)
 [ -f "$CONFIG/relay-lite.json" ] && [ -s "$STATE/.lock" ] && [ -n "$payload" ] || exit 0
+# Do not initiate another Codex primary during the same protected interval
+# in which the Stop owner retains its pending watcher input.
+if [ -f "$STATE/.codex-weekly-quota" ]; then
+  # shellcheck source=bin/fm-platform-lib.sh
+  . "$SCRIPT_DIR/fm-platform-lib.sh"
+  # shellcheck source=bin/fm-quota-axi-lib.sh
+  . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
+  fm_quota_floor_quiet "$STATE" && exit 0
+fi
 if [ -f "$hooks" ] && jq -e 'any(.hooks.Stop[]?.hooks[]?.command?;
     type == "string" and contains("relay-check") and contains("--auto"))' "$hooks" >/dev/null 2>&1; then
   exit 0

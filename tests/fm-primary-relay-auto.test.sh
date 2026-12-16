@@ -66,6 +66,24 @@ test_stop_owner_queues_the_relay_message() {
   pass 'the Codex Stop retains a relay failure for its primary and does not ring it again after acknowledgment'
 }
 
+test_primary_relay_respects_the_credit_reserve() {
+  local home now
+  home=$(setup reserve)
+  now=$(date +%s)
+  printf '%s low 1 %s %s low\n' "$now" "$now" "$now" > "$home/state/.codex-weekly-quota"
+  printf '%s\nkeep_credits=100\n' "$now" > "$home/state/.quota-floor-order"
+  printf '%s 100\n' "$now" > "$home/state/.codex-credits"
+  stop "$home" || fail 'a protected Stop failed'
+  [ ! -s "$home/calls" ] || fail 'a depleted credit reserve still requested an automatic primary relay'
+  printf '%s 101\n' "$((now+600))" > "$home/state/.codex-credits"
+  stop "$home" || fail 'a future sample failed the Stop'
+  [ ! -s "$home/calls" ] || fail 'a future credit reading was trusted'
+  printf '%s 101\n' "$now" > "$home/state/.codex-credits"
+  stop "$home" || fail 'an authorized Stop failed'
+  [ "$(grep -c '^--auto ' "$home/calls")" = 1 ] || fail 'the effective order did not admit exactly one relay'
+  pass 'the tracked primary relay checks the same fresh reserve as native wake delivery'
+}
+
 test_stop_owner_runs_the_automatic_relay() {
   local home
   home=$(setup runs)
@@ -127,6 +145,7 @@ if [ -n "${FM_TEST_ONLY:-}" ]; then
   exit $?
 fi
 test_stop_owner_runs_the_automatic_relay
+test_primary_relay_respects_the_credit_reserve
 test_stop_owner_queues_the_relay_message
 test_harness_relay_hook_keeps_the_relay
 test_unconfigured_home_stays_inert
