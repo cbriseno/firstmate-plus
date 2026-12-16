@@ -226,7 +226,7 @@ def record_owner(state, task, gen, workspace, command, pid, source="cli", sessio
     return binding["executable"]
 
 
-def launch_with_server(state, task, gen, workspace, command, root=None, observe=False):
+def launch_with_server(state, task, gen, workspace, command, root=None, observe=False, native_options=()):
     # The native extraRoots API is process scoped. A private server retains it
     # across the bootstrap connection and the unchanged interactive client.
     with tempfile.TemporaryDirectory(prefix="fm-codex-roots-") as folder:
@@ -236,7 +236,9 @@ def launch_with_server(state, task, gen, workspace, command, root=None, observe=
         try:
             with (Path(folder) / "server.log").open("w") as log:
                 try:
-                    options = []
+                    # The server builds the native catalog and project context.
+                    # A connected exec client rejects these configuration keys.
+                    options = list(native_options)
                     arguments = iter(wrap_notify(state, task, gen, workspace, command, "notify")[1:])
                     for arg in arguments:
                         if arg in ("-c", "--config"):
@@ -442,13 +444,6 @@ def skill_description_flags(executable, workspace):
 
 
 def launch(state, task, gen, workspace, command):
-    repo = Path(workspace)
-    if (repo / "CLAUDE.md").is_file() and not any((repo / name).is_file()
-                                                              for name in ("AGENTS.md", "AGENTS.override.md")):
-        command = [command[0], "-c", 'project_doc_fallback_filenames=["CLAUDE.md"]', *command[1:]]
-    root = Path(workspace) / ".claude/skills"
-    extra_root = root if root.is_dir() and root.resolve() != (repo / ".agents/skills").resolve() else None
-    config = Path(os.environ.get("FM_CONFIG_OVERRIDE") or state.parent / "config")
     # The private server is local to this worker. A real remote receiver is
     # never converted into a local replay or started with different authority.
     explicit_remote = any(arg == "--remote" or arg.startswith("--remote=") for arg in command[1:])
@@ -457,8 +452,15 @@ def launch(state, task, gen, workspace, command):
         # local worker observer. Preserve its configured command and notify.
         command = wrap_notify(state, task, gen, workspace, command, "notify-cli")
         os.execvp(command[0], command)
+    repo = Path(workspace)
+    root = repo / ".claude/skills"
+    extra_root = root if root.is_dir() and root.resolve() != (repo / ".agents/skills").resolve() else None
+    config = Path(os.environ.get("FM_CONFIG_OVERRIDE") or state.parent / "config")
     private_server = (config / "codex-worker-private-server").is_file() or prefers_private_observer(command)
-    command = [command[0], *skill_description_flags(command[0], workspace), *command[1:]]
+    native_options = skill_description_flags(command[0], workspace)
+    if (repo / "CLAUDE.md").is_file() and not any(
+            (repo / name).is_file() for name in ("AGENTS.md", "AGENTS.override.md")):
+        native_options.extend(["-c", 'project_doc_fallback_filenames=["CLAUDE.md"]'])
     resuming = "resume" in command[1:]
     try:
         archived = resume_header(command, workspace)
@@ -471,10 +473,11 @@ def launch(state, task, gen, workspace, command):
         # workspace. Preserve that registration and every approval argument
         # when the caller resumes a saved thread.
         status = launch_with_server(state, task, gen, workspace, command, extra_root,
-                                    observe=private_server and not resuming)
+                                    observe=private_server and not resuming, native_options=native_options)
         if status is not None:
             raise SystemExit(status)
     source = archived["source"] if archived else "cli"
+    command = [command[0], *native_options, *command[1:]]
     command = wrap_notify(state, task, gen, workspace, command, "notify-cli")
     if shutil.which("lsof"):
         try:

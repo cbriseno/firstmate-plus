@@ -118,6 +118,46 @@ done
 grep -Fxq -- '--approve-for-me' "$TMP_ROOT/args"
 printf 'ok - the native server and editable CLI both disclose skill descriptions on capable Codex versions\n'
 
+# The tests above exercise an unavailable API. A successful private server
+# must receive the overrides without passing them back to a connected exec
+# client, which rejects both keys before attempting a connection.
+CODEX_HOME="$codex_home" python3 -IB - "$ROOT/bin" "$state" "$workspace" "$session" <<'PYROUTES'
+from pathlib import Path
+from unittest.mock import Mock
+import runpy
+import sys
+
+bin_dir, state, workspace, session = sys.argv[1:]
+sys.path.insert(0, bin_dir)
+launch = runpy.run_path(str(Path(bin_dir) / "fm-codex-activity.py"))["launch"]
+servers, clients = [], []
+def serve(command, **kwargs):
+    servers.append(command)
+    Path(command[-1].removeprefix("unix://")).touch()
+    return Mock(pid=12345, poll=lambda: None)
+
+rpc = Mock()
+rpc.request.return_value = {"data": [], "nextCursor": None}
+launch.__globals__.update(
+    subprocess=Mock(Popen=serve, call=lambda args: clients.append(args) or 0,
+                    check_output=lambda *args, **kwargs: "omit_skill_descriptions stable true\n"),
+    runpy=Mock(run_path=lambda path: {"Client": lambda *_: rpc}),
+    record_owner=Mock(), prefers_private_observer=lambda command: True, shutil=Mock(which=lambda _: None))
+for args in (["exec", "--json", "Use /guide"], ["--approve-for-me", "Use /guide"],
+             ["resume", session, "--cd", workspace, "Use /guide"]):
+    try:
+        launch(Path(state), "test", "generation", workspace, ["codex", *args])
+    except SystemExit as result:
+        assert result.code == 0
+    else:
+        raise AssertionError("connected launch did not return the client status")
+    assert servers[-1][:-2] == ["codex", "app-server", "-c", "features.omit_skill_descriptions=false",
+                              "-c", 'project_doc_fallback_filenames=["CLAUDE.md"]'], servers[-1]
+    assert clients[-1] == ["codex", "--remote", servers[-1][-1], *args], clients[-1]
+assert len(servers) == len(clients) == 3
+PYROUTES
+printf 'ok - a connected client keeps its arguments and leaves native overrides to the server\n'
+
 # A replacement can gain a second, distinct instruction document. Preserve
 # its native precedence, the exact saved chat and the original task text.
 printf 'Apply project conventions.\n' > "$workspace/AGENTS.md"
@@ -142,7 +182,9 @@ for response in unavailable malformed; do
   if grep -q 'omit_skill_descriptions' "$TMP_ROOT/server-args"; then exit 1; fi
 done
 cp "$TMP_ROOT/probes" "$TMP_ROOT/before-remote"
+rm "$workspace/AGENTS.md"
 exercise_catalog omit --remote unix:///fixture --approve-for-me 'original task'
+printf 'Apply project conventions.\n' > "$workspace/AGENTS.md"
 printf '%s\n' --remote unix:///fixture --approve-for-me 'original task' > "$TMP_ROOT/expected-remote"
 cmp "$TMP_ROOT/expected-remote" "$TMP_ROOT/args"
 cmp "$TMP_ROOT/before-remote" "$TMP_ROOT/probes"
