@@ -546,7 +546,7 @@ test_remote_test_host_lints_and_falls_back() {
   tmp=$(fm_test_tmproot fm-lint-remote)
   repo="$tmp/repo"
   mkdir -p "$repo/bin" "$repo/tests" "$tmp/remote-home" "$tmp/config" "$tmp/fakebin"
-  cp "$ROOT/bin/fm-lint.sh" "$ROOT/bin/fm-test-remote.sh" "$ROOT/bin/fm-timeout-lib.sh" \
+  cp "$ROOT/bin/fm-lint.sh" "$ROOT/bin/fm-test-remote.sh" "$ROOT/bin/fm-timeout-lib.sh" "$ROOT/bin/fm-diag.sh" \
     "$ROOT/bin/fm-governor.py" "$ROOT/bin/fm_governor.py" "$ROOT/bin/fm_owned_wait.py" "$repo/bin/"
   cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
   # The unquoted $1 is the finding both lint runs must report.
@@ -566,6 +566,16 @@ export FM_USAGE_PROFILE=off
 [ ! -e "$tmp/unreachable" ] || exit 255
 if [ -e "$tmp/detach" ]; then
   HOME="$tmp/remote-home" exec python3 -c 'import subprocess, sys; sys.exit(subprocess.call(["bash", "-c", sys.argv[1]], start_new_session=True))' "\$2"
+fi
+if [ -e "$tmp/queue" ]; then
+  case "\$2" in *FM_LINT_REMOTE=0*)
+    printf 'firstmate governor: lint waiting (queued behind another test)\n' >&2
+    if [ -e "$tmp/hang" ]; then exec sleep 3600; fi
+    sleep 5
+    printf 'fm-lint.sh: ShellCheck $REQUIRED (pinned $REQUIRED)\n' >&2
+    printf 'confirmed receiving verdict\n'
+    exit 1 ;;
+  esac
 fi
 if [ -e "$tmp/hang" ]; then
   case "\$2" in *FM_LINT_REMOTE=0*) exec sleep 3600 ;; esac
@@ -595,6 +605,22 @@ SH
   [ "$rc" = 1 ] || fail "remote findings did not fail the lint (rc=$rc): $out $err"
   assert_contains "$out" "SC2086" "the remote findings were not reported"
   assert_contains "$err" "linted on the remote test host" "the lint did not run on the remote test host"
+  touch "$tmp/queue"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_REMOTE_SECONDS=3 FM_LINT_REMOTE_QUEUE_SECONDS=8 FM_TIMEOUT_GRACE=1 FM_LINT_SKIP_HOST_LOCK=1 \
+    FM_DIAGNOSTICS=1 FM_DIAGNOSTICS_HOME="$tmp/timing" bash bin/fm-lint.sh demo.sh 2>"$tmp/queue.err") && rc=0 || rc=$?
+  [ "$rc" = 1 ] || fail "a queued finding produced a false pass: $rc"
+  assert_contains "$out" 'confirmed receiving verdict' "governor time consumed the remote execution deadline"
+  assert_not_contains "$out" SC2086 "the sender repeated a completed remote lint"
+  jq -es 'any(.[]; .operation=="remote-lint" and .previous=="remote-queue" and .step_ms>=4500)' \
+    "$tmp/timing/firstmate/events.jsonl" >/dev/null || fail 'no separate remote lint queue time'
+  touch "$tmp/hang"
+  out=$(cd "$repo" && PATH="$tmp/fakebin:$PATH" FM_CONFIG_OVERRIDE="$tmp/config" FM_TEST_REMOTE=1 \
+    FM_LINT_REMOTE_SECONDS=1 FM_LINT_REMOTE_QUEUE_SECONDS=1 FM_TIMEOUT_GRACE=1 FM_LINT_SKIP_HOST_LOCK=1 \
+    bash bin/fm-lint.sh demo.sh 2>"$tmp/stalled.err") && rc=0 || rc=$?
+  [ "$rc" = 1 ] || fail "a stalled queue lost its fallback: $rc"
+  assert_contains "$out" SC2086 'a queue without admission exceeded its own allowance'
+  rm -f "$tmp/queue" "$tmp/hang"
   grep -q "'bin/fm-lint.sh' 'demo.sh'" "$tmp/ssh.log" || fail "the remote side did not run the lint: $(cat "$tmp/ssh.log")"
   # The host keeps its shared object store (.history.git), never a run's copy.
   [ -z "$(ls "$tmp/remote-home/fm-test-remote" 2>/dev/null)" ] || fail 'the remote copy outlived the lint'

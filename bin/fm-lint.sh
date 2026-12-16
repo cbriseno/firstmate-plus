@@ -171,10 +171,10 @@ cd "$ROOT" || exit 1
 # a missing or different ShellCheck there, or a run without a verdict lints
 # here. FM_LINT_REMOTE=0, FM_TEST_REMOTE=0, CI, the private and informational
 # modes, telemetry and paths outside this checkout always lint here.
-# FM_LINT_REMOTE_SECONDS bounds execution (default 1200 seconds); preparation
-# gets at least 30 seconds and cleanup gets 10 seconds.
+# Only a confirmed remote governor or host-lock wait has a separate, bounded
+# allowance. Connecting and execution still share FM_LINT_REMOTE_SECONDS.
 fm_lint_remote() {
-  local config run rc=0 arg out err seconds prep_seconds
+  local config run rc=0 arg out err seconds prep_seconds allowance hard_limit trace='' failure='' scratch
   local -a args=()
   [ "${FM_LINT_REMOTE:-1}" != 0 ] && [ "${FM_TEST_REMOTE:-1}" != 0 ] || return 1
   [ "${GITHUB_ACTIONS:-}" != true ] && [ "${CI:-}" != true ] || return 1
@@ -192,34 +192,53 @@ fm_lint_remote() {
   done
   seconds=${FM_LINT_REMOTE_SECONDS:-1200}
   case "$seconds" in ''|0*|*[!0-9]*) seconds=1200 ;; esac
+  [ "${#seconds}" -le 9 ] || seconds=1200
+  allowance=${FM_LINT_REMOTE_QUEUE_SECONDS:-$seconds}
+  case "$allowance" in 0) ;; 0*|*[!0-9]*) allowance=$seconds ;; esac
+  [ "${#allowance}" -le 9 ] || allowance=$seconds
+  hard_limit=$((seconds + allowance))
   if ! command -v fm_run_timed >/dev/null 2>&1; then
     printf 'fm-lint.sh: no remote deadline available; linting here.\n' >&2
     return 1
   fi
   prep_seconds=$seconds
   [ "$prep_seconds" -ge 30 ] || prep_seconds=30
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/fm-lint-remote.XXXXXX") || return 1
+  out="$scratch/stdout" err="$scratch/stderr"
   run="lint-$(date +%s)-$$"
   if ! fm_run_timed "$prep_seconds" bash "$SELF_DIR/fm-test-remote.sh" prepare "$config" "$ROOT" "$run" >/dev/null 2>&1; then
     fm_run_timed 10 bash "$SELF_DIR/fm-test-remote.sh" cleanup "$config" "$run" >/dev/null 2>&1 || :
     printf 'fm-lint.sh: the remote test host is unavailable; linting here.\n' >&2
+    rmdir "$scratch" 2>/dev/null || :
     return 1
   fi
-  out=$(mktemp "${TMPDIR:-/tmp}/fm-lint-remote.XXXXXX") || return 1
-  err=$(mktemp "${TMPDIR:-/tmp}/fm-lint-remote.XXXXXX") || { rm -f "$out"; return 1; }
-  FM_LINT_SEND_BASE=$local_check_base FM_LINT_REMOTE_SECONDS=$seconds \
+  # The admission clock is independent of optional diagnostic storage.
+  # shellcheck source=bin/fm-diag.sh
+  if [ -f "$SELF_DIR/fm-diag.sh" ] && . "$SELF_DIR/fm-diag.sh" 2>/dev/null; then
+    fm_diag_flow_begin remote-lint "${FM_LOAD_ROOT_TASK:-${FM_TASK_ID:-}}" remote 2>/dev/null || :
+    trace="${_FM_FLOW_RUN:-} ${_FM_FLOW_START:-} ${_FM_FLOW_LAST:-} none ${_FM_FLOW_HASH:-}"
+  fi
+  FM_LINT_SEND_BASE=$local_check_base FM_LINT_REMOTE_SECONDS=$hard_limit \
+    FM_TEST_TRACE=$trace FM_TEST_REMOTE_PHASE_FILE="$out.phase" \
+    FM_TIMEOUT_ACTIVE_RESULT="$out.bound" FM_TIMEOUT_ADMISSION_FILE="$out.phase" FM_TIMEOUT_ADMISSION_SECONDS=$allowance \
     fm_run_timed "$seconds" bash "$SELF_DIR/fm-test-remote.sh" lint "$config" "$run" ${args[@]+"${args[@]}"} >"$out" 2>"$err" || rc=$?
+  case "$rc" in 124|137) failure=remote-timeout ;; 0|1) ;; *) failure=transport ;; esac
+  fm_diag_flow_end "$rc" "$failure" 2>/dev/null || :
+  rm -f -- "$out.phase" "$out.phase.since" "$out.bound"
   fm_run_timed 10 bash "$SELF_DIR/fm-test-remote.sh" cleanup "$config" "$run" >/dev/null 2>&1 || :
   if [ "$rc" = 0 ] || { [ "$rc" = 1 ] &&
     grep -Fqx "fm-lint.sh: ShellCheck $REQUIRED_SHELLCHECK (pinned $REQUIRED_SHELLCHECK)" "$err"; }; then
     cat "$out"
     cat "$err" >&2
     rm -f "$out" "$err"
+    rmdir "$scratch" 2>/dev/null || :
     FM_LINT_REMOTE_RC=$rc
     return 0
   fi
   printf 'fm-lint.sh: the remote lint ended without a verdict (exit %s; %s); linting here.\n' \
     "$rc" "$(tail -n 1 "$err")" >&2
   rm -f "$out" "$err"
+  rmdir "$scratch" 2>/dev/null || :
   return 1
 }
 

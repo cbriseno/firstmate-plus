@@ -3878,6 +3878,12 @@ require_exclusive_task_worktree_slot || exit 1
 require_owned_task_worktree_slot || exit 1
 if [ -n "$PRESERVE_IF" ] && ! validate_automatic_preserving_close; then
   echo "deferred: $ID could not be verified for an automatic preserving close" >&2
+  # Maintenance can remember a completed negative check. A busy lock,
+  # interruption or ownership change before this point must remain retryable.
+  if [ "$PRESERVE_IF" = reconcile ] && [ "${FM_ARCHIVE_CLASSIFY_REFUSAL:-0}" = 1 ]; then
+    fm_diag_flow_end 75 2>/dev/null || :
+    exit 79
+  fi
   exit 75
 fi
 

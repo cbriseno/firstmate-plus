@@ -790,6 +790,9 @@ The setting applies to new watcher keepers, worker process trees and governed co
 It has no effect on existing sessions or unrelated applications. Removing the file restores the usual policy for future launches.
 An absent, invalid or symlinked file leaves the normal policy intact. The existing admission checks, queue limits and memory reserve still apply.
 Publication priority travels only to the receiving slot holder. Tests do not inherit it from the sender.
+A publication waiting on a full host may ask one ordinary suite that has not started to give up its reservation.
+The queued governor can release that reservation once and rejoin the normal queue. Running suites, borrowed slots and other publication runs are left alone.
+The runner records `FM_TEST_YIELD` before rejoining. A suite exit code alone never triggers this handoff.
 
 ## Task and worker timings
 
@@ -854,6 +857,12 @@ ShellCheck. An unreachable host, a missing or different ShellCheck there, or a
 run without a verdict lints here. `FM_LINT_REMOTE=0` or `FM_TEST_REMOTE=0`
 keeps a lint local. So do CI, the informational and telemetry modes, and paths
 outside the checkout.
+
+For remote lint, `FM_LINT_REMOTE_SECONDS` bounds connection and execution (1,200 seconds by default).
+A verified wait for the receiving governor or ShellCheck lock has its own additional allowance,
+`FM_LINT_REMOTE_QUEUE_SECONDS`, which defaults to the execution bound. Zero disables this extra time.
+A silent connection gets no allowance. Admission ends it permanently for that run.
+The sender and receiver both enforce a finite deadline. The report shows queue and execution time separately.
 
 `FM_TEST_REMOTE=0` keeps one run local. The suites themselves, and any runner
 they start, always run locally. A suite on the host receives only its case

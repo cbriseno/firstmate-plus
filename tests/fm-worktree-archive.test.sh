@@ -42,6 +42,10 @@ PY
     [ "$#:$3:$4:$5:$7" = "8:--preserve:--legacy-record:--preserve-if:g1" ] &&
       [ "$8" = "$FM_ARCHIVE_PROJECT" ] || exit 2
     echo "$6" >> "$FM_HOME/attempts"
+    if [ -f "$FM_HOME/checked-refusal" ] && [ "$6" = reconcile ]; then
+      [ "${FM_ARCHIVE_CLASSIFY_REFUSAL:-0}" = 1 ] || exit 75
+      exit 79
+    fi
     [ ! -e "$FM_HOME/succeed" ] || exit 4
     trap '' TERM HUP
     echo "$$" > "$FM_HOME/closing"
@@ -126,6 +130,19 @@ exercise_archive_close_guard() (
     fail 'a later preserving close did not accept exit 4'
   assert_equals $'reconcile\nparked\nparked' "$(cat "$home/attempts")" 'a preserving close was duplicated or skipped'
   pass 'archive closes share worker exclusion and stop on owner loss or timeout without handing work to a fallback'
+  touch "$home/checked-refusal"
+  : > "$home/attempts"
+  for mode in first repeat; do
+    "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain > "$home/out" 2>&1 ||
+      fail "checked refusal broke $mode maintenance: $(cat "$home/out")"
+  done
+  assert_equals 'reconcile' "$(cat "$home/attempts")" 'unchanged validation re-ran teardown'
+  [ -s "$guard_state/worktree-archive-refused-reconcile/held" ] || fail 'missing validation receipt'
+  FM_WORKTREE_ARCHIVE_REFUSED_RECHECK=0 "$FM_ARCHIVE_REAL_BASH" "$ROOT/bin/fm-worktree-archive.sh" maintain \
+    > "$home/out" 2>&1 || fail 'expired receipt blocked maintenance'
+  assert_equals $'reconcile\nreconcile' "$(cat "$home/attempts")" 'expired refusal did not recheck'
+  cmp -s "$guard_state/held.meta" "$home/expected" || fail 'negative evidence changed task custody'
+  pass 'a completed refusal avoids unchanged reconciliation until expiry without caching busy guards'
 )
 
 test_archive_job_history() (

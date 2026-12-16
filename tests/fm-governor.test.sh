@@ -97,6 +97,143 @@ sys.path.insert(0, str(Path(cli).parent))
 import fm_governor as gov  # noqa: E402
 
 
+def slot_waiting_job():
+    """A queued runner cannot be both a consumer and its own blocker."""
+    from unittest.mock import patch
+    import fm_test_slots as slots
+    root, _, env = case("occasional", dict(cores=2, memory=8 * GIB), calm(6))
+    pid = os.getpid()
+    job = dict(id="job-fixture", kind="job", pid=pid, identity="birth", state="active")
+    test = dict(id="test-fixture", kind="test", state="queued")
+    table = {pid: (1, "", 0, 0, "birth")}
+    (root / f"firstmate-testrun-{os.getuid()}-{pid}.root").write_text("copy")
+    demand = root / (slots.prefix() + "run-cpu")
+    demand.write_text(f"{pid} 1 1.0 0 0 616263\n")
+    with patch.dict(os.environ, FM_TEST_LOCK_DIR=str(root)):
+        observe = lambda: gov.slot_waiting_jobs([job, test], table, [])
+        assert observe() == [], "ignored a stale demand file"
+        with demand.open("r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            assert observe() == [job["id"]]
+            wrapper = dict(job, pid=pid+1)
+            wrapped = {pid+1: (1, "S", 0, 0, "birth"), pid: (pid+1, "S", 0, 0, "child")}
+            assert gov.slot_waiting_jobs([wrapper, test], wrapped, []) == [job["id"]]
+            wrapped[pid+2] = (pid+1, "R", 0, 0, "other")
+            assert not gov.slot_waiting_jobs([wrapper, test], wrapped, []), "a busy sibling disappeared"
+            del wrapped[pid+2]
+            wrapped[pid+1] = (1, "R", 0, 0, "birth")
+            assert not gov.slot_waiting_jobs([wrapper, test], wrapped, []), "a runnable parent disappeared"
+            hardware = dict(cores=2, memory=8 * GIB)
+            snapshot = calm(6)
+            assert not gov.evaluate("occasional", [job, test], test, snapshot, {}, "high", hardware)[0]
+            snapshot["idle_units"] = observe()
+            assert gov.evaluate("occasional", [job, test], test, snapshot, {}, "high", hardware)[0]
+            snapshot["available"] = 0
+            assert not gov.evaluate("occasional", [job, test], test, snapshot, {}, "critical", hardware)[0]
+            assert not gov.slot_waiting_jobs([job, test], {pid: (1, "", 0, 0, "other")}, [])
+            assert not gov.slot_waiting_jobs([dict(job, paused=1), test], table, [])
+            assert not gov.slot_waiting_jobs([job, dict(test, parent=job["id"])], table, [])
+            active = root / (slots.prefix() + "1.lock")
+            with active.open("w+") as current:
+                fcntl.flock(current, fcntl.LOCK_EX)
+                current.write(f"{pid} 616263\n")
+                current.flush()
+                assert observe() == [], "a running sibling was treated as idle"
+            with (root / (slots.prefix()+"run-other")).open("w+") as other:
+                fcntl.flock(other, fcntl.LOCK_EX)
+                other.write(f"{pid} 1 1.0 0 1 616263\n")
+                other.flush()
+                assert observe() == [], "a borrowed reservation was treated as idle"
+        assert observe() == []
+    print("ok - a directly queued runner cannot block the slot owner while real work and memory remain protected")
+
+
+if os.environ.get("FM_TEST_ONLY") in ("waiting-wrapper", None, ""):
+    slot_waiting_job()
+    if os.environ.get("FM_TEST_ONLY") == "waiting-wrapper":
+        sys.exit(0)
+
+
+def yield_to_publication():
+    # A receiver has no need to wait for a sender's CPU queue. Use one
+    # numbered slot, a real launcher and a private pressured governor.
+    import fm_test_slots as slots
+    machine = dict(cores=2, memory=8 * GIB, swap=0)
+    root, fixture, env = case("occasional", machine, calm(0.2))
+    locks = root / "locks"
+    locks.mkdir()
+    for key in ("FM_TEST_SLOT_TOKEN", "FM_TEST_HOST_LOCKED", "FM_TEST_SKIP_HOST_LOCK",
+                "FM_TEST_LAUNCHER", "FM_TEST_READY", "FM_TEST_RUNNER", "FM_TEST_OFFER_RESERVATION"):
+        env.pop(key, None)
+    cpus = root / "getconf"
+    cpus.write_text("#!/bin/sh\necho 2\n")
+    cpus.chmod(0o700)
+    env.update(FM_TEST_LOCK_DIR=str(locks), FM_TEST_REMOTE="0", FM_HOME=str(root),
+               FM_LOAD_ROOT_TASK="ordinary", PATH=str(root) + os.pathsep + env["PATH"],
+               FM_DIAGNOSTICS_HOME=str(root / "diag"), ORDER=str(root / "order"))
+    script = root / "ordinary.test.sh"
+    script.write_text('printf "ordinary\\n" >> "$ORDER"\n')
+    script.chmod(0o700)
+    tools = Path(cli).parent
+    log = root / "output"
+    ready = root / "priority-ready"
+    owner = str(os.getpid())
+    ordinary = publisher = None
+    try:
+        with log.open("w") as out:
+            ordinary = subprocess.Popen(["bash", tools / "fm-test-run.sh", "--json", root / "result.json", script],
+                                        env=env, stdout=out, stderr=out)
+        def waiting():
+            for record in slots.slot_records(locks):
+                if len(record) == 3:
+                    queued = os.fsdecode(bytes.fromhex(record[2])).removesuffix(".running")
+                    if Path(queued + ".yieldable").is_file():
+                        return queued
+            return None
+        reservation = wait_for(waiting, seconds=45, what="a CPU reservation")
+        assert not Path(reservation + ".running").exists()
+        publisher = subprocess.Popen([sys.executable, "-B", tools / "fm_test_slots.py", "1", ready,
+                                      root / "notice", owner, owner, "0"], env=dict(
+                                      env, FM_TEST_PUBLISH="1", FM_TEST_OWNER="publication"),
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(ready.exists, seconds=45, what="publication borrowing an unused reservation")
+        wait_for(lambda: "FM_TEST_YIELD " in log.read_text() or ordinary.poll() is not None,
+                 seconds=20, what="reservation return")
+        assert not (root / "order").exists() and ordinary.poll() is None, log.read_text()[-480:]
+        assert log.read_text().count("FM_TEST_YIELD ") == 1
+        # Restoring memory cannot start the other suite under the publisher.
+        updated = root / "next"
+        updated.write_text(json.dumps(dict(hardware=machine, sample=calm(6))))
+        updated.replace(fixture)
+        assert not (root / "order").exists()
+        publisher.terminate()
+        publisher.wait(timeout=20)
+        assert ordinary.wait(timeout=80) == 0, log.read_text()
+        assert (root / "order").read_text().splitlines() == ["ordinary"]
+        assert log.read_text().count("FM_TEST_BEGIN ") == 1
+        assert log.read_text().count("FM_TEST_END ") == 1
+        assert json.loads((root / "result.json").read_bytes())["summary"]["total"] == 1
+        assert not slots.locked_text(locks / (slots.prefix() + "publication.lock"))
+        # A real script that exits 75 cannot turn its own status into a retry.
+        script.write_text('printf "real exit\\n" >> "$ORDER"\nexit 75\n')
+        result = subprocess.run(["bash", tools / "fm-test-run.sh", script], env=env,
+                                text=True, capture_output=True, timeout=80)
+        assert result.returncode and "FM_TEST_YIELD " not in result.stdout, result
+        assert (root / "order").read_text().splitlines() == ["ordinary", "real exit"]
+    finally:
+        for proc in (publisher, ordinary):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=30)
+    print("ok - publication takes a queued CPU reservation and the original suite executes once")
+
+
+if os.environ.get("FM_TEST_ONLY") in ("slot-handoff", None, ""):
+    yield_to_publication()
+    if os.environ.get("FM_TEST_ONLY") == "slot-handoff":
+        sys.exit(0)
+
+
 def desktop_reserve():
     import shlex
     import fm_background as background

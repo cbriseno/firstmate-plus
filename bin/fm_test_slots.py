@@ -123,6 +123,31 @@ def priority_share_open(directory, owner, slots):
     return held + queued < max(1, slots - 1)
 
 
+def waiting_runners(directory, candidates):
+    """Direct runners with live demand and no running or reserved slot.
+
+    The signed-in user's flock is the evidence. Ignore stale files, mixed
+    parallel runs and any unrelated wrapper sharing the same task name.
+    """
+    registered = {str(pid) for pid in candidates
+                  if (directory / f"firstmate-testrun-{os.getuid()}-{pid}.root").is_file()}
+    if not registered:
+        return set()
+    waiting, occupied = set(), set()
+    for path in directory.glob(prefix() + 'run-*'):
+        row = locked_text(path)
+        if not row or row[0] not in registered:
+            continue
+        if len(row) == 6 and row[1].isdecimal() and row[4] in ('0', '2'):
+            waiting.add(row[0])
+        else:
+            occupied.add(row[0])
+    if not waiting:
+        return set()
+    occupied.update(row[0] for row in slot_records(directory))
+    return {int(pid) for pid in waiting - occupied}
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -207,6 +232,54 @@ def reserve_legacy_turn(pool, slot, slots, local):
     return True
 
 
+def request_reservation(directory, slots, cleanup):
+    """Let one waiting publisher request one CPU reservation. Never revoke a lock."""
+    for slot in range(1, slots + 1):
+        row = locked_text(directory / (prefix() + f'{slot}.lock'))
+        if len(row) != 3 or not row[0].isdecimal():
+            continue
+        try:
+            running = os.fsdecode(bytes.fromhex(row[2]))
+            if not running.endswith('.running') or os.path.exists(running):
+                continue
+            if not Path(running.removesuffix('.running') + '.yieldable').is_file():
+                continue
+            path = directory / (prefix() + 'publication.lock')
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    raise ValueError("invalid handoff file")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.ftruncate(fd, 0)
+                os.write(fd, f'{row[0]} {row[2]}\n'.encode('ascii'))
+            except BaseException:
+                os.close(fd)
+                raise
+            cleanup.callback(os.close, fd)
+            return fd
+        except (ValueError, OSError):
+            return None
+    return None
+
+
+def yield_reservation(runner, ready):
+    """Only a governor still waiting to launch can acknowledge this request."""
+    if os.getenv('FM_TEST_PUBLISH') == '1' or not Path(ready + '.yieldable').is_file():
+        return False
+    directory = Path(os.environ.get('FM_TEST_LOCK_DIR', '/tmp'))
+    request = locked_text(directory / (prefix() + 'publication.lock'))
+    if request != [str(runner), os.fsencode(ready + '.running').hex()]:
+        return False
+    if os.path.lexists(ready + '.running') or not Path(ready).is_file():
+        return False
+    try:
+        Path(ready + '.yielded').touch(exist_ok=False)
+    except OSError:
+        return False
+    return True
+
+
 def hold(slots, ready, notice, runner, owner_pid, cpu_wait, receiver=None):
     directory = Path(os.environ.get('FM_TEST_LOCK_DIR', '/tmp'))
     owner = os.fsencode(os.environ['FM_TEST_OWNER']).hex()
@@ -255,6 +328,7 @@ def hold(slots, ready, notice, runner, owner_pid, cpu_wait, receiver=None):
             cleanup.callback(marker.unlink, missing_ok=True)
         held = None
         yielded = False
+        request = None
         next_check = 0.0
         pause = POLL_FIRST_SECONDS
         while held is None:
@@ -294,7 +368,11 @@ def hold(slots, ready, notice, runner, owner_pid, cpu_wait, receiver=None):
                             continue
                         held = fd
                         break
+                elif priority and not yielded and request is None:
+                    request = request_reservation(directory, slots, cleanup)
                 if held is not None:
+                    if request is not None:
+                        fcntl.flock(request, fcntl.LOCK_UN)
                     os.ftruncate(held, 0)
                     # Keep the same lock order as installed runners. Until CPU
                     # grants execution, this is a reservation for tie-breaking.

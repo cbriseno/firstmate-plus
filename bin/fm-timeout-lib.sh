@@ -378,10 +378,15 @@ import os, signal, subprocess, sys, time
 
 limit, grace = map(int, sys.argv[1:3])
 result = os.environ.pop("FM_TIMEOUT_ACTIVE_RESULT")
+admission = os.environ.pop("FM_TIMEOUT_ADMISSION_FILE", "")
+allowance = int(os.environ.pop("FM_TIMEOUT_ADMISSION_SECONDS", "0")) if admission else 0
+credited = 0
 sample = os.environ.get("FM_LOAD_SCALE_SAMPLE")
 cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
 
 def cpu_stall():
+    if admission:
+        return None
     if sys.platform == "linux" and not sample:
         try:
             with open("/proc/pressure/cpu") as pressure:
@@ -418,6 +423,7 @@ child = subprocess.Popen(sys.argv[3:], start_new_session=True, restore_signals=F
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig, cancel)
 active = 0
+admitted = False
 try:
     while True:
         try:
@@ -425,11 +431,29 @@ try:
             sys.exit(status if status >= 0 else 128 - status)
         except subprocess.TimeoutExpired:
             now, current = time.monotonic(), cpu_stall()
-            active += available(now - last, previous, current)
+            if admission:
+                # Strict wall time outside an explicitly observed admission
+                # wait. Missing or malformed progress never pauses the bound.
+                if not admitted and credited < allowance:
+                    try:
+                        fd = os.open(admission, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                        try:
+                            phase = os.read(fd, 16)
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        phase = b""
+                    if phase == b"queued\n":
+                        credited = min(allowance, credited + now - last)
+                    elif phase in (b"admitted\n", b"finished\n"):
+                        admitted = True
+                active = now - start - credited
+            else:
+                active += available(now - last, previous, current)
             last, previous = now, current
         if active >= limit and child.poll() is None:
             with open(result, "w") as verdict:
-                verdict.write("pressure\n" if active < (last - start) * 0.8 else "timeout\n")
+                verdict.write("pressure\n" if not admission and active < (last - start) * 0.8 else "timeout\n")
             send_group(signal.SIGTERM)
             sys.exit(124)
 finally:

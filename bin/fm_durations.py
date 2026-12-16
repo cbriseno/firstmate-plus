@@ -339,7 +339,7 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
                     row["ms"] = max(0, at - start)
             if "step_ms" in row:
                 timing(op + "." + row.get("previous", stage), row["step_ms"])
-            if op == "suite" and stage in ("remote-queue", "remote-run", "remote-return", "remote"):
+            if op in ("suite", "remote-lint") and stage in ("remote-queue", "remote-run", "remote-return", "remote"):
                 for field in ("wait_ms", "exec_ms"):
                     if prior and field in prior:
                         row[field] = prior[field]
@@ -347,6 +347,8 @@ def report(root, hours=24, stalled_after=900, limit=12, task=None, now=None):
                     row["wait_ms"] = row["step_ms"]
                 if row.get("previous") == "remote-run" and "step_ms" in row:
                     row["exec_ms"] = row["step_ms"]
+                if op == "remote-lint" and phase == "end" and prior and prior["stage"] == "remote-run":
+                    row["exec_ms"] = max(0, at - prior["_at"])
             if phase != "end":
                 flows[key] = dict(row, _start=start, _at=at)
                 continue

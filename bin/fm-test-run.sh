@@ -3012,13 +3012,19 @@ run_script_bounded() (  # <script> <out> <stream> <ready-file> <begin-suffix>
     # slot still protects the host while this attempt is queued.
     # shellcheck disable=SC2016
     command=(bash -c '
-      unset FM_TEST_READY FM_TEST_RUNNER
+      unset FM_TEST_READY FM_TEST_RUNNER FM_TEST_OFFER_RESERVATION
       touch "$1.running" || exit 1
       [ -z "$2" ] || printf "FM_TEST_BEGIN %s %s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2"
       shift 2
       exec "$@"
     ' fm-test-begin "$ready" "$begin" "${command[@]}")
     export FM_TEST_READY=$ready FM_TEST_RUNNER=$$
+    # Never lend a running, nested or publication slot. The governor may
+    # yield only before starting the suite. Older governors ignore the offer.
+    unset FM_TEST_OFFER_RESERVATION
+    if [ "$can_offer" = 1 ] && [ -n "$TEST_SLOT_PID" ] && [ "$FM_TEST_PUBLISH" != 1 ]; then
+      : >"$ready.yieldable" && export FM_TEST_OFFER_RESERVATION=1
+    fi
     if [ "$stream" -eq 1 ]; then
       python3 -B "$ROOT/bin/fm-governor.py" run test --owner "$FM_TEST_OWNER" -- "${command[@]}" 2>&1 | tee "$out"
       rc=${PIPESTATUS[0]}
@@ -3077,6 +3083,8 @@ run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expecte
 run_suite_attempts() {
   local script=$1 out=$2 stream=$3 ready=$4 family=$5 expected=$6
   local begin begin_ms elapsed rc suite_token retry=1 remote
+  local can_offer=1
+  [ -z "${FM_TEST_SLOT_TOKEN:-}" ] || can_offer=0
   SUITE_DURATION_MS=0
   begin="$script family=$family expected_gate_skip=$expected"
   # A suite bound for the remote test host spends no CPU here, so it does not
@@ -3119,9 +3127,18 @@ run_suite_attempts() {
     FM_TEST_SLOT_TOKEN="$suite_token" \
       run_script_bounded "$script" "$out" "$stream" "$ready" "$begin"
     rc=$?
+    [ ! -f "$ready.yieldable" ] || rm -f "$ready.yieldable"
     release_test_slot
     elapsed=$(($(now_ms) - begin_ms))
     [ "$elapsed" -le 0 ] || SUITE_DURATION_MS=$((SUITE_DURATION_MS + elapsed))
+    if [ "$TEST_LOAD" -eq 1 ] && [ "$rc" -eq 75 ] && [ "$can_offer" = 1 ] && [ -f "$ready.yielded" ] &&
+      [ ! -e "$ready.running" ]; then
+      can_offer=0
+      rm -f "$ready.yielded"
+      printf 'FM_TEST_YIELD %s %s reason=publication\n' "$(now_iso)" "$script"
+      fm_diag_flow_step requeue 2>/dev/null || :
+      continue
+    fi
     [ "$TEST_LOAD" -eq 0 ] || break
     [ "$retry" -eq 1 ] && [ "$rc" -eq 124 ] && [ -f "$out.bound" ] && [ "$(cat "$out.bound")" = pressure ] || break
     printf 'FM_TEST_REQUEUE %s %s reason=cpu-pressure\n' "$(now_iso)" "$script"

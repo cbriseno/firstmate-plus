@@ -1109,6 +1109,44 @@ def diagnostic(name, *args):
         pass
 
 
+def slot_waiting_jobs(live, table, idle):
+    """Do not charge a job waiting for the slot held by a queued CPU request."""
+    if not any(u.get("state") == "queued" and u["kind"] in HEAVY for u in live):
+        return []
+    parents = {u.get("parent") for u in live}
+    candidates = {}
+    for unit in live:
+        pid = unit.get("pid")
+        if (unit["kind"] == "job" and unit.get("state") == "active" and not unit.get("paused")
+                and unit["id"] not in idle and unit["id"] not in parents
+                and pid in table and unit.get("identity") and table[pid][4] == unit["identity"]):
+            candidates[pid] = unit["id"]
+    if not candidates:
+        return []
+    try:
+        from fm_test_slots import waiting_runners
+        directory = Path(os.environ.get("FM_TEST_LOCK_DIR", "/tmp"))
+        # A job may run a sequence of commands in a shell. Follow only
+        # sleeping parents with one child. Never look through an existing
+        # runner or claim a branching tree is waiting on one of its tests.
+        children = {}
+        for child, row in table.items():
+            children.setdefault(row[0], []).append(child)
+        runners = {}
+        for pid, key in candidates.items():
+            for _ in range(8):
+                if (directory / f"firstmate-testrun-{os.getuid()}-{pid}.root").is_file():
+                    runners[pid] = key
+                    break
+                group = children.get(pid, ())
+                if table[pid][1] != "S" or len(group) != 1:
+                    break
+                pid = group[0]
+        return sorted(runners[pid] for pid in waiting_runners(directory, runners))
+    except (ImportError, OSError, ValueError):
+        return []  # A partial upgrade retains ordinary idle accounting.
+
+
 def control_pass(profile, root, version=None):
     hw = hardware_cached()
     state = read_json(root / "state.json", {})
@@ -1150,6 +1188,11 @@ def control_pass(profile, root, version=None):
                 save_unit(root, unit)
     held = [unit for unit in live if unit.get("state") == "active" and unit.get("pid") and unit.get("paused")]
     idle = track_idle(state, running, table, now, held)
+    # One census on the controlling host, never one per waiting caller.
+    # A waiting wrapper keeps its original slot order; all admissions and
+    # the critical memory veto remain in force for the next real command.
+    sample["slot_waiting"] = slot_waiting_jobs(live, table, idle)
+    idle = sorted(set(idle).union(sample["slot_waiting"]))
     sample["idle_units"] = idle
     sample["settled_memory"] = track_peaks(state, running, table, now, held)
     sample["governor"] = PASS_FORMAT
@@ -1701,6 +1744,10 @@ def runner_gone():
         return None
     from fm_test_slots import abandon, runner_alive
     if runner_alive(runner):
+        if os.environ.get("FM_TEST_OFFER_RESERVATION") == "1":
+            from fm_test_slots import yield_reservation
+            if yield_reservation(runner, os.environ["FM_TEST_READY"]):
+                return 75
         return None
     return abandon(os.environ["FM_TEST_READY"])
 

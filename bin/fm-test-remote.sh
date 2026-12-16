@@ -63,6 +63,7 @@ record_phase() {
   local timing=0 _FM_FLOW_OPERATION=suite _FM_FLOW_STAGE=remote-connect
   local _FM_FLOW_TASK=${FM_LOAD_ROOT_TASK:-${FM_TASK_ID:-}}
   local _FM_FLOW_RUN _FM_FLOW_START _FM_FLOW_LAST _FM_FLOW_ITEM _FM_FLOW_HASH
+  [ "${action:-}" != lint ] || _FM_FLOW_OPERATION=remote-lint
   # shellcheck source=bin/fm-diag.sh
   if [ -n "${FM_TEST_TRACE:-}" ] && IFS=' ' read -r _FM_FLOW_RUN _FM_FLOW_START _FM_FLOW_LAST _FM_FLOW_ITEM _FM_FLOW_HASH <<<"$FM_TEST_TRACE" &&
     [[ $_FM_FLOW_RUN =~ ^f[0-9]+-[0-9]+-[0-9]+$ ]] &&
@@ -71,6 +72,18 @@ record_phase() {
     timing=1
   fi
   while IFS= read -r line || [ -n "$line" ]; do
+    if [ "${action:-}" = lint ]; then
+      # Preserve the complete verdict stream, including the pin line the
+      # sender requires before treating findings as a completed analysis.
+      printf '%s\n' "$line" >&2
+      case "$line" in
+        'firstmate governor: lint waiting ('*')'|'fm-lint.sh: waiting for host ShellCheck lock;'*)
+          [ "$previous" = connecting ] || continue
+          line='FM_TEST_PHASE queued' ;;
+        'fm-lint.sh: ShellCheck '*' (pinned '*')') line='FM_TEST_PHASE admitted' ;;
+        *) continue ;;
+      esac
+    fi
     case "$line" in
       'FM_TEST_PHASE queued'|'FM_TEST_PHASE admitted'|'FM_TEST_PHASE finished')
         phase=${line#FM_TEST_PHASE }

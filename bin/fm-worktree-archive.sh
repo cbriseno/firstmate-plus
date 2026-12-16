@@ -190,7 +190,13 @@ archive_try_preserving_close() { # <task> <parked|reconcile> <project>
       --preserve-if "$selection" "$generation" "$project" || rc=$?
   # Keep the ordinary refusal and custody paths. An unknown outcome cannot
   # authorize another attempt against the same copy in this operation.
-  case "$rc" in 0|4) return 0 ;; 1|75) return "$rc" ;; *) return 76 ;; esac
+  case "$rc" in
+    0|4) return 0 ;;
+    1|75) return "$rc" ;;
+    79) if [ "${FM_ARCHIVE_CLASSIFY_REFUSAL:-0}" != 1 ] || [ "$selection" != reconcile ]; then return 76; fi
+        return 79 ;;
+    *) return 76 ;;
+  esac
 }
 
 archive_reconcile() ( # [project] [excluded task], bounded to one successful close
@@ -221,7 +227,13 @@ archive_reconcile() ( # [project] [excluded task], bounded to one successful clo
          archive_refusal_stands "$task" "$(archive_refusal_marker "$task" reconcile)"; then continue; fi
     fi
     rc=0
-    archive_try_preserving_close "$task" reconcile "$project" || rc=$?
+    # A foreground slot request bypasses all negative receipts. Only the
+    # periodic pass asks teardown to distinguish validation from contention.
+    if [ -n "$restriction" ]; then
+      archive_try_preserving_close "$task" reconcile "$project" || rc=$?
+    else
+      FM_ARCHIVE_CLASSIFY_REFUSAL=1 archive_try_preserving_close "$task" reconcile "$project" || rc=$?
+    fi
     [ "$rc" != 0 ] || return 0
     [ "$rc" != 76 ] || return 76
     if [ -z "$restriction" ] && [ "$rc" != 75 ]; then archive_refusal_record "$task" reconcile; fi
