@@ -154,7 +154,7 @@ refuse resolve study 'Too early'
 cp "$home/resolved" "$owner"
 resolve other 'Device report B' || fail 'could not resolve the second study'
 gate owner ship || fail 'an owner with every gap resolved remained blocked'
-bash "$ROOT/bin/fm-tasks-axi.sh" done owner >/dev/null || fail 'owner could not close with explicit verification'
+bash "$ROOT/bin/fm-tasks-axi.sh" "done" owner >/dev/null || fail 'owner could not close with explicit verification'
 gate study || fail 'closing the verified owner invalidated the completed proof'
 gate other || fail 'sibling proof was lost'
 cp "$home/unresolved" "$owner"

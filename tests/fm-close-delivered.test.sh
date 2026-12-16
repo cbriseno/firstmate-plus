@@ -50,12 +50,12 @@ task() {  # <id> <kind> <declaration> <current> <endpoint> <open-decisions>
   task no-result ship working working present 0
   task a-secondmate secondmate "done" unknown absent 0
   task paused scout paused paused alive 0 | jq '.current_state.agent_state="idle"'
-  task gate scout done blocked alive 0 | jq '.current_state.agent_state="idle"'
-  task prompt scout done unknown dead 0 | jq '.current_state.agent_state="no_agent"'
-  task stale scout done unknown unknown 0
-  task answered scout done unknown absent 0 | jq '.current_state.declared_state="blocked"'
+  task gate scout "done" blocked alive 0 | jq '.current_state.agent_state="idle"'
+  task prompt scout "done" unknown dead 0 | jq '.current_state.agent_state="no_agent"'
+  task stale scout "done" unknown unknown 0
+  task answered scout "done" unknown absent 0 | jq '.current_state.declared_state="blocked"'
   task no-declaration ship '' paused alive 0
-  task active-job scout done done alive 0 | jq '.current_state.background_jobs.items=[{state:"running"}]'
+  task active-job scout "done" "done" alive 0 | jq '.current_state.background_jobs.items=[{state:"running"}]'
 } | jq -s '{tasks: .}' > "$HOME_DIR/snapshot.json"
 printf 'owns-board\t/x/data/owns-board/report.html\topen\t0\n-\t/x/.lavish/home.html\topen\t0\n' > "$HOME_DIR/boards.tsv"
 mkdir -p "$HOME_DIR/state/steered.inbox"

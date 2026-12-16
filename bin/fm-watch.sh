@@ -5218,7 +5218,8 @@ worker_completion_start() {
       fm_pid_alive "$WORKER_COMPLETION_PID" && return 0
       wait "$WORKER_COMPLETION_PID" 2>/dev/null || true
     fi
-    WORKER_COMPLETION_PID= WORKER_COMPLETION_BIRTH=
+    WORKER_COMPLETION_PID=''
+    WORKER_COMPLETION_BIRTH=''
   fi
   pause_operation_running "$STATE/.watch-worker-completion.lock" && return 0
   worker_completion_rested || return 0

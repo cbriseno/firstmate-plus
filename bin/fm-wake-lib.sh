@@ -665,8 +665,8 @@ fm_pid_identity() {  # <pid> [<output-variable>]
       print unpack("H*", $bytes);
     ' -- "$proc_root/$pid/cmdline" 2>/dev/null) || return 1
     [ -n "$cmdline_hex" ] || return 1
-    identity_key=proc-starttime
-    [ "$_FM_UNAME" != Linux ] || identity_key=linux-starttime
+    identity_key='proc-starttime'
+    [ "$_FM_UNAME" != Linux ] || identity_key='linux-starttime'
     _fmpi_result="$identity_key=$starttime cmdline-hex=$cmdline_hex"
     if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_fmpi_result"; else printf '%s\n' "$_fmpi_result"; fi
     return 0

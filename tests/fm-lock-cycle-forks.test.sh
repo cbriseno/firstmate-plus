@@ -113,7 +113,7 @@ test_lock_owner_birth() (
   sleep 90 &
   live=$!
   trap 'kill "$live" 2>/dev/null || :; wait "$live" 2>/dev/null || :' EXIT
-  lock=$(fm_meta_lock_path "$STATE/demo.meta") || fail 'cannot resolve the metadata lock'
+  lock=$(fm_meta_lock_path "$FM_STATE_OVERRIDE/demo.meta") || fail 'cannot resolve the metadata lock'
   export FM_TEST_OCCUPANT=$live
   printf 'btime 1100000000\n' > "$dir/proc/stat"
   printf '12345678-1234-1234-1234-123456789abc\n' > "$dir/proc/sys/kernel/random/boot_id"

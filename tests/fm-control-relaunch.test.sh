@@ -3744,12 +3744,13 @@ SH
     fail "$flow left no successor (exit $rc): $(cat "$log")"
   [ "$(journal_field "$dir" "$id" phase)" = complete ] || fail "$flow did not complete its lifecycle transaction"
   if [ "$flow" = relay ]; then
-    [ "$(journal_field "$dir" "$id" relay_generation)" = "$gen" ] &&
-      jq -e --arg gen "$gen" --arg launch "$(meta_field "$dir" "$id" spawn_gen)" \
-        --arg tx "$(journal_field "$dir" "$id" relaunch_tx)" \
-        '.state == "launched" and .generation == $gen and .successor.spawn_gen == $launch
-          and .successor.transaction == $tx and ($tx | length) > 0' \
-        "$home/data/$id/relay-outcome-$gen.json" >/dev/null || fail "unverified relay successor: $(cat "$log")"
+    [ "$(journal_field "$dir" "$id" relay_generation)" = "$gen" ] ||
+      fail "relay journal lost its generation: $(cat "$log")"
+    jq -e --arg gen "$gen" --arg launch "$(meta_field "$dir" "$id" spawn_gen)" \
+      --arg tx "$(journal_field "$dir" "$id" relaunch_tx)" \
+      '.state == "launched" and .generation == $gen and .successor.spawn_gen == $launch
+        and .successor.transaction == $tx and ($tx | length) > 0' \
+      "$home/data/$id/relay-outcome-$gen.json" >/dev/null || fail "unverified relay successor: $(cat "$log")"
   fi
   [ "$(cat "$dir/fake/launches")" = started ] || fail "$flow did not launch exactly once"
   [ ! -e "$state/$id.parked" ] || fail "$flow left the task parked"
