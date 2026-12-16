@@ -97,6 +97,58 @@ sys.path.insert(0, str(Path(cli).parent))
 import fm_governor as gov  # noqa: E402
 
 
+def desktop_session_admission():
+    """Registered sessions and unclaimed reservations share the pressure limit."""
+    from unittest.mock import patch
+    hw = dict(cores=4, memory=16 * GIB, swap=0)
+    root, _, env = case("occasional", hw, calm(12))
+    pool = Path(env["FM_GOVERNOR_DIR"])
+    (pool / "units").mkdir(parents=True)
+    flag = root / "config/desktop-reserve"
+    sample = calm(12, outside=4, runnable=20)
+    state = dict(at=time.time(), level="critical", sample=sample)
+
+    def admit(name, kind="session", reserve=True):
+        state["at"] = time.time()
+        gov.write_json(pool / "state.json", state)
+        return gov.admit(kind, owner=name, reserve=reserve)
+
+    with patch.dict(os.environ, env), patch.object(gov, "processes", return_value={}), \
+         patch.object(gov, "hardware_cached", return_value=hw):
+        assert admit("first")[0]
+        assert admit("normal", reserve=False)[0], "an unset desktop policy changed admission"
+        flag.write_text("half\n")
+        assert admit("first")[0], "a retry counted its own reservation"
+        ok, reason, detail = admit("second")
+        assert not ok and "CPU budget" in reason and detail["session_limit"] == 1, (ok, reason, detail)
+        assert len(gov.units(pool)) == 1, "a deferred session took another place"
+        assert admit("first", "replacement")[0], "a live replacement got stuck behind itself"
+        flag.write_text("one\n")
+        assert admit("second")[0] and not admit("third")[0]
+        state.update(level="ok", sample=calm(12))
+        assert admit("calm", reserve=False)[0], "a recovered host did not reopen"
+        state.update(level="high", sample=sample)
+        assert not admit("third", reserve=False)[0]
+        for entry in gov.units(pool):
+            gov.remove_unit(pool, entry["id"])
+        flag.write_text("half\n")
+        helper = dict(id="helper", kind="session", state="active", waiting=True)
+        idle = dict(id="idle", kind="session", state="active", owner="another")
+        sample["idle_units"] = ["idle"]
+        with patch.object(gov, "units", return_value=[helper, idle]):
+            assert admit("active", reserve=False)[0], "a slot waiter or an idle tree counted as new CPU work"
+            sample["idle_units"] = []
+            assert not admit("active", reserve=False)[0], "an active session vanished from the count"
+        state.update(level="critical", sample=calm(0.2))
+        assert not admit("first")[0], "the desktop limit overrode the memory veto"
+    print("ok - desktop pressure limits new sessions and leaves retries, recovery and ordinary profiles intact")
+
+
+desktop_session_admission()
+if os.environ.get("FM_TEST_ONLY") == "desktop-sessions":
+    sys.exit(0)
+
+
 def slot_waiting_job():
     """A queued runner cannot be both a consumer and its own blocker."""
     from unittest.mock import patch

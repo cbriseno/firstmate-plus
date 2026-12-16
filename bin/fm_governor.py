@@ -885,15 +885,21 @@ def evaluate(profile, live, candidate, sample, learned, level, hw, table=None):
         return level != "critical" or room > 0, "replacement of a live agent", numbers
     memory_critical = max(memory_scores(pol, hw, sample)) >= 1.0
     if candidate["kind"] == "session":
-        # An agent session mostly waits on its model and runs at the lowest
-        # priority, so CPU contention and other running or paused units never
-        # hold it back; memory decides.  Every admitted session commits its
-        # expected memory (a reservation until it registers), so the room
-        # bounds how many start, and critical memory contention starts none.
+        # Sessions mostly wait on their models. Memory normally decides.
+        # An opted-in desktop also protects the launch burst when the host
+        # is already contended. Count outstanding reservations, excluding
+        # nested remote waiters and sessions the controller measured idle.
         if memory_critical:
             return False, "critical memory contention", numbers
         if room < want_memory:
             return False, "memory kept for the owner", numbers
+        limit = candidate.get("session_limit")
+        if limit is not None and level in ("high", "critical"):
+            busy = sum(unit["kind"] == "session" and unit["id"] not in idle
+                       and not unit.get("waiting") for unit in active)
+            numbers.update(session_limit=limit, busy_sessions=busy)
+            if busy >= limit:
+                return False, "desktop CPU budget in use", numbers
         return True, "memory room for an agent session", numbers
     heavy_active = [unit for unit in active if unit["kind"] != "session"
                     and unit["id"] not in excluded and unit["id"] not in parents and unit["id"] not in idle]
@@ -1798,6 +1804,23 @@ def register(kind, pid, owner=None):
     return unit, lock
 
 
+def desktop_session_limit(profile, hw):
+    """Leave one of the background CPUs for supervision, with room for progress."""
+    config = home_config()
+    if not config or not (config / "desktop-reserve").is_file():
+        return None
+    try:
+        import fm_background
+    except ImportError:
+        return None
+    mode = fm_background.setting(config)
+    if not mode:
+        return None
+    cores = max(1, int(hw["cores"]))
+    width = len(fm_background.background_cpus(range(cores), cores, mode))
+    return max(1, min(width, int(policy(profile, hw)["work_cores"])) - 1)
+
+
 def admit(kind, owner=None, footprint_gib=None, reserve=True):
     """One-shot admission for an agent session; returns (ok, reason, numbers)."""
     profile, _ = profile_source()
@@ -1823,8 +1846,11 @@ def admit(kind, owner=None, footprint_gib=None, reserve=True):
         if footprint_gib is not None:
             candidate["memory"] = float(footprint_gib) * GIB
         sample = pass_sample(state)
+        hw = hardware_cached()
+        if kind == "session" and state.get("level") in ("high", "critical"):
+            candidate["session_limit"] = desktop_session_limit(profile, hw)
         ok, reason, numbers = evaluate(profile, live, candidate, sample, costs(root),
-                                       state.get("level", "ok"), hardware_cached(), processes())
+                                       state.get("level", "ok"), hw, processes())
         if ok and reserve and kind != "replacement":
             for unit in own:
                 remove_unit(root, unit["id"])

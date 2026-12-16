@@ -764,7 +764,7 @@ Each kind of work learns its typical CPU and peak memory from its finished runs.
 A heavy unit starts when its expected cost fits and contention is not high, in arrival order with published runs first and fairness between owners.
 One heavy unit may always start when no other heavy work runs, even when other programs keep every core busy, because it runs at the lowest priority; only critically short memory stops it, so work never starves.
 A unit whose processes have used next to no CPU, without waiting for more, for three minutes, such as a long-lived watcher job, counts as idle: it commits no CPU and is not heavy work running, so it never holds tests and lint back for its whole life; its memory still counts.
-An agent session mostly waits on its model, so its launch or resume is admitted whenever its expected memory fits the room and memory is not critically short, whatever else runs or waits; each admitted session's expected memory counts against the room for the next.
+An agent session normally starts or resumes when its expected memory fits and memory is not critically short. Each reservation counts against the room for the next session. An optional desktop reserve also paces launches under pressure.
 A relay or relaunch of a live agent adds no work, so it is deferred only under critical contention with no memory room.
 A deferred launch, resume or relaunch keeps its queued or parked record and is retried.
 Under high contention running units drop to the lowest CPU and I/O priority.
@@ -788,6 +788,7 @@ On macOS the launcher requests background scheduling with `taskpolicy -b` when a
 
 The setting applies to supervisor sessions started through `bin/fm-primary-launch.sh`, including relays, and to new watcher keepers, worker process trees and governed commands.
 On Linux, the supervisor and its children inherit the CPU limit without a change to the supervisor's CPU priority. A receiving test host uses its own setting.
+Under high or critical pressure a configured reserve also paces new agent sessions. The governor leaves one background CPU for supervision and allows at least one session when memory permits. For example, on four logical CPUs, `half` admits one busy session and `one` admits two. Reservations count until registration or expiry. A retry can reuse its own place. Measured idle sessions, remote wait helpers and live replacements do not consume another place. Normal admission returns when pressure clears. Existing work is never stopped by this check.
 With a reserve and an active governor, the dispatcher starts one ordinary job per task per pass. Further jobs for that task stay pending while its earlier request is in the machine queue. They need no process or log filter until dispatch. Running work, lifecycle operations, automatic dispatch retries and other tasks retain their own admission rules.
 It has no effect on existing sessions or unrelated applications. Removing the file restores the usual policy for future launches.
 An absent, invalid or symlinked file leaves the normal policy intact. The existing admission checks, queue limits and memory reserve still apply.
