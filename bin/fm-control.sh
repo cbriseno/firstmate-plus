@@ -425,6 +425,7 @@ case "$VERB" in
     # A park still in progress retains its ordinary wait below.
     if [ "$VERB" = resume ] && [ -z "$RESUME_RECORD_FOR" ] &&
       [ -f "$STATE/.control-$ID.lock/pid" ] && fm_task_parking_confirmed "$STATE/$ID.parked"; then
+      control_owner=''
       fm_lock_read_value control_owner "$STATE/.control-$ID.lock/pid"
       if [[ $control_owner =~ ^[1-9][0-9]*$ ]] && fm_pid_alive "$control_owner" &&
         fm_lock_birth_matches "$STATE/.control-$ID.lock" "$control_owner"; then

@@ -552,8 +552,9 @@ test_busy_resume_defers_before_admission() {
   out=$(run_control "$dir" t1 resume); rc=$?
   expect_code 75 "$rc" "a concurrent resume must defer before another admission: $out"
   assert_contains "$out" 'another lifecycle action owns the parked worker' 'missing contention verdict'
-  [ "$(cat "$lock/pid")" = "$$" ] && [ -z "$(literals "$dir")" ] &&
-    grep -qx 'park_phase=parked' "$dir/home/state/t1.parked" || fail 'touched the active transaction'
+  assert_equals "$$" "$(cat "$lock/pid")" 'changed the active lock'
+  [ -z "$(literals "$dir")" ] || fail 'sent input to the active transaction'
+  grep -qx 'park_phase=parked' "$dir/home/state/t1.parked" || fail 'changed the active park receipt'
   pass 'resume recognizes a live lifecycle owner without waiting for or replacing its endpoint'
 }
 
