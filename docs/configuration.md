@@ -779,6 +779,26 @@ For an authorized remote run, submit through the normal test runner even if the 
 The receiving host admits the remote suite and the local governor still admits any fallback here.
 The library header in `bin/fm_governor.py` owns the formula and the pool's runtime files.
 
+## Task and worker timings
+
+Run `bin/fm-diag.sh report` to see retained activity immediately. The default lookback is 24 hours.
+Use `bin/fm-diag.sh report --task TASK --hours 6 --stalled-after 300 --limit 20` for one task.
+Append `--json` for the complete set of timing distributions. The limit bounds the human-readable table and the lists in either format.
+A report reads the current and previous log once. It never starts a sampler or contacts a service.
+
+- Task duration spans a recorded brief creation and a terminal status. Without both edges, the report gives the observed span or the age of an open task.
+- Worker intervals start at a successful launch or resume and change at parking or teardown. Elapsed time with a launched worker includes idle time. A still-open interval has a separate age.
+- Launch, checkpoint, park, restore, relaunch and cleanup record stage transitions and exit status. A failed checkout, a deferred launch and a lost completion have distinct outcomes.
+- A queued operation stays labeled as waiting. An operation quiet past the threshold with no retained end is marked `completion-missing`. Check its last stage and the current task state before deciding it hung. A long command, an interrupted writer or log rotation can leave an incomplete history.
+- Suite timings include transport and host slot waits. The local governor measures admission wait, running wall time excluding measured pauses, child CPU time and peak memory in KiB. These measurements overlap with the enclosing job. Do not sum them. Process samples give the maximum observed worker memory and zombie count.
+- Each active resource controller reuses its existing measurements at most once a minute. CPU and one-minute load use thousandths of a core or runnable unit. Available memory uses MiB. Task filters omit machine-wide samples.
+- Startup, hook, lock and delivery measurements appear alongside the new records when present. Times are in milliseconds. Percentiles use nearest rank.
+
+`bin/fm-diag.sh path` prints the local directory. The log rotates near 10 MiB and keeps one previous generation.
+`FM_DIAGNOSTICS=0` disables new records. Task IDs, job names and suite names are hashed locally.
+To match a suite or job, use `bin/fm-diag.sh id suite:NAME.test.sh` or `bin/fm-diag.sh id job:NAME`.
+The new events omit commands, paths, prompts, status notes and job output. `bin/fm-diag.sh export report.zip` replaces their local identifiers with fresh ones for that archive.
+
 ## Remote test host (config/test-remote)
 
 When this machine's own load slows the behavior tests, `bin/fm-test-run.sh` can

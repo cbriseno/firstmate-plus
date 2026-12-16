@@ -45,6 +45,17 @@ ACTIVE = ('starting', 'running', 'stopping')
 SCOPE = 'FM_TASK_JOB_SCOPE'
 
 
+def job_event(path, value, submitted=False):
+    if os.getenv("FM_DIAGNOSTICS") == "0":
+        return
+    try:
+        import fm_durations
+        fm_durations.job(path, value, submitted)
+    except Exception:
+        # The job record remains authoritative even on a partial upgrade.
+        pass
+
+
 def write(path, value):
     fd, name = tempfile.mkstemp(prefix=f'.{path.stem}-', suffix='.tmp', dir=path.parent)
     tmp = Path(name)
@@ -52,6 +63,7 @@ def write(path, value):
         with os.fdopen(fd, 'w') as stream:
             json.dump(value, stream)
         tmp.replace(path)
+        job_event(path, value)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -321,6 +333,7 @@ def main():
             with os.fdopen(fd, 'w') as stream:
                 json.dump(item, stream)
             os.link(stage, path)
+            job_event(path, item, submitted=True)
         finally:
             os.unlink(stage)
         return
@@ -363,6 +376,7 @@ def main():
                 item['kind'] = 'lifecycle'
             json.dump(item, stream)
         os.link(stage, path)
+        job_event(path, item, submitted=True)
     finally:
         stage.unlink()
     print(path)

@@ -687,6 +687,14 @@ append_brief_include() {
     "$BRIEF_INCLUDE_BODY" >> "$BRIEF"
 }
 
+brief_created() {
+  # shellcheck source=bin/fm-diag.sh
+  if . "$SCRIPT_DIR/fm-diag.sh" 2>/dev/null; then
+    fm_diag_emit task.state task="$ID" state=created 2>/dev/null || :
+  fi
+  return 0
+}
+
 BRIEF="$DATA/$ID/brief.md"
 [ -e "$BRIEF" ] && { echo "error: $BRIEF already exists" >&2; exit 1; }
 mkdir -p "$DATA/$ID"
@@ -993,6 +1001,7 @@ Report state done when the requested operation is complete.
 Teardown removes scratch only; it never removes the authorized outside paths.
 EOF
   append_brief_include
+  brief_created
   echo "scaffolded: $BRIEF (host; replace {TASK} and {FIRSTMATE_SPEC}, then generate {CAPTAIN_REQUIREMENTS} with fm-brief.sh --requirements)"
   exit 0
 fi
@@ -1040,6 +1049,7 @@ Report state done with the brief result and stop.
 If your findings reveal work that should ship (e.g. you reproduced a bug and the fix is clear), say so in the result; firstmate may promote this task in place, and you would then receive mode-specific ship instructions as a follow-up message.
 EOF
 append_brief_include
+brief_created
 echo "scaffolded: $BRIEF (scout; replace {TASK} and {FIRSTMATE_SPEC}, then generate {CAPTAIN_REQUIREMENTS} with fm-brief.sh --requirements)"
 exit 0
 fi
@@ -1107,6 +1117,7 @@ if [ "$REVIEW_BEFORE_IMPLEMENTATION" = 1 ]; then
   printf '\n# Implementation dispatch\npending\n' >> "$BRIEF" || exit 1
 fi
 append_brief_include
+brief_created
 if [ "$FORGE" = none ]; then
   echo "scaffolded: $BRIEF (ship, mode=$MODE; replace {TASK} and {FIRSTMATE_SPEC}, then generate {CAPTAIN_REQUIREMENTS} with fm-brief.sh --requirements)"
 elif [ "$FORGE" = gerrit ]; then

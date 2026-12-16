@@ -23,6 +23,7 @@ spawn_finish() {
   if [ "$SPAWN_CLEANUP_READY" = 1 ]; then
     spawn_abort_cleanup "$result" || result=$?
   fi
+  fm_diag_flow_end "$result" 2>/dev/null || :
   spawn_failure_notice "$result" ||
     printf 'warning: could not queue the failed launch notice for %s\n' "$SPAWN_NOTICE_ID" >&2
   exit "$result"

@@ -1404,6 +1404,9 @@ select_family() {
 families_for_changed_path() {
   local path=$1 fixture_ref
   case "$path" in
+    bin/fm_durations.py|bin/fm-diag-export.py|bin/fm-diag.sh)
+      printf '%s\n' __script__:fm-diag.test.sh
+      ;;
     tests/fm-captain-hold-lifecycle*.test.sh)
       for test_part in tests/fm-captain-hold-lifecycle*.test.sh; do
         [ -f "$test_part" ] && printf '%s\n' "__script__:${test_part##*/}"
@@ -3038,9 +3041,25 @@ run_script_bounded() (  # <script> <out> <stream> <ready-file> <begin-suffix>
   return "$rc"
 )
 
+# shellcheck source=bin/fm-diag.sh
+if ! . "$ROOT/bin/fm-diag.sh" 2>/dev/null; then
+  fm_diag_flow_begin() { :; }
+  fm_diag_flow_step() { :; }
+  fm_diag_flow_end() { :; }
+fi
+
+run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expected>
+  local suite_rc
+  fm_diag_flow_begin suite "${FM_LOAD_ROOT_TASK:-${FM_TASK_ID:-}}" queue "${1##*/}" 2>/dev/null || :
+  run_suite_attempts "$@"
+  suite_rc=$?
+  fm_diag_flow_end "$suite_rc" 2>/dev/null || :
+  return "$suite_rc"
+}
+
 # Each attempt releases its slot. Reenter the existing host queue once for a
 # pressure-bound attempt, and record only the final outcome of this script.
-run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expected>
+run_suite_attempts() {
   local script=$1 out=$2 stream=$3 ready=$4 family=$5 expected=$6
   local begin begin_ms elapsed rc suite_token retry=1 remote
   SUITE_DURATION_MS=0
@@ -3056,11 +3075,13 @@ run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expecte
     fi
     [ "$TEST_LOAD" -eq 1 ] || printf 'FM_TEST_BEGIN %s %s\n' "$(now_iso)" "$begin"
     begin_ms=$(now_ms)
+    fm_diag_flow_step remote 2>/dev/null || :
     run_script_remote "$remote" "$out" "$stream" "$ready" "$begin"
     rc=$?
     elapsed=$(($(now_ms) - begin_ms))
     [ "$elapsed" -le 0 ] || SUITE_DURATION_MS=$elapsed
     [ "$rc" -ne 0 ] || return "$REMOTE_RC"
+    fm_diag_flow_step fallback 2>/dev/null || :
     # The attempt published this suite's start; a repeat does not again.
     begin=''
   fi
@@ -3071,7 +3092,9 @@ run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expecte
       return 130
     fi
     [ "$retry" -eq 1 ] || begin=''
+    fm_diag_flow_step host-slot 2>/dev/null || :
     acquire_test_slot "$ready" || return $?
+    fm_diag_flow_step local 2>/dev/null || :
     if [ "$TEST_LOAD" -eq 0 ] && [ -n "$begin" ]; then
       printf 'FM_TEST_BEGIN %s %s\n' "$(now_iso)" "$begin"
     fi
@@ -3087,6 +3110,7 @@ run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expecte
     [ "$TEST_LOAD" -eq 0 ] || break
     [ "$retry" -eq 1 ] && [ "$rc" -eq 124 ] && [ -f "$out.bound" ] && [ "$(cat "$out.bound")" = pressure ] || break
     printf 'FM_TEST_REQUEUE %s %s reason=cpu-pressure\n' "$(now_iso)" "$script"
+    fm_diag_flow_step requeue 2>/dev/null || :
     rm -f "$out.bound"
     retry=0
   done

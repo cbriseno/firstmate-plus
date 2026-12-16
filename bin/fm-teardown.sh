@@ -388,6 +388,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fm_diag_stage_begin cleanup resolve
 teardown_diag_exit() {
   local rc=$?
+  fm_diag_flow_end "$rc" 2>/dev/null || :
   fm_diag_stage_end "$rc"
   return "$rc"
 }
@@ -555,6 +556,7 @@ if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then
   exit 2
 fi
 ID=$1
+fm_diag_flow_begin teardown "$ID" resolve 2>/dev/null || :
 TEARDOWN_LOST_SLOT_EXIT=4
 WATCHER_CLOSE_PID='' WATCHER_CLOSE_IDENTITY='' WATCHER_CLOSE_GEN=''
 # A watcher close that lost only to a busy lock changed nothing. Exit 75 so
@@ -773,6 +775,7 @@ teardown_diag_and_release() {
   teardown_progress release
   teardown_release_locks "$rc" || true
   [ -z "$TEARDOWN_PROGRESS" ] || rm -f -- "$TEARDOWN_PROGRESS" || :
+  fm_diag_flow_end "$rc" 2>/dev/null || :
   fm_diag_stage_end "$rc"
   return "$rc"
 }

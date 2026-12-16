@@ -322,6 +322,135 @@ PYTEST
   pass "export filters records, re-salts task ids and preserves existing files"
 }
 
+test_timings_and_worker_intervals() {
+  local -x FM_DIAGNOSTICS_HOME="$TMP_ROOT/timings" FM_DIAGNOSTICS=1
+  local dir="$FM_DIAGNOSTICS_HOME/firstmate" log
+  log="$dir/events.jsonl"
+  (
+    set -eu
+    # shellcheck source=bin/fm-diag.sh
+    . "$DIAG"
+    fm_diag_emit task.state task=private-case state=created
+    fm_diag_flow_begin spawn private-case validate
+    fm_diag_flow_step checkout
+    fm_diag_flow_end 1 checkout-timeout
+    fm_diag_flow_end 1 checkout-timeout
+    fm_diag_flow_begin suite private-case queue private-suite
+    fm_diag_flow_step remote
+    fm_diag_flow_end 0
+    fm_diag_emit operation.flow operation=private-case stage=private-case reason=private-case item=private-case
+  ) || fail "recording a flow changed the caller's status"
+  [ -s "$log" ] || fail "no timings were recorded"
+  mv "$log" "$dir/events.1.jsonl"
+  python3 -IB - "$ROOT/bin" "$dir" "$TMP_ROOT" <<'PY' || fail "timings report"
+import datetime, json, os, subprocess, sys, zipfile
+from pathlib import Path
+from types import SimpleNamespace
+scripts, root, tmp = map(Path, sys.argv[1:])
+sys.path.insert(0, str(scripts))
+import fm_durations as d
+
+diag = ["bash", str(scripts / "fm-diag.sh")]
+task = d.identity(root, "private-case")
+assert subprocess.check_output(diag + ["id", "private-case"], text=True).strip() == task
+old = (root / "events.1.jsonl").read_bytes()
+assert b"private-" not in old
+rows = [json.loads(line) for line in old.splitlines()]
+assert sum(r.get("outcome") == "timeout" for r in rows) == 1
+assert rows[2]["previous"] == "validate" and rows[2]["stage"] == "checkout"
+assert rows[3]["rc"] == 1 and rows[3]["reason"] == "checkout-timeout"
+assert all(r["task"] == task for r in rows[:-1])
+assert len({r["item"] for r in rows if "item" in r}) == 1
+assert (root / "events.1.jsonl").stat().st_mode & 0o077 == 0
+
+# Durable task job transitions, including spawn errors, never copy command data.
+job = tmp / "private-case.jobs" / "private-name.json"
+job.parent.mkdir()
+(tmp / "private-case.meta").write_text("kind=ship\n")
+env = dict(os.environ)
+env.pop("FM_WORKER_PROCESS_SCOPE", None)
+subprocess.run([sys.executable, "-B", str(scripts / "fm-task-job.py"), str(tmp), "private-case",
+                "private-name", "private-command"], env=env, stdout=subprocess.DEVNULL, check=True)
+d.job(job, dict(state="starting"))
+d.job(job, dict(state="failed", error="private-error"))
+log = root / "events.jsonl"
+unit = dict(kind="test", owner="private-case", id="private-unit")
+usage = SimpleNamespace(ru_utime=0.02, ru_stime=0.01, ru_maxrss=1024)
+clock = d.time
+try:
+    d.time = SimpleNamespace(monotonic=iter([20, 21, 24, 30]).__next__)
+    d.governed(unit, "begin")
+    unit["wait"] = {"cause": "memory kept for the owner"}
+    d.governed(unit, "step")
+    d.governed(unit, "step", started=24)
+    d.governed(unit, "end", 0, 24, 2, usage, 1048576)
+finally:
+    d.time = clock
+state = {"level": "high"}
+for now in (120, 121, 179, 180):
+    d.host("agents-first", dict(cores=4), dict(busy=2.25, pool=1.5, available=3 << 30, load1=3),
+           [dict(state="queued"), dict(state="active", paused=100)], state, now)
+data = d.report(root)
+assert data["pressure"] == {"high": 2} and data["host"]["queued"] == data["host"]["paused"] == 1
+assert data["host"]["available_mib"] == 3072 and data["host"]["pool_milli"] == 1500
+assert data["open_count"] == 0
+test = next(r for r in data["recent"] if r["operation"] == "test")
+assert (test["ms"], test["wait_ms"], test["exec_ms"], test["paused_ms"]) == (10000, 4000, 4000, 2000)
+assert test["reason"] == "memory" and test["cpu_ms"] == 30 and test["peak_kib"] == 1024
+assert data["issues"][0]["operation"] == "task-job" and data["issues"][0]["reason"] == "launch"
+assert b"private-" not in log.read_bytes()
+with log.open("ab") as f:
+    f.write(b'broken\n\xff\n[]\n{"e":"host.sample","c":"firstmate","t":null}\n')
+    f.write(json.dumps(dict(rows[2], stage="private-stage", reason="private-reason")).encode() + b"\n")
+    f.write(b'{"e":')
+view = json.loads(subprocess.check_output(diag + ["report", "--task", "private-case", "--json"]))
+assert view["host"] is None and len(view["tasks"]) == 1 and view["tasks"][0]["task"] == task
+assert view["timings"]["test.wait"]["p95_ms"] == 4000
+assert "private-" not in str(view)
+assert b"Recent issues" in subprocess.check_output(diag + ["report", "--limit", "2"])
+exports = []
+for index in (1, 2):
+    out = tmp / f"flow{index}.zip"
+    subprocess.run(diag + ["export", str(out)], check=True, stdout=subprocess.DEVNULL)
+    with zipfile.ZipFile(out) as z:
+        raw = z.read("events.jsonl")
+    assert b"private-" not in raw and task.encode() not in raw and rows[2]["run"].encode() not in raw
+    exports.append([json.loads(line) for line in raw.splitlines()])
+for key in ("run", "task"):
+    assert exports[0][1][key] == exports[0][2][key] != exports[1][1][key]
+assert exports[0][4]["item"] != exports[1][4]["item"]
+
+# Fixed timestamps exercise hours of history without sleeping.
+base = 1700000000000
+def event(seconds, name, **fields):
+    stamp = datetime.datetime.fromtimestamp(base / 1000 + seconds, d.UTC).isoformat()
+    return dict(t=stamp, c="firstmate", e=name, task=task, **fields)
+def flow(seconds, op, phase, stage, run):
+    return event(seconds, "operation.flow", operation=op, stage=stage, phase=phase,
+                 run="r" + str(run) * 16, outcome="ok" if phase == "end" else None)
+timeline = [
+    event(-8000, "task.state", state="failed"),
+    event(0, "task.state", state="created"),
+    flow(2, "spawn", "end", "commit", 1), flow(5, "park", "end", "publish", 2),
+    flow(11, "resume", "end", "confirm", 3), event(14, "task.state", state="done"),
+    flow(16, "teardown", "end", "records", 4), flow(17, "spawn", "begin", "checkout", 5),
+    flow(18, "test", "begin", "queue", 6), flow(999, "park", "step", "stop-agent", 7)]
+log.write_text("".join(json.dumps(row) + "\n" for row in timeline))
+data = d.report(root, hours=1, now=base + 1000000)
+worker = data["tasks"][0]
+assert worker["duration_ms"] == 14000 and worker["launched_ms"] == 8000 and worker["parked_ms"] == 6000
+assert data["open_count"] == 3 and not data["issues"]
+assert [f["status"] for f in data["open"]] == ["completion-missing", "waiting", "open"]
+assert data["open"][0]["stage"] == "checkout" and data["open"][0]["quiet_ms"] == 983000
+assert d.report(root, hours=1, stalled_after=2000, now=base + 1000000)["open"][0]["status"] == "open"
+PY
+  FM_DIAGNOSTICS=0 FM_DIAGNOSTICS_HOME="$TMP_ROOT/disabled" bash -c \
+    '. "$1"; fm_diag_flow_begin spawn sample; fm_diag_flow_step checkout; fm_diag_flow_end 1' _ "$DIAG" ||
+    fail "disabled flow changed status"
+  [ ! -e "$TMP_ROOT/disabled" ] || fail "disabled diagnostics created files"
+  pass "task, worker, job, resource and queue timings survive rotation and separate waits from missing completion"
+}
+
 test_emit_keeps_only_schema_tokens
 test_hook_timing_keeps_exit_status
 test_codex_native_hook_diagnostics
@@ -334,3 +463,4 @@ test_pause_does_not_become_delivery_delay
 test_unavailable_wake_clock_preserves_delivery
 
 test_export_resalts_and_filters
+test_timings_and_worker_intervals

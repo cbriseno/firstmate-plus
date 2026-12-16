@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Export Firstmate's structural diagnostic records as a shareable ZIP."""
-import datetime
 import hashlib
 import hmac
 import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -12,7 +10,10 @@ import subprocess
 import sys
 import zipfile
 
+from fm_durations import FIELDS, records as read_events
+
 SCHEMA = {
+    **FIELDS,
     'hook.run': 'hook harness role session run ms rc event tool timeout_s outcome',
     'operation.stage': 'operation stage run ms rc',
     'session.stage': 'stage ms',
@@ -20,6 +21,7 @@ SCHEMA = {
     'wake.present': 'home actor row kind age_s presented_at eligible_age_s proof held',
     'wake.ack': 'home actor row kind age_s after_present_s acknowledged_at',
     'work.snapshot': 'caller ms lock_ms result tasks',
+    'work.lock': 'ms wait_ms hold_ms',
     'worker.procs': 'task harness procs zombies rss_mb',
 }
 TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z')
@@ -32,30 +34,20 @@ def main():
     source, destination = map(Path, sys.argv[1:])
     salt = secrets.token_bytes(32)
     records = []
-    for name in ('events.1.jsonl', 'events.jsonl'):
-        try:
-            lines = (source / name).read_text(encoding='utf-8').splitlines()
-        except FileNotFoundError:
+    for _, item in read_events(source):
+        event = item['e']
+        if event not in SCHEMA:
             continue
-        for line in lines:
-            try:
-                item = json.loads(line)
-                event = item['e']
-                if item['c'] != 'firstmate' or event not in SCHEMA:
-                    continue
-                stamp = item['t']
-                datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-                record = {'t': stamp, 'c': 'firstmate', 'e': event, 'v': 'unknown', 'r': 'unknown'}
-                for key in SCHEMA[event].split():
-                    value = item.get(key)
-                    if key in ('task', 'home'):
-                        if isinstance(value, str) and TASK.fullmatch(value):
-                            record[key] = key[0] + '-' + hmac.new(salt, value.encode(), hashlib.sha256).hexdigest()[:16]
-                    elif type(value) is int or isinstance(value, str) and TOKEN.fullmatch(value):
-                        record[key] = value
-                records.append(record)
-            except (ValueError, TypeError, KeyError, AttributeError):
-                continue
+        record = {'t': item['t'], 'c': 'firstmate', 'e': event, 'v': 'unknown', 'r': 'unknown'}
+        for key in SCHEMA[event].split():
+            value = item.get(key)
+            flow_id = event == 'operation.flow' and key == 'run'
+            if key in ('task', 'home', 'item') or flow_id:
+                if isinstance(value, str) and (flow_id or TASK.fullmatch(value)):
+                    record[key] = key[0] + '-' + hmac.new(salt, value.encode(), hashlib.sha256).hexdigest()[:16]
+            elif type(value) is int or (event != 'work.lock' and isinstance(value, str) and TOKEN.fullmatch(value)):
+                record[key] = value
+        records.append(record)
     try:
         version = subprocess.check_output(['git', '-C', str(Path(__file__).resolve().parent.parent),
                                            'describe', '--always', '--dirty'], stderr=subprocess.DEVNULL,

@@ -1097,6 +1097,18 @@ def _tick(profile, root, lock_path, version):
         control.close()
 
 
+def diagnostic(name, *args):
+    # Older runtime copies may have no diagnostics module. A failed write
+    # never changes a queue decision, the cleanup path or a child's status.
+    if os.getenv("FM_DIAGNOSTICS") == "0":
+        return
+    try:
+        import fm_durations
+        getattr(fm_durations, name)(*args)
+    except Exception:
+        pass
+
+
 def control_pass(profile, root, version=None):
     hw = hardware_cached()
     state = read_json(root / "state.json", {})
@@ -1192,6 +1204,7 @@ def control_pass(profile, root, version=None):
     if action:
         state["last_action_at"] = now
         state["last_action"] = action
+    diagnostic("host", profile, hw, sample, live, state, now)
     write_json(root / "state.json", state)
     return state
 
@@ -1483,8 +1496,11 @@ def wait_admission(profile, unit, root, quiet=False, give_up=None, *, once=False
                     review_at = time.monotonic() + 2 * timing("tick")
             wait = recorded(me.get("wait"), unit["id"], reason, time.time(), unit["queued_at"])
             if wait != me.get("wait"):
+                first_wait = not unit.get("wait")
                 unit["wait"] = wait
                 save_unit(root, unit)
+                if first_wait and unit["kind"] in HEAVY:
+                    diagnostic("governed", unit, "step")
         finally:
             if lock is not None:
                 lock.close()
@@ -1576,6 +1592,9 @@ def run(kind, command, owner=None):
             os.execvp(command[0], command)
     owner = owner or os.environ.get("FM_LOAD_ROOT_TASK") or os.environ.get("FM_TASK_ID") or ""
     unit, lock = new_unit(kind, owner, root)
+    started = usage = None
+    peak = paused_for = 0
+    result = 125
     child = None
     forwarded = []
 
@@ -1593,12 +1612,15 @@ def run(kind, command, owner=None):
 
     previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
+        diagnostic("governed", unit, "begin")
         verdict = wait_admission(profile, unit, root, give_up=runner_gone if kind == "test" else None)
         if verdict is not None:
+            result = verdict
             return verdict
         env = dict(os.environ, FM_GOVERNOR_UNIT=unit["id"])
         spec = PROFILES[profile]
         started = time.monotonic()
+        diagnostic("governed", unit, "step", None, started)
 
         def lower_self():
             try:
@@ -1610,11 +1632,8 @@ def run(kind, command, owner=None):
         table = processes()
         unit.update(pid=child.pid, identity=table.get(child.pid, (0, "", 0, 0, None))[4])
         write_json(root / "units" / (unit["id"] + ".json"), unit)
-        peak = 0
-        paused_for = 0.0
         sampled_at = started
         status = None
-        usage = None
         while status is None:
             deadline = time.monotonic() + timing("tick")
             while time.monotonic() < deadline:
@@ -1647,7 +1666,8 @@ def run(kind, command, owner=None):
             maxrss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
             cpu = (usage.ru_utime + usage.ru_stime) / wall
             learn(root, kind, cpu, max(peak, maxrss))
-        return status if status >= 0 else 128 - status
+        result = status if status >= 0 else 128 - status
+        return result
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -1655,6 +1675,9 @@ def run(kind, command, owner=None):
             signal_unit(unit, signal.SIGCONT, processes())
         remove_unit(root, unit["id"])
         lock.close()
+        if forwarded and child is None:
+            result = 128 + forwarded[-1]
+        diagnostic("governed", unit, "end", result, started, paused_for, usage, peak)
 
 
 def runner_gone():

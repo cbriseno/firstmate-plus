@@ -83,6 +83,7 @@ park_cancel_copy_tests() {
 }
 
 do_park() {
+  fm_diag_flow_step park-check 2>/dev/null || :
   local pending job wait_line state verdict process_check socket='' park_cause='' saved="$STATE/$ID.parked"
   local quota_episode quota_balance park_wait relay_generation=${1:-} saved_relay_generation phase
   local PARK_WHEN_IDLE=$PARK_WHEN_IDLE emergency=${FM_GENERAL_PAUSE_EPOCH:-} stop_status=0 job_stop_reason=park keep_job=0
@@ -286,6 +287,7 @@ do_park() {
         [ "${failure%%$'\t'*}" = "$park_failure" ] ||
         die 'the verified Codex failure changed while parking; inspect the current turn'
     fi
+    fm_diag_flow_step checkpoint 2>/dev/null || :
     park_save_checkpoint "$saved" "$park_cause" "$park_wait" "$relay_generation" \
       "${quota_episode:-}" "${quota_balance:-}" "$park_failure" || return $?
   fi
@@ -293,10 +295,12 @@ do_park() {
   PARK_META_LOCK=
   # Record the pause before copy-based cancellation can finish a job's own
   # test runner and make its wrapper report an ordinary failure.
+  fm_diag_flow_step stop-jobs 2>/dev/null || :
   if [ "$keep_job" = 0 ]; then
     park_stop_jobs "$job_stop_reason" || stop_status=1
     park_cancel_copy_tests || stop_status=1
   fi
+  fm_diag_flow_step stop-agent 2>/dev/null || :
   if [ -n "$emergency" ] && [ -n "$(fm_meta_get "$META" process_scope)" ]; then
     # After the existing progress is saved, close the verified process scope.
     # This also reaches work detached from the pane on Linux and macOS.
@@ -310,6 +314,7 @@ do_park() {
     [ "$(agent_state)" != alive ] || do_exit --stop-tests >/dev/null || return
     fm_backend_kill "$BACKEND" "$T" || die 'agent stopped but endpoint close failed; retry park'
   fi
+  fm_diag_flow_step confirm 2>/dev/null || :
   case "$BACKEND" in
     herdr)
       fm_backend_source herdr || die 'cannot load the Herdr adapter to confirm endpoint closure'
@@ -324,6 +329,7 @@ do_park() {
   fi
   # Publish the completed phase in one rename. A killed writer leaves the
   # original stopping receipt available for the next controller.
+  fm_diag_flow_step publish 2>/dev/null || :
   {
     cat "$saved" || return 1
     if [ -n "$emergency" ]; then
@@ -482,6 +488,7 @@ resume_resolve_profile() {
 }
 
 do_resume() {
+  fm_diag_flow_step resume-check 2>/dev/null || :
   local saved="$STATE/$ID.parked" reason=native-session saved_harness archive_rc=0 project
   local archive_ref recovery_ref relay_generation
   local FM_CONTROL_QUOTA_RESUME=0
@@ -529,6 +536,7 @@ do_resume() {
         echo "deferred: the task was archived while resume acquired its locks; retry resume" >&2
         return 75
       }
+    fm_diag_flow_step restore 2>/dev/null || :
     WT=$(fm_archive_restore_worktree "$META" "$ID" "${NEW_HARNESS:-}" "${NEW_MODEL:-}" "${NEW_EFFORT:-}") || archive_rc=$?
     fm_lock_release "$CONTROL_ARCHIVE_PROJECT_LOCK" || return 1
     CONTROL_ARCHIVE_PROJECT_LOCK=

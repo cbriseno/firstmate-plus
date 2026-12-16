@@ -325,6 +325,11 @@ line=$(status_stamp_line "$event")
 printf '%s\n' "$line" >> "$FILE"
 release_status_locks
 trap - EXIT
+# Record only the committed state. The task's note stays in its status file.
+# shellcheck source=bin/fm-diag.sh
+if . "$SCRIPT_DIR/fm-diag.sh" 2>/dev/null; then
+  fm_diag_emit task.state task="$ID" state="$VERB" 2>/dev/null || :
+fi
 if [[ "$NOTE" =~ [0-9a-f]{7} ]]; then remind_unannounced_ready_tip || :; fi
 fm_dependency_addressed "$ID" "$line" upstream-local || {
   fm_wake_append check "dependency-delivery:$ID" "check: addressed status delivery failed: $line"

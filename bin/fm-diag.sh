@@ -5,6 +5,7 @@
 #        bin/fm-diag.sh emit EVENT K=V...  append one event (for non-bash callers)
 #        bin/fm-diag.sh export OUTPUT.zip  export anonymized events
 #        bin/fm-diag.sh id TEXT           print the local anonymized id of TEXT
+#        bin/fm-diag.sh report [--task ID] [--hours N] [--stalled-after SECONDS] [--json]
 # Sourced by bash callers for fm_diag_emit, fm_diag_hook_begin and
 # fm_diag_hook_end. Sourcing has no side effects.
 #
@@ -39,6 +40,13 @@
 #                   fm_diag_step marks every step of bootstrap, the session
 #                   start's wake-queue stage (session-wake-queue) and the wake
 #                   drain (wake-drain), so a slow run names its slow step
+#   operation.flow  operation phase stage previous run task item ms step_ms rc
+#                   outcome wait_ms exec_ms paused_ms cpu_ms peak_kib reason
+#                   one start, stage transition or end. An unmatched start is
+#                   evidence of missing completion, never proof of a hang.
+#   task.state      task state - a published lifecycle edge without the note
+#   host.sample     level profile busy_milli pool_milli cores_milli available_mib load_milli
+#                   active queued paused - bounded governor measurements
 #   session.stage   stage ms - one completed bin/fm-session-start.sh stage
 #   session.start   ms rc last_stage budget_s source harness session - the
 #                   whole run; last_stage only when it was cut short
@@ -89,6 +97,13 @@ fm_diag_now_ms() {  # sets FM_DIAG_MS
       FM_DIAG_MS=$(( sec * 1000 + 10#${frac:0:3} ))
       return 0 ;;
   esac
+  # Stock macOS Bash has no EPOCHREALTIME and date has no %N.
+  # Keep the same one-child bound and retain subsecond measurements.
+  if command -v perl >/dev/null 2>&1 &&
+      FM_DIAG_MS=$(perl -MTime::HiRes=time -e 'print int(time()*1000)' 2>/dev/null) &&
+      [[ $FM_DIAG_MS =~ ^[0-9]{1,15}$ ]]; then
+    return 0
+  fi
   FM_DIAG_MS=$(( $(date +%s) * 1000 ))
 }
 
@@ -97,6 +112,9 @@ fm_diag_schema() {  # <event> -> FM_DIAG_FIELDS
     hook.run) FM_DIAG_FIELDS='hook harness role session run ms rc event tool timeout_s outcome' ;;
     pretool.wake) FM_DIAG_FIELDS='run result rev ms obs_us belts relay relay_rc checker owner_ms relay_ms lib_ms elig_ms snapshot qbytes grant filter_ms class_ms reval_ms visited held slow_ms slow_kind memo_fast memo_sum memo_hit memo_miss' ;;
     operation.stage) FM_DIAG_FIELDS='operation stage run ms rc' ;;
+    operation.flow) FM_DIAG_FIELDS='operation phase stage previous run task item ms step_ms rc outcome wait_ms exec_ms paused_ms cpu_ms peak_kib reason' ;;
+    task.state) FM_DIAG_FIELDS='task state' ;;
+    host.sample) FM_DIAG_FIELDS='level profile busy_milli pool_milli cores_milli available_mib load_milli active queued paused' ;;
     session.stage) FM_DIAG_FIELDS='stage ms' ;;
     session.start) FM_DIAG_FIELDS='ms rc last_stage budget_s source harness session' ;;
     wake.present) FM_DIAG_FIELDS='home actor row kind age_s presented_at eligible_age_s proof held' ;;
@@ -120,9 +138,15 @@ fm_diag_id() {  # <text> -> stdout live-<16 hex>
   if [ "${_FM_DIAG_SALT_DIR:-}" = "$FM_DIAG_DIR" ] && [ -n "${_FM_DIAG_SALT:-}" ]; then
     salt=$_FM_DIAG_SALT
   else
+    [ ! -L "$FM_DIAG_DIR/.salt" ] && { [ ! -e "$FM_DIAG_DIR/.salt" ] || [ -f "$FM_DIAG_DIR/.salt" ]; } || return 1
     if [ ! -s "$FM_DIAG_DIR/.salt" ]; then
       mkdir -p "$FM_DIAG_DIR" 2>/dev/null || return 1
-      ( umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$FM_DIAG_DIR/.salt" ) 2>/dev/null || return 1
+      ( umask 077
+        tmp=$(mktemp "$FM_DIAG_DIR/.salt.XXXXXX") || exit 1
+        trap 'rm -f -- "$tmp"' EXIT
+        od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$tmp"
+        [ -s "$tmp" ] && { ln "$tmp" "$FM_DIAG_DIR/.salt" || [ -s "$FM_DIAG_DIR/.salt" ]; }
+      ) 2>/dev/null || return 1
     fi
     salt=
     IFS= read -r salt < "$FM_DIAG_DIR/.salt" 2>/dev/null || [ -n "$salt" ] || return 1
@@ -147,6 +171,37 @@ fm_diag_emit() {  # <event> [key=value ...]
     case " $FM_DIAG_FIELDS " in *" $key "*) ;; *) continue ;; esac
     case "$key:$value" in *:'') continue ;; esac
     case "$event:$key" in
+      operation.flow:operation)
+        case "$value" in spawn|park|resume|relaunch|interrupt|exit|teardown|suite|remote-lint) ;; *) continue ;; esac ;;
+      operation.flow:phase)
+        case "$value" in begin|step|end) ;; *) continue ;; esac ;;
+      operation.flow:stage|operation.flow:previous)
+        case "$value" in
+          entry|admission|validate|task-lock|preflight|capacity|reservation|checkout|reclaim|endpoint|wiring|publish|launch|confirm|commit) ;;
+          control-lock|prepare|checkpoint|park-check|stop-jobs|stop-agent|resume-check|restore|resolve|quiesce|worktree|records) ;;
+          queue|remote|host-slot|local|requeue|fallback|executing) ;;
+          *) continue ;;
+        esac ;;
+      operation.flow:outcome)
+        case "$value" in ok|failed|timeout|deferred|interrupted) ;; *) continue ;; esac ;;
+      operation.flow:reason)
+        case "$value" in checkout-timeout|capacity|remote-timeout|remote-unavailable|transport|pressure|cancelled) ;; *) continue ;; esac ;;
+      operation.flow:task) ;;
+      host.sample:profile)
+        case "$value" in dedicated|agents-first|occasional) ;; *) continue ;; esac ;;
+      host.sample:level)
+        case "$value" in ok|high|critical) ;; *) continue ;; esac ;;
+      operation.flow:item)
+        [[ $value =~ ^live-[0-9a-f]{16}$ ]] || continue ;;
+      operation.flow:run)
+        [[ $value =~ ^f[0-9]+-[0-9]+-[0-9]+$ ]] || continue ;;
+      operation.flow:*|host.sample:*)
+        [[ $value =~ ^[0-9]{1,15}$ ]] || continue ;;
+      task.state:state)
+        case "$value" in
+          created|starting|working|paused|blocked|resolved|needs-decision|captain-held|ready|done|failed) ;;
+          *) continue ;;
+        esac ;;
       wake.present:kind|wake.ack:kind)
         case "$value" in signal|stale|check|heartbeat) ;; *) value=other ;; esac ;;
       pretool.wake:slow_kind)
@@ -167,7 +222,12 @@ fm_diag_emit() {  # <event> [key=value ...]
     if [[ "$key" = task || "$key" = project || "$key" = request || "$key" = obligation ]]; then
       local identity=$value
       [ "$key" = task ] || identity="$key:$value"
-      value=$(fm_diag_id "$identity") || continue
+      if [ "$event" = operation.flow ] && [ "$identity" = "${_FM_FLOW_TASK:-}" ] &&
+        [[ ${_FM_FLOW_HASH:-} =~ ^live-[0-9a-f]{16}$ ]]; then
+        value=$_FM_FLOW_HASH
+      else
+        value=$(fm_diag_id "$identity") || continue
+      fi
       fields+=",\"$key\":\"$value\""
     elif [[ $value =~ ^-?[0-9]{1,15}$ ]]; then
       fields+=",\"$key\":$((10#${value#-} * ${value%%[0-9]*}1))"
@@ -175,7 +235,11 @@ fm_diag_emit() {  # <event> [key=value ...]
       fields+=",\"$key\":\"$value\""
     fi
   done
-  fm_diag_now_ms
+  if [[ ${_fm_event_time:-} =~ ^[0-9]{1,15}$ ]]; then
+    FM_DIAG_MS=$_fm_event_time
+  else
+    fm_diag_now_ms
+  fi
   if ! TZ=UTC0 printf -v stamp '%(%Y-%m-%dT%H:%M:%S)T' "$(( FM_DIAG_MS / 1000 ))" 2>/dev/null; then
     stamp=$(date -u +%Y-%m-%dT%H:%M:%S)
   fi
@@ -183,12 +247,62 @@ fm_diag_emit() {  # <event> [key=value ...]
   fm_diag_dir
   [ -d "$FM_DIAG_DIR" ] || mkdir -p "$FM_DIAG_DIR" 2>/dev/null || return 0
   file=$FM_DIAG_DIR/events.jsonl
+  [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || return 0
   if [ $(( RANDOM % 64 )) -eq 0 ] && [ -n "$(find "$file" -size +10240k 2>/dev/null)" ]; then
     mv -f "$file" "$FM_DIAG_DIR/events.1.jsonl" 2>/dev/null || true
   fi
+  [ -f "$file" ] || (umask 077; set -C; : > "$file") 2>/dev/null || [ -f "$file" ] || return 0
   printf '{"t":"%s","c":"firstmate","e":"%s","v":"unknown","r":"unknown"%s}\n' \
     "$stamp" "$event" "$fields" 2>/dev/null >> "$file" || true
   return 0
+}
+
+# Keep one local clock per command. No background reporter or sampling loop.
+# Hash the task once per invocation, even for an acquisition with many steps.
+fm_diag_flow_begin() {  # <operation> <task or empty> [stage] [suite basename]
+  _FM_FLOW_RUN=
+  [ "${FM_DIAGNOSTICS:-1}" != 0 ] || return 0
+  _FM_FLOW_OPERATION=$1 _FM_FLOW_TASK=$2 _FM_FLOW_STAGE=${3:-entry}
+  _FM_FLOW_HASH='' _FM_FLOW_ITEM='' _FM_FLOW_REASON=''
+  fm_diag_now_ms
+  _FM_FLOW_START=$FM_DIAG_MS _FM_FLOW_LAST=$FM_DIAG_MS
+  _FM_FLOW_RUN="f${BASHPID:-$$}-$FM_DIAG_MS-$RANDOM"
+  if [ -n "$2" ]; then
+    _FM_FLOW_HASH=$(fm_diag_id "$2" 2>/dev/null) || _FM_FLOW_TASK=''
+  fi
+  if [ -n "${4:-}" ]; then
+    _FM_FLOW_ITEM=$(fm_diag_id "suite:$4" 2>/dev/null) || _FM_FLOW_ITEM=''
+  fi
+  local _fm_event_time=$FM_DIAG_MS
+  fm_diag_emit operation.flow operation="$1" task="$_FM_FLOW_TASK" item="$_FM_FLOW_ITEM" \
+    phase=begin stage="$_FM_FLOW_STAGE" run="$_FM_FLOW_RUN" ms=0 || :
+}
+
+fm_diag_flow_step() {  # <next stage>
+  [ -n "${_FM_FLOW_RUN:-}" ] && [ "$1" != "$_FM_FLOW_STAGE" ] || return 0
+  fm_diag_now_ms
+  local now=$FM_DIAG_MS _fm_event_time=$FM_DIAG_MS
+  fm_diag_emit operation.flow operation="$_FM_FLOW_OPERATION" task="$_FM_FLOW_TASK" item="$_FM_FLOW_ITEM" \
+    phase=step stage="$1" previous="$_FM_FLOW_STAGE" run="$_FM_FLOW_RUN" \
+    ms="$((now - _FM_FLOW_START))" step_ms="$((now - _FM_FLOW_LAST))" || :
+  _FM_FLOW_LAST=$now _FM_FLOW_STAGE=$1
+}
+
+fm_diag_flow_end() {  # <actual status> [reason]
+  [ -n "${_FM_FLOW_RUN:-}" ] || return 0
+  local rc=$1 outcome reason=${2:-$_FM_FLOW_REASON}
+  case "$rc" in
+    0) outcome=ok ;; 75|76|78) outcome=deferred ;; 124) outcome=timeout ;;
+    129|130|137|143) outcome=interrupted ;; *) outcome=failed ;;
+  esac
+  case "$reason" in checkout-timeout|remote-timeout) outcome=timeout ;; esac
+  fm_diag_now_ms
+  local _fm_event_time=$FM_DIAG_MS
+  fm_diag_emit operation.flow operation="$_FM_FLOW_OPERATION" task="$_FM_FLOW_TASK" item="$_FM_FLOW_ITEM" \
+    phase=end stage="$_FM_FLOW_STAGE" run="$_FM_FLOW_RUN" outcome="$outcome" rc="$rc" \
+    reason="$reason" ms="$((FM_DIAG_MS - _FM_FLOW_START))" \
+    step_ms="$((FM_DIAG_MS - _FM_FLOW_LAST))" || :
+  _FM_FLOW_RUN=
 }
 
 # Harness name of a process word (comm, argv0 or a node script path).
@@ -240,17 +354,20 @@ fm_diag_harness() {
   [ -n "${FM_DIAG_HARNESS:-}" ] || FM_DIAG_HARNESS=unknown
 }
 
-# Stage clocks use monotonic time on both stock macOS Bash and Linux.
 fm_diag_stage_begin() {  # <operation> <stage>
   [ "${FM_DIAGNOSTICS:-1}" != 0 ] || return 0
   FM_DIAG_OPERATION=$1 FM_DIAG_STAGE_NAME=$2
-  FM_DIAG_STAGE_START=$(python3 -c 'import time; print(time.monotonic_ns() // 1000000)' 2>/dev/null) || FM_DIAG_STAGE_START=
+  fm_diag_now_ms
+  FM_DIAG_STAGE_START=$FM_DIAG_MS
 }
 
 fm_diag_stage_end() {  # [status]
   local rc=${1:-0} now
   [ -n "${FM_DIAG_STAGE_START:-}" ] || return 0
-  now=$(python3 -c 'import time; print(time.monotonic_ns() // 1000000)' 2>/dev/null) || return 0
+  fm_diag_now_ms
+  local _fm_event_time=$FM_DIAG_MS
+  now=$FM_DIAG_MS
+  [ "$now" -ge "$FM_DIAG_STAGE_START" ] || now=$FM_DIAG_STAGE_START
   fm_diag_emit operation.stage operation="$FM_DIAG_OPERATION" stage="$FM_DIAG_STAGE_NAME" \
     run="$$" ms="$((now - FM_DIAG_STAGE_START))" rc="$rc"
   FM_DIAG_STAGE_START=
@@ -259,6 +376,7 @@ fm_diag_stage_end() {  # [status]
 fm_diag_stage_next() {  # <stage> [previous-status]
   local operation=${FM_DIAG_OPERATION:-} rc=${2:-0}
   fm_diag_stage_end "$rc"
+  [ "$operation" != cleanup ] || fm_diag_flow_step "$1" 2>/dev/null || :
   [ -z "$operation" ] || fm_diag_stage_begin "$operation" "$1"
 }
 
@@ -267,8 +385,10 @@ fm_diag_stage_next() {  # <stage> [previous-status]
 # next step only closes. It starts no process, so a caller can mark every step
 # of a slow path and the log alone names the step that took the time.
 fm_diag_step() {  # <operation> <next-step>|''
+  [ "${FM_DIAGNOSTICS:-1}" != 0 ] || return 0
   local now
   fm_diag_now_ms
+  local _fm_event_time=$FM_DIAG_MS
   now=$FM_DIAG_MS
   [ -z "${FM_DIAG_STEP:-}" ] ||
     fm_diag_emit operation.stage operation="$FM_DIAG_STEP_OPERATION" stage="$FM_DIAG_STEP" \
@@ -327,9 +447,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}" in
     pretool) [ "$#" -ge 10 ] || exit 2; shift; fm_diag_pretool "$@" ;;
     path) fm_diag_dir; printf '%s\n' "$FM_DIAG_DIR" ;;
+    report) shift; fm_diag_dir; exec python3 -IB "$(dirname "${BASH_SOURCE[0]}")/fm_durations.py" "$FM_DIAG_DIR" "$@" ;;
     emit) [ "$#" -ge 2 ] || exit 2; shift; fm_diag_emit "$@" ;;
     export) [ "$#" -eq 2 ] || exit 2; fm_diag_dir; python3 "$(dirname "${BASH_SOURCE[0]}")/fm-diag-export.py" "$FM_DIAG_DIR" "$2" ;;
     id) [ "$#" -eq 2 ] || exit 2; fm_diag_id "$2" ;;
-    *) sed -n '3,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 fi

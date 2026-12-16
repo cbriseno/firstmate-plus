@@ -971,6 +971,10 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
   exit "$rc"
 fi
 ID=${POS[0]:-}
+# shellcheck source=bin/fm-diag.sh
+if . "$SCRIPT_DIR/fm-diag.sh" 2>/dev/null; then
+  fm_diag_flow_begin spawn "$ID" validate 2>/dev/null || :
+fi
 # A saved dispatch can outlive the matrix it was selected from. When its
 # category no longer lists the saved profile in the effective matrix of the
 # brief's pilot arm, the automatic dispatcher's
@@ -1193,6 +1197,7 @@ if [ "$RELAUNCH" -eq 0 ] || [ "$quota_resume" = 1 ]; then
   #
   # A home being removed cannot safely accept a launch or a retry.
   # Only known spawn contention permits a fresh explicit deferral.
+  fm_diag_flow_step task-lock 2>/dev/null || :
   SPAWN_TASK_SET_LOCK=$(fm_task_set_lock_path "$STATE") || {
     echo "error: could not resolve the task-set lock for $STATE" >&2
     exit 1
@@ -1240,6 +1245,7 @@ if [ "$RELAUNCH" -eq 0 ] || [ "$quota_resume" = 1 ]; then
     exit 1
   fi
   SPAWN_TASK_SET_LOCK_HELD=1
+  fm_diag_flow_step preflight 2>/dev/null || :
   if [ "$RELAUNCH" -eq 0 ]; then
     spawn_refuse_if_away_spend_cap
     spawn_require_relocated_queued_work
@@ -2064,6 +2070,7 @@ if [ "$quota_resume" = 1 ]; then
 fi
 if [ "$RELAUNCH" -eq 0 ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
   spawn_capacity_rc=0
+  fm_diag_flow_step capacity 2>/dev/null || :
   spawn_capacity_command=(bash "$SCRIPT_DIR/fm-capacity.sh" --admit --task-brief "$BRIEF")
   if [ "$spawn_replaying" -eq 1 ]; then
     spawn_capacity_command=(fm_run_timed 90 "${spawn_capacity_command[@]}")
@@ -2150,6 +2157,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$KIND" != host ] && 
   SPAWN_PROJECT_CAPACITY=$FM_PROJECT_CAPACITY
 fi
 if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$KIND" != host ] && [ "$INSTALLATION" != 1 ]; then
+  fm_diag_flow_step reservation 2>/dev/null || :
   SPAWN_TREEHOUSE_PROJECT_LOCK=$(fm_treehouse_project_lock_path "$PROJ_ABS") || {
     echo "error: could not resolve the shared Treehouse project lock for $PROJ_ABS" >&2
     exit 1
@@ -3101,6 +3109,7 @@ if [ -e "$STATE/$ID.backlog-close" ] || [ -L "$STATE/$ID.backlog-close" ]; then
 fi
 
 W="fm-$ID"
+fm_diag_flow_step endpoint 2>/dev/null || :
 if [ "$RELAUNCH" -eq 1 ]; then
   # A secondmate's home already resolved WT above through the same validation a
   # fresh secondmate spawn uses; every other kind takes the recorded worktree.
@@ -3604,6 +3613,7 @@ spawn_endpoint_cleanup() {
 }
 
 spawn_treehouse_get() { # <attempt>, sets WT and treehouse_output
+  fm_diag_flow_step checkout 2>/dev/null || :
   local treehouse_marker="FM_TREEHOUSE_RESULT_${$}${1}:" treehouse_get='treehouse get'
   local candidate='' last_seen='' last_reason='the pane reported no path'
   local previous_candidate p p_real treehouse_result waited=0
@@ -3663,6 +3673,8 @@ spawn_treehouse_get() { # <attempt>, sets WT and treehouse_output
     fi
     waited=$((waited + 1))
     if [ $((SECONDS - began)) -ge "$limit" ]; then
+      # shellcheck disable=SC2034 # Consumed by the exit diagnostic.
+      _FM_FLOW_REASON=checkout-timeout
       echo "error: task $ID reached the ${limit}s Treehouse wait limit after $waited polls ($last_reason). No worker launched. Check the pool before retrying." >&2
       return 1
     fi
@@ -3721,6 +3733,7 @@ elif [ "$KIND" != secondmate ] && [ "$KIND" != host ] && [ "$INSTALLATION" != 1 
   spawn_treehouse_get 0 || treehouse_rc=$?
   if [ "$treehouse_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ]; then
     treehouse_wait_cause='has no eligible archive'
+    fm_diag_flow_step reclaim 2>/dev/null || :
     if FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
       bash "$SCRIPT_DIR/fm-worktree-archive.sh" reclaim "$PROJ_ABS" "$ID" >&2; then
       treehouse_wait_cause='is still full after releasing its oldest eligible copy'
@@ -3853,6 +3866,7 @@ esac
 # this user and writable by nobody else, then tightened, so no other local user
 # can plant or swap a file in it. The staged launch command lives in a sibling
 # directory namespaced by home identity, not in this shared per-id root.
+fm_diag_flow_step wiring 2>/dev/null || :
 TASK_TMP="${TMPDIR:-/tmp}/fm-$ID"
 # A relaunch keeps its existing namespace if present so its scratch and launch
 # files remain addressable even if the caller changed TMPDIR.
@@ -4154,6 +4168,7 @@ else
   fi
 fi
 
+fm_diag_flow_step publish 2>/dev/null || :
 META_WINDOW=$T
 SPAWN_GEN="s$(date +%s).${BASHPID:-$$}.$RANDOM"
 SPAWN_META_PATH="$STATE/$ID.meta"
@@ -4772,6 +4787,7 @@ if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" = 1 ]; then
   fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK"
 fi
 LAUNCH_SOURCE_TEXT=". $(shell_quote "$LAUNCH_FILE")"
+fm_diag_flow_step launch 2>/dev/null || :
 if [ "$BACKLOG_TRANSITION" = 1 ] &&
   { [ -n "$FM_BACKLOG_DISPATCH_PLAN" ] || fm_backlog_has_dispatch_plan "$DATA" "$ID" ||
     [ -n "${FM_WORK_DISPATCH_ORDER:-}" ] || [ -e "$DATA/work-structure.json" ] || [ -L "$DATA/work-structure.json" ]; }; then
@@ -4870,6 +4886,7 @@ else
   sleep 0.3
   spawn_send_key "$T" Enter || exit 1
 fi
+fm_diag_flow_step confirm 2>/dev/null || :
 sleep 0.3
 if [ "${HERDR_PROJECTED:-0}" -eq 1 ] || [ "$HERDR_PRESENTATION_ORDER_LOCK_HELD" = 1 ]; then
   HERDR_PROJECTION_ABORT_CLEANUP=0
@@ -4913,6 +4930,7 @@ if [ "$SPAWN_META_LOCK_HELD" != 1 ]; then
   SPAWN_META_LOCK_HELD=1
 fi
 SPAWN_DEFERRED_SIGNAL=
+fm_diag_flow_step commit 2>/dev/null || :
 if [ "$BACKLOG_TRANSITION" = 1 ]; then
   trap 'SPAWN_DEFERRED_SIGNAL=HUP' HUP
   trap 'SPAWN_DEFERRED_SIGNAL=INT' INT

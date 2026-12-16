@@ -271,6 +271,7 @@ control_cleanup() {
   if declare -F fm_lease_guard_release >/dev/null 2>&1; then
     fm_lease_guard_release || released=0
   fi
+  fm_diag_flow_end "$status" 2>/dev/null || :
   # The allocator and the other task's lifecycle use the same lock order.
   # Reclaim capacity only after releasing every lock of this resume attempt.
   if [ "$status" = 75 ] && [ "$released" = 1 ] && [ -n "$CONTROL_ARCHIVE_RECLAIM" ] &&
@@ -398,6 +399,14 @@ if ! fm_task_id_creation_valid "$RAW_ID"; then
   die "'$RAW_ID' is not a valid task id"
 fi
 ID=$RAW_ID
+# shellcheck source=bin/fm-diag.sh
+if . "$SCRIPT_DIR/fm-diag.sh" 2>/dev/null; then
+  case "$VERB" in
+    park|resume|relaunch|interrupt|exit)
+      fm_diag_flow_begin "$VERB" "$ID" admission 2>/dev/null || :
+      trap 'fm_diag_flow_end "$?" 2>/dev/null || :' EXIT ;;
+  esac
+fi
 # Supervision lease guard: lifecycle control is overlap territory between the
 # two Pi supervision actors; refuse while the OTHER actor holds this task's
 # live lease (contract: bin/fm-lease-lib.sh; no-op in homes without leases).
@@ -429,6 +438,7 @@ case "$VERB" in
     ;;
 esac
 CONTROL_LOCK="$STATE/.control-$ID.lock"
+fm_diag_flow_step control-lock 2>/dev/null || :
 FM_COMPOSER_DIALOG_SINK=
 trap control_cleanup EXIT
 if [ "$VERB" = resume ] && [ -z "$RESUME_RECORD_FOR" ] && [ -n "$(fm_meta_get "$STATE/$ID.meta" archive_ref)" ] &&
@@ -461,6 +471,7 @@ if [ -z "$RESUME_RECORD_FOR" ]; then
   FM_COMPOSER_DIALOG_SINK=$STATE/$ID.composer-dialog
 fi
 META="$STATE/$ID.meta"
+fm_diag_flow_step endpoint 2>/dev/null || :
 if [ ! -f "$META" ]; then
   case "$RAW_ID" in
     fm-*)
@@ -1457,6 +1468,7 @@ verify_live_relaunch_route() {
 }
 
 do_relaunch() {
+  fm_diag_flow_step prepare 2>/dev/null || :
   local exit_result state note_line presentation_rc
   local FM_BACKLOG_WORK_BUSY_WAITED=0
   local -a spawn_args
@@ -1517,11 +1529,13 @@ do_relaunch() {
   cp -p "$META" "$META_PRIOR" || die "could not preserve task $ID's durable record before relaunching"
   RELAUNCH_ACTIVE=1
   journal_write checkpoint ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line"
+  fm_diag_flow_step checkpoint 2>/dev/null || :
 
   record_note
   journal_write noted ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line"
 
   journal_write stopping ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line"
+  fm_diag_flow_step stop-agent 2>/dev/null || :
   if [ "$VERB" = resume ] && [ "$(fm_meta_get "$STATE/$ID.parked" park_phase)" = parked ]; then
     exit_result=parked
   else
@@ -1533,6 +1547,7 @@ do_relaunch() {
   # per-task harness wiring before arming the new one, so nothing to do here.
   RELAUNCH_TX="${BASHPID:-$$}.$(date -u +%Y%m%dT%H%M%SZ).$RANDOM"
   journal_write launching ${CHECKPOINT_LINES[@]+"${CHECKPOINT_LINES[@]}"} "$note_line"
+  fm_diag_flow_step launch 2>/dev/null || :
   spawn_args=("$ID" --relaunch --harness "$TARGET_HARNESS" --model "$TARGET_MODEL" --effort "$TARGET_EFFORT")
   if FM_CONTROL_RESUME_SESSION="${RESUME_SESSION:-}" FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" FM_CONTROL_RELAUNCH_VERB="$VERB" \
       FM_CONTROL_QUOTA_RESUME="${FM_CONTROL_QUOTA_RESUME:-0}" \
@@ -1540,6 +1555,7 @@ do_relaunch() {
       FM_CONTROL_HERDR_ROUTE="$RELAUNCH_HERDR_ROUTE" \
       "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1
+    fm_diag_flow_step confirm 2>/dev/null || :
     # $T was resolved from the record before the launch. When the recorded
     # endpoint was gone, the launch owner created a fresh one and republished
     # the record pointing at it, so every postcondition below must be read from
