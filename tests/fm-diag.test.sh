@@ -469,6 +469,30 @@ PY
   pass "task, worker, job, resource and queue timings survive rotation and separate waits from missing completion"
 }
 
+test_captured_event_epoch() (
+  mkdir -p "$FM_DIAGNOSTICS_HOME/firstmate"
+  : > "$LOG"
+  DIAG_FILE="$DIAG" bash -s <<'SH' || fail 'could not record captured events'
+. "$DIAG_FILE"
+# Force the path used by the stock macOS shell even on modern Bash.
+printf() {
+  if [ "$1" = -v ] && [ "$2" = stamp ] && [[ "$3" = *')T' ]]; then return 1; fi
+  builtin printf "$@"
+}
+_fm_event_time=1704067200999 fm_diag_emit operation.stage operation=fixture stage=before run=111 ms=4 rc=0
+_fm_event_time=1704067201001 fm_diag_emit operation.stage operation=fixture stage=after run=111 ms=2 rc=0
+SH
+  jq -es 'map(.t) == ["2024-01-01T00:00:00.999+00:00","2024-01-01T00:00:01.001+00:00"]' "$LOG" >/dev/null ||
+    fail 'the fallback mixed current seconds and captured milliseconds'
+  pass 'captured milliseconds keep their original second across a clock boundary'
+)
+
+if [ "${FM_TEST_ONLY:-}" = captured-clock ]; then
+  test_captured_event_epoch
+  test_macos_stage_clock
+  exit $?
+fi
+test_captured_event_epoch
 test_emit_keeps_only_schema_tokens
 test_hook_timing_keeps_exit_status
 test_codex_native_hook_diagnostics

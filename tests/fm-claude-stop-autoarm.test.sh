@@ -16,6 +16,8 @@ set -u
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 TMP_ROOT=$(fm_test_tmproot fm-claude-stop-autoarm)
+AFK_CONTRACT="$ROOT/bin/fm-afk-contract.sh"
+LOCK_CLI="$ROOT/bin/fm-lock.sh"
 fm_git_identity fmtest fmtest@example.invalid
 
 FAKEBIN=$(fm_fakebin "$TMP_ROOT/fakebin")
@@ -2432,7 +2434,7 @@ test_host_handback_beside_a_quiet_record_carries_no_away_note() {
   mkdir -p "$dir/config"
   rm -f "$dir/config/supervision-host-off"
   : > "$dir/state/task.meta"
-  FM_HOME="$dir" FM_AFK_MODE=quiet "$ROOT/bin/fm-afk-contract.sh" enter --words 'keep routine wakes off my main' >/dev/null 2>&1 \
+  FM_HOME="$dir" FM_AFK_MODE=quiet "$AFK_CONTRACT" enter --words 'keep routine wakes off my main' >/dev/null 2>&1 \
     || fail "fixture: could not record quiet mode"
   write_host_fixture "$dir" handed-back
   out=$(run_autoarm "$dir" 2>/dev/null); status=$?
@@ -2624,7 +2626,7 @@ test_arguments_never_arm() {
 
 test_fm_lock_status_still_works_with_shared_lib() {
   local out
-  out=$(FM_HOME="$TMP_ROOT/lock-status-home" bash "$ROOT/bin/fm-lock.sh" status 2>&1)
+  out=$(FM_HOME="$TMP_ROOT/lock-status-home" bash "$LOCK_CLI" status 2>&1)
   assert_contains "$out" "lock: free" "fm-lock.sh status must keep working after the session-lock lib extraction"
   pass "fm-lock: shared session-lock lib preserves the status path"
 }

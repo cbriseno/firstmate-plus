@@ -243,7 +243,20 @@ fm_diag_emit() {  # <event> [key=value ...]
     fm_diag_now_ms
   fi
   if ! TZ=UTC0 printf -v stamp '%(%Y-%m-%dT%H:%M:%S)T' "$(( FM_DIAG_MS / 1000 ))" 2>/dev/null; then
-    stamp=$(date -u +%Y-%m-%dT%H:%M:%S)
+    # Bash 3.2 has no %T. Formatting a fresh clock reading can move an
+    # event almost a second into the future and hide a just-finished step.
+    # shellcheck disable=SC2016 # UTC fields are Perl array values.
+    if ! stamp=$(perl -e '
+      my @utc = gmtime(shift);
+      die unless @utc;
+      printf "%04d-%02d-%02dT%02d:%02d:%02d", $utc[5]+1900, $utc[4]+1, @utc[3,2,1,0];
+    ' "$(( FM_DIAG_MS / 1000 ))" 2>/dev/null); then
+      case "${OSTYPE:-}" in
+        darwin*) stamp=$(date -u -r "$(( FM_DIAG_MS / 1000 ))" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || return 0 ;;
+        *) stamp=$(python3 -IB -c 'import sys, time; print(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(sys.argv[1]))))' \
+          "$(( FM_DIAG_MS / 1000 ))" 2>/dev/null) || return 0 ;;
+      esac
+    fi
   fi
   printf -v stamp '%s.%03d+00:00' "$stamp" "$(( FM_DIAG_MS % 1000 ))"
   fm_diag_dir

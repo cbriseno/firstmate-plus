@@ -53,7 +53,7 @@ recheck_parked_workers() {  # <first> <stride> <epoch>, parked_tasks from caller
   return "$failed"
 }
 
-settle_workers() (
+settle_workers() {
   local meta task epoch='' rc=0 pid remaining slots lane
   local -a pids=() parked_tasks=()
   [ -f "$RECORD" ] || return 0
@@ -71,7 +71,9 @@ settle_workers() (
     remaining=$((285 - SECONDS + pause_order_started))
     [ "$remaining" -gt 0 ] && fm_lock_acquire_wait_max "$settlement" "$remaining" || return 1
   fi
-  trap 'fm_lock_release "$settlement"' EXIT
+  # Each caller exits after settlement or launches it as its own process.
+  # The record remains in scope when the function returns to the exit trap.
+  trap 'fm_lock_release "$RECORD.settle.lock"' EXIT
   [ -f "$RECORD" ] || return 0
   IFS= read -r epoch < "$RECORD" || :
   # shellcheck source=bin/fm-timeout-lib.sh
@@ -110,7 +112,7 @@ settle_workers() (
     return 1
   fi
   [ "$1" = tick ] || echo "$(uname -n): pause settled in $((SECONDS - pause_order_started))s"
-)
+}
 
 home_only=0
 if [ "${1:-}" = --home-only ]; then home_only=1; shift; fi
