@@ -1278,10 +1278,21 @@ assert doc["summary"]["total"] == 1
 assert doc["summary"]["failed"] == 0
 assert "duration_ms" in doc["scripts"][0]
 assert "family" in doc["scripts"][0]
+phases = doc["scripts"][0]["timing"]
+assert phases["route"] == "local", phases
+assert phases["elapsed_ms"] == phases["before_start_ms"] + phases["run_ms"], phases
+assert 0 <= phases["host_slot_ms"] <= phases["before_start_ms"], phases
+assert phases["run_ms"] >= 0, phases
 ' "$json" || { fm_test_remove_tree "$tmp"; fail "JSON timing artifact missing required fields"; }
   fm_test_remove_tree "$tmp"
   pass "timing markers and JSON artifact are valid"
 }
+
+if [ "${FM_TEST_ONLY:-}" = test_timing_markers_and_json ]; then
+  unset FM_TEST_ONLY
+  test_timing_markers_and_json
+  exit $?
+fi
 
 test_not_ok_propagates() {
   local tmp rc

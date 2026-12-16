@@ -234,7 +234,11 @@ if [ "${1:-}" = --governor-per-suite-capability ] && [ "$#" -eq 1 ]; then
 fi
 
 now_ms() {
-  if command -v python3 >/dev/null 2>&1; then
+  local raw=${EPOCHREALTIME:-} frac
+  if [[ $raw =~ ^[0-9]+[.,][0-9]+$ ]]; then
+    frac=${raw#*[.,]}000
+    printf '%s\n' "$((10#${raw%%[.,]*} * 1000 + 10#${frac:0:3}))"
+  elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import time; print(int(time.time() * 1000))'
   else
     echo $(($(date +%s) * 1000))
@@ -1970,9 +1974,53 @@ write_json_artifact() {
   fi
 
   python3 - "$out" "$started" "$finished" "$run_id" "$total" "$failed" "$skipped" "$duration" "$selection" "$records_file" "$families_file" <<'PY'
-import json, sys
+import json, os, re, stat, sys
 
 out, started, finished, run_id, total, failed, skipped, duration, selection, records_file, families_file = sys.argv[1:]
+
+# Read ephemeral, sender-side timestamps with the existing JSON writer.
+# No clocks from different machines are subtracted. Missing evidence or a
+# retry cannot turn into a fictitious zero wait or a merged execution.
+def timing(key):
+    if not re.fullmatch(r"(?:out\.[0-9]+|w[0-9]+/output)", key):
+        return {}
+    path = os.path.join(os.path.dirname(records_file), key)
+
+    def edge(name):
+        try:
+            info = os.lstat(path + name)
+            if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+                return info.st_mtime_ns // 1_000_000
+        except OSError:
+            pass
+        return None
+
+    first, last = edge(".queued"), edge(".ended")
+    if first is None or last is None or last < first:
+        return {}
+    row = dict(elapsed_ms=last - first)
+    if edge(".repeated") is not None:
+        return dict(row, route="multiple")
+    if os.path.lexists(path + ".remote-phase"):
+        row["route"] = "remote"
+        queued = edge(".remote-phase.queued")
+        start, end = edge(".remote-phase.admitted"), edge(".remote-phase.finished")
+        if start is not None and end is not None and first <= start <= end <= last:
+            row.update(before_start_ms=start-first, run_ms=end-start, return_ms=last-end)
+            if queued is not None and first <= queued <= start:
+                row["remote_queue_ms"] = start-queued
+    else:
+        row["route"] = "local"
+        slot, start = edge(".slot-granted"), edge(".admitted")
+        if start is not None and slot is not None and first <= slot <= start <= last:
+            row.update(before_start_ms=start-first, host_slot_ms=slot-first, run_ms=last-start)
+    return row
+
+try:
+    with open(records_file + ".order", encoding="ascii") as order:
+        markers = order.read().splitlines()
+except (OSError, ValueError):
+    markers = []
 
 scripts = []
 with open(records_file, encoding="utf-8") as fh:
@@ -1990,6 +2038,10 @@ with open(records_file, encoding="utf-8") as fh:
             "gate_skip": gate == "true",
             "gate_skip_reason": reason,
         })
+        if len(markers) == int(total):
+            phases = timing(markers[len(scripts) - 1])
+            if phases:
+                scripts[-1]["timing"] = phases
 
 families = []
 with open(families_file, encoding="utf-8") as fh:
@@ -2891,6 +2943,9 @@ record_script_result() {
 
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$script" "$family" "$expected" "$rc" "$duration" "$gate_skip" "$gate_reason" >>"$RECORDS"
+  if [ -n "$JSON_PATH" ]; then
+    printf '%s\n' "${out#"$RUN_TMP"/}" >>"$RECORDS.order" || :
+  fi
   family_bump "$family" "$duration" "$fail_delta"
   TOTAL=$((TOTAL + 1))
 }
@@ -2924,6 +2979,7 @@ run_script_remote() {  # <suite path in the copy> <out> <stream> <ready-file> <b
   # shellcheck disable=SC2016 # Expanded by the child bash passed to -c.
   command=(bash -c 'printf "%s\n" "$$" > "$1" && shift && exec "$@"' fm-test-suite \
     "$2.pid" env FM_TEST_REMOTE_PHASE_FILE="$2.remote-phase" FM_TEST_LOCAL_SLOTS="$TEST_SLOTS" \
+    FM_TEST_PHASE_TIMING="${JSON_PATH:+1}" \
     FM_TEST_TRACE="${_FM_FLOW_RUN:-} ${_FM_FLOW_START:-} ${_FM_FLOW_LAST:-} ${_FM_FLOW_ITEM:-} ${_FM_FLOW_HASH:-}" \
     bash "$ROOT/bin/fm-test-remote.sh" run "$REMOTE_CONFIG" "$REMOTE_RUN" "$1")
   if [ "$TEST_LOAD" -eq 1 ]; then
@@ -3020,10 +3076,11 @@ run_script_bounded() (  # <script> <out> <stream> <ready-file> <begin-suffix>
     command=(bash -c '
       unset FM_TEST_READY FM_TEST_RUNNER FM_TEST_OFFER_RESERVATION
       touch "$1.running" || exit 1
+      [ -z "$3" ] || : >> "$3" || :
       [ -z "$2" ] || printf "FM_TEST_BEGIN %s %s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2"
-      shift 2
+      shift 3
       exec "$@"
-    ' fm-test-begin "$ready" "$begin" "${command[@]}")
+    ' fm-test-begin "$ready" "$begin" "${JSON_PATH:+$out.admitted}" "${command[@]}")
     export FM_TEST_READY=$ready FM_TEST_RUNNER=$$
     # Never lend a running, nested or publication slot. The governor may
     # yield only before starting the suite. Older governors ignore the offer.
@@ -3077,9 +3134,11 @@ fi
 
 run_test_with_slot() {  # <script> <out> <stream> <ready-file> <family> <expected>
   local suite_rc
+  [ -z "$JSON_PATH" ] || : >> "$2.queued" || :
   fm_diag_flow_begin suite "${FM_LOAD_ROOT_TASK:-${FM_TASK_ID:-}}" queue "${1##*/}" 2>/dev/null || :
   run_suite_attempts "$@"
   suite_rc=$?
+  [ -z "$JSON_PATH" ] || : >> "$2.ended" || :
   fm_diag_flow_end "$suite_rc" 2>/dev/null || :
   return "$suite_rc"
 }
@@ -3110,6 +3169,7 @@ run_suite_attempts() {
     elapsed=$(($(now_ms) - begin_ms))
     [ "$elapsed" -le 0 ] || SUITE_DURATION_MS=$elapsed
     [ "$rc" -ne 0 ] || return "$REMOTE_RC"
+    [ -z "$JSON_PATH" ] || : >> "$out.repeated" || :
     fm_diag_flow_step fallback 2>/dev/null || :
     # The attempt published this suite's start; a repeat does not again.
     begin=''
@@ -3123,6 +3183,10 @@ run_suite_attempts() {
     [ "$retry" -eq 1 ] || begin=''
     fm_diag_flow_step host-slot 2>/dev/null || :
     acquire_test_slot "$ready" || return $?
+    if [ -n "$JSON_PATH" ]; then
+      : >> "$out.slot-granted" || :
+      [ "$TEST_LOAD" -eq 1 ] || : >> "$out.admitted" || :
+    fi
     fm_diag_flow_step local 2>/dev/null || :
     if [ "$TEST_LOAD" -eq 0 ] && [ -n "$begin" ]; then
       printf 'FM_TEST_BEGIN %s %s\n' "$(now_iso)" "$begin"
@@ -3142,12 +3206,14 @@ run_suite_attempts() {
       can_offer=0
       rm -f "$ready.yielded"
       printf 'FM_TEST_YIELD %s %s reason=publication\n' "$(now_iso)" "$script"
+      [ -z "$JSON_PATH" ] || : >> "$out.repeated" || :
       fm_diag_flow_step requeue 2>/dev/null || :
       continue
     fi
     [ "$TEST_LOAD" -eq 0 ] || break
     [ "$retry" -eq 1 ] && [ "$rc" -eq 124 ] && [ -f "$out.bound" ] && [ "$(cat "$out.bound")" = pressure ] || break
     printf 'FM_TEST_REQUEUE %s %s reason=cpu-pressure\n' "$(now_iso)" "$script"
+    [ -z "$JSON_PATH" ] || : >> "$out.repeated" || :
     fm_diag_flow_step requeue 2>/dev/null || :
     rm -f "$out.bound"
     retry=0

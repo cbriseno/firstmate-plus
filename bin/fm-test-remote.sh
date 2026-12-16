@@ -88,6 +88,9 @@ record_phase() {
       'FM_TEST_PHASE queued'|'FM_TEST_PHASE admitted'|'FM_TEST_PHASE finished')
         phase=${line#FM_TEST_PHASE }
         if [ "$phase" != "$previous" ]; then
+          if [ "${FM_TEST_PHASE_TIMING:-}" = 1 ]; then
+            : >> "$phase_file.$phase" || :
+          fi
           printf '%s\n' "$phase" >"$phase_file.since"
           previous=$phase
           if [ "$timing" = 1 ]; then

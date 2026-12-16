@@ -897,8 +897,15 @@ def evaluate(profile, live, candidate, sample, learned, level, hw, table=None):
         if limit is not None and level in ("high", "critical"):
             busy = sum(unit["kind"] == "session" and unit["id"] not in idle
                        and not unit.get("waiting") for unit in active)
-            numbers.update(session_limit=limit, busy_sessions=busy)
-            if busy >= limit:
+            # A running local validation competes for the same background
+            # CPUs. Count each working leaf once under critical pressure.
+            # A task must still be able to finish its own handoff.
+            heavy = sum(unit["kind"] in HEAVY and unit["id"] not in parents
+                        and unit["id"] not in idle and not unit.get("waiting") and not unit.get("paused")
+                        and not (candidate.get("owner") and candidate["owner"] == unit.get("owner"))
+                        for unit in active) if level == "critical" else 0
+            numbers.update(session_limit=limit, busy_sessions=busy, busy_jobs=heavy)
+            if busy + heavy >= limit:
                 return False, "desktop CPU budget in use", numbers
         return True, "memory room for an agent session", numbers
     heavy_active = [unit for unit in active if unit["kind"] != "session"

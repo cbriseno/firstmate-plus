@@ -139,6 +139,19 @@ def desktop_session_admission():
             assert admit("active", reserve=False)[0], "a slot waiter or an idle tree counted as new CPU work"
             sample["idle_units"] = []
             assert not admit("active", reserve=False)[0], "an active session vanished from the count"
+        job = dict(id="job", kind="job", state="active", owner="build")
+        suite = dict(id="suite", kind="test", state="active", parent="job", owner="build")
+        state.update(level="critical", sample=sample)
+        with patch.object(gov, "units", return_value=[job, suite]):
+            ok, reason, detail = admit("other", reserve=False)
+            assert not ok and detail["busy_jobs"] == 1, (reason, detail)
+            assert admit("build", reserve=False)[0], "a task blocked its own handoff"
+            assert admit("other", "replacement")[0], "an existing session could not be replaced"
+            suite["paused"] = True
+            assert admit("other", reserve=False)[0], "a paused leaf consumed the CPU allowance"
+            suite["paused"] = False
+            state.update(level="high")
+            assert admit("other", reserve=False)[0], "an ordinary validation stalled admission after recovery"
         state.update(level="critical", sample=calm(0.2))
         assert not admit("first")[0], "the desktop limit overrode the memory veto"
     print("ok - desktop pressure limits new sessions and leaves retries, recovery and ordinary profiles intact")
