@@ -19,14 +19,17 @@ Follow the steps below for a relay the captain requests, or for a Claude primary
    `"${XDG_DATA_HOME:-$HOME/.local/share}/firstmate-extensions/runtime/context-relay-lite/relay" --launch "$PWD" <harness> <model> <effort>`
    as an ordinary command of this session with a 15-minute tool timeout, never detached with `&`, `nohup` or `setsid`: the lock passes only to a launcher inside this session's own process tree.
    A harness that moves a long command to the background (a Claude primary keeps foreground commands to 5 seconds) notifies you when it exits; wait for that notice rather than polling it with a loop.
-   Until it exits with status 0 you are still the primary and keep handling notifications.
+   Run the launcher directly, without a pipeline, output filters or a trailing command. Keep its exit status. An exit from a formatter says nothing about the relay.
+   While you hold the session lock, keep handling pending input. A pane opening, a started marker or a previous close log cannot confirm a handoff.
    - A threshold relay, or a request that names no target: use your own harness (`claude` or `codex`) and the model in this home's `config/primary-model` if present, falling back to your current model otherwise.
      Pass `configured` as the effort so the relay reads this home's `config/primary-effort`.
    - A request that names a target (for example "relay to codex terra 6.1 low" or "relay to claude sonnet 5.5 low"): exactly that harness, with full ids such as `gpt-6.1-terra` or `claude-sonnet-5-5`.
      When the harness changes and no model or effort is named, pass `-` for each to keep that harness's default.
    It opens one sibling Herdr pane, starts the requested harness, waits for the successor's first command and hands the session lock over by itself. The first start mark identifies the successor.
 
-If it exits with status 0, the lock has passed to the successor: you are no longer the primary. Stop at once: run no further command and send no notice. The successor closes your pane after it acknowledges its pending wakes.
+When the unfiltered launcher confirms transfer to this successor and exits 0, stop immediately. Run no more commands and send no notice. The successor still has to complete startup, reach its first verified Stop and acknowledge pending wakes before retirement.
+
+If the exit was lost or filtered, consult the current attempt with the same relay executable and `--status "$PWD" START_FILE`. Match the exact start file and pane. If the lock already transferred, stop. Otherwise keep handling your own notices and use the recorded watch command. A blocked launch exits 1. A pending status check exits 75. Only a matching, fully verified retirement returns 0 from the status check.
 
 If it exits with status 1, you are still the primary. Keep working on this SAME successor; never launch another relay or close your pane based only on Herdr status.
 

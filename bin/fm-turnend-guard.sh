@@ -153,7 +153,12 @@ guard_exit() {
   if [ -n "$PRIMARY_TURN_IDENTITY" ] && [ "$guard_status" -eq 0 ]; then
     # shellcheck source=bin/fm-primary-wake-lib.sh
     . "$SCRIPT_DIR/fm-primary-wake-lib.sh"
-    fm_primary_turn_record_for_owner idle "$PRIMARY_TURN_OWNER" "$PRIMARY_TURN_IDENTITY" || :
+    if fm_primary_turn_record_for_owner idle "$PRIMARY_TURN_OWNER" "$PRIMARY_TURN_IDENTITY" &&
+      compgen -G "$STATE/relay-start.*" >/dev/null; then
+      # shellcheck source=bin/fm-lock-transfer-ack-lib.sh
+      . "$SCRIPT_DIR/fm-lock-transfer-ack-lib.sh"
+      fm_transfer_record_stop "$STATE" "$PRIMARY_TURN_OWNER" "$PRIMARY_TURN_IDENTITY" || :
+    fi
   fi
   if declare -F fm_diag_hook_end >/dev/null; then
     if [ -n "${FM_DIAG_STEP:-}" ]; then fm_diag_step stop-guard ''; fi

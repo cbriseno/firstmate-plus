@@ -59,6 +59,34 @@ fm_transfer_ack_record() {  # <state> <successor-pid> [<start-file> [<release-re
   [ -n "$FM_TRANSFER_ACK_FILE" ] && [ "$(cat "$state/.lock" 2>/dev/null)" = "$successor" ]
 }
 
+# Record only a successful native Stop of the exact transferred owner.
+# Neither a launcher, an idle probe nor a SessionStart event can stand in
+# for this boundary. Keep one receipt per home, qualified by the attempt.
+fm_transfer_stop_matches() {  # <state> <successor pid> <process identity> <marker>
+  local state=$1 pid=$2 identity=$3 marker=$4 receipt
+  receipt="$state/.relay-first-stop"
+  [ -n "$identity" ] && [ -f "$receipt" ] && [ ! -L "$receipt" ] &&
+    [ "$marker" = "$state/${marker##*/}" ] &&
+    [ "$(cat "$receipt" 2>/dev/null)" = "$pid"$'\t'"${marker##*/}"$'\t'"$identity" ] &&
+    [ "$(cat "$state/.lock" 2>/dev/null)" = "$pid" ] &&
+    [ "$(cat "$state/.session-start-complete" 2>/dev/null)" = "$pid" ]
+}
+
+fm_transfer_record_stop() (  # <state> <verified successor pid> <process identity>
+  local state=$1 owner=$2 identity=$3 marker=''
+  [ "$(cat "$state/.session-start-complete" 2>/dev/null)" = "$owner" ] || return 1
+  [ "$(fm_pid_identity "$owner")" = "$identity" ] || return 1
+  fm_transfer_ack_record "$state" "$owner" || return 1
+  marker=$(sed -n '3p' "$FM_TRANSFER_ACK_FILE") || return 1
+  case "$marker" in "$state"/relay-start.*) ;; *) return 1 ;; esac
+  [ "${marker%/*}" = "$state" ] && [ -f "$marker" ] && [ ! -L "$marker" ] &&
+    [ "$(cat "$marker")" = started ] || return 1
+  fm_transfer_stop_matches "$state" "$owner" "$identity" "$marker" && return 0
+  [ ! -e "$state/.relay-first-stop" ] || [ -f "$state/.relay-first-stop" ] || return 1
+  [ ! -L "$state/.relay-first-stop" ] && [ "$(cat "$state/.lock")" = "$owner" ] || return 1
+  fm_primary_wake_record "$state/.relay-first-stop" "$owner" "${marker##*/}" "$identity"
+)
+
 fm_transfer_ack_write() {  # <proof>
   local tmp
   tmp=$(mktemp "${FM_TRANSFER_ACK_FILE%/*}/.lock-ack.XXXXXX") || return 1
