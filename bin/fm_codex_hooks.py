@@ -17,6 +17,11 @@ EVENTS = {"preToolUse": "PreToolUse", "postToolUse": "PostToolUse",
           "permissionRequest": "PermissionRequest", "stop": "Stop", "sessionEnd": "SessionEnd"}
 TOOLS = {"Bash", "apply_patch", "shell_command", "exec_command", "write_stdin", "Read", "Write", "Edit"}
 SCRIPT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,34}\.(?:sh|bash|zsh|py|js|cjs|mjs|rb|pl)\Z")
+# Only the published single-target wrappers can name a script on the
+# strength of a shell pipeline. A conditional with two possible endpoints
+# still needs its anonymous slot. Never extract a path from arbitrary prose.
+PAYLOAD_HOOKS = ("fm-sessionstart-run.sh", "fm-pretool-check.sh", "fm-arm-pretool-check.sh",
+                 "fm-cd-pretool-check.sh", "fm-primary-write-pretool-check.sh", "fm-codex-stop-autoarm.sh")
 # Do not request conversation history or stream the worker's prompts and tool output.
 OMIT = ["item/started", "item/completed", "item/agentMessage/delta", "item/plan/delta",
         "item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
@@ -30,6 +35,13 @@ def script_name(command, depth=0):
     """Project one literal command target. Arguments are never names."""
     if not isinstance(command, str) or len(command) > 8192 or depth > 1:
         return None
+    if depth and command.startswith('payload=$(cat 2>/dev/null || true); '):
+        for name in PAYLOAD_HOOKS:
+            target = f'"$root/bin/{name}"'
+            if (f'; [ -x {target} ] || exit 0; ' in command
+                    and command.endswith('; printf "%s" "$payload" | ' + target)):
+                return name
+        return None
     try:
         words = shlex.split(command)
     except ValueError:
@@ -39,6 +51,8 @@ def script_name(command, depth=0):
     if not words:
         return None
     program = Path(words.pop(0)).name
+    if not words and program in ("gh-axi", "chrome-devtools-axi"):
+        return program
     if program in ("sh", "bash", "zsh", "python", "python3", "node", "ruby", "perl"):
         while words and words[0].startswith("-"):
             option = words.pop(0)

@@ -96,6 +96,20 @@ assert finish(status='blocked')['outcome'] == 'blocked'
 assert finish(status='completed', durationMs=9)['outcome'] == 'completed'
 assert script_name("bash -lc 'exec python3 -B /path/guard.py --arg input.sh'") == "guard.py"
 assert script_name('echo input.sh') is None and script_name('bash -c "echo input.sh"') is None
+for name in ('gh-axi', 'chrome-devtools-axi'):
+    assert script_name(name) == script_name('/tools/' + name) == name
+    assert script_name('echo ' + name) is None
+    assert script_name('bash -lc "echo ' + name + '"') is None
+    assert script_name(name + ' --argument ' + private) is None
+assert script_name(private) is None
+project_hooks = json.loads((Path(scripts).parent / '.codex/hooks.json').read_bytes())['hooks']
+for kind, name in [('SessionStart', 'fm-sessionstart-run.sh'), ('PreToolUse', 'fm-pretool-check.sh')]:
+    command = project_hooks[kind][0]['hooks'][0]['command']
+    assert script_name(command) == name, kind
+    assert script_name(command.replace(name, private + '.sh')) is None
+    assert script_name(command[:-1] + '; echo ' + private + "'") is None
+    assert next(iter(slots(dict(definition, command=command)).values()))[0] == name
+assert script_name(project_hooks['Stop'][0]['hooks'][0]['command']) is None
 assert tool_name('^(Bash|apply_patch)$') == 'unknown'
 assert tool_name('apply_patch') == 'apply_patch'
 assert tool_name(private) == 'unknown'
