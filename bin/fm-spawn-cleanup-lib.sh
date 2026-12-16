@@ -1,6 +1,33 @@
 #!/usr/bin/env bash
 # Spawn rollback and cleanup, sourced by fm-spawn.sh.
 
+spawn_failure_notice() {  # <exit code>
+  local status=$1 key message rc=0
+  case "$status" in 0|75|76|77|78) return 0 ;; esac
+  # Automatic dispatch and control retain their own retry or relay verdict.
+  [ "${FM_AUTODISPATCH:-0}" != 1 ] && [ -z "${FM_CONTROL_RELAUNCH_TX:-}" ] &&
+    [ -n "$SPAWN_NOTICE_ID" ] || return 0
+  key="spawn-failed-$SPAWN_NOTICE_ID-$status"
+  message="check: launch of $SPAWN_NOTICE_ID failed (exit $status). Inspect its command output and task state before retrying."
+  fm_lock_acquire_wait_max "$FM_WAKE_QUEUE_LOCK" 5 || return 1
+  if ! fm_wake_queued_carries_locked check "$key"; then
+    fm_wake_append_locked check "$key" "$message" || rc=$?
+  fi
+  fm_lock_release "$FM_WAKE_QUEUE_LOCK" || return 1
+  return "$rc"
+}
+
+spawn_finish() {
+  local result=$1
+  trap - EXIT
+  if [ "$SPAWN_CLEANUP_READY" = 1 ]; then
+    spawn_abort_cleanup "$result" || result=$?
+  fi
+  spawn_failure_notice "$result" ||
+    printf 'warning: could not queue the failed launch notice for %s\n' "$SPAWN_NOTICE_ID" >&2
+  exit "$result"
+}
+
 spawn_fresh_commit_rollback() {
   # Delivery may have started a worker; its original ownership is the only
   # safe handle for reconciliation while the endpoint remains open or unknown.
@@ -32,7 +59,7 @@ spawn_release_preserved_copy() {
 }
 
 spawn_abort_cleanup() {
-  local status=$?
+  local status=${1:-$?}
   [ -z "${BRIEF_DRAFT:-}" ] || rm -f -- "$BRIEF_DRAFT"
   [ -z "${BRIEF_SOURCE_DRAFT:-}" ] || rm -f -- "$BRIEF_SOURCE_DRAFT"
   if [ -n "${SPAWN_LAUNCH_ATTEMPT:-}" ] && [ -f "$SPAWN_LAUNCH_ATTEMPT" ]; then

@@ -1950,6 +1950,29 @@ PYUNIT
   pass "a treatment scoped unit needs its plan sections, waits on the pace governor and records its launch"
 }
 
+test_background_refusal_notifies_owner() {
+  local home="$TMP_ROOT/background-refusal" rc pid token=private-fixture
+  mkdir -p "$home/state" "$home/config" "$home/data"
+  (
+    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_SPAWN_NO_GUARD=1 \
+      bash "$SPAWN" example --mode "$token" --yolo off > "$home/output" 2>&1
+  ) &
+  pid=$!
+  rc=0
+  wait "$pid" || rc=$?
+  [ "$rc" -ne 0 ] || fail 'a rejected launch returned success'
+  assert_contains "$(cat "$home/output")" '--mode must be one of' 'original error was lost'
+  assert_contains "$(cat "$home/state/.wake-queue")" "launch of example failed (exit $rc)" 'owner missed the refusal'
+  assert_not_contains "$(cat "$home/state/.wake-queue")" "$token" 'launch arguments reached the wake queue'
+  cp "$home/state/.wake-queue" "$home/first"
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_SPAWN_NO_GUARD=1 \
+    bash "$SPAWN" example --mode "$token" --yolo off >/dev/null 2>&1 && fail 'repeated refusal returned success'
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_AUTODISPATCH=1 FM_SPAWN_NO_GUARD=1 \
+    bash "$SPAWN" automatic --mode "$token" --yolo off >/dev/null 2>&1 && fail 'automatic refusal returned success'
+  cmp "$home/first" "$home/state/.wake-queue" || fail 'the owner received duplicate failure rows'
+  pass 'a failed background launch retains its exit status and one actionable notice without arguments'
+}
+
 if [ -n "${FM_TEST_ONLY:-}" ]; then
   "$FM_TEST_ONLY"
   exit $?
@@ -1960,6 +1983,7 @@ if [ "${1:-}" = --card-time-only ]; then
   exit $?
 fi
 
+test_background_refusal_notifies_owner
 test_launch_environment_allowlist
 test_launch_environment_invalid_config_refuses
 test_launch_environment_inaccessible_config_refuses

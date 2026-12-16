@@ -709,6 +709,15 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
+# Install the notice before parsing so a rejected background call remains
+# visible even when the caller redirected both streams. Never queue arguments.
+# shellcheck source=bin/fm-spawn-cleanup-lib.sh
+. "$SCRIPT_DIR/fm-spawn-cleanup-lib.sh"
+SPAWN_NOTICE_ID=${1:-}
+if [ "$SPAWN_NOTICE_ID" = --during-pause ]; then SPAWN_NOTICE_ID=${2:-}; fi
+case "$SPAWN_NOTICE_ID" in ''|-*|*[!a-zA-Z0-9_.-]*) SPAWN_NOTICE_ID=dispatch ;; esac
+SPAWN_CLEANUP_READY=0
+trap 'spawn_finish "$?"' EXIT
 # Skip the watcher guard when re-exec'd for one pair of a batch (FM_SPAWN_NO_GUARD is
 # set by the batch loop below), so the guard runs once for the batch, not once per pair.
 [ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
@@ -791,10 +800,7 @@ SPAWN_WORK_COMMITTED=0
 SPAWN_ENDPOINT_CLOSED=0
 SPAWN_ENDPOINT_CREATED=0
 
-# shellcheck source=bin/fm-spawn-cleanup-lib.sh
-. "$SCRIPT_DIR/fm-spawn-cleanup-lib.sh"
-
-trap spawn_abort_cleanup EXIT
+SPAWN_CLEANUP_READY=1
 
 # One lock per live Herdr session/socket, shared across all homes. <session>
 # is required so secondmate and primary spawns serialize against the same
@@ -954,6 +960,8 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
       [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
     elif [ "$pair_rc" -ne 0 ]; then
       echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2
+      # The failed child has already queued its task-specific verdict.
+      SPAWN_NOTICE_ID=''
       rc=1
     fi
   done
